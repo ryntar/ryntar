@@ -67,6 +67,37 @@ pub struct IndexRole {
     pub role: Role,
     /// names, with `*` for any characters and `?` for one
     pub patterns: Vec<String>,
+    /// also on [`is_restricted`] names
+    pub restricted: bool,
+}
+
+/// The names of the indices that a product keeps its own data in: a role made by a request reaches them only with
+/// `allow_restricted_indices`, whatever its patterns match.
+pub(crate) fn is_restricted(name: &str) -> bool {
+    const BEGUN: [&str; 21] = [
+        ".apm-agent-configuration",
+        ".apm-custom-link",
+        ".apm-source-map",
+        ".async-search",
+        ".enrich-",
+        ".fleet-",
+        ".geoip_databases",
+        ".inference",
+        ".secrets-inference",
+        ".kibana",
+        ".logstash",
+        ".ml-",
+        ".reporting-",
+        ".security",
+        ".snapshot-blob-cache",
+        ".synonyms",
+        ".tasks",
+        ".transform-internal-",
+        ".triggered_watches",
+        ".watches",
+        ".workflows",
+    ];
+    name.starts_with('.') && BEGUN.iter().any(|b| name.starts_with(b))
 }
 
 /// A client that may use the server, by `Authorization: Basic` or `ApiKey` with `base64(name:secret)`.
@@ -105,6 +136,7 @@ impl Credential {
         self.indices.push(IndexRole {
             role,
             patterns: patterns.into_iter().map(Into::into).collect(),
+            restricted: true,
         });
         self
     }
@@ -116,8 +148,10 @@ impl Credential {
 
     /// What it may do on an index, alias or data stream, by the patterns.
     pub(crate) fn role_on(&self, name: &str) -> Role {
+        let own = is_restricted(name);
         self.indices
             .iter()
+            .filter(|i| i.restricted || !own)
             .filter(|i| i.patterns.iter().any(|p| crate::util::wildcard(p, name)))
             .map(|i| i.role)
             .fold(self.role, Role::max)
@@ -263,7 +297,11 @@ fn parse_roles(text: &str) -> Result<(Role, Vec<IndexRole>), String> {
         }) {
             return Err(format!("[{p}] is not an index pattern"));
         }
-        indices.push(IndexRole { role, patterns });
+        indices.push(IndexRole {
+            role,
+            patterns,
+            restricted: true,
+        });
     }
     Ok((everywhere.unwrap_or(Role::None), indices))
 }
@@ -496,9 +534,13 @@ fn required_role_of(method: &str, parts: &[&str], endpoint: &str) -> Role {
     if endpoint == "_ingest" && parts.last() == Some(&"_simulate") {
         return Role::Admin;
     }
+    // (the same: the pipeline of its destination)
+    if endpoint == "_transform" && parts.last() == Some(&"_preview") {
+        return Role::Admin;
+    }
     if matches!(method, "GET" | "HEAD") {
         // refresh and flush change what searches see and what is on disk, so they are writes on every method
-        return if endpoint == "_reload_search_analyzers" {
+        return if matches!(endpoint, "_reload_search_analyzers" | "_cache") {
             Role::Admin
         } else if matches!(endpoint, "_refresh" | "_flush") {
             Role::Write
@@ -519,6 +561,9 @@ fn required_role_of(method: &str, parts: &[&str], endpoint: &str) -> Role {
     }
     // POST bodies for reads
     if endpoint == "_application" && parts.len() == 4 && matches!(parts[3], "_search" | "_render_query") {
+        return Role::Read;
+    }
+    if let ["_cluster", "allocation", "explain"] | [_, "_lifecycle", "explain"] = parts {
         return Role::Read;
     }
     // (what a view says is for all who read it)
@@ -715,7 +760,7 @@ pub(crate) fn check(
     let by_index = need.is_none() && cred.limited() && first != "_prometheus";
     let need = need.unwrap_or_else(|| match first {
         // (names of indices and their sizes, no documents)
-        "_prometheus" if cred.role == Role::Monitor => Role::Monitor,
+        "_prometheus" if path == "_prometheus/metrics" => Role::Monitor,
         _ => {
             let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
             required_role(&req.method, &parts)
@@ -764,6 +809,15 @@ mod tests {
     #[test]
     fn roles_by_endpoint() {
         assert_eq!(required_role("GET", &["i", "_search"]), Role::Read);
+        for m in ["GET", "POST"] {
+            assert_eq!(required_role(m, &["_transform", "_preview"]), Role::Admin);
+            assert_eq!(required_role(m, &["_transform", "t", "_preview"]), Role::Admin);
+        }
+        let kv = crate::kvglue::required_role;
+        assert_eq!(kv("POST", &["_kv", "_command"]), Role::Read);
+        assert_eq!(kv("PUT", &["_kv", "_index", "i"]), Role::Admin);
+        assert_eq!(kv("POST", &["_queue", "_command"]), Role::Write);
+        assert_eq!(kv("POST", &["_queue", "_command", "_pop"]), Role::Write);
         assert_eq!(required_role("POST", &["i", "_search"]), Role::Read);
         assert_eq!(required_role("POST", &["_search", "scroll"]), Role::Read);
         assert_eq!(required_role("DELETE", &["_search", "scroll"]), Role::Read);

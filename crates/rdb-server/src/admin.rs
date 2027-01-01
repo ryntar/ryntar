@@ -38,6 +38,9 @@ pub(crate) struct IndexNumbers {
     /// operations of clients since the index was opened (a node before 1.5.0 does not tell)
     #[serde(default)]
     pub(crate) written: u64,
+    /// operations of the shard so far (`None` of a node before 1.6.0)
+    #[serde(default)]
+    pub(crate) operations: Option<u64>,
 }
 
 impl IndexNumbers {
@@ -49,6 +52,7 @@ impl IndexNumbers {
         merging: 0,
         journal: (0, 0),
         written: 0,
+        operations: None,
     };
 
     fn add(&mut self, o: &IndexNumbers) {
@@ -77,6 +81,7 @@ pub(crate) fn shard_numbers(i: &Index) -> Vec<IndexNumbers> {
             n.bytes = i.shard_store_bytes(s.id, &snap);
             n.merging = s.merging_now() as u64;
             n.written = s.written();
+            n.operations = s.operations();
             // (there is one for all shards of the index)
             if s.id == 0 {
                 n.journal = i.journal_size();
@@ -122,6 +127,29 @@ pub(crate) fn list_some(left: &mut usize, n: usize) -> usize {
 /// Health of an index on a single node: replicas have nowhere to go, so an index that asks for them is yellow.
 fn health_of(i: &Index) -> &'static str {
     i.health()
+}
+
+/// The shards of an index, as `_stats` tells of them.
+pub(crate) struct ShardsOf {
+    /// of each primary; `None`: it gave none
+    pub numbers: Vec<Option<IndexNumbers>>,
+    pub health: &'static str,
+    /// the copies that are started
+    pub started: u64,
+    /// where the primaries are
+    pub nodes: Vec<Option<String>>,
+}
+
+/// Adds shards that failed to a `_shards` object.
+pub(crate) fn add_failures(shards: &mut J, failed: Vec<J>) {
+    if failed.is_empty() {
+        return;
+    }
+    shards["failed"] = (shards["failed"].as_u64().unwrap_or(0) + failed.len() as u64).into();
+    match shards["failures"].as_array_mut() {
+        Some(l) => l.extend(failed),
+        None => shards["failures"] = J::Array(failed),
+    }
 }
 
 pub(crate) fn shards_header(list: &[Arc<Index>]) -> J {
@@ -292,7 +320,12 @@ fn node_indices_stats(n: &IndexNumbers, shards: u64) -> J {
 /// `GET /_stats`, `/_stats/{metric}`, `/{index}/_stats`, `/{index}/_stats/{metric}`; `level` is `cluster`,
 /// `indices` (the default) or `shards`.
 pub fn stats(srv: &Server, req: &Request, expr: Option<&str>, metric: Option<&str>) -> EsResult<Response> {
-    stats_with(srv, req, expr, metric, &|i| Ok(shard_numbers(i)))
+    stats_with(srv, req, expr, metric, &|i| ShardsOf {
+        numbers: shard_numbers(i).into_iter().map(Some).collect(),
+        health: health_of(i),
+        started: i.shard_count() as u64,
+        nodes: vec![Some(crate::obs::node_id().to_string()); i.shard_count() as usize],
+    })
 }
 
 /// `_stats` with the numbers of every shard of an index taken from `numbers` (in cluster mode, from the
@@ -302,7 +335,7 @@ pub(crate) fn stats_with(
     req: &Request,
     expr: Option<&str>,
     metric: Option<&str>,
-    numbers: &dyn Fn(&Index) -> EsResult<Vec<IndexNumbers>>,
+    of: &dyn Fn(&Index) -> ShardsOf,
 ) -> EsResult<Response> {
     let level = req.param("level").unwrap_or("indices");
     if !["cluster", "indices", "shards"].contains(&level) {
@@ -353,24 +386,42 @@ pub(crate) fn stats_with(
     let mut total = IndexNumbers::ZERO;
     let mut indices = Map::new();
     let mut shard_total = 0u64;
+    let (mut started, mut failures) = (0, Vec::new());
     for i in &list {
-        let per_shard = numbers(i)?;
+        let there = of(i);
+        started += there.started;
+        let per_shard = there.numbers;
         let mut n = IndexNumbers::ZERO;
-        per_shard.iter().for_each(|s| n.add(s));
+        per_shard.iter().flatten().for_each(|s| n.add(s));
+        let missing = per_shard.iter().enumerate().filter(|(_, s)| s.is_none());
+        failures.extend(missing.map(|(sh, _)| {
+            let e = EsError::new(
+                503,
+                "no_shard_available_action_exception",
+                format!("[{}][{sh}] the primary shard gave no numbers", i.name),
+            );
+            json!({"shard": sh, "index": i.name, "status": "SERVICE_UNAVAILABLE", "reason": e.cause()})
+        }));
         let shards = i.shard_count() as u64;
         let s = stats_object(&n, shards, &metrics);
         let mut entry =
-            json!({"uuid": i.uuid, "health": health_of(i), "status": i.state(), "primaries": s, "total": s});
+            json!({"uuid": i.uuid, "health": there.health, "status": i.state(), "primaries": s, "total": s});
         if level == "shards" {
             let mut by_shard = Map::new();
             for (id, sn) in per_shard.iter().enumerate() {
+                let Some(sn) = sn else { continue };
                 let mut copy = Map::new();
                 copy.insert(
                     "routing".to_string(),
-                    json!({"state": "STARTED", "primary": true, "node": crate::obs::node_id(), "relocating_node": null}),
+                    json!({"state": "STARTED", "primary": true, "node": there.nodes.get(id), "relocating_node": null}),
                 );
                 if let J::Object(o) = stats_object(sn, 1, &metrics) {
                     copy.extend(o);
+                }
+                if let Some(n) = sn.operations {
+                    let last = n as i64 - 1;
+                    let seq = json!({"max_seq_no": last, "local_checkpoint": last, "global_checkpoint": last});
+                    copy.insert("seq_no".into(), seq);
                 }
                 by_shard.insert(id.to_string(), json!([copy]));
             }
@@ -384,7 +435,10 @@ pub(crate) fn stats_with(
         true => json!({}),
         false => stats_object(&total, shard_total, &metrics),
     };
-    let mut out = json!({"_shards": shards_header(&list), "_all": {"primaries": all, "total": all}});
+    let mut shards = shards_header(&list);
+    shards["successful"] = started.saturating_sub(failures.len() as u64).into();
+    add_failures(&mut shards, failures);
+    let mut out = json!({"_shards": shards, "_all": {"primaries": all, "total": all}});
     if level != "cluster" {
         out["indices"] = J::Object(indices);
     }
@@ -449,7 +503,7 @@ fn node_brief(srv: &Server) -> J {
     })
 }
 
-const ROLES: [&str; 3] = ["data", "ingest", "master"];
+const ROLES: [&str; 4] = ["data", "ingest", "master", "transform"];
 
 /// `POST /_flush`, `/{index}/_flush`, `_cache/clear` and the like: operations whose effect this storage engine
 /// has continuously (segments are durable when published), acknowledged for the shards addressed.
@@ -458,18 +512,31 @@ pub fn acknowledge_shards(srv: &Server, expr: Option<&str>) -> EsResult<Response
     ok(json!({ "_shards": shards_header(&list) }))
 }
 
+/// The aliases of each index, in their order.
+fn aliases_by_index(cat: &crate::index::Catalog) -> std::collections::HashMap<&str, Vec<&String>> {
+    let mut of: std::collections::HashMap<&str, Vec<&String>> = Default::default();
+    for (a, m) in &cat.aliases {
+        crate::util::paced(1 + m.len());
+        m.keys().for_each(|i| of.entry(i.as_str()).or_default().push(a));
+    }
+    of
+}
+
 /// `GET /_resolve/index/{expr}`.
 pub fn resolve_index(srv: &Server, expr: &str, req: &Request) -> EsResult<Response> {
     let modes = req.param("mode").map(|m| m.split(',').collect::<Vec<_>>());
     if modes.is_some_and(|m| !m.contains(&"standard")) {
         return ok(json!({"indices": [], "aliases": [], "data_streams": []}));
     }
-    let cat = srv.cat();
+    // (all that follows without the lock)
+    let cat = std::sync::Arc::clone(&srv.cat());
     let o = crate::ixopts::now();
     // (the names as they are: an alias or a stream does not stand for its indices here)
     let (mut indices, mut aliases, mut streams) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
     let mut wild = false;
     for p in expr.split(',').filter(|p| !p.is_empty()) {
+        // (what it finds is copied each time)
+        crate::util::name_steps(100 * (cat.indices.len() + cat.aliases.len()));
         let (p, not) = match p.strip_prefix('-') {
             Some(p) if wild => (p, true),
             _ => (p, false),
@@ -510,10 +577,10 @@ pub fn resolve_index(srv: &Server, expr: &str, req: &Request) -> EsResult<Respon
             return Err(EsError::index_not_found(p));
         }
     }
+    let by_index = aliases_by_index(&cat);
     let of = |name: &str, i: &crate::index::Index| {
-        let aliases = cat.aliases.iter().filter(|(_, m)| m.contains_key(name)).map(|(a, _)| a);
-        let mut aliases: Vec<&String> = aliases.filter(|a| crate::scope::visible(&cat, a)).collect();
-        aliases.sort();
+        let aliases = by_index.get(name).into_iter().flatten().copied();
+        let aliases: Vec<&String> = aliases.filter(|a| crate::scope::visible(&cat, a)).collect();
         let mut e = json!({"name": name});
         if !aliases.is_empty() {
             e["aliases"] = json!(aliases);
@@ -619,7 +686,8 @@ const NOOP_SETTING_PREFIXES: &[&str] = &[
 /// Refuses a cluster setting ES does not know (as ES does) or one whose effect this server does not
 /// implement (unless the value is the one in effect), instead of acknowledging it silently.
 fn check_cluster_setting(section: &str, key: &str, value: &str) -> EsResult<()> {
-    if key == "indices.lifecycle.poll_interval" {
+    let of = key.strip_suffix(".lifecycle.poll_interval");
+    if matches!(of, Some("indices" | "data_streams")) {
         if crate::util::parse_duration(value).is_none() {
             return Err(EsError::illegal(format!(
                 "failed to parse setting [{key}] with value [{value}] as a time value: unit is missing or unrecognized"
@@ -718,6 +786,7 @@ pub fn cluster_settings_put(srv: &Server, req: &Request) -> EsResult<Response> {
     // (validated as a whole first: a refused setting changes nothing)
     let text = |v: &J| match v {
         J::String(s) => J::String(s.clone()),
+        J::Array(a) => a.iter().map(crate::mapping::json_word).collect(),
         other => J::String(other.to_string()),
     };
     // (and the answer is made first: a long name above many settings is a copy of it in each of theirs, and nothing is
@@ -774,11 +843,32 @@ pub fn cluster_settings_put(srv: &Server, req: &Request) -> EsResult<Response> {
 
 /// `GET /_cluster/state[/{metrics}[/{indices}]]` of a single node.
 pub fn cluster_state(srv: &Server, req: &Request, metrics: Option<&str>, expr: Option<&str>) -> EsResult<Response> {
+    cluster_state_with(srv, req, metrics, expr, None)
+}
+
+/// What the state of a cluster of several nodes says of them, instead of this node alone.
+pub(crate) struct StateOf<'a> {
+    pub version: u64,
+    pub master: Option<String>,
+    pub masters: Vec<String>,
+    /// (id, address, data, master-eligible)
+    pub nodes: Vec<(String, String, bool, bool)>,
+    /// The copies of a shard: (node, whether it is the primary, whether it is started).
+    pub copies: &'a dyn Fn(&Index, u32) -> Vec<(Option<String>, bool, bool)>,
+}
+
+pub(crate) fn cluster_state_with(
+    srv: &Server,
+    req: &Request,
+    metrics: Option<&str>,
+    expr: Option<&str>,
+    c: Option<StateOf>,
+) -> EsResult<Response> {
     let flat = req.flag("flat_settings");
     // (before the catalog: the templates are read under the same lock, and a writer between two readers of one thread
     // would wait for the first and keep out the second)
     let templates = srv.templates();
-    let cat = srv.cat();
+    let cat = std::sync::Arc::clone(&srv.cat());
     let list = cat.resolve(expr.unwrap_or("_all"), true)?;
     let node = crate::obs::node_id();
     let wanted = |m: &str| metrics.is_none_or(|x| x == "_all" || x.split(',').any(|p| p == m));
@@ -786,11 +876,12 @@ pub fn cluster_state(srv: &Server, req: &Request, metrics: Option<&str>, expr: O
     out.insert("cluster_name".into(), json!(srv.conf.cluster_name));
     out.insert("cluster_uuid".into(), json!(srv.cluster_uuid));
     if wanted("version") {
-        out.insert("version".into(), json!(1));
+        out.insert("version".into(), json!(c.as_ref().map_or(1, |c| c.version)));
         out.insert("state_uuid".into(), json!(srv.cluster_uuid));
     }
     if wanted("master_node") {
-        out.insert("master_node".into(), json!(node));
+        let master = c.as_ref().map_or(Some(node), |c| c.master.as_deref());
+        out.insert("master_node".into(), json!(master));
     }
     if wanted("blocks") {
         let of = list.iter().map(|i| (i.name.as_str(), i.blocks_shown()));
@@ -804,17 +895,34 @@ pub fn cluster_state(srv: &Server, req: &Request, metrics: Option<&str>, expr: O
         out.insert("blocks".into(), blocks);
     }
     if wanted("nodes") {
-        out.insert("nodes".into(), json!({ node: node_brief(srv) }));
+        let nodes = match &c {
+            None => json!({ node: node_brief(srv) }),
+            Some(c) => {
+                let one = |(id, addr, data, master): &(String, String, bool, bool)| {
+                    let roles = [
+                        ("data", *data),
+                        ("ingest", true),
+                        ("master", *master),
+                        ("transform", *data),
+                    ];
+                    let roles: Vec<&str> = roles.iter().filter(|r| r.1).map(|r| r.0).collect();
+                    let brief = json!({
+                        "name": id, "ephemeral_id": id, "transport_address": addr, "external_id": id,
+                        "attributes": {}, "roles": roles, "version": srv.conf.version
+                    });
+                    (id.clone(), brief)
+                };
+                J::Object(c.nodes.iter().map(one).collect())
+            }
+        };
+        out.insert("nodes".into(), nodes);
     }
     if wanted("metadata") {
         let mut indices = Map::new();
+        let masters = c.as_ref().map_or_else(|| vec![node.to_string()], |c| c.masters.clone());
+        let by_index = aliases_by_index(&cat);
         for i in &list {
-            let aliases: Vec<&String> = cat
-                .aliases
-                .iter()
-                .filter(|(_, m)| m.contains_key(&i.name))
-                .map(|(a, _)| a)
-                .collect();
+            let aliases: Vec<&String> = by_index.get(i.name.as_str()).cloned().unwrap_or_default();
             let settings = i.settings.read().map(|s| s.shown(&i.name, flat)).unwrap_or(J::Null);
             indices.insert(
                 i.name.clone(),
@@ -833,25 +941,67 @@ pub fn cluster_state(srv: &Server, req: &Request, metrics: Option<&str>, expr: O
             "metadata".into(),
             json!({
                 "cluster_uuid": srv.cluster_uuid, "cluster_uuid_committed": true,
-                "cluster_coordination": {"term": 1, "last_committed_config": [node], "last_accepted_config": [node], "voting_config_exclusions": []},
+                "cluster_coordination": {"term": 1, "last_committed_config": masters, "last_accepted_config": masters, "voting_config_exclusions": []},
                 "templates": templates.get(crate::templates::Kind::Legacy, None).unwrap_or_else(|_| json!({})),
                 "indices": indices,
                 "index-graveyard": {"tombstones": []}
             }),
         );
     }
+    // (as many as there are of the replicas that no node has)
+    let mut left = MAX_LISTED;
+    let mut copies = |i: &Index, shard: u32| -> Vec<(Option<String>, J)> {
+        let mut all: Vec<(Option<String>, J)> = match &c {
+            None => vec![(Some(node.to_string()), shard_routing(i, shard, true, Some(node)))],
+            Some(c) => (c.copies)(i, shard)
+                .into_iter()
+                .map(|(at, primary, started)| {
+                    let mut r = shard_routing(i, shard, primary, at.as_deref());
+                    if at.is_some() && !started {
+                        r["state"] = "INITIALIZING".into();
+                    }
+                    (at, r)
+                })
+                .collect(),
+        };
+        let missing = (1 + replicas(i) as usize).saturating_sub(all.len());
+        let missing = list_some(&mut left, missing);
+        all.extend((0..missing).map(|_| (None, shard_routing(i, shard, false, None))));
+        all
+    };
     if wanted("routing_table") {
         let mut indices = Map::new();
         for i in &list {
             let mut shards = Map::new();
             for s in &i.shards {
-                shards.insert(s.id.to_string(), json!([shard_routing(i, s.id, true, Some(node))]));
+                let all: Vec<J> = copies(i, s.id).into_iter().map(|(_, r)| r).collect();
+                shards.insert(s.id.to_string(), J::Array(all));
             }
             indices.insert(i.name.clone(), json!({ "shards": shards }));
         }
         out.insert("routing_table".into(), json!({ "indices": indices }));
     }
-    if wanted("routing_nodes") {
+    if wanted("routing_nodes") && c.is_some() {
+        let (mut nodes, mut unassigned) = (Map::new(), Vec::new());
+        for i in &list {
+            for s in &i.shards {
+                for (at, r) in copies(i, s.id) {
+                    match at {
+                        None => unassigned.push(r),
+                        Some(at) => {
+                            if let Some(l) = nodes.entry(at).or_insert_with(|| json!([])).as_array_mut() {
+                                l.push(r);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out.insert(
+            "routing_nodes".into(),
+            crate::util::object([("unassigned", J::Array(unassigned)), ("nodes", J::Object(nodes))]),
+        );
+    } else if wanted("routing_nodes") {
         let assigned: Vec<J> = list
             .iter()
             .flat_map(|i| i.shards.iter().map(move |s| shard_routing(i, s.id, true, Some(node))))
@@ -960,7 +1110,7 @@ pub(crate) fn cluster_stats_with(srv: &Server, c: Option<ClusterNumbers>) -> EsR
             "versions": [{"version": srv.conf.version, "index_count": list.len(), "primary_shard_count": shards, "total_primary_bytes": total.bytes}]
         },
         "nodes": {
-            "count": {"total": nodes, "coordinating_only": coord, "data": data, "ingest": nodes - coord, "master": master},
+            "count": {"total": nodes, "coordinating_only": coord, "data": data, "ingest": nodes - coord, "master": master, "transform": master},
             "versions": [srv.conf.version],
             "os": {"available_processors": std::thread::available_parallelism().map_or(1, |n| n.get()), "allocated_processors": std::thread::available_parallelism().map_or(1, |n| n.get()), "names": [{"name": std::env::consts::OS, "count": 1}], "mem": {"total_in_bytes": 0, "free_in_bytes": 0, "used_in_bytes": mem}},
             "process": {"cpu": {"percent": 0}, "open_file_descriptors": {"min": crate::obs::open_fds().unwrap_or(0), "max": crate::obs::open_fds().unwrap_or(0), "avg": crate::obs::open_fds().unwrap_or(0)}},
@@ -975,7 +1125,13 @@ pub(crate) fn cluster_stats_with(srv: &Server, c: Option<ClusterNumbers>) -> EsR
 }
 
 /// What `_nodes` tells of this node (name, address, roles and attributes are of the [`crate::layout`]).
+/// Where this server listens: the address of the listener, and the one that others are told.
+pub(crate) static HTTP_AT: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
+
 pub(crate) fn node_info(srv: &Server) -> J {
+    let (bound, told) = HTTP_AT
+        .get()
+        .map_or(("127.0.0.1:9200", "127.0.0.1:9200"), |(b, t)| (b, t));
     let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
     json!({
         "version": srv.conf.version, "build_flavor": "default", "build_type": "ryntar", "build_hash": "ryntar",
@@ -985,7 +1141,7 @@ pub(crate) fn node_info(srv: &Server) -> J {
         "jvm": {"pid": std::process::id(), "version": "n/a", "vm_name": "none (native)", "start_time_in_millis": STARTED.1 as u64, "mem": {"heap_max_in_bytes": srv.budget.limit()}},
         "thread_pool": {"search": {"type": "fixed", "size": srv.pool.current_num_threads(), "queue_size": 1000}},
         "transport": {"bound_address": ["127.0.0.1:9300"], "publish_address": "127.0.0.1:9300", "profiles": {}},
-        "http": {"bound_address": ["127.0.0.1:9200"], "publish_address": "127.0.0.1:9200", "max_content_length_in_bytes": 104857600},
+        "http": {"bound_address": [bound], "publish_address": told, "max_content_length_in_bytes": 104857600},
         "plugins": [], "modules": [], "ingest": {"processors": []}, "aggregations": {}
     })
 }
@@ -996,11 +1152,7 @@ pub(crate) fn node_stats(srv: &Server) -> J {
     let mut total = IndexNumbers::ZERO;
     let mut shards = 0u64;
     for i in &list {
-        let n = numbers(srv, i);
-        total.docs += n.docs;
-        total.deleted += n.deleted;
-        total.bytes += n.bytes;
-        total.segments += n.segments;
+        total.add(&numbers(srv, i));
         shards += i.shard_count() as u64;
     }
     let rss = crate::obs::process_rss().unwrap_or(0);
@@ -1091,6 +1243,7 @@ pub fn cat(srv: &Server, req: &Request, parts: &[&str]) -> EsResult<Response> {
                 "tasks",
                 "templates",
                 "thread_pool",
+                "transforms",
             ];
             let mut out = String::from("=^.^=\n");
             for l in list {
@@ -1104,7 +1257,10 @@ pub fn cat(srv: &Server, req: &Request, parts: &[&str]) -> EsResult<Response> {
             let path = parts.get(1).map_or("/_count".to_string(), |i| {
                 format!("/{}/_count", crate::util::url_encode(i))
             });
-            let n = srv.dispatch("GET", &path, vec![], &J::Null)?["count"].clone();
+            let taken = ["q", "df", "default_operator", "analyzer", "lenient"];
+            let query = req.query.iter().filter(|(k, _)| taken.contains(&k.as_str()));
+            let n =
+                srv.dispatch("GET", &path, query.cloned().collect(), &crate::api::body_json(req)?)?["count"].clone();
             table(
                 req,
                 &["epoch", "timestamp", "count"],
@@ -1132,6 +1288,8 @@ pub fn cat(srv: &Server, req: &Request, parts: &[&str]) -> EsResult<Response> {
             vec![],
         ),
         ["fielddata"] | ["fielddata", _] => table::<&str>(req, &["id", "host", "ip", "node", "field", "size"], vec![]),
+        ["transforms"] => crate::transform::cat(srv, req, None),
+        ["transforms", ids] => crate::transform::cat(srv, req, Some(ids)),
         ["repositories"] => crate::cat::table(req, &["id", "type"], 1, crate::snapshot::cat_repositories(srv)),
         ["snapshots"] | ["snapshots", _] => crate::cat::table(
             req,

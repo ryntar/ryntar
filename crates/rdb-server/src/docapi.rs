@@ -335,8 +335,14 @@ pub fn explain(srv: &Server, req: &Request, index: &str, id: &str) -> EsResult<R
         return Err(error_of(status, &doc));
     }
     // the query runs as given (its scores are the explained ones); the document is singled out afterwards
+    // (another index of the alias, or another shard, may have a document with the same id)
+    let mut place = place;
+    if doc["_index"] == index && !place.iter().any(|(k, _)| k == "routing") {
+        place.push(("routing".into(), id.into()));
+    }
+    let only = json!({"bool": {"filter": [{"ids": {"values": [id]}}, {"term": {"_index": doc["_index"]}}]}});
     let search = json!({
-        "query": query, "post_filter": {"ids": {"values": [id]}}, "size": 1, "explain": true, "_source": false
+        "query": query, "post_filter": only, "size": 1, "explain": true, "_source": false
     });
     let (status, r) = srv.call(
         "POST",
@@ -360,7 +366,7 @@ pub fn explain(srv: &Server, req: &Request, index: &str, id: &str) -> EsResult<R
 pub fn error_of(status: u16, v: &J) -> EsError {
     let e = &v["error"];
     let cause = e["root_cause"].get(0).unwrap_or(e);
-    EsError::new(
+    let mut out = EsError::new(
         status,
         cause["type"].as_str().or(e["type"].as_str()).unwrap_or("exception"),
         cause["reason"]
@@ -368,7 +374,11 @@ pub fn error_of(status: u16, v: &J) -> EsError {
             .or(e["reason"].as_str())
             .unwrap_or("request failed")
             .to_string(),
-    )
+    );
+    if out.typ == "routing_missing_exception" {
+        out.extra.push(("index".into(), cause["index"].clone()));
+    }
+    out
 }
 
 /// `GET|POST /_validate/query`, `/{index}/_validate/query`.
@@ -475,17 +485,38 @@ fn caps_of(f: &crate::mapping::FieldDef) -> (&'static str, bool, bool) {
     let declared = match f.declared.as_deref() {
         Some("scaled_float") => Some("scaled_float"),
         Some("date_nanos") => Some("date_nanos"),
-        Some("wildcard") => Some("wildcard"),
-        Some("constant_keyword") => Some("constant_keyword"),
+        // (told by the family of types they are of)
+        Some("wildcard" | "constant_keyword") => Some("keyword"),
         Some("unsigned_long") => Some("unsigned_long"),
         Some("flattened") => Some("flattened"),
         Some("token_count") => Some("integer"),
         Some("match_only_text") => Some("text"),
+        Some("shape") => Some("shape"),
         _ => None,
     };
+    let searchable = !crate::fielddata::unsearchable(f);
+    match f.declared.as_deref() {
+        Some("histogram") => return ("histogram", false, true),
+        Some("rank_feature") => return ("rank_feature", true, false),
+        Some("rank_features") => return ("rank_features", true, false),
+        Some("completion") => return ("completion", true, false),
+        Some(crate::semantic::TYPE) => return ("text", true, false),
+        Some(crate::sparse::TYPE) => return (crate::sparse::TYPE, true, false),
+        _ => {}
+    }
     match &f.ty {
-        FType::Text { .. } | FType::SearchAsYouType { .. } => ("text", true, false),
-        other => (declared.unwrap_or(other.name()), true, true),
+        _ if f.shingle != 0 => match f.path.ends_with("._index_prefix") {
+            true => ("prefix", searchable, false),
+            false => ("search_as_you_type", searchable, false),
+        },
+        FType::Text { .. } => ("text", searchable, crate::fielddata::enabled(f)),
+        FType::SearchAsYouType { .. } => ("search_as_you_type", searchable, false),
+        FType::DenseVector(_) => ("dense_vector", searchable, false),
+        other => (
+            declared.unwrap_or(other.name()),
+            searchable,
+            !crate::ip::disabled(f, "doc_values"),
+        ),
     }
 }
 
@@ -493,7 +524,7 @@ fn caps_of(f: &crate::mapping::FieldDef) -> (&'static str, bool, bool) {
 /// unknown key: the place of its opening quote.
 fn key_position(body: &[u8], key: &str) -> (usize, usize) {
     let quoted = format!("\"{key}\"");
-    let Some(at) = body.windows(quoted.len()).position(|w| w == quoted.as_bytes()) else {
+    let Some(at) = memchr::memmem::find(body, quoted.as_bytes()) else {
         return (1, 1);
     };
     let before = &body[..at];
@@ -563,8 +594,8 @@ pub fn field_caps(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<
         return Err(EsError::unsupported("[runtime_mappings] of a _field_caps request"));
     }
     let patterns: Vec<String> = match (req.param("fields"), body.get("fields")) {
-        (Some(f), _) => f.split(',').map(String::from).collect(),
-        (None, Some(J::Array(a))) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
+        (Some(f), _) if !f.is_empty() => f.split(',').map(String::from).collect(),
+        (None, Some(J::Array(a))) if !a.is_empty() => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
         (None, Some(J::String(s))) => s.split(',').map(String::from).collect(),
         _ => {
             return Err(EsError::new(
@@ -645,6 +676,11 @@ pub fn field_caps(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<
     let names: Vec<String> = indices.iter().map(|i| i.name.clone()).collect();
     // field → type → (searchable, aggregatable, metadata, indices that map it so)
     type Caps = (bool, bool, bool, Vec<String>);
+    // (field, type) → the `meta` of its mappings: every value a key has
+    let mut told: crate::btree::BTreeMap<
+        (String, &str),
+        crate::btree::BTreeMap<String, crate::btree::BTreeSet<String>>,
+    > = Default::default();
     let mut fields: crate::btree::BTreeMap<String, crate::btree::BTreeMap<&'static str, Caps>> = Default::default();
     let mut add = |field: &str, ty: &'static str, searchable: bool, aggregatable: bool, meta: bool, index: &str| {
         let e = fields.entry(field.to_string()).or_default().entry(ty).or_insert((
@@ -676,6 +712,7 @@ pub fn field_caps(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<
         ("_tier", "keyword", true, true),
         ("_version", "_version", false, true),
     ];
+    let mut inference = crate::btree::BTreeSet::<String>::new();
     for i in &indices {
         let m = i.mapping();
         // (looked up once a field: an object may ask for it again)
@@ -689,8 +726,8 @@ pub fn field_caps(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<
                 if !is_full(&f.path) {
                     continue;
                 }
-                // internal subfields (search_as_you_type, keys of flattened objects) are not reported
-                if f.shingle != 0 || f.hidden || !wanted(&f.path) {
+                // (the keys of flattened objects are no fields)
+                if f.hidden || f.path.ends_with(crate::mapping::PAIRS) || !wanted(&f.path) {
                     continue;
                 }
                 if (no_nested && f.nested.is_some()) || (no_multi && f.source_path != f.path && f.alias_of.is_none()) {
@@ -698,24 +735,48 @@ pub fn field_caps(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<
                 }
                 let (ty, searchable, aggregatable) = caps_of(f);
                 add(&f.path, ty, searchable, aggregatable, false, &i.name);
+                if crate::semantic::is_semantic(f) {
+                    inference.insert(f.path.clone());
+                }
+                if let Some(J::Object(meta)) = f.extra.get("meta").filter(|_| f.shingle == 0) {
+                    let of = told.entry((f.path.clone(), ty)).or_default();
+                    for (k, v) in meta {
+                        of.entry(k.clone()).or_default().insert(crate::mapping::json_word(v));
+                    }
+                }
+            }
+            // (a `binary` field has no column: it is only in the definitions)
+            for (path, def) in m
+                .declared
+                .iter()
+                .filter(|(p, _)| with_empty && wanted(p) && m.is_binary(p))
+            {
+                let in_nested = m.nested.keys().any(|n| path.starts_with(&format!("{n}.")));
+                if no_nested && in_nested {
+                    continue;
+                }
+                add(path, "binary", false, false, false, &i.name);
+                if let Some(J::Object(meta)) = def.get("meta") {
+                    let of = told.entry((path.clone(), "binary")).or_default();
+                    for (k, v) in meta {
+                        of.entry(k.clone()).or_default().insert(crate::mapping::json_word(v));
+                    }
+                }
             }
             if !no_parent {
                 // an object is listed when it matches, or when a field below it does
-                let below = |o: &str| {
-                    m.fields.values().any(|f| {
-                        f.shingle == 0
-                            && !f.hidden
-                            && f.path.starts_with(o)
-                            && f.path[o.len()..].starts_with('.')
-                            && wanted(&f.path)
-                            && is_full(&f.path)
-                    })
-                };
+                let mut above = std::collections::HashSet::new();
+                for f in m.fields.values() {
+                    if f.shingle == 0 && !f.hidden && f.path.contains('.') && wanted(&f.path) && is_full(&f.path) {
+                        above.extend(f.path.match_indices('.').map(|(i, _)| &f.path[..i]));
+                    }
+                }
                 let parents: crate::btree::BTreeSet<&String> = m.objects.iter().chain(m.nested.keys()).collect();
+                let parents = parents.into_iter().filter(|p| !crate::semantic::is_chunks(&m, p));
                 for o in parents {
                     let in_nested = m.nested.keys().any(|n| o == n || o.starts_with(&format!("{n}.")));
                     // (without the empty ones only what holds a field that is told of)
-                    let told = below(o) || with_empty && wanted(o);
+                    let told = above.contains(o.as_str()) || with_empty && wanted(o);
                     if told && !(no_nested && in_nested) {
                         let ty = if m.nested.contains_key(o) { "nested" } else { "object" };
                         add(o, ty, false, false, false, &i.name);
@@ -733,10 +794,12 @@ pub fn field_caps(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<
     }
     let mut out = Map::new();
     for (field, by_type) in fields {
+        crate::util::in_time();
         let mapped: usize = by_type.values().map(|v| v.3.len()).sum();
         let unmapped = include_unmapped && mapped < names.len();
         // the indices are listed when the field is not the same everywhere
-        let seen: Vec<String> = by_type.values().flat_map(|v| v.3.iter().cloned()).collect();
+        let all = by_type.values().filter(|_| unmapped).flat_map(|v| v.3.iter().cloned());
+        let seen: std::collections::HashSet<String> = all.collect();
         let by_type: Vec<_> = by_type
             .into_iter()
             .filter(|(ty, _)| types.as_ref().is_none_or(|t| t.contains(ty)))
@@ -746,16 +809,20 @@ pub fn field_caps(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<
         for (ty, (searchable, aggregatable, meta, mut in_indices)) in by_type {
             let mut c = json!({
                 "type": ty, "metadata_field": meta,
-                "searchable": searchable, "aggregatable": aggregatable, "inference": false
+                "searchable": searchable, "aggregatable": aggregatable,
+                "inference": ty == "text" && inference.contains(&field),
             });
             if listed {
                 in_indices.sort();
                 c["indices"] = json!(in_indices);
             }
+            if let Some(meta) = told.get(&(field.clone(), ty)).filter(|m| !m.is_empty()) {
+                c["meta"] = json!(meta);
+            }
             entry.insert(ty.to_string(), c);
         }
         if unmapped && !entry.is_empty() {
-            let mut rest: Vec<&String> = names.iter().filter(|n| !seen.contains(n)).collect();
+            let mut rest: Vec<&String> = names.iter().filter(|n| !seen.contains(n.as_str())).collect();
             rest.sort();
             entry.insert(
                 "unmapped".into(),
@@ -865,6 +932,11 @@ pub fn field_mapping(srv: &Server, req: &Request, expr: &str, fields: &str) -> E
             walk("", p, &mut all);
         }
         let mut found = Map::new();
+        for name in ["_routing", "_source"] {
+            if let Some(def) = m.get(name).filter(|_| wanted(name)) {
+                found.insert(name.into(), json!({"full_name": name, "mapping": {name: def}}));
+            }
+        }
         for (full, name, def) in all {
             // objects are not fields: only their leaves are reported
             if wanted(&full)
@@ -1137,6 +1209,7 @@ pub fn termvectors(srv: &Server, req: &Request, index: &str, id: Option<&str>) -
     }
     let t0 = std::time::Instant::now();
     let body = body_json(req)?;
+    let id = id.or_else(|| body.get("_id").and_then(J::as_str));
     for (k, v) in body.as_object().into_iter().flatten() {
         let bad = |why: String| {
             let why = format!("failed to parse term vectors request. {why}");
@@ -1145,8 +1218,8 @@ pub fn termvectors(srv: &Server, req: &Request, index: &str, id: Option<&str>) -
         match k.as_str() {
             "fields" if !v.is_array() => return bad("field [fields] must be an array".into()),
             "fields" | "doc" | "routing" | "offsets" | "positions" | "payloads" | "term_statistics"
-            | "field_statistics" | "_index" | "_id" | "dfs" => {}
-            "filter" | "per_field_analyzer" | "version" | "version_type" => {
+            | "field_statistics" | "_index" | "_id" => {}
+            "filter" | "dfs" | "per_field_analyzer" | "version" | "version_type" => {
                 return Err(EsError::unsupported(format!("[{k}] of _termvectors")))
             }
             _ => return bad(format!("unknown field [{k}]")),
@@ -1170,13 +1243,44 @@ pub fn termvectors(srv: &Server, req: &Request, index: &str, id: Option<&str>) -
     // (what the documents an alias hides have is not told in numbers, either)
     let hidden = srv.cat().alias_filters(index).values().any(Option::is_some);
     let (term_stats, field_stats) = (term_stats && !hidden, field_stats && !hidden);
-    let idx = srv
-        .cat()
-        .resolve(index, false)?
-        .into_iter()
-        .next()
+    let all = srv.cat().resolve(index, false)?;
+    // (of several indices it is the one that has the document)
+    let has = match id.filter(|_| all.len() > 1 && body.get("doc").is_none()) {
+        None if all.len() > 1 => {
+            let names: Vec<&str> = all.iter().map(|i| i.name.as_str()).collect();
+            return Err(EsError::illegal(format!(
+                "Alias [{index}] has more than one index associated with it [[{}]], can't execute a single index op",
+                names.join(", ")
+            )));
+        }
+        None => None,
+        Some(id) => {
+            let (at, id) = (crate::util::url_encode(index), crate::util::url_encode(id));
+            let mut params: Vec<(String, String)> = ["routing", "preference", "realtime"]
+                .iter()
+                .filter_map(|k| Some((k.to_string(), req.param(k)?.to_string())))
+                .collect();
+            params.push(("_source".into(), "false".into()));
+            let (_, d) = srv.call("GET", &format!("/{at}/_doc/{id}"), params, &J::Null);
+            d["_index"].as_str().map(String::from)
+        }
+    };
+    let mine = |i: &rdb_common::sync::Arc<crate::index::Index>| has.as_ref().is_none_or(|h| i.name == *h);
+    let idx = all
+        .iter()
+        .find(|i| mine(i))
+        .or(all.first())
+        .cloned()
         .ok_or_else(|| EsError::index_not_found(index))?;
     // the document: stored, or an artificial one given in the request
+    let kept = idx.mapping();
+    let mut apart: Vec<&str> = (kept.fields.values())
+        .filter(|f| f.is_stored() && kept.source.hides(&f.source_path))
+        .map(|f| f.path.as_str())
+        .collect();
+    if !apart.is_empty() {
+        apart.push("_source");
+    }
     let (source, version, found_id) = match (id, body.get("doc")) {
         (_, Some(doc)) => (doc.clone(), None, id.map(String::from)),
         (Some(id), None) => {
@@ -1193,6 +1297,7 @@ pub fn termvectors(srv: &Server, req: &Request, index: &str, id: Option<&str>) -
                         let of_body = || body.get(k).map(listed).filter(|_| *k == "routing");
                         Some((k.to_string(), req.param(k).map(String::from).or_else(of_body)?))
                     })
+                    .chain((!apart.is_empty()).then(|| ("stored_fields".to_string(), apart.join(","))))
                     .collect(),
                 &J::Null,
             );
@@ -1204,7 +1309,15 @@ pub fn termvectors(srv: &Server, req: &Request, index: &str, id: Option<&str>) -
             if status >= 400 {
                 return Err(error_of(status, &d));
             }
-            (d["_source"].clone(), d["_version"].as_u64(), Some(id.to_string()))
+            // (what the mapping leaves out of the source is still there of fields with `store: true`)
+            let mut source = d["_source"].clone();
+            for (path, values) in d["fields"].as_object().into_iter().flatten() {
+                if !source.is_object() {
+                    source = json!({});
+                }
+                source[path] = values.clone();
+            }
+            (source, d["_version"].as_u64(), Some(id.to_string()))
         }
         (None, None) => {
             return Err(EsError::new(
@@ -1257,8 +1370,9 @@ pub fn termvectors(srv: &Server, req: &Request, index: &str, id: Option<&str>) -
             for tok in analyzer.analyze(&text) {
                 crate::memgov::check_search("_termvectors")?;
                 let utf16 = |byte: usize| prefix.get(byte).copied().unwrap_or(units);
+                let at = pos_base.checked_add(tok.pos);
                 terms.entry(tok.term.clone()).or_default().push((
-                    pos_base + tok.pos,
+                    at.ok_or_else(|| EsError::illegal("position overflowed Integer.MAX_VALUE"))?,
                     off_base + utf16(tok.start as usize),
                     off_base + utf16(tok.end as usize),
                 ));
@@ -1359,10 +1473,11 @@ pub(crate) fn text_stats<'a>(
             }
             if term_stats {
                 for t in terms {
-                    if let Some(p) = tf.term(t) {
+                    crate::util::paced(64);
+                    if let Some(i) = tf.term_info(t)? {
                         let e = per_term.entry(t.clone()).or_default();
-                        e.0 += p.docs.len() as u64;
-                        e.1 += p.freqs.iter().map(|x| *x as u64).sum::<u64>();
+                        e.0 += i.df as u64;
+                        e.1 += i.ttf;
                     }
                 }
             }

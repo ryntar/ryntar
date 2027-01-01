@@ -131,7 +131,7 @@ impl<'p> Dissect<'p> {
             // the same delimiter again: an empty part each, or padding
             let mut last = n;
             while text[at..].starts_with(k.until) {
-                if k.padded {
+                if self.keys[last].padded {
                     at += k.until.len();
                     continue;
                 }
@@ -169,8 +169,8 @@ impl<'p> Dissect<'p> {
         })?;
         crate::memgov::made(text.len() + 128 * parts.len(), "<ingest>");
         let mut out: Vec<(String, String)> = Vec::new();
-        let mut appended: Vec<(&str, Vec<(u32, &str)>)> = Vec::new();
-        for (i, (k, part)) in self.keys.iter().zip(&parts).enumerate() {
+        let mut appended: Vec<(&str, Vec<(Option<u32>, &str)>)> = Vec::new();
+        for (k, part) in self.keys.iter().zip(&parts) {
             match k.kind {
                 Kind::Skip | Kind::Value => {}
                 Kind::Plain => match out.iter_mut().find(|(n, _)| n == k.name) {
@@ -183,7 +183,7 @@ impl<'p> Dissect<'p> {
                     out.push((part.to_string(), value.to_string()));
                 }
                 Kind::Append(place) => {
-                    let part = (place.unwrap_or(i as u32), *part);
+                    let part = (place, *part);
                     match appended.iter_mut().find(|(n, _)| *n == k.name) {
                         Some((_, l)) => l.push(part),
                         None => appended.push((k.name, vec![part])),

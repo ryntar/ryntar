@@ -304,6 +304,18 @@ fn copy(kv: &Arc<Kv>, addr: &str, (from, to): (u16, u16), token: &[u8]) -> Resul
     }
     // (the shard that takes the keys does not own their slots yet)
     let first = || vec![vec![b"RYNTAR.IMPORTING".to_vec(), id.clone()]];
+    // (a new shard has none of the libraries, and scripts are called where the keys are. One that is there stays)
+    for (_, code) in kv.meta_of(crate::script::LIB_PREFIX) {
+        let load = vec![b"FUNCTION".to_vec(), b"LOAD".to_vec(), code.to_vec()];
+        let failed = match ups.call(kv, addr, false, &[load]) {
+            Ok(r) if r[0].first() != Some(&b'-') => continue,
+            Ok(r) => String::from_utf8_lossy(&r[0]).trim().to_string(),
+            Err(e) => e.to_string(),
+        };
+        if !failed.contains("already exists") {
+            return Err(Reply::err(format!("ERR copy of a library to {addr}: {failed}")));
+        }
+    }
     let mut send = |cmds: &[Vec<Bytes>]| match ups.call(kv, addr, false, cmds) {
         Ok(rs) => match rs.iter().find(|r| r.first() == Some(&b'-')) {
             Some(e) => Err(Reply::err(format!(
@@ -401,8 +413,10 @@ const PART_BYTES: usize = 4 << 20;
 /// The value of a key as it is now, shared with it; None when it is gone meanwhile (expired).
 fn entry(kv: &Arc<Kv>, k: &Bytes) -> Option<crate::db::Entry> {
     let now = crate::now_ms();
-    let mut c = crate::ctx::Ctx::new(kv, kv.db.lock(std::iter::once(k.as_slice())), now);
-    c.peek(k).filter(|e| e.exp == 0 || e.exp > now).cloned()
+    // (only looked at: an expired one is deleted, and that written down, by who comes across it in a command)
+    let mut lk = kv.db.lock(std::iter::once(k.as_slice()));
+    let h = kv.db.hash(k);
+    lk.shard(h).get(h, k).filter(|e| !e.expired(now)).cloned()
 }
 
 /// Deletes the keys of slots while they are `useless` here, which is looked at again before each step whenever the slots
@@ -453,14 +467,15 @@ pub fn reindex(kv: &Arc<Kv>, a: &[Bytes]) -> Reply {
         return Reply::err("TRYAGAIN the keys are in another shard");
     }
     let of = |k: &Bytes| {
-        let index = kv.index_of(k)?;
-        Some(crate::HashChange {
+        let key = k.clone();
+        let change = move |index| crate::HashChange {
             index,
-            key: k.clone(),
+            key: key.clone(),
             gone: true,
-        })
+        };
+        kv.indices_of(k).into_iter().map(change)
     };
-    kv.tell_hashes(a[1..].iter().filter_map(of).collect());
+    kv.tell_hashes(a[1..].iter().flat_map(of).collect());
     Reply::Int(a.len() as i64 - 1)
 }
 

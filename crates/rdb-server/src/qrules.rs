@@ -273,10 +273,10 @@ fn list(srv: &Server, req: &Request) -> EsResult<J> {
         .skip(from)
         .take(size)
         .map(|(id, set)| {
-            let rules = rules_of(set);
+            let rules = set["rules"].as_array().map(Vec::as_slice).unwrap_or_default();
             let mut criteria: BTreeMap<String, usize> = BTreeMap::new();
             let mut types: BTreeMap<String, usize> = BTreeMap::new();
-            for r in &rules {
+            for r in rules {
                 for c in r["criteria"].as_array().into_iter().flatten() {
                     *criteria.entry(c["type"].as_str().unwrap_or("").into()).or_default() += 1;
                 }
@@ -358,9 +358,11 @@ fn criterion(c: &J, given: &Map<String, J>, work: &mut Work) -> EsResult<bool> {
     for v in values {
         let holds = match kind {
             "exact" | "prefix" | "suffix" | "contains" | "fuzzy" => {
+                let numbers = input.is_number() || v.is_number();
                 let v = text(v);
                 work.step(word.len() + v.len() + 16)?;
                 match kind {
+                    "exact" if numbers => word.parse::<f64>().is_ok_and(|x| v.parse::<f64>() == Ok(x)),
                     "exact" => word == v,
                     "prefix" => word.starts_with(&v),
                     "suffix" => word.ends_with(&v),

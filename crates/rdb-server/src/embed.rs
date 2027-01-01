@@ -118,8 +118,21 @@ impl Core {
                 http::error_body(503, "node_closed_exception", "the server has shut down"),
             );
         }
+        if let Err(r) = self.joined(req) {
+            return r;
+        }
+        let _one = crate::rewrite::OneRequest::new();
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.sound(|| self.api.handle(req))))
             .unwrap_or_else(http::panicked)
+    }
+
+    /// Waits until the node has the state of the cluster; what this is and how it does is told at any time.
+    fn joined(&self, req: &http::Request) -> Result<(), http::Response> {
+        let early = matches!(req.path.as_str(), "/" | "/_prometheus/metrics") || crate::dashboard::is_early(&req.path);
+        match self.api.node.get().filter(|_| !early) {
+            Some(n) => n.wait_joined().map_err(|e| http::refusal(&e)),
+            None => Ok(()),
+        }
     }
 
     /// Runs a request. If a mapped file could not be read meanwhile, by this request or another, its answer may be
@@ -127,16 +140,8 @@ impl Core {
     fn sound(&self, f: impl FnOnce() -> http::Response) -> http::Response {
         let unread = rdb_format::faults::count();
         let r = f();
-        if rdb_format::faults::count() == unread {
+        if !self.api.has_unread(unread) {
             return r;
-        }
-        let files = rdb_format::faults::files();
-        let list: Vec<Arc<index::Index>> = self.api.cat().indices.values().cloned().collect();
-        for f in &files {
-            let of = |i: &&Arc<index::Index>| f.components().any(|c| c.as_os_str() == i.uuid.as_str());
-            if let Some(i) = list.iter().find(of) {
-                i.damaged(&f.to_string_lossy());
-            }
         }
         http::refusal(&index::unreadable())
     }
@@ -158,16 +163,12 @@ impl Core {
             _ => {}
         }
         // (a message of another node may be a part of a write that has begun: its handler says itself what may end)
-        if req.path.starts_with("/_internal") {
+        // (the whole of the first part, as `auth::check` has it: `/_internal*,x/_search` asks for indices)
+        if req.path.split('/').find(|p| !p.is_empty()) == Some("_internal") {
             return self.sound(|| self.answer(req));
         }
-        // (what this is and how it does is told at any time)
-        if let Some(n) = self.api.node.get().filter(|_| {
-            !matches!(req.path.as_str(), "/" | "/_prometheus/metrics") && !crate::dashboard::is_early(&req.path)
-        }) {
-            if let Err(e) = n.wait_joined() {
-                return http::refusal(&e);
-            }
+        if let Err(r) = self.joined(req) {
+            return r;
         }
         // whatever a client asks for may end at any allocation, until it changes something: also what is done around
         // the handler, and endpoints that have never heard of it
@@ -339,7 +340,7 @@ impl Core {
                 } else {
                     format!("{method} {ep}")
                 };
-                t.finish(&name, t0, serde_json::json!({"http.method": method, "http.target": path, "http.status_code": status, "ryntar.endpoint": ep}));
+                t.finish(&name, first, serde_json::json!({"http.method": method, "http.target": path, "http.status_code": status, "ryntar.endpoint": ep}));
             }));
         } else if !ep.starts_with("internal") {
             obs::slowlog(ep, &req.path, &req.body, took, None, resp.status, None);
@@ -562,6 +563,8 @@ fn start(mut cfg: Config, routes: Routes, reached: &mut Slot) -> Result<Server, 
     // Google and Amazon are trusted with repository traffic; all are empty by default
     objstore::configure_repo_policy(&cfg.path_repo, &cfg.gcs_endpoints, &cfg.s3_endpoints)
         .map_err(|e| Error::Config(format!("repository policy: {}", e.reason)))?;
+    crate::remote::configure(&cfg.reindex_remote_whitelist, cfg.reindex_ssl_ca.as_deref()).map_err(Error::Config)?;
+    crate::inference::configure(&cfg.inference_hosts, cfg.http.max_inflight).map_err(Error::Config)?;
     crate::analysis_files::configure(cfg.path_conf.as_deref()).map_err(|e| Error::Config(e.reason))?;
     crate::iploc::configure(cfg.geoip_dir.as_deref()).map_err(|e| Error::Config(e.reason))?;
 
@@ -642,7 +645,8 @@ fn start(mut cfg: Config, routes: Routes, reached: &mut Slot) -> Result<Server, 
         stop: Arc::new(AtomicBool::new(false)),
         quit: Arc::new(AtomicBool::new(false)),
         threads: Vec::new(),
-        grace: cfg.drain_timeout,
+        // (a day at most: a time too far away cannot be told)
+        grace: cfg.drain_timeout.min(Duration::from_secs(86_400)),
         leaving: Default::default(),
         clustered: cfg.cluster.is_some(),
         open: true,
@@ -777,6 +781,9 @@ impl Server {
         memory_limit: usize,
         tls: Option<(Arc<tls::Tls>, tls::Follower)>,
     ) -> Result<(), Error> {
+        if let Some(program) = &cfg.read_files_with {
+            crate::attachment::read_with(program.clone());
+        }
         // what is measured from here on keeps the process under its memory
         if let Some(mut governor) = memgov::Governor::new(cfg.release_memory) {
             let (relief, quit) = (Relief(Arc::downgrade(&self.core)), self.quit.clone());
@@ -820,6 +827,13 @@ impl Server {
                 // cluster mode: replication buffers and recoveries need headroom — the structure cache gets 30% of
                 // the limit
                 index::STRUCTS.cap.store(memory_limit * 30 / 100, Ordering::Relaxed);
+                if c.store.is_none() && c.masters.iter().any(|(name, _)| *name != c.node_id) {
+                    return Err(Error::Config(
+                        "a cluster of several nodes needs --store (RYNTAR_STORE), an object store that all of them reach: \
+                         gcs://bucket/prefix, or file:///a/shared/folder. Shards that lose their nodes are read from there"
+                            .into(),
+                    ));
+                }
                 let port = cfg.http_addr.rsplit(':').next().unwrap_or("9200").to_string();
                 obs::set_node_id(c.node_id.clone());
                 let conf = cluster::NodeConf {
@@ -852,6 +866,9 @@ impl Server {
         // index lifecycle policies (in a cluster, the leader runs them)
         let (server, stop) = (self.core.api.clone(), self.stop.clone());
         self.threads.push(spawn("ilm", move || ilmrun::runner(server, stop))?);
+        let (server, stop) = (self.core.api.clone(), self.stop.clone());
+        self.threads
+            .push(spawn("transforms", move || crate::transform::runner(server, stop))?);
         snapshot::start(&self.core.api, self.stop.clone());
         let (core, stop) = (self.core.clone(), self.stop.clone());
         self.threads
@@ -861,6 +878,9 @@ impl Server {
         let listener = TcpListener::bind(&cfg.http_addr).map_err(listen)?;
         listener.set_nonblocking(true).map_err(listen)?;
         self.addr = listener.local_addr().map_err(listen)?;
+        let told = cfg.cluster.as_ref().and_then(|c| c.advertise.clone());
+        let bound = self.addr.to_string();
+        let _ = crate::admin::HTTP_AT.set((bound.clone(), told.unwrap_or(bound)));
 
         // once asked to stop, the server goes on serving until the node has left the cluster
         let (core, term, stop, grace) = (self.core.clone(), self.term.clone(), self.stop.clone(), self.grace);
@@ -934,6 +954,9 @@ impl Server {
                         }
                     }
                 }
+                // (deleted indices leave the map)
+                let cat = server.cat();
+                last.retain(|name, _| cat.indices.contains_key(name));
             }
         })?);
 

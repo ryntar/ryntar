@@ -98,7 +98,7 @@ async function askNodes() {
   const known = told ? told.nodes.filter((n) => !n.error).map((n) => past.get(n.id)?.at(-1)?.at || 0) : [];
   const t = await get('nodes?since=' + (known.length ? Math.min(...known) : 0));
   // a node that has come: all it remembers
-  const fresh = told && t.nodes.some((n) => n.history && !past.has(n.id));
+  const fresh = told && t.nodes.some((n) => n.history && (!past.has(n.id) || !told.nodes.some((o) => o.id === n.id && !o.error)));
   told = fresh ? await get('nodes?since=0') : t;
   told.nodes.forEach(keep);
 }
@@ -110,7 +110,7 @@ async function askData() {
   for (const n of told?.nodes || []) for (const [i, s, times, seconds] of n.searches || []) at.searches.set(n.id + '\n' + i + '\n' + s, [times, seconds]);
   if (load.length && load.at(-1).t === at.t) load.pop();
   load.push(at);
-  while (load.length > 2 && load[0].t < at.t - 65e3) load.shift();
+  while (load.length > 1 && load[0].t < at.t - 65e3) load.shift();
 }
 
 // index\nshard -> what it did a second over the last minute; null: not known yet
@@ -136,7 +136,7 @@ function loads() {
 // ---- the charts
 
 const RANGES = { 5: ['5 min', 10], 15: ['15 min', 10], 60: ['1 hour', 30] };
-let range = recall('range', '15');
+let range = RANGES[recall('range')] ? recall('range') : '15';
 let chosen = '';
 let form = recall('form', 'charts');
 let at = null; // the time under the pointer, in all charts
@@ -157,7 +157,7 @@ const CHARTS = [
 // the samples of the chosen nodes in steps: [{t, nodes: [samples of a node]}]
 function steps() {
   const step = RANGES[range][1] * 1000;
-  const ids = told.nodes.filter((n) => !n.error && (!chosen || n.id === chosen)).map((n) => n.id);
+  const ids = [...past.keys()].filter((id) => !chosen || id === chosen);
   const by = new Map();
   let end = 0;
   for (const id of ids) {
@@ -376,7 +376,7 @@ function issues() {
     if (n.error) { say('yellow', `${name} tells no numbers`, n.error); continue; }
     const u = used(n);
     if (level('disk', u.disk)) say(level('disk', u.disk), `${name} is running out of disk`, `${bytes(n.disk.free)} of ${bytes(n.disk.all)} are free. When the disk is full, writes are refused.`);
-    if (level('memory', u.memory)) say('yellow', `${name} is short of memory`, `${bytes(n.memory.used)} of ${bytes(n.memory.all)} are in use. Writes get slower and heavy searches are refused before it runs out.`);
+    if (level('memory', u.memory)) say(level('memory', u.memory), `${name} is short of memory`, `${bytes(n.memory.used)} of ${bytes(n.memory.all)} are in use. Writes get slower and heavy searches are refused before it runs out.`);
     if (!n.storage_ok) say('red', `${name} cannot reach the object store`, 'Writes wait or fail until it is there again.');
     if (n.kv?.journal_failed) say('red', `${name} cannot write the journal of its Redis keys`, 'Changes of keys are not safe on the disk. Look at the free space and at the log.');
     const late = (past.get(n.id) || []).filter((s) => s.at > n.now - 300e3);
@@ -398,8 +398,8 @@ function headline() {
     mark.className = 'mark ' + how;
     mark.replaceChildren(icon(ICONS[how]));
   }
-  $('headline').textContent = lost ? 'The server does not answer' : { green: 'Everything is running well', yellow: 'Running, with something to look at', red: 'Something needs you' }[how];
-  $('summary').textContent = lost ? `Everything below is from ${clock(asked, true)}. This page goes on asking.` : [
+  $('headline').textContent = lost ? 'There are no new numbers' : { green: 'Everything is running well', yellow: 'Running, with something to look at', red: 'Something needs you' }[how];
+  $('summary').textContent = lost ? `${lost} Everything below is from ${clock(asked, true)}. This page goes on asking.` : [
     told.clustered && told.joined && many(told.nodes.length, 'node'), data && many(data.count, 'index', 'indices'), data && count(data.docs) + (data.docs === 1 ? ' document' : ' documents'), data && bytes(data.bytes),
   ].filter(Boolean).join(' · ');
   const text = JSON.stringify(list);
@@ -413,7 +413,7 @@ function headline() {
 
 // ---- indices and shards
 
-let view = recall('view', 'indices');
+let view = recall('view') === 'shards' ? 'shards' : 'indices';
 let sort = { indices: ['bytes', -1], shards: ['searches', -1] };
 let limit = 50;
 const WORDS = { green: 'whole', yellow: 'fewer copies', red: 'cannot be read' };
@@ -543,9 +543,9 @@ async function round() {
     lost = e.name === 'TimeoutError' ? 'The server does not answer.' : e instanceof TypeError ? 'The server cannot be reached.' : e.message;
   }
   running = false;
-  render();
   // (the second look comes soon: the load of the shards is the difference of two)
   timer = setTimeout(round, load.length < 2 && !lost ? 2000 : 5000);
+  render();
 }
 
 document.addEventListener('DOMContentLoaded', () => {

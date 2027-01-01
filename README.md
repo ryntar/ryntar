@@ -4,7 +4,7 @@
 
 # Ryntar
 
-**Elasticsearch-compatible search server in Rust: 4.7× lower median latency in Rally tests, a third of the memory.**
+**Elasticsearch-compatible search server in Rust: about twice as fast in text search, a third of the memory.**
 
 [**Website**](https://ryntar.com/) · [**Documentation**](https://ryntar.com/docs/) · [**Benchmarks**](https://ryntar.com/benchmarks/) · [**Live demo**](https://ryntar.com/demo/)
 
@@ -17,17 +17,22 @@
 Ryntar is an open-source search and analytics server. It speaks the Elasticsearch 9 REST API, so you keep your
 clients and queries and change only the address.
 
-- **Fast.** 4.7× lower median latency than Elasticsearch 9.5.7 over 144 operations.
-- **Small.** 6 MB of memory when idle, 318 MB against 907 MB after loading 500,000 documents, runs from 256 MB. One binary, no JVM, a 45 MB Docker image.
-- **Capable.** Full text, aggregations, geo, vectors, ES|QL, snapshots, clusters with replicas.
+- **Fast.** [On a 16 vCPU Linux server](https://github.com/ryntar/bench/tree/develop/external/servertest-2026-12-28) text queries run
+  1.95× as fast as in Elasticsearch 9.5.7 and those of ClickBench 1.69×, in the geometric mean.
+- **Small.** 6 MB of memory when idle, 318 MB against 907 MB after loading 500,000 documents, runs from 256 MB. One binary, no JVM, a 49 MB Docker image.
+- **Capable.** Full text, aggregations, geo, vectors, ES|QL, transforms, snapshots, clusters with replicas.
+- **Reads files and meaning.** Text out of [PDF, Word and other files](https://ryntar.com/docs/attachments/), and
+  [semantic search](https://ryntar.com/docs/semantic-search/) with an embedding service of your choice, such as Ollama.
 - **More than search.** Optional [Redis protocol](https://ryntar.com/docs/redis/) and
   [MCP for AI agents](https://ryntar.com/docs/mcp/) in the same process.
 
 ## Quick start
 
 ```bash
-docker run -p 127.0.0.1:9200:9200 -v ryntar-data:/data ryntar/ryntar:1.5.2
+docker run --stop-timeout 130 -p 127.0.0.1:9200:9200 -v ryntar-data:/data ryntar/ryntar:1.6.0
 ```
+
+A stop waits up to 120 seconds for running requests; Docker alone kills the server after 10.
 
 Add a document and find it:
 
@@ -56,7 +61,8 @@ More ways to run it: [Docker](https://ryntar.com/docs/docker/) ·
   <img src="docs/img/latency-light.svg" alt="Median latency by type of query, Ryntar against Elasticsearch" width="820">
 </picture>
 
-Seven Rally tracks, both engines on the same machine with 4 GB of memory each, 21 December 2026. Of 157 operations,
+Seven Rally tracks, version 1.3.0, both engines on the same Mac mini with 4 GB of memory each, 21 December 2026: 4.7× lower
+median latency, the geometric mean of 144 operations. Of all 157,
 141 are no worse than Elasticsearch in p50, p90 and throughput, 5 are worse and 11 cannot be compared. The main loss
 is nested queries: 20.5 ms against 18.7 ms.
 
@@ -79,7 +85,7 @@ is nested queries: 20.5 ms against 18.7 ms.
 | | |
 |---|---|
 | **Start** | [Quick start](https://ryntar.com/docs/quickstart/) · [Migrate from Elasticsearch](https://ryntar.com/docs/migrate-from-elasticsearch/) · [FAQ](https://ryntar.com/docs/faq/) |
-| **Use** | [Search](https://ryntar.com/docs/search/) · [Aggregations](https://ryntar.com/docs/aggregations/) · [Vectors](https://ryntar.com/docs/vector-search/) · [Redis](https://ryntar.com/docs/redis/) · [MCP](https://ryntar.com/docs/mcp/) |
+| **Use** | [Search](https://ryntar.com/docs/search/) · [Aggregations](https://ryntar.com/docs/aggregations/) · [Vectors](https://ryntar.com/docs/vector-search/) · [Semantic search](https://ryntar.com/docs/semantic-search/) · [Files](https://ryntar.com/docs/attachments/) · [Redis](https://ryntar.com/docs/redis/) · [MCP](https://ryntar.com/docs/mcp/) |
 | **Operate** | [Configuration](https://ryntar.com/docs/configuration/) · [Memory](https://ryntar.com/docs/memory/) · [Monitoring](https://ryntar.com/docs/monitoring/) · [Snapshots](https://ryntar.com/docs/snapshots/) · [Upgrades](https://ryntar.com/docs/upgrades/) |
 | **Develop** | [Build and crates](docs/development.md) · [Embed in a Rust program](https://ryntar.com/docs/embedding/) · [Design decisions](docs/adr/) |
 

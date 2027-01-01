@@ -105,6 +105,7 @@ impl RsDef {
         let mut doc: i32 = -1;
         loop {
             // (an `int` that wraps, as in Java: a gap past the largest one ends the walk)
+            crate::util::paced(1);
             doc = doc.wrapping_add(geo.next(&mut || rng.next_int()));
             if doc < 0 || doc as u32 >= max_doc {
                 break;
@@ -265,7 +266,7 @@ pub fn shard_random_seed(ctx: &ShardCtx<'_>) -> i32 {
 
 /// The type of an aggregation as Elasticsearch names it in its messages, and whether it can be sampled
 /// (`AggregationBuilder.supportsSampling`).
-fn sampling_type(d: &AggDef) -> (&'static str, bool) {
+pub(super) fn sampling_type(d: &AggDef) -> (&'static str, bool) {
     match &d.kind {
         Kind::Metric { .. }
         | Kind::Terms { .. }

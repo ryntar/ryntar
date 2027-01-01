@@ -45,6 +45,19 @@
 //! program, two things are needed: the global allocator is an [`Allocator`] around the one of your choice, and the
 //! program is built with `RUSTC_BOOTSTRAP=rdb_alloc` in the environment (`[env]` of its `.cargo/config.toml`), which
 //! lets one small crate, `rdb-alloc`, use an interface that is not stable yet. Without them the log warns at the start.
+//!
+//! Two dependencies are built from sources of this repository with repairs of their own: the interpreter of kv scripts
+//! (among them those of CVE-2025-49844, CVE-2025-46817 and CVE-2025-46819, and the end of a script inside a function of
+//! C) and that of `mustache` and JavaScript. Cargo takes such replacements from the workspace that is built only, so the
+//! program needs these lines in its own `Cargo.toml`, with the paths to a checkout of this repository; without them the
+//! unrepaired versions of crates.io are used, and nothing tells:
+//!
+//! ```toml
+//! [patch.crates-io]
+//! rquickjs-sys = { path = "ryntar/vendor/rquickjs-sys" }
+//! lua-src = { path = "ryntar/vendor/lua-src" }
+//! ```
+//!
 //! The library writes its log to stderr (level `info`);
 //! [`init_logging`] changes the level and format and is never called by the library. Its threads for vector graph
 //! builds, segment builds, the slow log and trace export, once started, stay for the life of the process, and
@@ -70,12 +83,14 @@ mod api;
 mod apikeys;
 mod appprivs;
 mod asyncs;
+mod attachment;
 mod auth;
 mod brstem;
 mod btree;
 mod byquery;
 mod cat;
 mod charfilter;
+mod chunking;
 mod cjkfilters;
 #[cfg(test)]
 mod client_tests;
@@ -104,6 +119,12 @@ mod esql_tests;
 mod exec;
 mod expandrep;
 mod fielddata;
+mod fieldnames;
+#[cfg(test)]
+mod fieldnames_tests;
+mod fieldscript;
+#[cfg(test)]
+mod fieldscript_tests;
 mod folding;
 mod geo;
 mod geototals;
@@ -124,6 +145,7 @@ mod idtable;
 mod ilm;
 mod ilmrun;
 mod index;
+mod inference;
 mod ingest;
 mod ingestcheck;
 mod intervals;
@@ -139,6 +161,9 @@ mod journal;
 mod journal_tests;
 mod jsheap;
 mod jsonin;
+mod keptsource;
+#[cfg(test)]
+mod keptsource_tests;
 mod kql;
 mod kstem;
 mod kuromoji;
@@ -150,7 +175,16 @@ mod longest;
 #[cfg(test)]
 mod low_search_tests;
 mod mapcheck;
+#[cfg(test)]
+mod mapeffect_tests;
 mod mapping;
+#[cfg(test)]
+mod mapscores_tests;
+#[cfg(test)]
+mod mapshape_tests;
+mod mapvalues;
+#[cfg(test)]
+mod mapvalues_tests;
 mod marks;
 mod masks;
 mod mcp;
@@ -175,6 +209,7 @@ mod openclose_tests;
 #[cfg(test)]
 mod oracle;
 mod painless;
+mod patterns;
 mod percolate;
 mod phrase;
 mod phrasematch;
@@ -193,6 +228,9 @@ mod ranges;
 mod redact;
 #[cfg(test)]
 mod regress;
+mod remote;
+#[cfg(test)]
+mod remote_tests;
 mod retrievers;
 mod rewrite;
 mod rights;
@@ -209,6 +247,9 @@ mod search;
 mod searchapp;
 mod secquery;
 mod segparts;
+mod semantic;
+#[cfg(test)]
+mod semantic_tests;
 mod settings;
 #[cfg(test)]
 mod shape_tests;
@@ -220,6 +261,7 @@ mod snapshot;
 #[cfg(test)]
 mod snaptests;
 mod snowball;
+mod sortform;
 mod spans;
 mod sparse;
 mod sql;
@@ -233,6 +275,7 @@ mod textfmt;
 mod thai;
 mod tls;
 mod tokengraph;
+mod transform;
 mod tseries;
 mod typedkeys;
 mod tz;
@@ -247,6 +290,7 @@ mod version;
 mod vix;
 mod vixpart;
 
+pub use attachment::{main as read_file, COMMAND as READ_FILE};
 pub use auth::{Credential, Role};
 pub use embed::{Builder, Server, StopHandle};
 pub use http::Limits as HttpLimits;

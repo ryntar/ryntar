@@ -117,6 +117,7 @@ pub(crate) fn payloads(
     let mut e = e.clone();
     e.exp = 0;
     let (mut recs, mut bytes, mut failed) = (Vec::new(), 0, None);
+    crate::log::read_failed();
     let _ = crate::aof::each_record_of(&e, &mut |r| {
         if bytes >= most {
             if let Err(e) = f(payload(&std::mem::take(&mut recs)), false) {
@@ -133,6 +134,7 @@ pub(crate) fn payloads(
     });
     match failed {
         Some(e) => Err(e),
+        None if crate::log::read_failed() => Err(Reply::err("ERR an entry of the stream cannot be read from its file")),
         None => f(payload(&recs), true),
     }
 }
@@ -298,7 +300,10 @@ pub fn restore(c: &mut Ctx, a: &[Bytes]) -> Reply {
         }
     }
     if !ok || short.is_some() || !c.exists(key) {
-        c.del(key);
+        if c.del(key) && more {
+            // (its first parts are written down, and with the replicas)
+            c.journal(vec![b"DEL".to_vec(), key.to_vec()]);
+        }
         if let Some(e) = old {
             c.put_entry(key, e);
         }
@@ -316,7 +321,7 @@ pub fn restore(c: &mut Ctx, a: &[Bytes]) -> Reply {
     } {
         if let Some(s) = idle {
             let now_s = (c.now / 1000) as u32;
-            e.lru = now_s.saturating_sub(s as u32);
+            e.lru = now_s.saturating_sub(u32::try_from(s).unwrap_or(u32::MAX));
         }
         if let Some(f) = freq {
             e.freq = f as u8;

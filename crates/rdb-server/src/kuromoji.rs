@@ -403,7 +403,7 @@ impl Options {
 
 /// The parts of speech to drop as a table over the dictionary's list; `None` — the default tags of the
 /// `kuromoji` analyzer.
-pub fn stop_tags(tags: Option<&[String]>) -> rdb_common::sync::Arc<[bool]> {
+pub fn stop_tags(tags: Option<&std::collections::HashSet<String>>) -> rdb_common::sync::Arc<[bool]> {
     static DEFAULT: rdb_common::sync::LazyLock<rdb_common::sync::Arc<[bool]>> = rdb_common::sync::LazyLock::new(|| {
         let tags: std::collections::HashSet<&str> = STOP_TAGS
             .lines()
@@ -414,7 +414,7 @@ pub fn stop_tags(tags: Option<&[String]>) -> rdb_common::sync::Arc<[bool]> {
     });
     match tags {
         None => DEFAULT.clone(),
-        Some(tags) => POS.lines().map(|p| tags.iter().any(|t| t == p)).collect(),
+        Some(tags) => POS.lines().map(|p| tags.contains(p)).collect(),
     }
 }
 
@@ -426,10 +426,12 @@ fn symbol_pos() -> u16 {
 }
 
 /// Whether a part of speech of a user dictionary is one of `tags` (`None` — the default list).
-pub fn is_stop_tag(tags: Option<&[String]>, pos: &str) -> bool {
+pub fn is_stop_tag(tags: Option<&std::collections::HashSet<String>>, pos: &str) -> bool {
+    static DEFAULT: rdb_common::sync::LazyLock<std::collections::HashSet<&str>> =
+        rdb_common::sync::LazyLock::new(|| STOP_TAGS.lines().map(str::trim).collect());
     match tags {
-        None => STOP_TAGS.lines().any(|t| t.trim() == pos && !pos.starts_with('#')),
-        Some(tags) => tags.iter().any(|t| t == pos),
+        None => DEFAULT.contains(pos) && !pos.starts_with('#'),
+        Some(tags) => tags.contains(pos),
     }
 }
 
@@ -880,6 +882,8 @@ fn width_folded(s: &str) -> Vec<(char, usize)> {
         let u = c as u32;
         if (0xFF01..=0xFF5E).contains(&u) {
             out.push((char::from_u32(u - 0xFEE0).unwrap_or(c), at));
+        } else if u == 0xFF65 {
+            out.push(('\u{30FB}', at));
         } else if (0xFF66..=0xFF9F).contains(&u) {
             let voiced = u == 0xFF9E;
             let semi = u == 0xFF9F;
@@ -901,6 +905,8 @@ fn width_folded(s: &str) -> Vec<(char, usize)> {
                         (_, false) if matches!(l, 0x30CF..=0x30DB) && (l - 0x30CF).is_multiple_of(3) => {
                             char::from_u32(l + 2)
                         }
+                        (_, true) if matches!(l, 0x30EF..=0x30F2) => char::from_u32(l + 8),
+                        (_, true) if l == 0x30FD => Some('\u{30FE}'),
                         _ => None,
                     };
                     if let Some(k) = combined {
@@ -974,6 +980,9 @@ pub fn kana_uppercase(s: &str, katakana: bool) -> String {
         ('ヮ', 'ワ'),
     ];
     let table: &[(char, char)] = if katakana { &KATAKANA } else { &HIRAGANA };
+    // (the small FU with its mark is one sign)
+    let whole = s.replace("\u{31F7}\u{309A}", "\u{30D7}");
+    let s = if katakana { whole.as_str() } else { s };
     s.chars()
         .map(|c| table.iter().find(|(small, _)| *small == c).map_or(c, |(_, big)| *big))
         .collect()

@@ -188,10 +188,20 @@ fn plain_of(m: &Mapping, name: &str, ty: Ty, segs: &ShardSnapshot) -> From {
     };
     let written = From::Written(
         ty,
-        seen_by_index(m, name, ty).then(|| {
-            Box::new(Q::Exists {
-                field: name.to_string(),
+        (seen_by_index(m, name, ty) && !(ty == Ty::Flattened && f.longest() < usize::MAX)).then(|| {
+            let exists = |field: &str| Q::Exists {
+                field: field.to_string(),
                 boost: 1.0,
+            };
+            // (a keyword under a text has the value that stands for a null, too)
+            let under = keyword_under(m, f).filter(|_| ty == Ty::Text);
+            Box::new(match under {
+                Some((k, _)) => Q::DisMax {
+                    queries: vec![exists(name), exists(&k.path)],
+                    tie: 0.0,
+                    boost: 1.0,
+                },
+                None => exists(name),
             })
         }),
     );
@@ -438,7 +448,11 @@ impl Reader {
         for (body, scored) in
             std::iter::once((&asked.search, asked.scored)).chain(asked.questions.iter().map(|q| (&q.0, q.1)))
         {
-            let req = SearchReq::parse(body, &[])?;
+            let mut req = SearchReq::parse(body, &[])?;
+            // (the values of the columns are not read from the hits then, see `written`)
+            if !mapping.source.is_there() {
+                req.source = crate::search::SourceFilter::None;
+            }
             let names = req.names.of(&index, &mapping);
             searches.push(Search { req, names, scored });
         }
@@ -446,7 +460,7 @@ impl Reader {
         for (i, (name, ty)) in asked.fields.iter().enumerate() {
             cols.push(match name.as_str() {
                 _ if *ty == Ty::Unsupported && !asked.own[i] => From::Nothing,
-                ANSWERS => From::Answers,
+                ANSWERS if i >= asked.metas => From::Answers,
                 "_score" if i >= asked.metas => match asked.scored {
                     true => From::Score,
                     false => From::Same(V::D(0.0)),
@@ -704,7 +718,8 @@ impl Reader {
             cells.truncate(n);
             let size = cells.heap();
             crate::memgov::try_made(size, "esql")?;
-            bytes += size;
+            // (what comes from `_source` was counted before)
+            bytes += if matches!(c, From::Written(..)) { 0 } else { size };
             cols.push(cells);
         }
         let base = self.bases[self.seg];
@@ -730,16 +745,34 @@ impl Reader {
             mapping: &self.mapping,
             analyzers: &self.of.index.analyzers,
             index: &self.of.index.name,
+            whole: None,
         };
+        let kept = &self.mapping.source;
         let mut bytes = 0;
         for (k, (h, r)) in hits.iter().zip(rows.iter()).enumerate() {
             crate::util::paced(1);
-            let src = crate::util::source_of(h);
+            // (doc values and what is stored are there also of what the mapping leaves out of the source)
+            let (src, whole) = match kept.is_whole() {
+                true => (crate::util::source_of(h), None),
+                false => {
+                    let raw = self.of.snap.segs[self.seg].seg.source(*r)?;
+                    let read = |b: &[u8]| crate::util::read_back::<J>(b, "the source of a document");
+                    (read(&kept.of(&raw, None)?)?, Some(read(&raw)?))
+                }
+            };
             for (i, c) in self.cols.iter().enumerate() {
                 let From::Written(ty, _) = c else { continue };
                 let v = match &self.held[i] {
                     Some(has) if !has.contains(*r) => V::Null,
-                    _ => field_value(&reader, &self.asked.fields[i].0, *ty, &src)?,
+                    _ => {
+                        let name = &self.asked.fields[i].0;
+                        let only_there = |f: &crate::mapping::FieldDef| f.ty.is_text() && !f.is_stored();
+                        let from = match &whole {
+                            Some(whole) if !self.mapping.get(name).is_some_and(only_there) => whole,
+                            _ => &src,
+                        };
+                        field_value(&reader, name, *ty, from)?
+                    }
                 };
                 let n = v.heap();
                 crate::memgov::try_made(n, "esql")?;
@@ -900,8 +933,10 @@ impl Rows<'_> {
             }
             Shards::There(all) => {
                 let at: Vec<usize> = wanted.iter().map(|w| w.0).collect();
-                let pages =
-                    rdb_common::thread::side_by_side(wanted, |(i, after, most)| all.page(i, (after, most, limit)));
+                let mode = exec::Mode::current();
+                let pages = rdb_common::thread::side_by_side(wanted, |(i, after, most)| {
+                    mode.run(|| all.page(i, (after, most, limit)))
+                });
                 let lost = |_| Err(EsError::new(500, "exception", "a page of a shard panicked"));
                 at.into_iter()
                     .zip(pages.into_iter().map(|p| p.unwrap_or_else(lost)))
@@ -959,7 +994,7 @@ impl Rows<'_> {
                     p.over = page.last;
                     let Some(doc) = page.docs.last() else { continue };
                     p.after = doc + 1;
-                    let each = page.bytes / page.docs.len() + 1;
+                    let each = (page.bytes / page.docs.len()).saturating_add(1);
                     p.most = (4 * p.most).min(MOST_ROWS).min(self.limit() / each).max(1);
                     p.pages.push_back(page);
                 }

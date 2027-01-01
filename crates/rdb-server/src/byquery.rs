@@ -16,8 +16,8 @@ use std::time::Instant;
 
 /// Documents per scroll page and bulk request (`scroll_size`, `source.size`).
 const DEFAULT_BATCH: usize = 1000;
-/// How long the scroll context lives between batches; every batch renews it.
-const SCROLL_KEEP_ALIVE: &str = "5m";
+/// How many seconds the scroll context lives between batches; every batch renews it.
+const SCROLL_KEEP_ALIVE: u64 = 300;
 
 #[derive(Default)]
 struct Stats {
@@ -29,7 +29,13 @@ struct Stats {
     batches: u64,
     version_conflicts: u64,
     retries: u64,
+    /// of requests to the source of a `_reindex` from another cluster
+    search_retries: u64,
+    /// the documents that source has found
+    found: u64,
     failures: Vec<J>,
+    /// how long it waited for the sake of `requests_per_second`
+    throttled: std::time::Duration,
     /// a batch was done
     written: bool,
     /// the answer to the last batch could not be read
@@ -48,6 +54,8 @@ struct Options {
     slice: Option<(u32, u32)>,
     /// `_reindex`: a delete of a document the destination does not have is done, no conflict
     absent_is_deleted: bool,
+    /// `requests_per_second`: the documents that are written in a second at most, and since when
+    pace: Option<(f64, Instant)>,
 }
 
 /// The whole number an option of the request is given as. One that cannot be read is refused: without a limit the
@@ -139,7 +147,20 @@ impl Options {
         if batch <= 0 {
             return Err(EsError::illegal("[scroll_size] must be positive"));
         }
+        let pace = match req.param("requests_per_second") {
+            None | Some("-1" | "unlimited") => None,
+            Some(s) => match s.parse::<f64>() {
+                Ok(-1.0) => None,
+                Ok(x) if x.is_finite() && x > 0.0 => Some((x, Instant::now())),
+                _ => {
+                    return Err(EsError::illegal(
+                        "[requests_per_second] must be a float greater than 0. Use -1 to disable throttling.",
+                    ))
+                }
+            },
+        };
         Ok(Options {
+            pace,
             batch: batch as usize,
             max_docs: max_docs.map(|n| n as u64),
             slice: None,
@@ -149,11 +170,33 @@ impl Options {
             absent_is_deleted: false,
         })
     }
+
+    /// How long the scroll has to live between two pages: with what [`Options::wait`] may take after one.
+    fn keep(&self) -> String {
+        let waits = self.pace.map_or(0.0, |(most, _)| (self.batch as f64 / most).ceil());
+        let most = crate::util::MAX_KEEP_ALIVE.as_secs();
+        format!("{}s", (waits as u64).saturating_add(SCROLL_KEEP_ALIVE).min(most))
+    }
+
+    /// Waits until as many documents as were written may be.
+    fn wait(&self, s: &mut Stats) -> EsResult<()> {
+        let Some((most, since)) = self.pace else { return Ok(()) };
+        let done = s.created + s.updated + s.deleted + s.version_conflicts;
+        let until = std::time::Duration::try_from_secs_f64(done as f64 / most).unwrap_or(std::time::Duration::MAX);
+        while let Some(left) = until.checked_sub(since.elapsed()).filter(|d| !d.is_zero()) {
+            crate::memgov::check_search("<by_query>")?;
+            crate::search::check_time("the documents from here on were not looked at")?;
+            let some = left.min(std::time::Duration::from_millis(100));
+            std::thread::sleep(some);
+            s.throttled += some;
+        }
+        Ok(())
+    }
 }
 
 /// The counts of the request; `action` names the ones Elasticsearch prints (`delete_by_query` only
 /// `deleted`, `update_by_query` no `created`).
-fn response(t0: Instant, s: Stats, action: &str) -> EsResult<Response> {
+fn response(t0: Instant, s: Stats, o: &Options, action: &str) -> EsResult<Response> {
     // the strongest failure: 409 when the request stopped on a conflict, with the counts so far
     let failed = s.failures.iter().filter_map(|f| f["status"].as_u64()).max();
     let mut body = json!({
@@ -166,9 +209,9 @@ fn response(t0: Instant, s: Stats, action: &str) -> EsResult<Response> {
         "batches": s.batches,
         "version_conflicts": s.version_conflicts,
         "noops": s.noops,
-        "retries": {"bulk": s.retries, "search": 0},
-        "throttled_millis": 0,
-        "requests_per_second": -1.0,
+        "retries": {"bulk": s.retries, "search": s.search_retries},
+        "throttled_millis": s.throttled.as_millis() as u64,
+        "requests_per_second": o.pace.map_or(-1.0, |p| p.0),
         "throttled_until_millis": 0,
         "failures": s.failures,
     });
@@ -247,26 +290,56 @@ fn page_as_written(srv: &Server, method: &str, path: &str, query: Vec<(String, S
     for (hit, text) in hits.zip(texts.into_iter().flat_map(|p| p.hits.hits)) {
         if let Some(text) = text._source {
             crate::memgov::try_made(text.get().len(), "<by_query>")?;
-            hit["_source"] = crate::util::raw_json(text.get());
+            // (a line break between two values: in a string it is escaped. A bulk has a document in a line)
+            let text = text.get();
+            hit["_source"] = match text.contains(['\n', '\r']) {
+                true => crate::util::raw_json(&text.replace(['\n', '\r'], " ")),
+                false => crate::util::raw_json(text),
+            };
         }
     }
     Ok(page)
 }
 
+/// The `_source` of a search whose documents are written again: with their vectors, which a search leaves out unless it
+/// is asked for them. `asked`: what the request says, which goes before.
+fn whole_source(asked: Option<&J>) -> J {
+    let mut filter = match asked {
+        None | Some(J::Bool(true)) => serde_json::Map::new(),
+        Some(J::Object(o)) => o.clone(),
+        Some(names @ (J::String(_) | J::Array(_))) => {
+            serde_json::Map::from_iter([("includes".to_string(), names.clone())])
+        }
+        // (nothing of the source, or what the search refuses)
+        Some(other) => return other.clone(),
+    };
+    filter.entry("exclude_vectors").or_insert(J::Bool(false));
+    J::Object(filter)
+}
+
 /// Scrolls over the documents matching `search` in `index` and hands every page of hits to `batch`, which
 /// returns `false` to stop early. The scroll context is released on every exit path. `as_written`: a `_source` is the
 /// text it was sent as (see [`crate::util::raw_json`]). `search` has the `size` of a page.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn scan(
     srv: &Server,
     index: &str,
     which: &[(String, String)],
+    keep: Option<String>,
     mut search: J,
     as_written: bool,
     takes: impl Fn(&J) -> bool,
     mut batch: impl FnMut(&[J]) -> EsResult<bool>,
 ) -> EsResult<()> {
     let size = search["size"].as_u64().unwrap_or(0) as usize;
+    let keep = keep.unwrap_or_else(|| format!("{SCROLL_KEEP_ALIVE}s"));
     search["sort"] = json!(["_doc"]);
+    let wants = search.get("_source") != Some(&J::Bool(false));
+    // (the vectors of a semantic text come with the others. They are made anew where it is written: a script may have
+    // changed the text, another index may have another model)
+    let of_texts = crate::semantic::KEY;
+    let bare =
+        search["_source"]["exclude_vectors"] == json!(false) && !search["_source"].to_string().contains(of_texts);
     search["seq_no_primary_term"] = json!(true);
     search["version"] = json!(true);
     search["track_total_hits"] = json!(true);
@@ -283,7 +356,7 @@ pub(crate) fn scan(
         "POST",
         &format!("/{}/_search", crate::util::url_encode(index)),
         [
-            ("scroll".to_string(), SCROLL_KEEP_ALIVE.to_string()),
+            ("scroll".to_string(), keep.clone()),
             ("allow_partial_search_results".to_string(), "false".to_string()),
         ]
         .into_iter()
@@ -292,6 +365,8 @@ pub(crate) fn scan(
         &search,
     )?;
     let mut scroll_id = first["_scroll_id"].as_str().map(String::from);
+    // (how much there is, for who follows the task)
+    FOUND.set(first["hits"]["total"]["value"].as_u64().unwrap_or(0));
     let mut page = first;
     // (whatever ends the loop, the scroll is given back below)
     let result = crate::memgov::guarded(|| loop {
@@ -310,6 +385,31 @@ pub(crate) fn scan(
         };
         let whole = hits.len();
         hits.retain(&takes);
+        if bare && as_written {
+            // (only a source that has some of them is taken apart)
+            for h in &mut hits {
+                let has = |t: &str| t.contains(of_texts);
+                if let Some(v) = crate::util::raw_text(&h["_source"])
+                    .filter(|t| has(t))
+                    .map(str::to_owned)
+                {
+                    h["_source"] = crate::api::guarded_reading(|| {
+                        crate::util::read_back::<J>(v.as_bytes(), "the source of a document")
+                    })?;
+                }
+            }
+        }
+        if bare {
+            let sources = hits.iter_mut().filter_map(|h| h.get_mut("_source")?.as_object_mut());
+            sources.for_each(|o| {
+                o.shift_remove(of_texts);
+            });
+        }
+        if let Some(h) = hits.iter().find(|h| wants && h.get("_source").is_none()) {
+            let name = |k: &str| h[k].as_str().unwrap_or("");
+            let why = format!("[{}][{}] didn't store _source", name("_index"), name("_id"));
+            return Err(EsError::illegal(why));
+        }
         if whole == 0 || (!hits.is_empty() && !batch(&hits)?) || whole < size {
             return Ok(());
         }
@@ -318,7 +418,7 @@ pub(crate) fn scan(
             "POST",
             "/_search/scroll",
             vec![],
-            &json!({"scroll": SCROLL_KEEP_ALIVE, "scroll_id": id}),
+            &json!({"scroll": keep, "scroll_id": id}),
         )?;
         if let Some(next) = page["_scroll_id"].as_str() {
             scroll_id = Some(next.to_string());
@@ -330,6 +430,25 @@ pub(crate) fn scan(
     result
 }
 
+thread_local! {
+    /// The number of documents the scan of this thread goes over.
+    static FOUND: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How far the request is, as its task shows it.
+fn progress(s: &Stats, o: &Options) -> J {
+    // (of a slice only its own documents are known, those it has seen)
+    let found = if o.slice.is_some() { 0 } else { s.found.max(FOUND.get()) };
+    let found = o.max_docs.map_or(found, |m| found.min(m));
+    json!({
+        "total": s.total.max(found), "updated": s.updated, "created": s.created, "deleted": s.deleted,
+        "batches": s.batches, "version_conflicts": s.version_conflicts, "noops": s.noops,
+        "retries": {"bulk": s.retries, "search": s.search_retries},
+        "throttled_millis": s.throttled.as_millis() as u64,
+        "requests_per_second": o.pace.map_or(-1.0, |p| p.0), "throttled_until_millis": 0
+    })
+}
+
 /// Sends one bulk request and folds its items into the statistics. Returns `false` when the request must
 /// stop: a failure, or a version conflict without `conflicts=proceed`. The operations that found no memory are sent
 /// again for a while, as Elasticsearch does.
@@ -339,6 +458,9 @@ fn bulk(srv: &Server, lines: String, s: &mut Stats, o: &Options) -> EsResult<boo
     for wait in [500, 1000, 2000, 4000, 8000, 8000, 8000, 8000] {
         let (go_on, full, sent) = bulk_once(srv, lines, s, o)?;
         if full.is_empty() {
+            if go_on {
+                o.wait(s)?;
+            }
             return Ok(go_on);
         }
         if !go_on {
@@ -432,6 +554,7 @@ fn bulk_once(srv: &Server, lines: Vec<u8>, s: &mut Stats, o: &Options) -> EsResu
             }
         }
     }
+    crate::memgov::unstoppable(|| crate::tasks::progress(|| progress(s, o)));
     Ok((go_on, full, req.body))
 }
 
@@ -448,10 +571,11 @@ fn bulk_of(srv: &Server, hits: &[J], lines: String, s: &mut Stats, o: &Options) 
     crate::scope::with_names(names, || bulk(srv, lines, s, o))
 }
 
-/// A request that ends for want of memory or time after its first batches is answered with what they did, and why it ended.
-fn tell(ended: EsResult<()>, s: &mut Stats) -> EsResult<()> {
+/// A request that ends for want of memory or time after its first batches is answered with what they did, and why it ended;
+/// `any`: also one that ends for another reason (its source, another cluster, has gone).
+fn tell(ended: EsResult<()>, s: &mut Stats, any: bool) -> EsResult<()> {
     match ended {
-        Err(e) if (e.status == 429 || e.typ == "timeout_exception") && s.written => {
+        Err(e) if (any || e.status == 429 || e.typ == "timeout_exception") && s.written => {
             s.failures.push(crate::memgov::unstoppable(|| {
                 let unread = if s.unread {
                     "; the last batch was written, but its documents are not counted here"
@@ -525,8 +649,9 @@ fn script_of(
     }
 }
 
-fn refresh(srv: &Server, index: &str, o: &Options) {
-    if o.refresh {
+fn refresh(srv: &Server, index: &str, o: &Options, s: &Stats) {
+    // (as in Elasticsearch: only where something was changed)
+    if o.refresh && s.created + s.updated + s.deleted > 0 {
         // (the search has judged the names: one it left out must not keep the others from being refreshed)
         let lenient = vec![("ignore_unavailable".to_string(), "true".to_string())];
         let path = format!("/{}/_refresh", crate::util::url_encode(index));
@@ -555,6 +680,7 @@ pub fn delete_by_query(srv: &Server, req: &Request, index: &str) -> EsResult<Res
         srv,
         index,
         &which(req),
+        Some(o.keep()),
         json!({"query": query, "_source": false, "size": o.batch}),
         false,
         |h| o.takes(h),
@@ -574,9 +700,9 @@ pub fn delete_by_query(srv: &Server, req: &Request, index: &str) -> EsResult<Res
             Ok(go_on && o.max_docs.is_none_or(|m| seen < m))
         },
     );
-    tell(ended, &mut s)?;
-    refresh(srv, index, &o);
-    crate::memgov::unstoppable(|| response(t0, s, "delete"))
+    tell(ended, &mut s, false)?;
+    refresh(srv, index, &o, &s);
+    crate::memgov::unstoppable(|| response(t0, s, &o, "delete"))
 }
 
 pub fn update_by_query(srv: &Server, req: &Request, index: &str) -> EsResult<Response> {
@@ -598,8 +724,9 @@ pub fn update_by_query(srv: &Server, req: &Request, index: &str) -> EsResult<Res
         srv,
         index,
         &which(req),
-        json!({"query": query, "size": o.batch}),
-        false,
+        Some(o.keep()),
+        json!({"query": query, "_source": whole_source(None), "size": o.batch}),
+        script.is_none(),
         takes,
         |hits| {
             let n = take(hits, &o, seen);
@@ -632,7 +759,10 @@ pub fn update_by_query(srv: &Server, req: &Request, index: &str) -> EsResult<Res
                     };
                     if let Some(source) = source {
                         lines.push_str(&meta_line("index", &h["_index"], &h["_id"], &condition(h)));
-                        lines.push_str(&source.to_string());
+                        match crate::util::raw_text(&source) {
+                            Some(text) => lines.push_str(text),
+                            None => lines.push_str(&source.to_string()),
+                        }
                         lines.push('\n');
                     }
                 }
@@ -646,9 +776,9 @@ pub fn update_by_query(srv: &Server, req: &Request, index: &str) -> EsResult<Res
             Ok(go_on && o.max_docs.is_none_or(|m| seen < m))
         },
     );
-    tell(ended, &mut s)?;
-    refresh(srv, index, &o);
-    crate::memgov::unstoppable(|| response(t0, s, "update"))
+    tell(ended, &mut s, false)?;
+    refresh(srv, index, &o, &s);
+    crate::memgov::unstoppable(|| response(t0, s, &o, "update"))
 }
 
 /// The index that writes to `name` go to, if there is one already.
@@ -672,30 +802,40 @@ pub fn reindex(srv: &Server, req: &Request) -> EsResult<Response> {
     };
     let source = body.get("source").ok_or_else(|| missing("source"))?;
     let dest = body.get("dest").ok_or_else(|| missing("dest"))?;
-    if source.get("remote").is_some() {
-        return Err(EsError::unsupported("reindex from a remote cluster"));
-    }
+    let remote = crate::remote::of(source)?;
     only(
         "a reindex",
         &body,
         &["source", "dest", "conflicts", "max_docs", "script"],
     )?;
-    let keys = ["index", "query", "size", "_source", "slice"];
+    let keys = ["index", "query", "size", "_source", "slice", "remote"];
     only("the [source] of a reindex", source, &keys)?;
     let keys = ["index", "op_type", "version_type", "routing", "pipeline"];
     only("the [dest] of a reindex", dest, &keys)?;
     let pipeline = dest.get("pipeline").and_then(|x| x.as_str()).map(String::from);
     let from = match source.get("index") {
         Some(J::String(s)) => s.clone(),
-        Some(J::Array(a)) => a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(","),
+        Some(J::Array(a)) => {
+            let names: Option<Vec<&str>> = a.iter().map(J::as_str).collect();
+            names
+                .ok_or_else(|| EsError::illegal("[index] of [source] must be a name or a list of names"))?
+                .join(",")
+        }
         _ => return Err(missing("index")),
     };
+    if from.split(',').all(|n| n.trim().is_empty()) {
+        return Err(EsError::new(
+            400,
+            "action_request_validation_exception",
+            "Validation Failed: 1: use _all if you really want to copy from all existing indexes;",
+        ));
+    }
     let to = dest
         .get("index")
         .and_then(|x| x.as_str())
         .ok_or_else(|| missing("index"))?;
     // (by the indices the names stand for: a batch is written with no regard to what another client did meanwhile)
-    if let Some(into) = concrete_target(srv, to)? {
+    if let Some(into) = concrete_target(srv, to)?.filter(|_| remote.is_none()) {
         let read = crate::join::indices_of(srv, &from).unwrap_or_default();
         if read.iter().any(|i| i.name == into.name) {
             return Err(EsError::new(
@@ -750,15 +890,38 @@ pub fn reindex(srv: &Server, req: &Request) -> EsResult<Response> {
         o.pipeline = pipeline;
     }
     let mut search = json!({"query": source.get("query").cloned().unwrap_or_else(|| json!({"match_all": {}}))});
-    if let Some(filter) = source.get("_source") {
-        search["_source"] = filter.clone();
+    search["_source"] = whole_source(source.get("_source"));
+    // (without the source there is nothing to write, wherever it is read)
+    if remote.is_some() || source.get("_source") == Some(&J::Bool(false)) {
+        let invalid = |why: String| {
+            let why = format!("Validation Failed: 1: {why};");
+            Err(EsError::new(400, "action_request_validation_exception", why))
+        };
+        if source.get("_source") == Some(&J::Bool(false)) {
+            return invalid("_source:false is not supported in this context".into());
+        }
+        if source.get("slice").is_some() {
+            return invalid("reindex from remote sources doesn't support source.slice".into());
+        }
+        if let Some(n) = req.param("slices").filter(|n| *n != "1") {
+            return invalid(format!(
+                "reindex from remote sources doesn't support slices > 1 but was [{n}]"
+            ));
+        }
+        if source.get("query").is_some_and(|q| !q.is_object()) {
+            return Err(EsError::illegal("Expected [query] to be an object"));
+        }
     }
     let to_json = json!(to);
+    FOUND.set(0);
     let mut s = Stats::default();
     let mut seen = 0u64;
     let takes = |h: &J| o.takes(h);
     search["size"] = json!(o.batch);
-    let ended = scan(srv, &from, &[], search, false, takes, |hits| {
+    let write = |hits: &[J]| {
+        if let Some(r) = &remote {
+            (s.found, s.search_retries) = (r.found.get(), r.retries.get());
+        }
         let n = take(hits, &o, seen);
         seen += n as u64;
         s.total += n as u64;
@@ -767,7 +930,10 @@ pub fn reindex(srv: &Server, req: &Request) -> EsResult<Response> {
             for h in &hits[..n] {
                 let Some(update) = &script else {
                     lines.push_str(&meta_line(action, &to_json, &h["_id"], &extra(&to_routing(h))));
-                    lines.push_str(&h["_source"].to_string());
+                    match crate::util::raw_text(&h["_source"]) {
+                        Some(text) => lines.push_str(text),
+                        None => lines.push_str(&h["_source"].to_string()),
+                    }
                     lines.push('\n');
                     continue;
                 };
@@ -821,10 +987,26 @@ pub fn reindex(srv: &Server, req: &Request) -> EsResult<Response> {
         }
         let go_on = lines.is_empty() || bulk(srv, lines, &mut s, &o)?;
         Ok(go_on && o.max_docs.is_none_or(|m| seen < m))
-    });
-    tell(ended, &mut s)?;
-    refresh(srv, to, &o);
-    crate::memgov::unstoppable(|| response(t0, s, "reindex"))
+    };
+    let ended = match &remote {
+        None => scan(srv, &from, &[], Some(o.keep()), search, script.is_none(), takes, write),
+        Some(r) => {
+            let want = crate::remote::Wanted {
+                index: &from,
+                query: source.get("query"),
+                source: source.get("_source"),
+                size: o.batch,
+                keep: o.keep(),
+                max_docs: o.max_docs,
+                as_written: script.is_none(),
+            };
+            r.scan(&want, write)
+        }
+    };
+    s.search_retries = remote.as_ref().map_or(0, |r| r.retries.get());
+    tell(ended, &mut s, remote.is_some())?;
+    refresh(srv, to, &o, &s);
+    crate::memgov::unstoppable(|| response(t0, s, &o, "reindex"))
 }
 
 /// Writes what `search` (`query`, `_source`) finds in the shard `shard` of the indices `from` into the index `to`, with
@@ -838,14 +1020,17 @@ pub(crate) fn copy(srv: &Server, from: &str, shard: u32, mut search: J, to: &str
         refresh: false,
         pipeline: None,
         absent_is_deleted: false,
+        pace: None,
     };
     search["size"] = json!(o.batch);
+    search["_source"] = whole_source(search.get("_source"));
     let action = format!("{}\n", json!({"create": {"_index": to}}));
     let mut s = Stats::default();
     scan(
         srv,
         from,
         &[("preference".to_string(), format!("_shards:{shard}"))],
+        None,
         search,
         false,
         |_| true,

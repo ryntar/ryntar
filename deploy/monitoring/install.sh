@@ -15,7 +15,7 @@ kubectl create namespace monitoring --dry-run=client -o yaml | kubectl apply -f 
 kubectl -n monitoring create configmap ryntar-dashboards --from-file=$R/deploy/grafana/ --dry-run=client -o yaml | kubectl apply -f -
 kubectl apply -f $D/jaeger.yaml
 # the chart expects the rule file as a YAML object: wrap deploy/alerts/ryntar-rules.yaml into a values file
-RULES=$(mktemp -t ryntar-rules); trap 'rm -f $RULES' EXIT
+RULES=$(mktemp "${TMPDIR:-/tmp}/ryntar-rules.XXXXXX"); trap 'rm -f $RULES' EXIT
 { echo "serverFiles:"; echo "  alerting_rules.yml:"; sed 's/^/    /' $R/deploy/alerts/ryntar-rules.yaml; } > $RULES
 helm upgrade --install prometheus prometheus-community/prometheus --version 31.3.1 -n monitoring -f $D/prometheus-values.yaml -f $RULES \
   --wait --timeout 10m

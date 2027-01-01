@@ -103,9 +103,10 @@ fn token_list(v: &J) -> Option<Vec<(String, f32)>> {
 fn boost_of(o: &Map<String, J>) -> EsResult<f32> {
     match o.get("boost") {
         None => Ok(1.0),
-        Some(b) => number(b)
-            .map(|b| b as f32)
-            .ok_or_else(|| EsError::parsing(format!("[{TYPE}] failed to parse field [boost]")).at_value("boost")),
+        Some(b) => {
+            let bad = || EsError::parsing(format!("[{TYPE}] failed to parse field [boost]")).at_value("boost");
+            crate::query::valid_boost(number(b).ok_or_else(bad)? as f32, TYPE)
+        }
     }
 }
 
@@ -171,10 +172,9 @@ pub fn parse(body: &J) -> EsResult<Q> {
 /// `{"weighted_tokens": {FIELD: {"tokens": {TOKEN: WEIGHT}, "pruning_config": {..}}}}`.
 pub fn parse_weighted(body: &J) -> EsResult<Q> {
     const NAME: &str = "weighted_tokens";
-    let (field, o) = body
+    let (field, o) = crate::query::single_field(NAME, body)?;
+    let o = o
         .as_object()
-        .and_then(|o| o.iter().next())
-        .and_then(|(f, v)| Some((f, v.as_object()?)))
         .ok_or_else(|| EsError::parsing("[weighted_tokens] query malformed"))?;
     if let Some(k) = o
         .keys()
@@ -207,7 +207,9 @@ pub fn mapping_options(path: &str, o: &Map<String, J>, extra: &mut crate::btree:
     let fail = |why: String| EsError::mapper_parsing(format!("Failed to parse mapping: {why}"));
     for (k, v) in o {
         match k.as_str() {
-            "type" | "meta" => {}
+            "type" | "meta" | "synthetic_source_keep" => {}
+            "fields" => {}
+            "copy_to" => return Err(EsError::unsupported(format!("[{k}] of the {TYPE} field [{path}]"))),
             // (values are read back from `_source`, stored or not; the option is not printed)
             "store" => {
                 boolean(v).ok_or_else(|| {
@@ -389,7 +391,7 @@ fn at_path<'v>(v: &'v J, path: &str, out: &mut Vec<&'v J>) {
                     x => out.push(x),
                 }
             }
-            for (i, _) in path.match_indices('.') {
+            for i in crate::util::dots(path, o) {
                 if let Some(x) = o.get(&path[..i]) {
                     at_path(x, &path[i + 1..], out);
                 }
@@ -604,7 +606,12 @@ pub fn form(ctx: &ShardCtx<'_>, q: &Q) -> Option<Q> {
         Q::Terms { field, values, boost } if ctx.mapping.get(field).is_some_and(is_sparse) => Some(Q::ConstantScore {
             filter: Box::new(query(
                 field.clone(),
-                values.iter().map(|v| (crate::query::value_text(v), 1.0)).collect(),
+                {
+                    // (a token twice is the same condition)
+                    let mut seen = std::collections::HashSet::new();
+                    let of = values.iter().map(crate::query::value_text);
+                    of.filter(|t| seen.insert(t.clone())).map(|t| (t, 1.0)).collect()
+                },
                 1.0,
             )),
             boost: *boost,
@@ -684,10 +691,11 @@ pub fn eval(ctx: &ShardCtx<'_>, st: &SegState, q: &SparseQ, need: bool) -> EsRes
         let weight = *w * q.boost;
         // (Lucene refuses a weight that is not positive only when it is one of a scored clause; no document
         // of a query of Elasticsearch has one)
-        if weight <= 0.0 {
+        if *w <= 0.0 {
             continue;
         }
         let (list, bits) = col.postings(token);
+        crate::util::paced(1 + list.len());
         for (&r, &b) in list.iter().zip(bits) {
             hit[r as usize / 64] |= 1 << (r % 64);
             if need {

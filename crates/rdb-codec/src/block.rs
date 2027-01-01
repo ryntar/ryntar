@@ -6,6 +6,7 @@
 //! * `2 BITMAP` — bitmap (`ceil(rows/8)` bytes) + dense vector of `rows` values
 //!   (a null slot holds the previous value, which is almost free for FOR/ALP/RLE and keeps random access);
 //! * `3 SPARSE` — `count u32`, positions (integer vector, delta), vector of `count` values.
+//! * `4 COMPACT` - bitmap + vector of the set values only (nulls make up 1/8 of the rows or more).
 use crate::bitmap::Bitmap;
 use crate::compress::{self, Compression};
 use crate::double::{self, F64Scheme, F64View};
@@ -970,6 +971,9 @@ mod tests {
             }
         }
         assert!(blk.get_f64(values.len()).unwrap().is_none());
+        let nan = (0..values.len()).any(|i| valid[i] && values[i].is_nan());
+        assert_eq!((stats.has_minmax, stats.has_nan), (mn <= mx, nan));
+        assert_eq!(stats.sum, sum_f64(values, validity));
         if stats.has_minmax {
             assert_eq!((f64::from_bits(stats.min), f64::from_bits(stats.max)), (mn, mx));
         }
@@ -1448,10 +1452,20 @@ mod access_tests {
     fn point_access_validity_and_decodes_on_every_codec_and_presence() {
         let mut rng = Rng(0x2545_f491_4f6c_dd1d);
         let mut seen = BTreeSet::new();
-        for rows in [8192usize, 1000, 65, 64, 1] {
+        // (Miri is a thousand times as slow: it takes hours for the long ones, and sees one in eleven of the others)
+        let mut nth = 0;
+        let mut left_out = || {
+            nth += 1;
+            cfg!(miri) && nth % 11 != 1
+        };
+        let all: &[usize] = if cfg!(miri) { &[65, 1] } else { &[8192, 1000, 65, 64, 1] };
+        for &rows in all {
             for valid in presences(rows, &mut rng) {
                 for (d, vals) in int_data(rows, &mut rng).iter().enumerate() {
                     for s in [IntScheme::Auto, IntScheme::For, IntScheme::Delta, IntScheme::Rle] {
+                        if left_out() {
+                            continue;
+                        }
                         let stored = build(vals, None, &valid, s, F64Scheme::Auto);
                         let what = format!("i64 rows {rows} data {d} {s:?}");
                         seen.insert(check(&stored, Kind::I64, &valid, &what));
@@ -1466,12 +1480,18 @@ mod access_tests {
                         F64Scheme::Raw,
                         F64Scheme::IntBits,
                     ] {
+                        if left_out() {
+                            continue;
+                        }
                         let stored = build(&[], Some(vals), &valid, IntScheme::Auto, s);
                         let what = format!("f64 rows {rows} data {d} {s:?}");
                         seen.insert(check(&stored, Kind::F64, &valid, &what));
                     }
                 }
             }
+        }
+        if cfg!(miri) {
+            return;
         }
         let want = [
             "all/const",

@@ -38,6 +38,40 @@ struct Done {
     at: u64,
 }
 
+impl Done {
+    fn bytes(&self) -> usize {
+        self.text.len() + self.error.as_ref().map_or(0, crate::util::json_heap)
+    }
+
+    /// An error that is as long as what the client sent stays for days: its beginning is enough then.
+    fn shorten(&mut self) {
+        const LONG: usize = 16 << 10;
+        if self.error.is_none() || self.bytes() <= LONG {
+            return;
+        }
+        let of = |k: &str| {
+            let v = self.error.as_ref().and_then(|e| e[k].as_str()).unwrap_or("exception");
+            crate::util::shortened(v).into_owned()
+        };
+        let e = EsError::new(self.status, &of("type"), of("reason"));
+        let mut v = e.to_json();
+        v["status"] = json!(e.status);
+        self.text = v.to_string();
+        self.error = Some(J::Object(e.cause()));
+    }
+}
+
+/// What these take together: each has a place of its own, too.
+fn kept_by(all: &HashMap<String, Arc<Job>>) -> usize {
+    all.values().map(|j| size(j)).sum()
+}
+
+fn size(j: &Job) -> usize {
+    // (an answer that is on its way to the client is not kept)
+    let kept = j.done().filter(|_| !j.passes.load(Ordering::Relaxed));
+    1024 + kept.map_or(0, |d| d.bytes())
+}
+
 struct Job {
     kind: Kind,
     /// who sent it ([`crate::scope::caller`]): to another one it is not there
@@ -47,6 +81,8 @@ struct Job {
     done: Mutex<Option<Arc<Done>>>,
     told: Condvar,
     cancelled: AtomicBool,
+    /// the client waits for the answer, and nothing is kept after it: it counts for no limit of what is kept
+    passes: AtomicBool,
 }
 
 static JOBS: LazyLock<Mutex<HashMap<String, Arc<Job>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -120,8 +156,17 @@ impl Job {
     fn finish_within(&self, mut done: Done, most: usize) {
         // (one at a time: each counts those before it)
         let all = jobs();
-        let kept: usize = all.values().filter_map(|j| j.done()).map(|d| d.text.len()).sum();
-        if done.error.is_none() && kept.saturating_add(done.text.len()) > most {
+        let kept = kept_by(&all);
+        done.shorten();
+        let passes = self.passes.load(Ordering::Relaxed);
+        // (one user does not take the room of all the others)
+        let own = match &self.owner {
+            Some(_) => all.values().filter(|j| j.owner == self.owner).map(|j| size(j)).sum(),
+            None => 0usize,
+        };
+        let full = kept.saturating_add(done.text.len()) > most
+            || self.owner.is_some() && own.saturating_add(done.text.len()) > most / 4 * 3;
+        if done.error.is_none() && full && !passes {
             let e = EsError::new(
                 429,
                 "circuit_breaking_exception",
@@ -369,6 +414,7 @@ fn start(srv: &Server, kind: Kind, req: Request, asked: Asked) -> EsResult<Respo
         done: Mutex::new(None),
         told: Condvar::new(),
         cancelled: AtomicBool::new(false),
+        passes: AtomicBool::new(!asked.keep_done),
     });
     let own = format!("{}:{}", crate::util::uuid(), srv.node_name_of_ids());
     let id = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(own);
@@ -379,7 +425,45 @@ fn start(srv: &Server, kind: Kind, req: Request, asked: Asked) -> EsResult<Respo
             format!("rejected execution of an async search: {MOST_RUNNING} are running"),
         ));
     };
-    jobs().insert(id.clone(), job.clone());
+    {
+        let mut all = jobs();
+        /// The most that are kept at once, however small they are: each that ends looks at all of them.
+        const MOST: usize = 20_000;
+        if all.len() >= MOST {
+            return Err(EsError::new(
+                429,
+                "circuit_breaking_exception",
+                format!(
+                    "[async_search] {MOST} searches are kept on this node, no more may be: delete those that are not \
+                     needed, or keep them for a shorter time"
+                ),
+            ));
+        }
+        let (kept, most) = (kept_by(&all), most_kept());
+        if kept > most {
+            return Err(EsError::new(
+                429,
+                "circuit_breaking_exception",
+                format!(
+                    "[async_search] the answers kept on this node take [{kept}] bytes, more than the limit of [{most}]: \
+                     delete those that are not needed, or keep them for a shorter time"
+                ),
+            ));
+        }
+        // (nor all the threads)
+        let mine = |j: &&Arc<Job>| job.owner.is_some() && j.owner == job.owner && j.done().is_none();
+        if all.values().filter(mine).count() >= MOST_RUNNING / 4 * 3 {
+            return Err(EsError::new(
+                429,
+                "es_rejected_execution_exception",
+                format!(
+                    "rejected execution of an async search: {} of this user are running",
+                    MOST_RUNNING / 4 * 3
+                ),
+            ));
+        }
+        all.insert(id.clone(), job.clone());
+    }
     let caller = crate::scope::current();
     let j = job.clone();
     let run = move || {
@@ -391,11 +475,15 @@ fn start(srv: &Server, kind: Kind, req: Request, asked: Asked) -> EsResult<Respo
         let c = j.clone();
         let holder = rdb_common::holders::Holder::of(|| {}, move || c.cancelled.load(Ordering::Relaxed));
         let _serving = holder.serve();
+        // (it works all the time: it is no idle connection that may be ended for its memory)
+        let _busy = rdb_common::holders::busy();
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            crate::memgov::job(|| srv.route_own(&req))
+            // (an error quotes what was sent, more than once: where there is no room for that, the answer says so)
+            let _one = crate::rewrite::OneRequest::new();
+            crate::memgov::job(|| Ok(outcome(kind, &req, srv.route_own(&req))))
         }))
         .unwrap_or_else(|_| Err(EsError::new(500, "exception", "the search panicked")));
-        j.finish(outcome(kind, &req, r));
+        j.finish(r.unwrap_or_else(|e| outcome(kind, &req, Err(e))));
     };
     let spawned = rdb_common::thread::Builder::new()
         .name("async-search".into())
@@ -405,7 +493,17 @@ fn start(srv: &Server, kind: Kind, req: Request, asked: Asked) -> EsResult<Respo
         return Err(EsError::new(500, "exception", format!("cannot start a thread: {e}")));
     }
     let done = job.wait(asked.wait);
+    if done.is_none() {
+        job.passes.store(false, Ordering::Relaxed);
+    }
+    // (it may have come this moment: then it is given, whatever its length)
+    let done = done.or_else(|| job.done());
     let Some(d) = done else {
+        // (nobody learns its id)
+        if rdb_common::holders::is_over() {
+            job.cancelled.store(true, Ordering::Relaxed);
+            jobs().remove(&id);
+        }
         return job.answer(Some(&id), None);
     };
     // (a request that is wrong was never a search)
@@ -421,7 +519,7 @@ fn start(srv: &Server, kind: Kind, req: Request, asked: Asked) -> EsResult<Respo
 }
 
 /// What the answers kept on this node may take together (as the results cache).
-fn most_kept() -> usize {
+pub(crate) fn most_kept() -> usize {
     crate::memgov::sizes().pending.clamp(16 << 20, 1 << 30)
 }
 
@@ -485,6 +583,12 @@ pub(crate) fn act(srv: &Server, req: &Request, kind: Kind, op: Op, id: &str) -> 
     let missing = || EsError::new(404, "resource_not_found_exception", id);
     let owner = crate::scope::owner();
     let owner = owner.as_deref();
+    // (who may end tasks may delete those of others, as in Elasticsearch)
+    let ends = || {
+        let sides = crate::rights::sides_of_caller(srv);
+        sides.iter().all(|r| crate::rights::has_cluster(r, "cancel_task"))
+    };
+    let any = op == Op::Delete && owner.is_some() && ends();
     let text = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(id);
     let text = text.ok().and_then(|t| String::from_utf8(t).ok());
     let node = text.as_deref().and_then(|t| t.split_once(':')).map(|t| t.1);
@@ -492,13 +596,13 @@ pub(crate) fn act(srv: &Server, req: &Request, kind: Kind, op: Op, id: &str) -> 
         return Err(EsError::illegal(format!("invalid id: [{id}]")));
     };
     if node == srv.node_name_of_ids() {
-        return act_here(kind, op, id, owner, wait, keep);
+        return act_here(kind, op, id, (owner, any), wait, keep);
     }
     let Some(n) = srv.node.get() else { return Err(missing()) };
     let wait = wait.min(Duration::from_secs(3600));
     let body = json!({
         "esql": kind == Kind::Esql, "op": format!("{op:?}"), "id": id, "owner": owner, "wait": millis(wait),
-        "keep": keep.map(millis)
+        "keep": keep.map(millis), "any": any
     });
     let r = crate::cluster::async_search_of(n, node, &body, wait + Duration::from_secs(30))?.ok_or_else(missing)?;
     let mut out = Response::json(
@@ -526,7 +630,7 @@ pub(crate) fn act_for(b: &J) -> EsResult<Response> {
         kind,
         op,
         b["id"].as_str().unwrap_or(""),
-        b["owner"].as_str(),
+        (b["owner"].as_str(), b["any"] == true),
         wait,
         b["keep"].as_u64().map(Duration::from_millis),
     )?;
@@ -538,7 +642,7 @@ fn act_here(
     kind: Kind,
     op: Op,
     id: &str,
-    owner: Option<&str>,
+    (owner, any): (Option<&str>, bool),
     wait: Duration,
     keep: Option<Duration>,
 ) -> EsResult<Response> {
@@ -546,9 +650,12 @@ fn act_here(
     let missing = || EsError::new(404, "resource_not_found_exception", id);
     let job = jobs()
         .get(id)
-        .filter(|j| j.kind == kind && j.owner.as_deref() == owner)
+        .filter(|j| j.kind == kind && (any || j.owner.as_deref() == owner))
         .cloned()
         .ok_or_else(missing)?;
+    if let Some(k) = keep.filter(|k| op != Op::Delete && !k.is_zero() && *k != Duration::MAX) {
+        job.expires.store(now().saturating_add(millis(k)), Ordering::Relaxed);
+    }
     match op {
         Op::Delete => {
             job.cancelled.store(true, Ordering::Relaxed);
@@ -574,9 +681,6 @@ fn act_here(
             ok(out)
         }
         Op::Get => {
-            if let Some(k) = keep {
-                job.expires.store(now().saturating_add(millis(k)), Ordering::Relaxed);
-            }
             let d = job.wait(wait);
             job.answer(Some(id), d.as_deref())
         }
@@ -606,6 +710,7 @@ mod tests {
             done: Mutex::new(None),
             told: Condvar::new(),
             cancelled: AtomicBool::new(false),
+            passes: AtomicBool::new(false),
         });
         jobs().insert(id.into(), j.clone());
         j
@@ -639,6 +744,24 @@ mod tests {
         j.finish_within(done(BIG), most);
         assert_eq!(j.done().unwrap().status, 200);
         jobs().retain(|id, _| !id.starts_with("pile-"));
+    }
+
+    /// An error may be as long as the request.
+    #[test]
+    fn long_errors_are_kept_short() {
+        let j = job("long-error");
+        let e = EsError::illegal("x".repeat(1 << 20));
+        let req = Request {
+            method: "POST".into(),
+            path: "/_search".into(),
+            query: Default::default(),
+            headers: vec![],
+            body: vec![],
+        };
+        j.finish_within(outcome(Kind::Search, &req, Err(e)), usize::MAX);
+        let d = j.done().unwrap();
+        assert!(d.status == 400 && d.bytes() < 4096, "{}", d.bytes());
+        jobs().remove("long-error");
     }
 
     #[test]

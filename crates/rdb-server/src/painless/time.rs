@@ -105,17 +105,32 @@ const FIELD: &str = "java.time.temporal.ChronoField";
 const STYLE: &str = "java.time.format.TextStyle";
 const LOCALE: &str = "java.util.Locale";
 /// The formats of `DateTimeFormatter` that print more than a pattern can say: by their names here (see `Time::format`).
-const ISO: [(&str, &str); 9] = [
+const ISO: [(&str, &str); 12] = [
     ("ISO_LOCAL_TIME", "\u{1}local_time"),
-    ("ISO_TIME", "\u{1}local_time"),
+    ("ISO_TIME", "\u{1}time"),
+    ("ISO_OFFSET_TIME", "\u{1}offset_time"),
     ("ISO_LOCAL_DATE_TIME", "\u{1}local_date_time"),
     ("ISO_OFFSET_DATE_TIME", "\u{1}offset_date_time"),
     ("ISO_ZONED_DATE_TIME", "\u{1}zoned_date_time"),
     ("ISO_DATE_TIME", "\u{1}zoned_date_time"),
-    ("ISO_OFFSET_DATE", "uuuu-MM-ddXXX"),
-    ("ISO_ORDINAL_DATE", "uuuu-DDDXXX"),
+    ("ISO_DATE", "\u{1}date"),
+    ("BASIC_ISO_DATE", "\u{1}basic_date"),
+    ("ISO_OFFSET_DATE", "\u{1}offset_date"),
+    ("ISO_ORDINAL_DATE", "\u{1}ordinal_date"),
     ("ISO_WEEK_DATE", "\u{1}week_date"),
 ];
+
+/// The pattern by which a text in one of the formats of [`ISO`] is read, if it is not the form the classes have themselves.
+fn read_by(name: &str) -> Option<&str> {
+    match name.strip_prefix('\u{1}') {
+        None => Some(name),
+        Some("date") => Some("uuuu-MM-dd[XXX]"),
+        Some("offset_date") => Some("uuuu-MM-ddXXX"),
+        Some("basic_date") => Some("uuuuMMdd[XX]"),
+        Some("ordinal_date") => Some("uuuu-DDD[XXX]"),
+        Some(_) => None,
+    }
+}
 
 /// Units of `ChronoUnit` of a fixed length, in seconds, and those of months (negative: the months).
 const UNITS: [(&str, i64); 17] = [
@@ -133,9 +148,9 @@ const UNITS: [(&str, i64); 17] = [
     ("DECADES", -120),
     ("CENTURIES", -1200),
     ("MILLENNIA", -12_000),
-    ("QUARTER_YEARS", -3),
     ("ERAS", 0),
     ("FOREVER", 0),
+    ("QUARTER_YEARS", -3),
 ];
 
 /// `ChronoUnit.toString`: `HalfDays`.
@@ -151,7 +166,7 @@ fn said_unit(name: &str) -> String {
 fn said_field(name: &str) -> String {
     match name {
         "WEEK_OF_WEEK_BASED_YEAR" => "WeekOfWeekBasedYear".into(),
-        n => said_unit(n),
+        n => said_unit(n).replace("Ampm", "AmPm"),
     }
 }
 
@@ -333,10 +348,11 @@ impl Wall {
 
     fn truncated(self, name: &str) -> EsResult<Wall> {
         let (len, part) = unit(name)?;
+        let why = "Unit is too large to be used for truncation";
         Ok(match (len, part) {
             (0, p) => Wall(self.0, self.1 - self.1 % p as u32),
             (l, _) if l > 0 && l <= DAY => Wall(self.day() * DAY + self.in_day() / l * l, 0),
-            _ => return Err(err("Unit is too large to be used for truncation")),
+            _ => return Err(thrown("unsupported_temporal_type_exception", why)),
         })
     }
 
@@ -617,7 +633,8 @@ fn read(class: &str, s: &str, pattern: Option<&str>) -> EsResult<Time> {
     if let Some(p) = pattern {
         let items = crate::datefmt::parts(p).map_err(|e| thrown("illegal_argument_exception", e))?;
         let m = crate::datefmt::parse(&items, s, crate::datefmt::Widths::Exact, 1970).ok_or_else(|| bad(0))?;
-        let w = Wall(m.local.div_euclid(1000), (m.local.rem_euclid(1000) * 1_000_000) as u32);
+        let nanos = m.local.rem_euclid(1000) * 1_000_000 + i64::from(m.rest);
+        let w = Wall(m.local.div_euclid(1000), nanos as u32);
         return of(w, m.zone);
     }
     // (four digits, or up to ten after a sign, which a year of four has only if it is before the year 0)
@@ -765,6 +782,10 @@ fn read(class: &str, s: &str, pattern: Option<&str>) -> EsResult<Time> {
     }
     if let Some(r) = region {
         let (z, offset) = self::zone(r)?;
+        // (the offset tells the moment, the region only how it is shown)
+        if let Some(written) = zone {
+            return Ok(Time::Zoned(w.0 - written.offset_at(0) / 1000, w.1, z, offset));
+        }
         return Ok(Time::Zoned(0, 0, z, offset).moved(w));
     }
     of(w, zone)
@@ -772,7 +793,7 @@ fn read(class: &str, s: &str, pattern: Option<&str>) -> EsResult<Time> {
 
 /// A zone by its name, and whether that is an offset (`ZoneOffset`).
 pub fn zone(name: &str) -> EsResult<(Zone, bool)> {
-    let z = Zone::parse(name).or_else(|| Zone::written(name)).ok_or_else(|| {
+    let z = Zone::parse(name).ok_or_else(|| {
         match name.contains(|c: char| !c.is_ascii_alphanumeric() && !"/_+-:~.".contains(c)) {
             true => err(format!("Invalid ID for region-based ZoneId, invalid format: {name}")),
             false => thrown("zone_rules_exception", format!("Unknown time-zone ID: {name}")),
@@ -786,6 +807,23 @@ pub fn zone(name: &str) -> EsResult<(Zone, bool)> {
 fn utc(z: &Zone, local: i64) -> i64 {
     let near = local.clamp(-FAR, FAR);
     local - (near - z.to_utc(near * 1000).div_euclid(1000))
+}
+
+/// As [`utc`]: of a time that is there twice the one with this offset (in milliseconds).
+fn utc_near(z: &Zone, local: i64, offset: i64) -> i64 {
+    match (-FAR..=FAR).contains(&local) {
+        true => z.to_utc_near(local * 1000, offset).div_euclid(1000),
+        false => utc(z, local),
+    }
+}
+
+/// The later one of a time that is there twice.
+fn utc_later(z: &Zone, local: i64) -> i64 {
+    let first = utc(z, local);
+    // (the clocks go back by hours at most)
+    let after = z.offset_at(first.saturating_add(DAY / 4).saturating_mul(1000));
+    let later = utc_near(z, local, after);
+    first.max(later)
 }
 
 /// The seconds that are a `long` as milliseconds.
@@ -916,8 +954,6 @@ impl Time {
                 let f = match name {
                     "ISO_INSTANT" => None,
                     "ISO_LOCAL_DATE" => Some("uuuu-MM-dd"),
-                    "ISO_DATE" => Some("uuuu-MM-ddXXX"),
-                    "BASIC_ISO_DATE" => Some("uuuuMMdd"),
                     n => Some(ISO.iter().find(|i| i.0 == n)?.1),
                 };
                 Some(V::time(Time::Format(f.map(Rc::from))))
@@ -1018,7 +1054,18 @@ impl Time {
                 let (Some((z, o)), Some(w)) = (z, l.wall()) else {
                     return Ok(None);
                 };
-                at(w, &z, o)
+                let wanted = match a {
+                    [_, V::Time(of), V::Time(by)] => match (name, &**of, &**by) {
+                        ("ofLocal", _, Time::Zone(by, _)) => Some(by.offset_at(0)),
+                        ("ofStrict", Time::Zone(by, true), _) => Some(by.offset_at(0)),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                match wanted {
+                    Some(by) => Time::Zoned(utc_near(&z, w.0, by), w.1, z, o),
+                    None => at(w, &z, o),
+                }
             }
             ("ZonedDateTime" | "LocalDateTime" | "OffsetDateTime", "ofInstant", [V::Time(t), .., V::Time(z)]) => {
                 let (Time::Zone(z, o), Some(w)) = (
@@ -1071,8 +1118,7 @@ impl Time {
             (_, "parse", [V::Str(s), rest @ ..]) => {
                 let format = match rest {
                     [V::Time(f)] => match &**f {
-                        Time::Format(Some(p)) if !p.starts_with('\u{1}') => Some(p.clone()),
-                        Time::Format(_) => None,
+                        Time::Format(p) => p.as_deref().and_then(read_by).map(Rc::<str>::from),
                         _ => return Ok(None),
                     },
                     _ => None,
@@ -1303,7 +1349,11 @@ impl Time {
     /// The same kind of value with another wall clock.
     fn moved(&self, w: Wall) -> Time {
         match self {
-            Time::Zoned(_, _, z, o) => Time::Zoned(utc(z, w.0), w.1, z.clone(), *o),
+            // (a time that is there twice stays on its side of the change of the clocks)
+            Time::Zoned(s, _, z, o) => {
+                let offset = z.offset_at(s.saturating_mul(1000));
+                Time::Zoned(utc_near(z, w.0, offset), w.1, z.clone(), *o)
+            }
             Time::Offset(_, _, o) => Time::Offset(w.0 - o / 1000, w.1, *o),
             Time::Date(_) => Time::Date(w.day()),
             Time::Clock(_) => Time::Clock(w.in_day() * NANOS + w.1 as i64),
@@ -1386,7 +1436,8 @@ impl Time {
             }
             Time::YearMonth(m) => {
                 let date = date_text(days_from_civil(m.div_euclid(12), m.rem_euclid(12) + 1, 1));
-                date[..date.len() - 3].to_string()
+                // (only a `LocalDate` has a plus)
+                date[..date.len() - 3].trim_start_matches('+').to_string()
             }
             Time::Year(y) => y.to_string(),
             Time::Offset(s, _, o) => {
@@ -1479,8 +1530,10 @@ impl Time {
     /// Prints a point in time by a pattern.
     fn format(&self, pattern: Option<&str>) -> EsResult<V> {
         let Some(p) = pattern else {
+            let why = "Unsupported field: InstantSeconds";
             return Ok(V::str(match self {
-                Time::Zoned(s, n, ..) => Time::Instant(*s, *n).text(),
+                Time::Zoned(s, n, ..) | Time::Offset(s, n, _) => Time::Instant(*s, *n).text(),
+                t if t.millis().is_none() => return Err(thrown("unsupported_temporal_type_exception", why)),
                 t => t.text(),
             }));
         };
@@ -1509,7 +1562,11 @@ impl Time {
         if ms.div_euclid(1000).abs() > FAR {
             return Err(EsError::unsupported("a year so far away by a pattern"));
         }
-        Ok(V::str(crate::datefmt::print(&items, ms, &zone)))
+        let rest = match (self, self.wall()) {
+            (Time::Offset(_, n, _) | Time::Zoned(_, n, ..), _) => n % 1_000_000,
+            (_, w) => w.map_or(0, |w| w.1 % 1_000_000),
+        };
+        Ok(V::str(crate::datefmt::print_nanos(&items, ms, rest, &zone)))
     }
 
     /// The formats of ISO 8601 by their names.
@@ -1521,7 +1578,13 @@ impl Time {
             )
         };
         let w = match self {
-            Time::Instant(..) => return Err(without(if name == "local_time" { "HourOfDay" } else { "Year" })),
+            Time::Instant(..) => {
+                return Err(without(if name.ends_with("_time") && name != "local_date_time" {
+                    "HourOfDay"
+                } else {
+                    "Year"
+                }))
+            }
             t => t.wall().ok_or_else(|| without("Year"))?,
         };
         let seconds = |w: Wall| {
@@ -1534,18 +1597,25 @@ impl Time {
                 plain_fraction(w.1)
             )
         };
+        // (each of these with the offset of a value that has one)
+        let offset = match self {
+            Time::Zoned(s, _, z, _) => z.offset_text(s.saturating_mul(1000)),
+            Time::Offset(_, _, o) => Zone::Fixed(*o).offset_text(0),
+            _ if matches!(name, "offset_time" | "offset_date") => return Err(without("OffsetSeconds")),
+            _ => String::new(),
+        };
+        let of = |f: &str| w.field(f).unwrap_or(0);
         Ok(match (name, self) {
-            ("local_time", Time::Date(_)) => return Err(without("HourOfDay")),
+            ("local_time" | "time" | "offset_time", Time::Date(_)) => return Err(without("HourOfDay")),
             ("local_time", _) => seconds(w),
+            ("time" | "offset_time", _) => seconds(w) + &offset,
             (_, Time::Clock(_)) => return Err(without("Year")),
+            ("date" | "offset_date", _) => w.date_text() + &offset,
+            ("basic_date", _) => w.date_text().replace('-', "") + &offset.replace(':', ""),
+            ("ordinal_date", _) => format!("{:04}-{:03}{offset}", w.civil().0, of("DAY_OF_YEAR")),
             ("week_date", _) => {
-                let of = |f: &str| w.field(f).unwrap_or(0);
-                format!(
-                    "{:04}-W{:02}-{}",
-                    of("WEEK_BASED_YEAR"),
-                    of("WEEK_OF_WEEK_BASED_YEAR"),
-                    of("DAY_OF_WEEK")
-                )
+                let week = (of("WEEK_BASED_YEAR"), of("WEEK_OF_WEEK_BASED_YEAR"));
+                format!("{:04}-W{:02}-{}{offset}", week.0, week.1, of("DAY_OF_WEEK"))
             }
             (_, Time::Date(_)) => return Err(without("HourOfDay")),
             _ => {
@@ -1976,7 +2046,7 @@ impl Time {
                 w.plus_months((n - now) * 3)
             }
             "WEEK_OF_WEEK_BASED_YEAR" | "ALIGNED_WEEK_OF_YEAR" | "ALIGNED_WEEK_OF_MONTH" => {
-                within(1, 53)?;
+                within(1, if f == "ALIGNED_WEEK_OF_MONTH" { 5 } else { 53 })?;
                 Ok(Wall(w.0 + (n - now) * 7 * DAY, w.1))
             }
             _ => Err(EsError::unsupported(format!("[with({f}, ..)] in a script"))),
@@ -2015,7 +2085,7 @@ impl Time {
                     "previousOrSame" => d - since(d),
                     "firstInMonth" => first + until(first),
                     "lastInMonth" => last - since(last),
-                    _ if *n >= 0 => first + until(first) + (n.max(&1) - 1) * 7,
+                    _ if *n >= 0 => first + until(first) + (*n - 1) * 7,
                     _ => last - since(last) + (n + 1) * 7,
                 })
             }
@@ -2184,6 +2254,8 @@ impl Time {
                 let _ = t;
                 Ok(Some(V::Time(match &**by {
                     Time::Span(s, n) => step(&step(self, *s, "SECONDS")?, *n as i64, "NANOS")?,
+                    // (whole years are added as years: `Year` has no months)
+                    Time::Period(y, 0, d) => step(&step(self, *y, "YEARS")?, *d, "DAYS")?,
                     Time::Period(y, m, d) => step(&step(self, y * 12 + m, "MONTHS")?, *d, "DAYS")?,
                     t => {
                         return Err(super::call::class_cast_name(
@@ -2280,8 +2352,8 @@ impl Time {
             (Time::Name(UNIT, u), _, _) => {
                 let long = |u: &str| UNITS.iter().position(|x| x.0 == u).unwrap_or(0);
                 match (name, a) {
-                    ("isDateBased", []) => Ok(Some(V::Bool(long(u) > 7))),
-                    ("isTimeBased", []) => Ok(Some(V::Bool(long(u) <= 7))),
+                    ("isDateBased", []) => Ok(Some(V::Bool(long(u) >= 7 && *u != "FOREVER"))),
+                    ("isTimeBased", []) => Ok(Some(V::Bool(long(u) < 7))),
                     ("isDurationEstimated", []) => Ok(Some(V::Bool(long(u) > 6))),
                     ("addTo", [V::Time(t), V::Int(n)]) => t.call("plus", &[V::Int(*n), V::Time(self.clone())]),
                     ("getDuration", []) => {
@@ -2342,8 +2414,15 @@ impl Time {
                 Zone::Fixed(z.offset_at(s.saturating_mul(1000))),
                 true,
             )),
-            (Time::Zoned(..), "withEarlierOffsetAtOverlap" | "withLaterOffsetAtOverlap", []) => {
-                Ok(Some(V::Time(self.clone())))
+            (Time::Zoned(_, n, z, o), "withEarlierOffsetAtOverlap" | "withLaterOffsetAtOverlap", []) => {
+                let Some(w) = self.wall() else {
+                    return Ok(None);
+                };
+                let s = match name {
+                    "withLaterOffsetAtOverlap" => utc_later(z, w.0),
+                    _ => utc(z, w.0),
+                };
+                time(Time::Zoned(s, *n, z.clone(), *o))
             }
             (Time::Instant(s, n), "atOffset", [V::Time(z)]) => match &**z {
                 Time::Zone(z, _) => time(Time::Offset(*s, *n, z.offset_at(0))),
@@ -2417,8 +2496,31 @@ impl Time {
             (Time::Weekday(_) | Time::Date(_) | Time::Clock(_), "adjustInto", [V::Time(t)]) => {
                 t.call("with", &[V::Time(self.clone())])
             }
-            (Time::Format(Some(p)), "parse", [V::Str(s)]) => {
-                read("ZonedDateTime", s, Some(p)).map(|t| Some(V::time(t)))
+            // (as much as the text says, for the `from` of the class that is wanted)
+            (Time::Format(p), "parse", [V::Str(s)]) => {
+                let by = p.as_deref().and_then(read_by);
+                let classes: &[&str] = match by {
+                    // (which of them is seen from the letters: each could be made of any text with a day)
+                    Some(p) => {
+                        let letters: String = p.split('\'').step_by(2).collect();
+                        let has = |l: &str| letters.contains(|c| l.contains(c));
+                        match (has("uyYDdMLgwW"), has("HhKkANmsSn"), has("XxZzVvO")) {
+                            (true, true, true) => &["ZonedDateTime", "LocalDateTime"],
+                            (true, true, false) => &["LocalDateTime"],
+                            (false, ..) => &["LocalTime"],
+                            _ => &["LocalDate"],
+                        }
+                    }
+                    None => &["ZonedDateTime", "LocalDateTime", "LocalDate", "LocalTime"],
+                };
+                let mut last = Ok(None);
+                for class in classes {
+                    last = read(class, s, by).map(|t| Some(V::time(t)));
+                    if last.is_ok() {
+                        break;
+                    }
+                }
+                last
             }
             (Time::Format(_), "withLocale" | "withZone", _) => match name {
                 "withLocale" => Ok(Some(V::Time(self.clone()))),
@@ -2512,8 +2614,10 @@ fn named(name: &str, style: &Time, locale: &Time) -> V {
 /// `ChronoUnit.between`.
 fn between(name: &str, a: &Time, b: &Time) -> EsResult<i64> {
     let (len, part) = unit(name)?;
+    // (the second is taken as what the first is: an instant, or what a clock shows)
+    let instants = matches!(a, Time::Zoned(..) | Time::Instant(..) | Time::Offset(..));
     let point = |t: &Time| match t {
-        Time::Zoned(s, n, ..) | Time::Instant(s, n) | Time::Local(s, n) => Some((*s, *n)),
+        Time::Zoned(s, n, ..) | Time::Instant(s, n) | Time::Offset(s, n, _) if instants => Some((*s, *n)),
         t => t.wall().map(|w| (w.0, w.1)),
     };
     let (Some(x), Some(y)) = (point(a), point(b)) else {
@@ -2528,7 +2632,12 @@ fn between(name: &str, a: &Time, b: &Time) -> EsResult<i64> {
         let (Some(p), Some(q)) = (
             a.wall().or(Some(Wall(x.0, x.1))),
             match (a, b) {
-                (Time::Zoned(_, _, z, _), _) => Some(b.at(z).0),
+                (Time::Zoned(_, _, z, _), Time::Zoned(..) | Time::Instant(..)) => Some(b.at(z).0),
+                (Time::Zoned(_, _, z, _), _) => {
+                    let off = z.offset_at(y.0.saturating_mul(1000));
+                    Some(Wall(y.0 + off / 1000, y.1))
+                }
+                (Time::Offset(_, _, o), _) => Some(Wall(y.0 + o / 1000, y.1)),
                 _ => b.wall().or(Some(Wall(y.0, y.1))),
             },
         ) else {

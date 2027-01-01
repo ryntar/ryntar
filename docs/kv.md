@@ -20,7 +20,7 @@ ryntar-server --kv-addr 127.0.0.1:6379
 | `--kv-maxmemory-policy` | `RYNTAR_KV_MAXMEMORY_POLICY` | `noeviction` | also `allkeys-lru`, `volatile-lru`, `allkeys-lfu`, `volatile-lfu`, `allkeys-random`, `volatile-random`, `volatile-ttl` |
 | `--kv-appendfsync` | `RYNTAR_KV_APPENDFSYNC` | `everysec` | `always`: a write is acknowledged once it is on disk; `no`: the system decides |
 | `--kv-persist` | `RYNTAR_KV_PERSIST` | `true` | `false`: memory only |
-| `--kv-maxclients` | `RYNTAR_KV_MAXCLIENTS` | `10000` | |
+| `--kv-maxclients` | `RYNTAR_KV_MAXCLIENTS` | `10000` | a client that has not said who it is after 30 seconds (3, when three quarters of the places are taken) is closed, where a password is asked for |
 | `--kv-shards` | `RYNTAR_KV_SHARDS` | `1` | in a cluster: the keys are split in this many shards by hash slot, see below |
 | `--kv-sentinel-name` | `RYNTAR_KV_SENTINEL_NAME` | `ryntar` | the name of the primary for Sentinel clients (one shard) |
 
@@ -53,7 +53,8 @@ entries then go to disk. The files are a spill, not a record: the journal and sn
 
 Snapshots of ryntar with `include_global_state` (the default) take the keys of kv as well, at the same
 moment as the shards; a restore with `include_global_state: true` replaces the keys with those of the
-snapshot, also when they take more than `--kv-maxmemory` (writes are then refused or keys evicted as usual). The keys
+snapshot, also when they take more than `--kv-maxmemory` (writes are then refused or keys evicted as usual). While they are replaced, commands
+of clients are answered with `-LOADING`, as Redis does while it loads: try again. The keys
 are kept under `kv/` in the repository with a checksum, which is checked before the present keys go.
 In a cluster the primary of every kv shard writes its keys when the files of the indices have been copied
 (each shard at one moment of its own). A snapshot waits up to 30 seconds for a shard without a primary and for slots
@@ -70,7 +71,7 @@ as Redis replicas do. Clients connect to the primary; `INFO replication` and `RO
 one it is (`master_host`, `master_port`).
 
 A primary takes writes only while it holds a lease of the cluster's masters (5 seconds, renewed all the time): cut
-off from them, it answers writes with `NOREPLICAS Not enough good replicas to write.`. When the primary's node is gone,
+off from them, it answers writes with `CLUSTERDOWN this node has lost the masters of the cluster`. When the primary's node is gone,
 the cluster waits 9 seconds, so that no lease of it is left, and then makes the node with the most writes the primary;
 the others follow it. With `--kv-appendfsync always` a write is acknowledged once it is on
 the primary's disk and on one replica, so a kill of the primary loses nothing acknowledged
@@ -79,6 +80,10 @@ the primary's disk and on one replica, so a kill of the primary loses nothing ac
 few milliseconds behind, and a failover may lose those. `WAIT numreplicas timeout` waits for replicas as in
 Redis, over HTTP too. A write that reached no replica in time in `always` mode is answered with `NOREPLICAS the write
 reached no replica in time: it may be lost`.
+
+A primary in `always` mode that has no replica goes on alone, and tells the cluster so: its writes are on its own disk
+only. If it is gone then, a replica that is behind it does not take its place for 10 minutes: the shard waits for the
+primary to come back, as the replica does not have what was acknowledged.
 
 With one shard (the default) all keys are on the primary: kv in a cluster gives failover, not more memory
 or more writes than one node. Clients that find the primary through Sentinels (redis-py `Sentinel`, Jedis
@@ -137,7 +142,8 @@ other user may take the keys that way.
 ## Users
 
 When the server has users (`RYNTAR_AUTH_FILE`, `RYNTAR_PASSWORD`), kv asks for them: `AUTH user password`, or
-`AUTH password` for the users `default` and then `elastic`. A user needs a role everywhere: roles on some indices alone
+`AUTH password` for the users `default` and then `elastic`. Users made through the API (`_security/user`) and API keys
+cannot log in to kv. A user needs a role everywhere: roles on some indices alone
 say nothing about keys, so such a user cannot log in to kv. Users with the role `read` or `monitor` may run only
 commands that do not write; `CONFIG SET`, `SAVE`, `BGREWRITEAOF`, `PUBLISH`, `CLIENT KILL`, `SCRIPT FLUSH`, `FUNCTION
 LOAD` and the like are writes in this sense (`NOPERM` otherwise), also inside scripts and transactions. `write` and
@@ -185,7 +191,8 @@ encodings of Redis (insertion order up to 128 entries, sorted integers in small 
   TIME DBSIZE LASTSAVE SAVE BGSAVE BGREWRITEAOF WAIT WAITAOF SLOWLOG MEMORY USAGE OBJECT (ENCODING FREQ
   IDLETIME REFCOUNT)`. `OBJECT ENCODING` names the encoding Redis would use for the value (listpack,
   quicklist, intset, hashtable, skiplist...), following the `*-max-listpack-*` settings, which `CONFIG SET`
-  takes; kv keeps every value in one form of its own.
+  takes; kv keeps every value in one form of its own. `WAITAOF` waits for the disk of this server alone: what replicas have on
+  theirs is not known, none is counted.
 
 ### Limits and errors
 
@@ -195,6 +202,8 @@ encodings of Redis (insertion order up to 128 entries, sorted integers in small 
 - A proxy refuses `CLIENT TRACKING`, and commands over all keys (`DBSIZE`, `KEYS`, `FLUSHALL`) inside `MULTI`. In a
   transaction it runs what is about the client's connection or the server (`CLIENT`, `SUBSCRIBE`, `INFO`, `CONFIG`)
   itself, after the shard ran the rest.
+- A script that a user with read rights only runs ends after 5 seconds (`ERR the script ran out of the time of its call`): it
+  holds up all others, and such a user cannot stop it.
 - An index of `FT.CREATE` has at most 1024 fields, 128 of them `TEXT`, 1024 prefixes and 65,536 stopwords; `FT.SEARCH` takes 1024 `FILTER`s. A query takes at most 5 seconds (`Timeout limit was reached`),
   1024 words with `*` or `%` and 50,000 words in all.
 - In scripts `unpack` gives fewer than 8000 values, `cmsgpack.unpack` at most 4000, and a pattern (`string.find` and
@@ -222,14 +231,16 @@ name, with the reasons: `crates/rdb-kv/tests/redis-suite/skip.txt`.
 ### Not supported
 
 - `MIGRATE`, `MONITOR`, `DEBUG`, `ACL`, `MODULE`.
+- Of the keyspace notifications the classes `m` (a key that is not there), `n` (a new key) and `d` (modules):
+  `notify-keyspace-events` takes the letters, but no such event is sent.
 - Replication to or from a Redis (`REPLICAOF`, `PSYNC`). Replication between ryntar nodes is described under
   "In a cluster".
 - In search: dialects other than 1 (the number is taken, `PARAMS` work), scorers other than TFIDF, languages other than
   English. `FT.CREATE` refuses `FILTER`, `TEMPORARY`, `LANGUAGE_FIELD` and `PAYLOAD_FIELD`; `FT.SEARCH` refuses
   `HIGHLIGHT`, `SUMMARIZE`, `GEOFILTER`, `SLOP`, `INORDER`, `EXPANDER`, `PAYLOAD`, `WITHPAYLOADS`, `WITHSORTKEYS` and
   `EXPLAINSCORE`. With several shards the `FT.*` commands, `SCAN` and `RANDOMKEY` need a connection to a node of a shard.
-- `INCRBYFLOAT` and `HINCRBYFLOAT` compute with 64-bit doubles: past 17 significant digits Redis (long double)
-  may answer with more digits.
+- `INCRBYFLOAT` and `HINCRBYFLOAT` compute with 64-bit doubles, Redis on x86-64 with 80-bit ones: `0.1` and `0.2` give
+  `0.30000000000000004` here and `0.3` there, and past 17 significant digits Redis may answer with more digits.
 - A `BYLEX` range over members of different scores: undefined in Redis, and the results differ.
 
 ## What only ryntar has
@@ -246,6 +257,7 @@ curl 'localhost:9200/users/_search?q=city:Oslo'
 The index belongs to the hashes: after a crash, or a change of the primary, documents under the prefix whose hash is
 gone are deleted (with an empty prefix none are, as nothing would tell them from documents written by others). The hashes that exist when the index is declared are indexed at once; the answer counts them in `indexed`,
 and those the index does not take (a value that does not fit the mapping) in `refused`, with the first errors.
+Prefixes may overlap: a hash is a document of every index whose prefix its key has.
 A key is the `_id` of its document, which may have 512 bytes: hashes with longer keys are not indexed, and the log says so.
 
 Changes wait in a queue until they are indexed. When too many wait, the module notes only that it is behind, and looks

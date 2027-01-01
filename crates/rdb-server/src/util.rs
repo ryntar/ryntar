@@ -488,7 +488,10 @@ pub fn finished_by<T>(end: std::time::Instant, f: impl FnOnce() -> T) -> Option<
     // (little work is done whatever the time: it does not count what came before it)
     PACED.set(0);
     SEEN.set(ticks());
-    cut_short(|| Clock::current().until(Some(end)).run(f))
+    // (a part of other work ends with it at the latest)
+    let now = Clock::current();
+    let end = now.0.map_or(end, |b| b.min(end));
+    cut_short(|| now.until(Some(end)).run(f))
 }
 
 /// Runs `f`, a part of the work of [`finished_by`] that leaves what it has done so far in order wherever it stops;
@@ -733,6 +736,9 @@ pub struct Groups {
     pub bytes: usize,
     /// the bytes of the tables of one thread
     table: usize,
+    /// states of its program: about as many, and the number itself once it was asked for
+    about: usize,
+    states: std::sync::OnceLock<usize>,
     /// copies that are not in use, with large tables
     spare: rdb_common::sync::Mutex<Vec<regex::Regex>>,
 }
@@ -755,17 +761,20 @@ fn search<T>(f: impl FnOnce() -> T) -> T {
 }
 
 /// An iterator over the matches of an expression, each found by a [`search`].
-struct Searches<I>(std::mem::ManuallyDrop<I>);
+struct Searches<I>(std::mem::ManuallyDrop<I>, usize);
 
 impl<I: Iterator> Searches<I> {
-    fn new(make: impl FnOnce() -> I) -> Searches<I> {
-        Searches(std::mem::ManuallyDrop::new(search(make)))
+    /// The matches in a text of `len` bytes.
+    fn new(len: usize, make: impl FnOnce() -> I) -> Searches<I> {
+        Searches(std::mem::ManuallyDrop::new(search(make)), len)
     }
 }
 
 impl<I: Iterator> Iterator for Searches<I> {
     type Item = I::Item;
     fn next(&mut self) -> Option<I::Item> {
+        // (each search may look at all of the rest)
+        paced(1 + self.1 / 64);
         search(|| self.0.next())
     }
 }
@@ -789,29 +798,30 @@ impl Borrowed<'_> {
     }
 
     pub fn is_match(&self, text: &str) -> bool {
+        self.of.check_work(text.len());
         regex_matches(self.re(), text)
     }
 
     pub fn captures<'t>(&self, text: &'t str) -> Option<regex::Captures<'t>> {
+        self.of.check_work(text.len());
         search(|| self.re().captures(text))
     }
 
     /// The first match that begins at byte `from` or later.
     pub fn captures_at<'t>(&self, text: &'t str, from: usize) -> Option<regex::Captures<'t>> {
+        self.of.check_work(text.len().saturating_sub(from));
         search(|| self.re().captures_at(text, from))
     }
 
     /// The first match that begins at byte `from` or later.
     pub fn find_at<'t>(&self, text: &'t str, from: usize) -> Option<regex::Match<'t>> {
+        self.of.check_work(text.len().saturating_sub(from));
         search(|| self.re().find_at(text, from))
     }
 
     pub fn find_iter<'s, 't: 's>(&'s self, text: &'t str) -> impl Iterator<Item = regex::Match<'t>> + 's {
-        Searches::new(move || self.re().find_iter(text))
-    }
-
-    pub fn captures_iter<'s, 't: 's>(&'s self, text: &'t str) -> impl Iterator<Item = regex::Captures<'t>> + 's {
-        Searches::new(move || self.re().captures_iter(text))
+        self.of.check_work(text.len());
+        Searches::new(text.len(), move || self.re().find_iter(text))
     }
 }
 
@@ -852,10 +862,11 @@ impl Groups {
         // (one table for the states at hand, one for the next)
         let row = 2 * 2 * re.captures_len() * std::mem::size_of::<usize>();
         // (a state takes 24 bytes and more; counted only where that estimate says much)
-        let mut table = bytes / 24 * row;
+        let mut states = bytes / 24;
+        let mut table = states * row;
         if table > Groups::KEPT {
             use regex_automata::nfa::thompson::NFA;
-            let states = NFA::compiler().build(pattern).map_or(bytes / 24, |n| n.states().len());
+            states = NFA::compiler().build(pattern).map_or(states, |n| n.states().len());
             table = states * row;
         }
         if table > MOST {
@@ -869,6 +880,8 @@ impl Groups {
             re,
             bytes: bytes + 2 * tables_of(bytes) + kept,
             table,
+            about: states,
+            states: Default::default(),
             spare: Default::default(),
         })
     }
@@ -888,6 +901,30 @@ impl Groups {
             })
         });
         Borrowed { of: self, re }
+    }
+
+    /// Nothing ends a search (see [`search`]), and one may look at every state of the program for every byte of the text:
+    /// what could take minutes is refused before it begins.
+    fn check_work(&self, len: usize) {
+        /// Steps, some seconds of them.
+        const MOST: usize = 4_000_000_000;
+        /// An expression of so few states is none of those.
+        const FEW: usize = 64;
+        if len.saturating_mul(self.about) <= MOST {
+            return;
+        }
+        let count = || {
+            use regex_automata::nfa::thompson::NFA;
+            NFA::compiler()
+                .build(self.re.as_str())
+                .map_or(self.about, |n| n.states().len())
+        };
+        let states = *self.states.get_or_init(count);
+        if states > FEW && len.saturating_mul(states) > MOST {
+            crate::memgov::raise(EsError::illegal(format!(
+                "a regular expression of [{states}] states is too complex for a text of [{len}] bytes"
+            )));
+        }
     }
 
     /// The name of the first group that has one.
@@ -1415,13 +1452,22 @@ pub fn deeper_than(b: &[u8], most: usize) -> bool {
     false
 }
 
+/// Whether the first part of a path says which indices are meant: a name does not start with `_`, but `_all` may stand there.
+pub fn names_indices(first: &str) -> bool {
+    !first.starts_with('_') || first.split(',').next() == Some("_all")
+}
+
 /// `s` as an error message shows it: a name may be megabytes long, and a message is copied several times.
 pub fn shortened(s: &str) -> std::borrow::Cow<'_, str> {
-    const MOST: usize = 256;
-    if s.len() <= MOST {
+    shortened_to(s, 256)
+}
+
+/// [`shortened`] to about `most` bytes.
+pub fn shortened_to(s: &str, most: usize) -> std::borrow::Cow<'_, str> {
+    if s.len() <= most {
         return s.into();
     }
-    let end = (0..=MOST).rev().find(|&i| s.is_char_boundary(i)).unwrap_or(0);
+    let end = (0..=most).rev().find(|&i| s.is_char_boundary(i)).unwrap_or(0);
     format!("{}... ({} bytes)", &s[..end], s.len()).into()
 }
 
@@ -1430,6 +1476,8 @@ pub fn escaped(s: &str) -> usize {
     let more = |b: u8| match b {
         b'"' | b'\\' => 1,
         0..0x20 => 5,
+        // (a sign beyond the BMP is written as two escapes)
+        0xF0.. => 8,
         _ => 0,
     };
     s.len() + s.bytes().map(more).sum::<usize>()
@@ -1444,6 +1492,22 @@ pub fn json_text(v: &serde_json::Value) -> usize {
         J::Object(o) => 2 + o.iter().map(|(k, x)| 4 + escaped(k) + json_text(x)).sum::<usize>(),
         _ => 24,
     }
+}
+
+/// Where the dots of `path` are that may end a key of `o`. None after the longest key: a key is hashed whole, and a path
+/// that a request gives may have any number of dots.
+pub fn dots<'p>(
+    path: &'p str,
+    o: &serde_json::Map<String, serde_json::Value>,
+) -> impl Iterator<Item = usize> + use<'p> {
+    let most = match path.len() {
+        0..=256 => usize::MAX,
+        _ => {
+            paced(path.len());
+            o.keys().map(String::len).max().unwrap_or(0)
+        }
+    };
+    path.match_indices('.').map(|(i, _)| i).take_while(move |i| *i <= most)
 }
 
 /// About what `v` holds in memory besides itself.
@@ -1490,6 +1554,27 @@ pub fn check_source(source: &serde_json::Value) -> crate::error::EsResult<()> {
         ))),
         false => Ok(()),
     }
+}
+
+/// The matches in `s` as Java finds them: it takes an empty one right after another match too. `at`: the first one from a
+/// place on.
+pub(crate) fn java_matches<'s>(
+    s: &'s str,
+    at: impl Fn(usize) -> Option<regex::Captures<'s>>,
+) -> impl Iterator<Item = regex::Captures<'s>> {
+    let mut from = Some(0);
+    std::iter::from_fn(move || {
+        let start = from?;
+        // (each search may look at all of the rest)
+        paced(1 + (s.len() - start) / 64);
+        let c = search(|| at(start))?;
+        let m = c.get(0)?;
+        from = match s[m.end()..].chars().next() {
+            _ if !m.is_empty() => Some(m.end()),
+            next => next.map(|c| m.end() + c.len_utf8()),
+        };
+        Some(c)
+    })
 }
 
 #[cfg(test)]

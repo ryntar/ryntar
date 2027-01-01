@@ -359,6 +359,8 @@ impl Obj {
             Obj::Optional(_, None) => 0,
             Obj::Enum(_, n, _) => table::text_hash(n),
             Obj::Version(s) => table::text_hash(s),
+            Obj::Digits(n, m) => (*n as i32).wrapping_add(table::text_hash(MODES[*m as usize]).wrapping_mul(59)),
+            Obj::Address(a) => a.iter().fold(1i32, |h, b| h.wrapping_mul(31).wrapping_add(*b as i32)),
             o => (o as *const Obj as usize >> 4) as i32,
         }
     }
@@ -629,7 +631,7 @@ pub fn mode(v: Option<&V>) -> Option<u8> {
 pub fn whole_of(v: &V) -> EsResult<Whole> {
     match v {
         V::Obj(o) => match &*o.borrow() {
-            Obj::Whole(w) => Ok(w.clone()),
+            Obj::Whole(w) => work_checked(w.size() / PIECE).map(|()| w.clone()),
             _ => Err(call::class_cast(v, "java.math.BigInteger")),
         },
         V::Big(u) => Ok(Whole::from(*u)),
@@ -641,7 +643,7 @@ pub fn whole_of(v: &V) -> EsResult<Whole> {
 fn exact_of(v: &V) -> EsResult<Exact> {
     match v {
         V::Obj(o) => match &*o.borrow() {
-            Obj::Exact(e) => Ok(e.clone()),
+            Obj::Exact(e) => work_checked(e.n.size() / PIECE).map(|()| e.clone()),
             _ => Err(call::class_cast(v, "java.math.BigDecimal")),
         },
         V::Null => Err(thrown("null_pointer_exception", NO_REASON)),
@@ -804,7 +806,7 @@ pub fn on_whole(w: &Whole, name: &str, a: &[V]) -> EsResult<Option<V>> {
         "shortValue" => V::I16(w.low() as i16),
         "byteValue" => V::I8(w.low() as i8),
         "doubleValue" => V::Num(w.double()),
-        "floatValue" => V::F32(w.double() as f32),
+        "floatValue" => V::F32(w.text(10).parse().unwrap_or(f32::NAN)),
         _ => return Ok(None),
     }))
 }
@@ -904,7 +906,7 @@ fn on_exact(e: &Exact, name: &str, a: &[V]) -> EsResult<Option<V>> {
         "shortValueExact" => V::I16(whole(i16::MIN as i64, i16::MAX as i64)? as i16),
         "byteValueExact" => V::I8(whole(i8::MIN as i64, i8::MAX as i64)? as i8),
         "doubleValue" => V::Num(e.double()),
-        "floatValue" => V::F32(e.double() as f32),
+        "floatValue" => V::F32(e.text(false).parse().unwrap_or(f32::NAN)),
         "intValue" => V::I32(low(e)? as i32),
         "longValue" => V::Int(low(e)?),
         "shortValue" => V::I16(low(e)? as i16),
@@ -971,6 +973,8 @@ fn on_matcher(run: &mut Run, of: &Shared<Obj>, name: &str, a: &[V], this: &V) ->
             while m.find()? {
                 let (from, to) = m.group(0)?.unwrap_or_default();
                 out.push_str(&m.piece(end, from));
+                // (groups that are not there leave nothing of a long replacement)
+                work_checked(1 + with.len() / PIECE)?;
                 expand(m, &with, &mut out)?;
                 check_len(out.len())?;
                 work_checked(1 + out.len() / 4096)?;
@@ -1131,7 +1135,10 @@ pub fn method(run: &mut Run, this: &V, of: &Shared<Obj>, name: &str, a: &[V]) ->
                 return Ok(Some(this.clone()));
             }
             "setEmptyValue" => {
-                *empty = Some(text::seq(a, 0)?.to_string());
+                let text = text::seq(a, 0)?;
+                made(text.len());
+                check_made()?;
+                *empty = Some(text.to_string());
                 return Ok(Some(this.clone()));
             }
             _ => {}
@@ -1160,7 +1167,9 @@ pub fn method(run: &mut Run, this: &V, of: &Shared<Obj>, name: &str, a: &[V]) ->
                     false => to,
                 }
             };
-            work_checked(s.len() / PIECE)?;
+            let all = name == "countTokens";
+            let far = if all { s.len() } else { end(skip(*at)) };
+            work_checked((far - *at) / PIECE)?;
             return Ok(Some(match name {
                 "hasMoreTokens" | "hasMoreElements" => V::Bool(skip(*at) < s.len()),
                 "nextToken" | "nextElement" => {
@@ -1248,7 +1257,9 @@ pub fn method(run: &mut Run, this: &V, of: &Shared<Obj>, name: &str, a: &[V]) ->
             },
             _ => return Err(thrown("null_pointer_exception", NO_REASON)),
         },
-        (Obj::Joiner { .. }, "length") => V::I32(text::len(&o.text()?) as i32),
+        (Obj::Joiner { .. }, "length") => {
+            V::I32(text::len(&work_checked(o.size() / PIECE).and_then(|()| o.text())?) as i32)
+        }
         (Obj::Number(f, _), "format") => V::str(match &a[0] {
             V::Num(x) => f.f64(*x),
             V::F32(x) => f.f64(*x as f64),
@@ -1266,15 +1277,14 @@ pub fn method(run: &mut Run, this: &V, of: &Shared<Obj>, name: &str, a: &[V]) ->
             },
         }),
         (Obj::Number(_, p), "toPattern") => V::Str(p.clone()),
-        (Obj::Number(..), "parse") => {
+        (Obj::Number(f, _), "parse") => {
             let s = text::seq(a, 0)?;
-            let n = s
-                .find(|c: char| !c.is_ascii_digit() && !matches!(c, '.' | '-'))
-                .unwrap_or(s.len());
-            match s[..n].parse::<f64>() {
-                Ok(x) if x.fract() == 0.0 && x.abs() < 9e18 => V::Int(x as i64),
-                Ok(x) => V::Num(x),
-                Err(_) => return Err(thrown("parse_exception", format!("Unparseable number: \"{s}\""))),
+            match (f.read(&s), s.parse::<i64>()) {
+                // (one that no `double` holds is what it says)
+                (Some(x), Ok(n)) if n as f64 == x => V::Int(n),
+                (Some(x), _) if x.fract() == 0.0 && x.abs() < 9e18 => V::Int(x as i64),
+                (Some(x), _) => V::Num(x),
+                (None, _) => return Err(thrown("parse_exception", format!("Unparseable number: \"{s}\""))),
             }
         }
         (Obj::Dates(p), "format") => {
@@ -1329,7 +1339,7 @@ pub fn method(run: &mut Run, this: &V, of: &Shared<Obj>, name: &str, a: &[V]) ->
         (Obj::Stats(s), "getMax") => s.end(false),
         (Obj::Vector(v, _), "getDims" | "size") => V::I32(v.len() as i32),
         (Obj::Vector(v, _), "isEmpty") => return flag(v.is_empty()),
-        (Obj::Vector(v, _), "getMagnitude") => V::F32(host::magnitude(v) as f32),
+        (Obj::Vector(v, elem), "getMagnitude") => V::F32(host::magnitude(v, *elem == 2) as f32),
         (Obj::Vector(v, _), "getVector") => host::floats(v)?,
         (Obj::Vector(v, elem), "cosineSimilarity" | "dotProduct" | "l1Norm" | "l2Norm") => {
             V::Num(host::between(name, v, &host::vector(&a[0], v.len())?, *elem != 0))
@@ -1341,6 +1351,9 @@ pub fn method(run: &mut Run, this: &V, of: &Shared<Obj>, name: &str, a: &[V]) ->
             V::Null => return flag(false),
             _ => {
                 let s = text::seq(a, 0)?;
+                if s.is_empty() {
+                    return flag(false);
+                }
                 match crate::ip::parse(&s) {
                     Some(at) => return flag(net.0 <= at && at <= net.1),
                     None => return Err(thrown("illegal_argument_exception", crate::ip::not_literal(&s))),
@@ -1433,6 +1446,9 @@ fn on_bits(b: &mut Vec<u64>, name: &str, a: &[V], this: &V) -> EsResult<Option<V
             _ => Vec::new(),
         }
     };
+    if name.starts_with("previous") && a.first().and_then(num::int) == Some(-1) {
+        return Ok(Some(V::I32(-1)));
+    }
     if a.first().and_then(num::int).is_some_and(|i| i < 0) && name != "valueOf" {
         return Err(thrown(
             "index_out_of_bounds_exception",
@@ -1530,11 +1546,18 @@ fn on_bits(b: &mut Vec<u64>, name: &str, a: &[V], this: &V) -> EsResult<Option<V
             let n = int(0) as usize;
             V::I32((0..=n).rev().find(|i| !get(b, *i)).map_or(-1, |i| i as i32))
         }
-        "clone" => V::obj(Obj::Bits(b.clone())),
-        "toLongArray" => V::arr(
-            b.iter().map(|w| V::Int(*w as i64)).collect(),
-            table().of_prim(Prim::Long).array(),
-        ),
+        "clone" => {
+            made(8 * b.len());
+            check_made()?;
+            V::obj(Obj::Bits(b.clone()))
+        }
+        "toLongArray" => {
+            copied(b.len())?;
+            V::arr(
+                b.iter().map(|w| V::Int(*w as i64)).collect(),
+                table().of_prim(Prim::Long).array(),
+            )
+        }
         "toByteArray" => {
             let mut l: Vec<u8> = b.iter().flat_map(|w| w.to_le_bytes()).collect();
             while l.last() == Some(&0) {

@@ -21,6 +21,30 @@ pub fn disabled(f: &FieldDef, ctx: &ShardCtx<'_>) -> EsError {
     disabled_in(&f.path, &ctx.index.name)
 }
 
+/// Whether no query can find a value of the field by itself: only `exists`, and that finds nothing.
+pub fn unsearchable(f: &FieldDef) -> bool {
+    let off = |k: &str| crate::ip::disabled(f, k);
+    off("index") && (f.ty.is_text() || off("doc_values"))
+}
+
+/// Sorting, aggregations and scripts read doc values: a field mapped with `doc_values: false` has none.
+pub fn check_doc_values(mapping: &crate::mapping::Mapping, f: &FieldDef) -> EsResult<()> {
+    // (a key of a flattened object is as the object)
+    if let Some(root) = f.hidden.then(|| mapping.get(&f.source_path)).flatten() {
+        if crate::ip::disabled(root, "doc_values") {
+            return Err(EsError::illegal(format!(
+                "Can't load fielddata on [{}._keyed] because fielddata is unsupported on fields of type [flattened]. Use doc values instead.",
+                root.path
+            )));
+        }
+        return Ok(());
+    }
+    if crate::semantic::is_semantic(f) {
+        return Err(crate::search::rank_feature_no_values(crate::semantic::TYPE));
+    }
+    crate::ip::check_doc_values(f)
+}
+
 pub fn disabled_in(field: &str, index: &str) -> EsError {
     EsError::illegal(format!(
         "Fielddata is disabled on [{}] in [{}]. Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [{}] in order to load field data by uninverting the inverted index. Note that this can use significant memory.",
@@ -35,13 +59,14 @@ pub fn column(ctx: &ShardCtx<'_>, st: &SegState, f: &FieldDef) -> EsResult<Colum
         let terms = tf.terms()?;
         let rows = st.seg.rows as usize;
         crate::memgov::check_room(
-            rows * 12 + crate::multiterm::SortedTerms::len(&*terms) * 48,
+            rows * 20 + terms.iter().map(|t| t.len() + 48).sum::<usize>(),
             "<fielddata>",
         )?;
         // the terms in their order, so the numbers of a row ascend: counted first, then written
         let each = |take: &mut dyn FnMut(usize, u32)| -> EsResult<()> {
             for (i, t) in terms.iter().enumerate() {
                 let Some(ti) = tf.term_info(t)? else { continue };
+                crate::util::paced(1 + ti.df as usize);
                 let mut c = tf.postings(&ti)?;
                 while c.doc() != crate::textfmt::NO_MORE {
                     take(c.doc() as usize, i as u32);

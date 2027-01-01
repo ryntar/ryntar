@@ -15,6 +15,15 @@ storage:
   # token lives about an hour: something has to renew the Secret; the pods read it again every few minutes
   tokenSecret: ""
 
+# The service account the pods run as. For Workload Identity of GKE: `create: true` with the annotation
+# `iam.gke.io/gcp-service-account: <account>@<project>.iam.gserviceaccount.com`, or `name` of one that exists.
+serviceAccount:
+  create: false
+  # empty: that of the release if it is created, else `default` of the namespace
+  name: ""
+  annotations: {}
+
+# chosen when the release is installed: a cluster cannot change its voters, so an upgrade with another number is refused
 master:
   replicas: 3
   resources:
@@ -63,6 +72,7 @@ coordinator:
 service:
   # ClusterIP by default: the client API is reachable only from inside the cluster. NodePort / LoadBalancer
   # publish it outside — do that only together with auth.existingSecret (or a trusted network).
+  # Clients outside the cluster are let in only by an ipBlock in networkPolicy.clients.
   type: ClusterIP
   nodePort: 30920
 
@@ -94,6 +104,7 @@ networkPolicy:
   # NetworkPolicy peers allowed to call the client API (port 9200), e.g.
   #   - podSelector: {matchLabels: {app: my-service}}
   #   - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}
+  #   - ipBlock: {cidr: 203.0.113.0/24}
   # An empty list admits pods of the release namespace only.
   clients: []
   # NetworkPolicy peers that scrape the metrics. The port is that of the client API: with auth.disabled they can do all
@@ -146,5 +157,6 @@ metrics:
   # annotations, needs a scrape job with `basic_auth` instead (docs/security.md).
   existingSecret: ""
 
-# extra annotations for data pods (e.g. to force a rolling restart)
+# extra annotations for all pods. A change of them restarts the pods one after the other: needed after a change of the
+# Secret with the users, which is read at the start only
 podAnnotations: {}

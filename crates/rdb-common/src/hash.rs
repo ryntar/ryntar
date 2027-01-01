@@ -40,9 +40,14 @@ mod tests {
     #[test]
     fn stable_values() {
         // values are pinned: the on-disk shard layout depends on them
-        assert_eq!(hash_bytes(b""), hash_bytes(b""));
+        assert_eq!(hash_bytes(b""), 0x9ca0_66f1_a4ab_2eea);
+        assert_eq!(hash_bytes(b"abcdefgh\0"), 0x8c79_3b23_899f_af36);
+        assert_eq!(hash_u64(1), 0x25b7_75fa_eca8_f520);
         assert_ne!(hash_bytes(b"a"), hash_bytes(b"b"));
         assert_ne!(hash_bytes(b"abcdefgh"), hash_bytes(b"abcdefgh\0"));
+        if cfg!(miri) {
+            return;
+        }
         let mut buckets = [0u32; 16];
         for i in 0..16000u32 {
             buckets[(hash_bytes(format!("k{i}").as_bytes()) % 16) as usize] += 1;

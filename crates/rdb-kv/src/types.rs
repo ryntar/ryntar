@@ -204,7 +204,7 @@ pub enum Value {
     ZSet(ZSet),
     Stream(Box<crate::stream::Stream>),
     /// A document of `JSON.*` (the type of the RedisJSON module).
-    Json(Box<crate::json::J>),
+    Json(Box<crate::json::Doc>),
 }
 
 impl Value {
@@ -302,7 +302,7 @@ impl Value {
             Value::Set(s) => s.bytes + 40 * s.m.len(),
             Value::ZSet(z) => 2 * z.bytes + 96 * z.len(),
             Value::Stream(st) => st.mem(),
-            Value::Json(j) => j.mem_estimate(),
+            Value::Json(j) => j.bytes(),
         }
     }
 }

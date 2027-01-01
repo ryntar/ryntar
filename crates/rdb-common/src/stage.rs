@@ -59,6 +59,8 @@ impl Profile {
         for i in 0..6 {
             self.ns[i].fetch_add(after[i].saturating_sub(before[i]), Ordering::Relaxed);
         }
+        // (a scope around this one would count these times once more)
+        LOCAL.with(|l| l.set(before));
         r
     }
     pub fn get(&self, s: Stage) -> u64 {

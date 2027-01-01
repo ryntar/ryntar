@@ -409,6 +409,9 @@ fn the_dashboard_is_for_those_who_may_look() {
     let (_, v) = call(&server, looker, "GET", &format!("/_dashboard/nodes?since={at}"), "");
     let after = v["nodes"][0]["history"]["at"].as_array().unwrap();
     assert!(after.iter().all(|t| t.as_u64() > Some(at)), "{v}");
+    let recent = format!("/_dashboard/nodes?since={}", at - 1);
+    let (_, v) = call(&server, looker, "GET", &recent, "");
+    assert_eq!(v["nodes"][0]["history"]["at"][0], at, "{v}");
     server.shutdown().unwrap();
 }
 
@@ -873,6 +876,10 @@ fn the_kv_module_speaks_redis_and_feeds_the_search() {
     assert!(resp(&mut c, &["AUTH", "reader", "wrong"]).starts_with("-WRONGPASS"));
     assert_eq!(resp(&mut c, &["AUTH", "reader", "secret"]), "+OK\r\n");
     assert!(resp(&mut c, &["SET", "a", "1"]).starts_with("-NOPERM"));
+    // (a script that does nothing but call a function which is not in Lua)
+    let busy = "local s = string.rep('a', 1e6) while true do redis.sha1hex(s) end";
+    let r = resp(&mut c, &["EVAL_RO", busy, "0"]);
+    assert!(r.contains("ran out of the time"), "{r}");
     assert_eq!(resp(&mut c, &["AUTH", "writer", "secret"]), "+OK\r\n");
     assert_eq!(resp(&mut c, &["SET", "a", "1"]), "+OK\r\n");
     // hashes under a declared prefix are documents
@@ -888,6 +895,9 @@ fn the_kv_module_speaks_redis_and_feeds_the_search() {
         r#"{"prefix":"user:"}"#,
     );
     assert_eq!((st, &r["indexed"]), (200, &json!(1)), "{r}");
+    // (prefixes may overlap: each index has its documents)
+    let r = call(&server, Some("root"), "PUT", "/_kv/_index/more", r#"{"prefix":"us"}"#);
+    assert_eq!((r.0, &r.1["indexed"]), (200, &json!(1)), "{r:?}");
     resp(&mut c, &["HSET", "user:2", "name", "Bob", "city", "Oslo"]);
     resp(&mut c, &["HSET", "user:1", "city", "Oslo"]);
     resp(&mut c, &["HSET", "user:3", "name", "Cid"]);
@@ -914,7 +924,10 @@ fn the_kv_module_speaks_redis_and_feeds_the_search() {
         let (_, u) = call(&server, Some("root"), "GET", "/users/_search?q=city:Oslo", "");
         let (_, e) = call(&server, Some("root"), "GET", "/events/_count", "");
         let (_, all) = call(&server, Some("root"), "GET", "/users/_count", "");
-        if u["hits"]["total"]["value"] == json!(2) && e["count"] == json!(1) && all["count"] == json!(2) {
+        call(&server, Some("root"), "POST", "/more/_refresh", "");
+        let (_, more) = call(&server, Some("root"), "GET", "/more/_count?q=city:Oslo", "");
+        let both = all["count"] == json!(2) && more["count"] == json!(2);
+        if u["hits"]["total"]["value"] == json!(2) && e["count"] == json!(1) && both {
             break;
         }
         assert!(t0.elapsed() < Duration::from_secs(20), "{u} {e} {all}");
@@ -983,6 +996,22 @@ fn the_kv_module_speaks_redis_and_feeds_the_search() {
         (400, &json!("invalid_index_name_exception")),
         "{r}"
     );
+    // a hash its index refuses is not found as what it was before
+    let long = r#"{"mappings":{"properties":{"n":{"type":"long"}}}}"#;
+    assert_eq!(call(&server, Some("root"), "PUT", "/nums", long).0, 200);
+    call(&server, Some("root"), "PUT", "/_kv/_index/nums", r#"{"prefix":"num:"}"#);
+    let is = |st: u16| {
+        let t0 = Instant::now();
+        while call(&server, Some("root"), "GET", "/nums/_doc/num:1", "").0 != st {
+            assert!(t0.elapsed() < Duration::from_secs(20), "{st}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    resp(&mut c, &["HSET", "num:1", "n", "5"]);
+    is(200);
+    resp(&mut c, &["HSET", "num:1", "n", "abc"]);
+    is(404);
+    assert_eq!(call(&server, Some("root"), "DELETE", "/_kv/_index/nums", "").0, 200);
     // (what a crash leaves: a document whose hash was deleted, and no mark that all was indexed)
     call(
         &server,
@@ -1016,7 +1045,8 @@ fn the_kv_module_speaks_redis_and_feeds_the_search() {
     assert_eq!(resp(&mut c, &["AUTH", "root", "secret"]), "+OK\r\n");
     assert_eq!(resp(&mut c, &["HGET", "user:1", "city"]), "$4\r\nOslo\r\n");
     let (_, ix) = call(&server, Some("root"), "GET", "/_kv/_index", "");
-    assert_eq!(ix, json!([{"name": "users", "prefix": "user:"}]));
+    let both = json!([{"name": "users", "prefix": "user:"}, {"name": "more", "prefix": "us"}]);
+    assert_eq!(ix, both);
     let (_, sinks) = call(&server, Some("root"), "GET", "/_kv/_sink", "");
     assert_eq!(sinks[0]["name"], json!("ev"));
     // (the document without its hash goes, one that is no hash of the prefix stays)
@@ -1258,6 +1288,13 @@ fn mcp_scripts_combine_search_redis_and_writes_within_limits_and_permissions() {
         "const a = 'a'.repeat(5e6), l = []; for (let i = 0; i < 1e5; i++) l.push(i % 2 ? a : a + 'b'); l.sort()".into(),
         "const n = (1n << 1000000n) - 1n; let x = 0n; for (;;) x = n * n % 7n".into(),
         "const n = (1n << 1000000n) - 1n; for (;;) String(n)".into(),
+        "const t = new Uint8Array(1); Object.defineProperty(t, 'length', {value: 2**53-1}); t.fill(0); return 1".into(),
+        "return ('\\u0301'.repeat(1e6) + '\\u0316'.repeat(1e6)).normalize('NFD').length".into(),
+        "return ('a' + '\\u0316'.repeat(1e6) + '\\u0301'.repeat(1e6)).normalize('NFC').length".into(),
+        "return new RegExp('[^a]'.repeat(1e6), 'iu').test('b')".into(),
+        "let s = ''; for (let i = 0; i < 4e5; i++) s += String.fromCodePoint(0x10000 + 2 * i); \
+         return new RegExp('[' + s + ']', 'u').test('b')"
+            .into(),
     ];
     for i in 0..45 {
         for of in [
@@ -1273,6 +1310,27 @@ fn mcp_scripts_combine_search_redis_and_writes_within_limits_and_permissions() {
         let (_, text) = mcp_run(&server, root, &code);
         let took = t.elapsed();
         assert!(took < Duration::from_secs(4), "{code}: {took:?}: {text}");
+    }
+    // (the marks of a letter in their order, those of one class as they came; what is blocked is not composed)
+    for (code, want) in [
+        (
+            "'a\\u0301\\u0316\\u0302\\u0317'.normalize('NFD') === 'a\\u0316\\u0317\\u0301\\u0302'",
+            "true",
+        ),
+        (
+            "'a\\u0316\\u0301b\\u0301'.normalize() === '\\u00e1\\u0316b\\u0301'",
+            "true",
+        ),
+        ("'a\\u0302\\u0301\\u0327'.normalize() === '\\u1ea5\\u0327'", "true"),
+        ("'a\\u0305\\u0301'.normalize() === 'a\\u0305\\u0301'", "true"),
+        ("'\\u0301a\\u0301'.normalize() === '\\u0301\\u00e1'", "true"),
+        ("'\\u1112\\u1161\\u11ab'.normalize() === '\\ud55c'", "true"),
+        ("'\\u09c7\\u09be'.normalize() === '\\u09cb'", "true"),
+        ("[0, 1, 2].fill(7, 1)", "[0,7,7]"),
+        ("/[^a-c\\u00e9]/iu.test('\\u00c9')", "false"),
+    ] {
+        let (err, text) = mcp_run(&server, root, &format!("return {code}"));
+        assert_eq!((err, text.as_str()), (false, want), "{code}");
     }
     let (err, text) = mcp_run(&server, root, "return 1 + 1");
     assert_eq!((err, text.as_str()), (false, "2"));
@@ -1465,4 +1523,97 @@ fn a_search_ends_with_its_client() {
     let server = start();
     assert_eq!(call(&server, None, "GET", "/d/_count", "").1["count"], 20_000);
     server.shutdown().expect("a clean end");
+}
+
+/// The processor `attachment`: each file in a process of its own, whatever becomes of it.
+#[test]
+fn files_are_read_by_another_process() {
+    use base64::Engine;
+    let _one = alone();
+    let dir = Dir::new("attachment");
+    let mut c = config(&dir.0);
+    c.read_files_with = Some(env!("CARGO_BIN_EXE_ryntar-server").into());
+    let s = Server::builder(c).start().unwrap();
+    let file = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+    let pipeline =
+        json!({"processors": [{"attachment": {"field": "data", "remove_binary": true, "indexed_chars": -1}}]});
+    assert_eq!(
+        call(&s, None, "PUT", "/_ingest/pipeline/files", &pipeline.to_string()).0,
+        200
+    );
+
+    let put = |id: &str, b: &[u8]| {
+        let doc = json!({"data": file(b)}).to_string();
+        call(
+            &s,
+            None,
+            "PUT",
+            &format!("/f/_doc/{id}?pipeline=files&refresh=true"),
+            &doc,
+        )
+    };
+    let rtf = br"{\rtf1{\info{\title A title}{\author Ann}{\subject what}}Some words about lions.}";
+    assert_eq!(put("1", rtf).0, 201);
+    let (_, d) = call(&s, None, "GET", "/f/_source/1", "");
+    let want = json!({"attachment": {
+        "content": "Some words about lions.", "content_length": 24, "content_type": "application/rtf",
+        "title": "A title", "author": "Ann", "keywords": "what", "language": d["attachment"]["language"],
+    }});
+    assert_eq!(d["attachment"]["content"], want["attachment"]["content"]);
+    for (k, v) in want["attachment"].as_object().unwrap() {
+        assert_eq!(&d["attachment"][k], v, "{k}");
+    }
+    let (_, found) = call(&s, None, "GET", "/f/_search?q=attachment.content:lions", "");
+    assert_eq!(found["hits"]["total"]["value"], 1);
+
+    // a file that is broken, and one that takes more memory than there is for one
+    let (code, e) = put("2", b"%PDF-1.4 nothing");
+    assert_eq!((code, &e["error"]["type"]), (400, &json!("parse_exception")));
+    assert_eq!(e["error"]["reason"], "Error parsing document in field [data]");
+    let cells = "\\cell".repeat(9 << 20);
+    let (code, e) = put("3", format!("{{\\rtf1 {cells}\\row}}").as_bytes());
+    let why = e["error"]["caused_by"]["reason"].as_str().unwrap_or("").to_string();
+    assert!(code == 201 || (code == 400 && why.contains("memory")), "{code} {e}");
+
+    // many at once, good and bad, and each gets its own answer
+    let mut bulk = String::new();
+    for i in 0..200 {
+        let b = match i % 4 {
+            0 => b"%PDF-1.4 nothing".to_vec(),
+            _ => format!("text number{i}").into_bytes(),
+        };
+        bulk += &format!("{{\"index\":{{\"_id\":\"b{i}\"}}}}\n{}\n", json!({"data": file(&b)}));
+    }
+    let (code, r) = call(&s, None, "POST", "/g/_bulk?pipeline=files&refresh=true", &bulk);
+    assert_eq!(code, 200);
+    for (i, item) in r["items"].as_array().unwrap().iter().enumerate() {
+        let status = if i % 4 == 0 { 400 } else { 201 };
+        assert_eq!(item["index"]["status"], status, "{item}");
+    }
+    let (_, d) = call(&s, None, "GET", "/g/_source/b199", "");
+    assert_eq!(d["attachment"]["content"], "text number199");
+    s.shutdown().unwrap();
+}
+
+/// Without such a program the files are read here, with the same answers.
+#[test]
+fn files_are_read_in_this_process() {
+    let _one = alone();
+    let dir = Dir::new("attachment-here");
+    let s = Server::builder(config(&dir.0)).start().unwrap();
+    let ask = |data: &str| {
+        let body = json!({"pipeline": {"processors": [{"attachment": {"field": "d", "properties": ["content", "Content_Type"]}}]},
+            "docs": [{"_source": {"d": data}}]});
+        let (code, r) = call(&s, None, "POST", "/_ingest/pipeline/_simulate", &body.to_string());
+        assert_eq!(code, 200);
+        r["docs"][0].clone()
+    };
+    let d = ask("PGh0bWw+PHA+b25lPHA+dHdv")["doc"]["_source"]["attachment"].clone();
+    let want = json!({"content": "one\ntwo", "content_type": "text/html; charset=ISO-8859-1"});
+    assert_eq!(d, want);
+    assert_eq!(
+        ask("%")["error"]["reason"],
+        "Input byte[] should at least have 2 bytes for base64 bytes"
+    );
+    s.shutdown().unwrap();
 }

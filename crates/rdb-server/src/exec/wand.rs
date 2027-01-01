@@ -288,10 +288,12 @@ fn keyword_field<'c>(ctx: &'c ShardCtx, field: &str) -> Option<&'c FieldDef> {
 }
 
 fn term_node(ctx: &ShardCtx, f: &FieldDef, term: String, boost: f32, scored: bool) -> EsResult<Node> {
+    // (each word is looked up in every segment)
+    crate::util::paced(16);
     let mut pre = Vec::new();
     let sim = if scored {
         let (dc, ttf) = ctx.field_stats(f)?;
-        let sim = ctx.bm25(boost, idf(ctx.doc_freq_keep(f, &term, Some(&mut pre))?, dc), dc, ttf);
+        let sim = ctx.bm25(f, boost, idf(ctx.doc_freq_keep(f, &term, Some(&mut pre))?, dc), dc, ttf);
         pre.sort_unstable_by_key(|p| p.0);
         sim
     } else {
@@ -353,7 +355,7 @@ fn plan_with(ctx: &ShardCtx, q: &Q, scored: bool) -> EsResult<Option<Node>> {
                 return Ok(None);
             };
             let an = ctx.search_analyzer(f, analyzer.as_deref())?;
-            let graph = ctx.query_graph(&an, query);
+            let graph = ctx.query_graph(f.shingle, &an, query);
             if graph.is_empty() {
                 return Ok(Some(Node::Nothing));
             }
@@ -408,7 +410,7 @@ fn plan_with(ctx: &ShardCtx, q: &Q, scored: bool) -> EsResult<Option<Node>> {
                 return Ok(None);
             };
             let an = ctx.search_analyzer(f, analyzer.as_deref())?;
-            let graph = ctx.query_graph(&an, query);
+            let graph = ctx.query_graph(f.shingle, &an, query);
             if graph.is_empty() {
                 return Ok(Some(Node::Nothing));
             }
@@ -441,8 +443,8 @@ fn plan_with(ctx: &ShardCtx, q: &Q, scored: bool) -> EsResult<Option<Node>> {
             let Some(f) = text_field(ctx, field) else {
                 return Ok(None);
             };
-            let an = ctx.search_analyzer(f, analyzer.as_deref())?;
-            let toks = an.analyze(query);
+            let an = ctx.phrase_analyzer(f, analyzer.as_deref())?;
+            let (f, toks) = ctx.phrase_words(f, &an, query, *slop);
             if toks.is_empty() {
                 return Ok(Some(Node::Nothing));
             }
@@ -465,7 +467,7 @@ fn plan_with(ctx: &ShardCtx, q: &Q, scored: bool) -> EsResult<Option<Node>> {
                     p.sort_unstable_by_key(|p| p.0);
                     pre.push(p);
                 }
-                ctx.bm25(*boost, sum_idf as f32, dc, ttf)
+                ctx.bm25(f, *boost, sum_idf as f32, dc, ttf)
             } else {
                 Bm25::new(0.0, 0.0, 0, 0)
             };
@@ -489,7 +491,13 @@ fn plan_with(ctx: &ShardCtx, q: &Q, scored: bool) -> EsResult<Option<Node>> {
             let Some(f) = text_field(ctx, field) else {
                 return Ok(None);
             };
-            let mut toks = ctx.search_analyzer(f, analyzer.as_deref())?.analyze(query);
+            let mut toks = ctx.phrase_analyzer(f, analyzer.as_deref())?.analyze(query);
+            if crate::ip::disabled(f, "index") {
+                return Ok(Some(Node::Nothing));
+            }
+            if let Some((f, start)) = ctx.phrase_start(f, &toks, *slop) {
+                return Ok(Some(term_node(ctx, f, start, *boost, scored)?));
+            }
             let Some(end) = toks.pop() else {
                 return Ok(Some(Node::Nothing));
             };
@@ -520,7 +528,7 @@ fn plan_with(ctx: &ShardCtx, q: &Q, scored: bool) -> EsResult<Option<Node>> {
                 for t in &toks {
                     sum_idf += idf(ctx.doc_freq(f, &t.term)?, dc) as f64;
                 }
-                ctx.bm25(*boost, sum_idf as f32, dc, ttf)
+                ctx.bm25(f, *boost, sum_idf as f32, dc, ttf)
             } else {
                 Bm25::new(0.0, 0.0, 0, 0)
             };
@@ -616,6 +624,8 @@ fn plan_with(ctx: &ShardCtx, q: &Q, scored: bool) -> EsResult<Option<Node>> {
             Some(x) => return plan_with(ctx, &x, scored),
             None => return Ok(None),
         },
+        // (a script runs only where the other clauses match, which the usual way sees to)
+        Q::Bool { .. } | Q::DisMax { .. } if q.has_script() => return Ok(None),
         Q::DisMax { queries, tie, boost } => {
             if queries.is_empty() || queries.len() > MAX_PARTS {
                 return Ok(None);
@@ -700,6 +710,8 @@ pub(crate) enum Bound {
         sim: Arc<Bm25>,
     },
     Phrase {
+        /// see [`PhraseScorer::with_words`]
+        twice: bool,
         terms: Option<Vec<TermDocs>>,
         offs: Vec<u32>,
         slop: u32,
@@ -780,7 +792,10 @@ pub(crate) fn bind(ctx: &ShardCtx, st: &SegState, n: &Node) -> EsResult<Option<B
                     None => break,
                 }
             }
+            let twice =
+                crate::text::analyzer_of(f, &ctx.index.analyzers).map_or(true, |a| crate::analysis::multiplies(&a));
             Bound::Phrase {
+                twice,
                 terms: (ts.len() == terms.len()).then_some(ts),
                 offs: offs.clone(),
                 slop: *slop,
@@ -965,6 +980,9 @@ pub(crate) fn scorer(b: &Bound) -> EsResult<Box<dyn DocScorer + '_>> {
 /// The scorer of the rows from `from` on: its first match is not looked for before (it may stand on a row before that
 /// one all the same).
 fn scorer_from(b: &Bound, from: u32) -> EsResult<Box<dyn DocScorer + '_>> {
+    if matches!(b, Bound::Const(..)) {
+        crate::memgov::check_search("<bitmap>")?;
+    }
     Ok(match b {
         Bound::Nothing
         | Bound::Term { t: None, .. }
@@ -980,11 +998,12 @@ fn scorer_from(b: &Bound, from: u32) -> EsResult<Box<dyn DocScorer + '_>> {
             Box::new(DisMaxScorer::new(ps, *tie, *boost, from))
         }
         Bound::Phrase {
+            twice,
             terms: Some(ts),
             offs,
             slop,
             sim,
-        } => Box::new(PhraseScorer::new(ts, offs, *slop, sim)?.start(from)),
+        } => Box::new(PhraseScorer::new(ts, offs, *slop, sim)?.with_words(*twice).start(from)),
         Bound::PhrasePrefix {
             terms: Some((lead, last)),
             offs,
@@ -1229,6 +1248,7 @@ fn blend(
     let file = st.seg.reader.file_id();
     for (n, ti) in exp.entries.get(&file).into_iter().flatten() {
         let sim = &sims[*n as usize];
+        crate::util::paced(1 + ti.df as usize);
         let mut c = tf.postings(ti)?;
         hits.reserve(ti.df as usize);
         while c.doc() != NO_MORE {
@@ -1339,6 +1359,7 @@ fn dis_max_bound0(m: f32, boost: f32) -> f32 {
 /// `dis_max` (`eval` of `Q::DisMax`): per row the maximum `m` of the parts' scores (from 0) and the sum of the
 /// others, over the parts on the row in clause order; score `scoreform::best * boost`.
 struct DisMaxScorer<'a> {
+    pace: crate::util::Pace,
     ps: Vec<Box<dyn DocScorer + 'a>>,
     tie: f32,
     boost: f32,
@@ -1368,6 +1389,7 @@ impl<'a> DisMaxScorer<'a> {
             f32::INFINITY
         };
         let mut s = DisMaxScorer {
+            pace: Default::default(),
             ps,
             tie,
             boost,
@@ -1385,6 +1407,7 @@ impl<'a> DisMaxScorer<'a> {
             return NO_MORE;
         }
         let mut cand = NO_MORE;
+        self.pace.step(self.ps.len());
         for p in self.ps.iter_mut() {
             cand = cand.min(p.advance(target));
         }
@@ -1475,6 +1498,7 @@ pub(crate) fn loose(b: f64) -> f32 {
 /// rows where what is known of the parts read so far and the bounds of the others do not. Optional parts (the `should`
 /// of a `bool`) only add to the score; where the others alone cannot beat the threshold, one of them has to be there.
 struct ConjScorer<'a> {
+    pace: crate::util::Pace,
     /// in the order of the query
     ps: Vec<Box<dyn DocScorer + 'a>>,
     /// parts, the cheapest first
@@ -1508,6 +1532,7 @@ impl<'a> ConjScorer<'a> {
         order.sort_by_key(|&i| (ps[i].cost(), i));
         let n = ps.len();
         let mut s = ConjScorer {
+            pace: Default::default(),
             ps,
             order,
             doc: 0,
@@ -1599,6 +1624,7 @@ impl<'a> ConjScorer<'a> {
             return NO_MORE;
         }
         'outer: loop {
+            self.pace.step(self.ps.len());
             if let Some(thr) = self.thr {
                 target = self.in_range(target, thr);
             }
@@ -1624,6 +1650,11 @@ impl<'a> ConjScorer<'a> {
             if row == NO_MORE {
                 return NO_MORE;
             }
+            // (what follows is known of the range only)
+            if self.thr.is_some() && self.end.is_some_and(|e| row > e) {
+                target = row;
+                continue;
+            }
             if self.needs_opt {
                 let at = self.opt.iter_mut().map(|p| p.advance(row)).min().unwrap_or(NO_MORE);
                 if at != row {
@@ -1634,10 +1665,6 @@ impl<'a> ConjScorer<'a> {
             }
             let mut known = 0f64;
             if let Some(thr) = self.thr {
-                if self.end.is_some_and(|e| row > e) {
-                    target = row;
-                    continue;
-                }
                 known = self.lead_score.unwrap_or_else(|| self.ps[lead].bound_here()) as f64;
                 if loose(known + self.rest[1] + self.extra) <= thr {
                     target = row + 1;
@@ -2105,6 +2132,7 @@ enum Lead {
 /// A `bool` (`eval_bool`): rows of every `must` part and filter, none of the `must_not` clauses, and at least
 /// `min_should` of the `should` parts; score `(f64 sum of must then should scores) as f32 * boost`.
 struct BoolScorer<'a> {
+    pace: crate::util::Pace,
     must: Vec<Box<dyn DocScorer + 'a>>,
     should: Vec<Box<dyn DocScorer + 'a>>,
     filter: Vec<Check<'a>>,
@@ -2193,6 +2221,7 @@ impl<'a> BoolScorer<'a> {
             }
         };
         let mut s = BoolScorer {
+            pace: Default::default(),
             must,
             should,
             filter,
@@ -2249,6 +2278,8 @@ impl<'a> BoolScorer<'a> {
             if target == NO_MORE {
                 return NO_MORE;
             }
+            self.pace
+                .step(self.must.len() + self.should.len() + self.filter.len() + self.must_not.len());
             let cand = self.candidate(target);
             if cand == NO_MORE {
                 return NO_MORE;
@@ -2572,6 +2603,7 @@ impl<'a> Words<'a> {
                 offs,
                 slop,
                 sim,
+                ..
             } => Some(Words::Phrase(Box::new(PhraseScorer::new(ts, offs, *slop, sim)?))),
             Bound::PhrasePrefix {
                 terms: Some((lead, last)),
@@ -2854,6 +2886,7 @@ fn live_df(t: &TermDocs, dels: Option<&RoaringBitmap>) -> EsResult<u64> {
         return Ok(df);
     };
     let mut dead = 0u64;
+    crate::util::paced(d.len().min(df) as usize);
     if d.len() < df {
         let mut v = CursorVerifier::new(t)?;
         for r in d.iter() {
@@ -2907,6 +2940,7 @@ fn const_bool_count(b: &Bound, dels: Option<&RoaringBitmap>) -> EsResult<Option<
     req.extend(filter.iter().map(|c| &**c));
     let mut base: Option<RoaringBitmap> = None;
     for c in req {
+        crate::util::in_time();
         let r = c.bitmap(None)?;
         let x = match base.take() {
             None => r,
@@ -3130,7 +3164,9 @@ fn scored_topk_run(
             s.set_min_competitive(t);
         }
         let mut d = s.doc();
+        let mut pace = crate::util::Pace::default();
         while d != NO_MORE {
+            pace.step(1);
             if dels.is_some_and(|x| x.contains(d)) {
                 d = s.next();
                 continue;

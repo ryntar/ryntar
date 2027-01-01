@@ -495,8 +495,7 @@ fn by_path(run: &mut Run, this: &V, path: &str, or: Option<&V>) -> EsResult<V> {
         return Err(thrown("illegal_argument_exception", "Missing path"));
     }
     let mut at = this.clone();
-    let parts: Vec<&str> = path.split('.').collect();
-    for (i, p) in parts.iter().enumerate() {
+    for (i, p) in path.split('.').enumerate() {
         run.tick()?;
         let next = match &at {
             V::Map(m) => m.borrow().get(p).cloned(),
@@ -1008,15 +1007,43 @@ fn on_vals(run: &mut Run, this: &V, d: &Vals, name: &str, a: &[V]) -> EsResult<O
         | "arcDistanceWithDefault"
         | "planeDistanceWithDefault"
         | "geohashDistanceWithDefault" => return host::distance(d, name, a).map(Some),
-        "getCentroid" | "getLabelPosition" if a.is_empty() => d.first()?,
+        "getCentroid" | "getLabelPosition" if a.is_empty() => {
+            let all = d.list();
+            let at = |v: &V| match v {
+                V::Map(m) => {
+                    let m = m.borrow();
+                    let of = |k: &str| m.get(k).and_then(as_f64);
+                    Some((of("lat")?, of("lon")?))
+                }
+                _ => None,
+            };
+            let points: Vec<(f64, f64)> = all.iter().filter_map(at).collect();
+            let n = points.len() as f64;
+            let sum = points.iter().fold((0.0, 0.0), |s, p| (s.0 + p.0, s.1 + p.1));
+            let mid = (sum.0 / n, sum.1 / n);
+            match (points.len(), name) {
+                (0, _) => V::Null,
+                (1, _) => d.first()?,
+                (_, "getCentroid") => super::point_of(mid.0, mid.1),
+                // (the one of them that is nearest to the middle)
+                _ => {
+                    let far = |p: &(f64, f64)| crate::geo::haversine_m(mid.0, mid.1, p.0, p.1);
+                    let near = points.iter().min_by(|a, b| far(a).total_cmp(&far(b)));
+                    near.map_or(V::Null, |p| super::point_of(p.0, p.1))
+                }
+            }
+        }
         "getMagnitude" | "getVectorValue" => {
-            let v = host::vector_of(&d.first_vector()?)?;
+            let first = d.first_vector()?;
+            let v = host::vector_of(&first)?;
+            let bits = matches!(&first, V::Obj(o) if matches!(&*o.borrow(), Obj::Vector(_, 2)));
             match name {
-                "getMagnitude" => V::F32(host::magnitude(&v) as f32),
+                "getMagnitude" => V::F32(host::magnitude(&v, bits) as f32),
                 _ => host::floats(&v)?,
             }
         }
         "contains" | "indexOf" | "lastIndexOf" | "subList" | "listIterator" => {
+            copied(d.len())?;
             let l = Shared::new(d.list());
             return on_list(run, &V::List(l.clone()), &l, name, a, false);
         }
@@ -1079,6 +1106,7 @@ fn on_set(run: &mut Run, this: &V, s: &Shared<Table<()>>, name: &str, a: &[V]) -
                     let o = o.borrow();
                     work_checked(o.len())?;
                     let mut s = s.changing()?;
+                    s.reserve(o.len())?;
                     for (k, _) in o.in_place_for(&s) {
                         grown(s.len(), "set")?;
                         s.takes(k, true)?;
@@ -1491,7 +1519,9 @@ fn on_map(run: &mut Run, this: &V, m: &Shared<Table<V>>, name: &str, a: &[V], va
         }
         ("replace", [k, v]) => {
             let k = asked(m, k)?;
-            match m.borrow().at(&k).is_some() {
+            // (looked at before: it is changed next)
+            let there = m.borrow().at(&k).is_some();
+            match there {
                 true => store(run, k, v.clone())?,
                 false => V::Null,
             }
@@ -1616,7 +1646,6 @@ pub fn made_of(class: &str, a: &[V]) -> EsResult<Option<V>> {
             [] => Vec::new(),
             _ => given(a, 0)?,
         };
-        made(64);
         Ok(V::List(Shared::new(l).of_kind(kind)))
     };
     let of_map = |mut t: Table<V>, kind: Kind| -> EsResult<V> {
@@ -1629,7 +1658,6 @@ pub fn made_of(class: &str, a: &[V]) -> EsResult<Option<V>> {
             Some(V::Null) => return Err(null()),
             Some(v) => return Err(call::class_cast(v, "java.util.Map")),
         }
-        made(64);
         Ok(V::Map(Shared::new(t).of_kind(kind)))
     };
     let of_set = |hashed: bool| -> EsResult<V> {
@@ -1645,7 +1673,6 @@ pub fn made_of(class: &str, a: &[V]) -> EsResult<Option<V>> {
         for v in &l {
             t.insert(v.key()?, ());
         }
-        made(64);
         Ok(V::set(t))
     };
     // (an order of the keys other than their own is not kept)
@@ -1951,7 +1978,7 @@ pub fn fixed(run: &mut Run, class: &str, name: &str, a: &[V]) -> EsResult<Option
                 })
             }
             ("requireNonNull", [x, ..]) => x.clone(),
-            ("compare", [x, y, by]) => match call::identical(x, y) {
+            ("compare", [x, y, by]) => match call::identical(x, y)? {
                 true => V::I32(0),
                 false => V::I32(run.int_of(by, &[x.clone(), y.clone()])?),
             },

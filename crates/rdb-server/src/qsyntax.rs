@@ -219,7 +219,8 @@ impl Lexer {
         out.push((k::PLUS, self.word(i, "+", read)));
         out.push((k::MINUS, self.word(i, "-", read)));
         out.push((k::BAREOPER, {
-            *read = (*read).max(i + 2);
+            // (the character after it is read only when this one begins an operator)
+            *read = (*read).max(i + 1 + matches!(self.ch(i), Some('+' | '-' | '!')) as usize);
             match (self.ch(i), self.ch(i + 1)) {
                 (Some('+' | '-' | '!'), Some(c)) if is_ws(c) => Match::Len(2),
                 _ => Match::None,
@@ -477,8 +478,9 @@ impl Lexer {
         let cur_pos = last - start;
         let mut column = self.cols[last];
         let eof = read >= n || last >= n;
+        let line = 1 + (eof && matches!(self.s.get(last - 1), Some('\n' | '\r'))) as usize;
         let (encountered, after) = if eof {
-            column += 1;
+            column = if line > 1 { 0 } else { column + 1 };
             let after: String = if cur_pos <= 1 {
                 String::new()
             } else {
@@ -494,7 +496,7 @@ impl Lexer {
             };
             (format!("'{}' ({}),", escape(&c.to_string()), c as u32), after)
         };
-        let mut message = format!("Lexical error at line 1, column {column}.  Encountered: {encountered}");
+        let mut message = format!("Lexical error at line {line}, column {column}.  Encountered: {encountered}");
         if !after.is_empty() {
             message.push_str(&format!(" after prefix \"{}\"", escape(&after)));
         }
@@ -1091,8 +1093,10 @@ impl Parser {
 mod tests {
     #[test]
     fn deep_nesting_does_not_recurse() {
-        let q = format!("{}a{}", "(".repeat(200_000), ")".repeat(200_000));
+        // (fewer tokens than MAX_TOKENS, so that the depth is what ends it)
+        let q = format!("{}a{}", "(".repeat(30_000), ")".repeat(30_000));
         assert!(check(&q).is_none());
+        assert!(check(&format!("{q} \"a")).is_some());
     }
 
     use super::check;

@@ -7,6 +7,16 @@ use std::net::TcpStream;
 use std::path::PathBuf;
 use std::time::Duration;
 
+/// How many times as slow as usual the program under test may be: `RDB_TEST_SLOW` (a sanitizer makes it ten times as slow).
+pub fn slow() -> u64 {
+    std::env::var("RDB_TEST_SLOW").map_or(1, |v| v.parse().unwrap())
+}
+
+/// A limit of time: so many seconds, or more where all is [`slow`].
+pub fn secs(n: u64) -> Duration {
+    Duration::from_secs(n * slow())
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum V {
     S(String),
@@ -36,7 +46,7 @@ pub struct Cli {
 impl Cli {
     pub fn new(addr: std::net::SocketAddr) -> Cli {
         let s = TcpStream::connect(addr).unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s.set_read_timeout(Some(secs(10))).unwrap();
         Cli {
             r: BufReader::new(s.try_clone().unwrap()),
             w: s,

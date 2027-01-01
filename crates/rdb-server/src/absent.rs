@@ -1,7 +1,7 @@
 //! Features of Elasticsearch that this server does not have, for a client that asks what there is of them: nothing.
 //! Only questions are answered; a request that would make something of theirs is refused as any unknown one.
 use crate::api::Server;
-use crate::error::{EsError, EsResult};
+use crate::error::EsResult;
 use crate::http::Response;
 use serde_json::{json, Value as J};
 
@@ -11,16 +11,10 @@ pub fn answer(srv: &Server, method: &str, parts: &[&str]) -> Option<EsResult<Res
         // (the monitoring data of another product, when its collection is off)
         ("POST" | "PUT", ["_monitoring", "bulk"]) => json!({"took": 0, "ignored": true, "errors": false}),
         ("GET", ["_remote", "info"]) => json!({}),
-        ("GET", ["_inference"] | ["_inference", "_all"]) => json!({"endpoints": []}),
         ("GET", ["_streams", "status"]) => {
             let off = json!({"enabled": false});
             json!({"logs": off, "logs.ecs": off, "logs.otel": off})
         }
-        ("GET", ["_transform"] | ["_transform", "_stats"]) => json!({"count": 0, "transforms": []}),
-        ("GET", ["_transform", id] | ["_transform", id, "_stats"]) => match id.contains('*') || *id == "_all" {
-            true => json!({"count": 0, "transforms": []}),
-            false => return Some(Err(no_transform(id))),
-        },
         ("GET", ["_xpack", "usage"]) => {
             let given = features();
             let one = |(k, v): (&String, &J)| (k.clone(), v.clone());
@@ -41,14 +35,6 @@ pub fn answer(srv: &Server, method: &str, parts: &[&str]) -> Option<EsResult<Res
         _ => return None,
     };
     Some(Ok(Response::json(200, crate::util_fmt::to_vec(&v))))
-}
-
-fn no_transform(id: &str) -> EsError {
-    EsError::new(
-        404,
-        "resource_not_found_exception",
-        format!("Transform with id [{id}] could not be found"),
-    )
 }
 
 fn cluster(matching: Option<Result<bool, String>>) -> J {
@@ -74,7 +60,16 @@ pub fn features() -> J {
         }
     };
     add(
-        &["data_streams", "enrich", "eql", "esql", "ilm", "slm", "spatial", "sql"],
+        &[
+            "data_streams",
+            "enrich",
+            "eql",
+            "esql",
+            "ilm",
+            "spatial",
+            "sql",
+            "transform",
+        ],
         true,
         true,
     );
@@ -93,7 +88,7 @@ pub fn features() -> J {
         "monitoring",
         "rollup",
         "searchable_snapshots",
-        "transform",
+        "slm",
         "universal_profiling",
         "voting_only",
         "watcher",

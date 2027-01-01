@@ -93,9 +93,65 @@ fn stored(v: &mut J, srv: &Server) -> EsResult<()> {
     }
 }
 
+/// Puts the queries of `wrapper` queries in their places: what stands in them is prepared as any other. One that cannot be
+/// read stays, and is refused where queries are read.
+fn unwrap(v: &mut J, mut depth: usize) -> EsResult<()> {
+    deeper(&mut depth)?;
+    match v {
+        J::Object(o) => {
+            let wrapped = (o.len() == 1)
+                .then(|| {
+                    o.get("wrapper")?
+                        .as_object()
+                        .filter(|w| w.len() == 1)?
+                        .get("query")?
+                        .as_str()
+                })
+                .flatten()
+                .and_then(|q| crate::auth::base64_decode(q.trim()))
+                .and_then(|q| crate::jsonin::from_slice::<J>(&q).ok())
+                .filter(J::is_object);
+            if let Some(q) = wrapped {
+                *v = q;
+                return unwrap(v, depth);
+            }
+            for (k, x) in o.iter_mut() {
+                let other = matches!(
+                    k.as_str(),
+                    "terms" | "geo_shape" | "params" | "more_like_this" | "_source"
+                );
+                if !is_leaf(k) && !other {
+                    unwrap(x, depth)?;
+                }
+            }
+            Ok(())
+        }
+        J::Array(a) => a
+            .iter_mut()
+            .filter(|x| !x.is_number())
+            .try_for_each(|x| unwrap(x, depth)),
+        _ => Ok(()),
+    }
+}
+
+/// Whether a `wrapper` is mentioned anywhere.
+fn has_wrapper(v: &J) -> bool {
+    match v {
+        J::Object(o) => o.contains_key("wrapper") || o.values().any(has_wrapper),
+        J::Array(a) => a.iter().any(has_wrapper),
+        _ => false,
+    }
+}
+
 pub fn rewrite(srv: &Server, body: &mut J, default_index: Option<&str>) -> EsResult<Rewritten> {
     let mut out = Rewritten::default();
+    if has_wrapper(body) {
+        unwrap(body, 0)?;
+    }
     crate::painless::from_client(body)?;
+    if let Some(b) = body.get_mut("indices_boost") {
+        boosts(srv, b)?;
+    }
     for key in ["aggs", "aggregations"] {
         if let Some(a) = body.get_mut(key) {
             crate::aggs::scripts::stored(a, &|def| srv.script_def(def)).map_err(|e| match e.at.is_some() {
@@ -130,6 +186,7 @@ pub fn rewrite(srv: &Server, body: &mut J, default_index: Option<&str>) -> EsRes
             })?;
         }
     }
+    crate::semantic::rewrite(srv, body, default_index)?;
     if !mentions(body) {
         return Ok(out);
     }
@@ -362,6 +419,7 @@ fn query(srv: &Server, v: &mut J, default_index: Option<&str>, mut depth: usize)
         {
             let (k, x) = o.iter().next().map(|(k, x)| (k.clone(), x.clone())).unwrap_or_default();
             let target = default_index.unwrap_or("_all");
+            one_more()?;
             *v = match k.as_str() {
                 "has_child" => crate::join::has_child(srv, target, &x)?,
                 "has_parent" => crate::join::has_parent(srv, target, &x)?,
@@ -372,6 +430,7 @@ fn query(srv: &Server, v: &mut J, default_index: Option<&str>, mut depth: usize)
         // Elasticsearch)
         J::Object(o) if o.len() == 1 && o.contains_key("percolate") => {
             let mut unused = crate::percolate::Slots::default();
+            one_more()?;
             *v = crate::percolate::rewrite(srv, default_index.unwrap_or("_all"), &o["percolate"], &mut unused)?;
         }
         // (a field may be called so too)
@@ -460,6 +519,15 @@ fn forget() {
     FETCHED.take();
 }
 
+/// Counts a search that is a part of the request, with its lookups: each is a clause at least.
+fn one_more() -> EsResult<()> {
+    crate::util::in_time();
+    crate::query::limits::check_clauses(FETCHED.with_borrow_mut(|f| {
+        f.lookups += 1;
+        f.lookups
+    }))
+}
+
 /// The searches on this thread are parts of one request while it lives, as those of an `_msearch` and those within a
 /// query are: what their `rule` queries may take is counted together.
 pub struct OneRequest(std::marker::PhantomData<*const ()>);
@@ -494,6 +562,36 @@ fn values_at(source: &J, path: &str) -> Vec<J> {
     let mut found = Vec::new();
     crate::hitfields::source_values(source, path, &mut found);
     found.into_iter().cloned().collect()
+}
+
+/// Puts the names of the indices in place of the aliases that `indices_boost` names; the shards know of none.
+fn boosts(srv: &Server, given: &mut J) -> EsResult<()> {
+    let list: Vec<(String, J)> = match given {
+        J::Object(o) => std::mem::take(o).into_iter().collect(),
+        J::Array(a) if a.iter().all(|e| e.as_object().is_some_and(|o| o.len() == 1)) => std::mem::take(a)
+            .into_iter()
+            .filter_map(|e| match e {
+                J::Object(o) => o.into_iter().next(),
+                _ => None,
+            })
+            .collect(),
+        // (the parser says what is wrong)
+        _ => return Ok(()),
+    };
+    let cat = srv.cat();
+    let mut out = Vec::with_capacity(list.len());
+    let mut seen = std::collections::HashSet::new();
+    for (name, boost) in list {
+        for i in cat.resolve(&name, false)? {
+            crate::util::try_name_steps(4)?;
+            // (the first that names an index holds)
+            if seen.insert(i.name.clone()) {
+                out.push(serde_json::json!({ i.name.as_str(): boost }));
+            }
+        }
+    }
+    *given = J::Array(out);
+    Ok(())
 }
 
 fn terms_lookup(srv: &Server, terms: &mut J) -> EsResult<()> {

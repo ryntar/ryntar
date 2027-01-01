@@ -229,8 +229,9 @@ impl Exact {
             q = q.mul(&Whole::from(10u64))?.add(&Whole::from(end))?;
             s += 1;
         }
-        let out = Exact::of(q, scale(s)?).round(if digits == 0 { 0 } else { places }, mode)?;
-        match r.is_zero() {
+        let all = Exact::of(q, scale(s)?);
+        let out = all.round(if digits == 0 { 0 } else { places }, mode)?;
+        match r.is_zero() && out.order(&all).is_eq() {
             true => {
                 let out = out.stripped(wanted)?;
                 match (out.scale as i64) < wanted {

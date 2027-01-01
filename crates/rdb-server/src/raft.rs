@@ -25,7 +25,9 @@ pub trait StateMachine: Send + Sync {
     fn write_snapshot(&self, w: &mut dyn std::io::Write) -> serde_json::Result<()> {
         serde_json::to_writer(w, &self.snapshot())
     }
-    fn restore(&self, snap: &str);
+    /// Reads a state. What is given back puts it in the place of the one there is: one that cannot be read changes
+    /// nothing.
+    fn restore(&self, snap: &str) -> EsResult<Box<dyn FnOnce() + '_>>;
 }
 
 /// A command in the log. It is a text there, shared by all who send, write or apply it: as a tree it takes many times
@@ -255,6 +257,8 @@ struct Inner {
     journal: Option<Journal>,
     /// the node stops: the state is in its file alone, which the versions before read too
     closed: bool,
+    /// the log was not compacted: when it is tried again
+    compact_after: Option<std::time::Instant>,
     role: Role,
     leader: Option<String>,
     /// a follower: it has all that its leader said was decided, in the last message of the leader
@@ -458,7 +462,12 @@ impl Raft {
         let rr = r.clone();
         rdb_common::thread::Builder::new()
             .name("raft".into())
-            .spawn(move || rr.run())
+            .spawn(move || {
+                let ended = |why: &str| {
+                    rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Error, "raft: a step failed, going on"; error = why);
+                };
+                rdb_common::thread::kept(|| rr.clone().run(), ended);
+            })
             .map_err(|e| EsError::new(500, "exception", e.to_string()))?;
         Ok(r)
     }
@@ -482,7 +491,8 @@ impl Raft {
             Err(e) => return Err(fail(e.to_string())),
         };
         if p.snap_index > 0 {
-            sm.restore(p.snap.get());
+            sm.restore(p.snap.get())
+                .map_err(|e| fail(format!("its snapshot cannot be read: {}", e.reason)))?();
         }
         let applied = p.snap_index;
         let agent = crate::tls::peer_agent(ureq::AgentBuilder::new())
@@ -498,6 +508,7 @@ impl Raft {
                 dirty: false,
                 journal: None,
                 closed: false,
+                compact_after: None,
                 role: Role::Follower,
                 leader: None,
                 has_all: false,
@@ -586,10 +597,21 @@ impl Raft {
             std::fs::File::open(dir).and_then(|d| d.sync_all()).map_err(io)?;
             Ok(())
         };
+        // (a file that nothing names yet goes again if this fails: on a full disk one would be left by each try)
+        struct Unnamed(Option<PathBuf>);
+        impl Drop for Unnamed {
+            fn drop(&mut self) {
+                if let Some(p) = self.0.take() {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
+        let mut unnamed = [Unnamed(None), Unnamed(Some(self.path.with_extension("tmp")))];
         let journal = if closed {
             None
         } else {
             let number = self.journals.fetch_add(1, Ordering::Relaxed) + 1;
+            unnamed[0].0 = Some(Self::journal_path(dir, number));
             let file = std::fs::File::create(Self::journal_path(dir, number)).map_err(io)?;
             file.sync_all().map_err(io)?;
             // (it is there before the state file names it)
@@ -623,6 +645,7 @@ impl Raft {
         f.sync_all().map_err(io)?;
         drop(f);
         std::fs::rename(&tmp, &self.path).map_err(io)?;
+        unnamed.iter_mut().for_each(|u| u.0 = None);
         sync_dir()?;
         // (those of the files before; one that stays is deleted the next time)
         let own = journal.as_ref().map(|j| Self::journal_path(dir, j.number));
@@ -778,21 +801,23 @@ impl Raft {
     }
 
     /// Asks the other voters `what` and counts those for whom `grants` says yes to the answer (none: the peer does not
-    /// know the question). Whether they are a majority with this node, before its deadline and while `waits`.
+    /// know the question). Whether they are `need` with this node, before its deadline and while `waits`.
     fn ask(
         self: &Arc<Self>,
         what: &'static str,
         req: J,
+        need: usize,
         grants: impl Fn(&mut Inner, Option<&J>) -> bool + Copy + Send + 'static,
         waits: impl Fn(&Inner) -> bool,
     ) -> bool {
         let (tx, votes) = rdb_common::sync::mpsc::channel();
         for (_, addr) in self.peers.iter().filter(|p| p.0 != self.id) {
             let (me, addr, req, tx) = (self.clone(), addr.clone(), req.clone(), tx.clone());
-            rdb_common::thread::spawn(move || {
+            let ask = move || {
                 let answer = match me.rpc_or_status(&addr, what, &req) {
                     Ok(r) => Some(Some(r)),
-                    Err(Some(400..=499)) => Some(None),
+                    // (what a master of an older version answers to a path it does not know)
+                    Err(Some(400 | 404 | 405)) => Some(None),
                     Err(_) => None,
                 };
                 let granted = answer.is_some_and(|r| {
@@ -805,13 +830,15 @@ impl Raft {
                     grants(&mut i, r.as_ref())
                 });
                 let _ = tx.send(granted);
-            });
+            };
+            // (without a thread it is a voter that does not answer)
+            let _ = rdb_common::thread::Builder::new().spawn(ask);
         }
         drop(tx);
         // (a majority decides: a voter that hangs is not waited for)
         let end = self.lock().deadline;
         let mut n = 1;
-        while n < self.quorum() && Instant::now() < end {
+        while n < need && Instant::now() < end {
             match votes.recv_timeout(Duration::from_millis(50)) {
                 Ok(granted) => n += usize::from(granted),
                 Err(rdb_common::sync::mpsc::RecvTimeoutError::Disconnected) => break,
@@ -820,13 +847,16 @@ impl Raft {
                 Err(_) => {}
             }
         }
-        n >= self.quorum()
+        n >= need
     }
 
     /// Stands for election if a majority would vote for it. A node that was cut off, or stood still, hears here that the
     /// others have a leader: a new term of its own would depose that one (Raft §9.6; Elasticsearch's `PreVoteCollector`).
+    ///
+    /// A node without any state begins a cluster only when all voters say that there is none yet: masters that were added
+    /// to one, or lost their disks, could be a majority by themselves and begin a second one beside the first.
     fn stand(self: &Arc<Self>) {
-        let (term, req) = {
+        let (term, req, need) = {
             let mut i = self.lock();
             if i.role == Role::Leader || Instant::now() <= i.deadline {
                 return;
@@ -836,13 +866,21 @@ impl Raft {
             let li = i.last_index();
             let lt = i.term_at(li).unwrap_or(0);
             let req = json!({"term": i.p.term + 1, "candidate": self.id, "last_index": li, "last_term": lt});
-            (i.p.term, req)
+            (i.p.term, req, if li == 0 { self.peers.len() } else { self.quorum() })
         };
         let waits = move |i: &Inner| i.leader.is_none() && i.p.term == term;
         // (a master of version 1.3.2 or older knows only the vote itself: it is asked for that, as before)
         let grants = |_: &mut Inner, r: Option<&J>| r.is_none_or(|r| r["granted"] == true);
-        if self.ask("prevote", req, grants, waits) && waits(&self.lock()) {
-            self.campaign();
+        if self.ask("prevote", req, need, grants, waits) && waits(&self.lock()) {
+            return self.campaign();
+        }
+        // (now and then: it is asked every second or two)
+        static VAIN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if need > self.quorum()
+            && waits(&self.lock())
+            && VAIN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 30 == 10
+        {
+            rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Warn, "raft: this master has no state yet and waits until all masters answer, or one of a cluster leads"; masters = self.peers.len() as u64);
         }
     }
 
@@ -865,7 +903,7 @@ impl Raft {
         let grants = move |i: &mut Inner, r: Option<&J>| {
             r.is_some_and(|r| r["granted"] == true) && i.role == Role::Candidate && i.p.term == term
         };
-        let won = self.ask("vote", req, grants, |i| i.role == Role::Candidate);
+        let won = self.ask("vote", req, self.quorum(), grants, |i| i.role == Role::Candidate);
         let mut i = self.lock();
         if won && i.role == Role::Candidate && i.p.term == term {
             // an empty entry of the current term: commits entries of previous terms (Raft §5.4.2)
@@ -908,18 +946,20 @@ impl Raft {
             let (pid, addr) = (pid.clone(), addr.clone());
             let me = self.clone();
             let tx = tx.clone();
-            rdb_common::thread::spawn(move || {
-                struct Done(Arc<Raft>, String);
-                impl Drop for Done {
-                    fn drop(&mut self) {
-                        self.0.sending().remove(&self.1);
-                    }
+            struct Done(Arc<Raft>, String);
+            impl Drop for Done {
+                fn drop(&mut self) {
+                    self.0.sending().remove(&self.1);
                 }
-                let done = Done(me.clone(), pid.clone());
+            }
+            let done = Done(me.clone(), pid.clone());
+            let send = move || {
                 me.replicate(&pid, &addr);
                 drop(done);
                 let _ = tx.send(());
-            });
+            };
+            // (without a thread it is sent with the next heartbeat)
+            let _ = rdb_common::thread::Builder::new().spawn(send);
         }
         drop(tx);
         while answers.recv_timeout(HEARTBEAT.saturating_sub(start.elapsed())).is_ok() {
@@ -1008,7 +1048,7 @@ impl Raft {
             // (a follower hears the leader when a message has come whole: until then it is told that there is one)
             false => rdb_common::thread::scope(|s| {
                 let (done, over) = rdb_common::sync::mpsc::channel::<()>();
-                s.spawn(move || {
+                let _ = s.try_spawn(move || {
                     use rdb_common::sync::mpsc::RecvTimeoutError::Timeout;
                     while matches!(over.recv_timeout(HEARTBEAT), Err(Timeout)) {
                         self.beat(pid, addr, term);
@@ -1113,7 +1153,12 @@ impl Raft {
         }
         // log compaction by snapshot
         let bytes = || i.p.log.iter().map(|e| e.cmd.get().len()).sum::<usize>();
-        if i.applied > i.p.snap_index && (i.p.log.len() > COMPACT_EVERY || bytes() > COMPACT_BYTES) {
+        // (one that failed is not tried again at once: each try writes the whole state, and the disk may be full)
+        let now = std::time::Instant::now();
+        if i.applied > i.p.snap_index
+            && i.compact_after.is_none_or(|t| now >= t)
+            && (i.p.log.len() > COMPACT_EVERY || bytes() > COMPACT_BYTES)
+        {
             let upto = i.applied;
             let np = Persist {
                 term: i.p.term,
@@ -1126,9 +1171,16 @@ impl Raft {
             // swap only after the compacted state is durable; on error keep the longer log and retry later
             // (the state goes into the file as it is, and its text is made when the one before is gone: this thread cannot
             // be refused, and has the tree and one text at the most. The lock is held, nothing changes it meanwhile)
-            if let Ok(journal) = self.write_with(&np, i.closed, &|w| self.sm.write_snapshot(w)) {
-                i.replace(np, journal);
-                i.p.snap = self.sm.snapshot().into();
+            match self.write_with(&np, i.closed, &|w| self.sm.write_snapshot(w)) {
+                Ok(journal) => {
+                    i.replace(np, journal);
+                    i.p.snap = self.sm.snapshot().into();
+                    i.compact_after = None;
+                }
+                Err(e) => {
+                    rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Warn, "raft: the log was not compacted"; err = e.as_str());
+                    i.compact_after = Some(std::time::Instant::now() + Duration::from_secs(10));
+                }
             }
         }
         self.cv.notify_all();
@@ -1290,12 +1342,22 @@ impl Raft {
                         Vec::new()
                     },
                 };
+                let restored = match !keep || i.applied < si {
+                    true => match self.sm.restore(np.snap.get()) {
+                        Ok(f) => Some(f),
+                        Err(e) => {
+                            rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Error, "raft: the state of the master cannot be read"; error = e.reason.as_str());
+                            return retry(&i);
+                        }
+                    },
+                    false => None,
+                };
                 match self.write(&np, i.closed) {
                     Ok(journal) => i.replace(np, journal),
                     Err(_) => return retry(&i),
                 }
-                if !keep || i.applied < si {
-                    self.sm.restore(i.p.snap.get());
+                if let Some(f) = restored {
+                    f();
                     i.applied = si;
                 }
                 // (that may have taken longer than the leader has to be heard: nobody could tell of it meanwhile)
@@ -1322,7 +1384,10 @@ impl Raft {
             };
         }
         let last_new = prev + entries.len() as u64;
-        i.has_all = req.commit <= last_new;
+        // (a sign of life says nothing of the log)
+        if prev > 0 || !entries.is_empty() {
+            i.has_all = req.commit <= last_new;
+        }
         for (k, e) in entries.into_iter().enumerate() {
             let idx = prev + 1 + k as u64;
             if idx <= i.p.snap_index {
@@ -1446,11 +1511,15 @@ impl Raft {
                     Ok(r) => {
                         let v: J =
                             crate::util::read_deep(r.into_string().unwrap_or_default().as_bytes()).unwrap_or(J::Null);
-                        return Ok(v["result"].clone());
+                        let why = "outcome of the cluster state update is unknown: the answer of the leader broke off";
+                        let broken = || EsError::new(503, "failed_to_commit_cluster_state_exception", why);
+                        return v.get("result").cloned().ok_or_else(broken);
                     }
                     // the request never reached the leader: nothing was appended, retrying is safe
                     Err(ureq::Error::Transport(t))
                         if matches!(t.kind(), ureq::ErrorKind::ConnectionFailed | ureq::ErrorKind::Dns) => {}
+                    // (another node is at this address by now: it has done nothing)
+                    Err(ureq::Error::Status(crate::cluster::MISDIRECTED, _)) => {}
                     // the leader answered with an error: report it, the command may already be in its log,
                     // so re-proposing could apply it twice
                     Err(ureq::Error::Status(code, r)) => {
@@ -1495,8 +1564,9 @@ mod tests {
         fn snapshot(&self) -> Box<RawValue> {
             text_of(&*self.0.lock().unwrap())
         }
-        fn restore(&self, snap: &str) {
-            *self.0.lock().unwrap() = crate::jsonin::from_str(snap).unwrap();
+        fn restore(&self, snap: &str) -> EsResult<Box<dyn FnOnce() + '_>> {
+            let of = crate::jsonin::from_str(snap).map_err(|e| EsError::illegal(e.to_string()))?;
+            Ok(Box::new(move || *self.0.lock().unwrap() = of))
         }
     }
 
@@ -1624,6 +1694,21 @@ mod tests {
         // a newer term is taken over from the answer: else none of two nodes would ever ask in the right one
         let later = r#"{"term": 7, "granted": false}"#;
         assert_eq!(stood("behind", peer("200 OK", later), "127.0.0.1:1".into()), (7, false));
+    }
+
+    /// Masters added to a cluster are a majority of the new list, and know nothing of the one that has the state.
+    #[test]
+    fn a_first_leader_needs_the_word_of_all_masters() {
+        let new = || peer("200 OK", r#"{"term": 0, "granted": true}"#);
+        for (name, other, leads) in [("alone", "127.0.0.1:1".to_string(), false), ("first", new(), true)] {
+            let (mut r, _, dir) = node(name);
+            (r.peers[1].1, r.peers[2].1) = (new(), other);
+            let r = Arc::new(r);
+            r.lock().deadline = Instant::now().checked_sub(Duration::from_millis(1)).unwrap();
+            r.stand();
+            assert_eq!(r.is_leader(), leads, "{name}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     /// Changes go into the journal, not into a new state file, and a restart has them all, up to one that was not

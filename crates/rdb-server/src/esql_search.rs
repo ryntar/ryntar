@@ -14,7 +14,7 @@ use super::{fold, rows, unsupported, verification, Col, Ctx, Fun, Origin, Plan, 
 use crate::error::{EsError, EsResult};
 use serde_json::{json, Value as J};
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// The field of an index that a column is.
@@ -395,8 +395,9 @@ impl Ctx<'_> {
             (V::M(all), Ty::Keyword | Ty::Text) => {
                 let hex = |v: &V| match v {
                     V::S(s) => {
-                        let each: Vec<String> = s.bytes().map(|b| format!("{b:x}")).collect();
-                        format!("[{}]", each.join(" "))
+                        crate::memgov::take(6 * s.len(), "esql"); // (the text grows by doubling)
+                        let each = s.bytes().fold(String::new(), |o, b| o + &format!("{b:x} "));
+                        format!("[{}]", each.trim_end())
                     }
                     v => written_plain(v),
                 };
@@ -541,8 +542,7 @@ impl Ctx<'_> {
     fn compile_quietly(&self, n: &Node) -> Option<(E, Ty)> {
         let Ast::Call(name, args) = &n.ast else { return None };
         let Ast::Val(v, t) = &args[0].ast else { return None };
-        self.applied(n, name, vec![(E::Lit(v.copy()), *t, args[0].clone())])
-            .ok()
+        self.applied(n, name, vec![(E::Lit(v.copy()), *t, &args[0])]).ok()
     }
 }
 
@@ -1058,7 +1058,10 @@ pub(super) fn settle(p: &mut Plan) -> EsResult<()> {
     let first = fields.len();
     fields.push((rows::ANSWERS.to_string(), Ty::Boolean));
     p.metas += 1;
-    let questions = RefCell::new(std::mem::take(&mut s.questions));
+    let questions = std::mem::take(&mut s.questions);
+    let known = questions.iter().enumerate();
+    let known: HashMap<(String, bool), usize> = known.map(|(i, (x, s))| ((x["query"].to_string(), *s), i)).collect();
+    let questions = RefCell::new((questions, known));
     let mut place = Some(first);
     let mut width = first + 1;
     for (k, step) in p.steps.iter_mut().enumerate() {
@@ -1067,13 +1070,12 @@ pub(super) fn settle(p: &mut Plan) -> EsResult<()> {
         let mut one = |e: &E| match e {
             E::Col(i) => Some(E::Col(moved(*i))),
             E::Asked(q, scored) => {
-                let mut all = questions.borrow_mut();
-                let i = all.iter().position(|(x, s)| s == scored && x["query"] == **q);
-                let i = i.unwrap_or_else(|| {
+                let (all, known) = &mut *questions.borrow_mut();
+                let i = known.entry((q.to_string(), *scored)).or_insert_with(|| {
                     all.push((json!({"query": **q}), *scored));
                     all.len() - 1
                 });
-                Some(E::Answer(at, i))
+                Some(E::Answer(at, *i))
             }
             _ => None,
         };
@@ -1101,7 +1103,15 @@ pub(super) fn settle(p: &mut Plan) -> EsResult<()> {
     if let Some(at) = place {
         p.steps.push(Step::Project((0..width).filter(|i| *i != at).collect()));
     }
-    s.questions = questions.into_inner();
+    s.questions = questions.into_inner().0;
+    // (each is a search of its own; as many as a query may have clauses)
+    const MOST: usize = 1024;
+    if s.questions.len() > MOST {
+        return Err(EsError::illegal(format!(
+            "[{}] different full text conditions, more than the limit of [{MOST}]",
+            s.questions.len()
+        )));
+    }
     p.searches = s;
     Ok(())
 }

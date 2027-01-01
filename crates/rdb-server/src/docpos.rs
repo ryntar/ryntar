@@ -4,10 +4,13 @@
 
 use serde_json::Value as J;
 
+/// Line and column.
+type Place = (usize, usize);
+
 /// The place of the first value at the dotted `path` (arrays are transparent) that equals `want`: (line and
 /// column of where the parser stands after reading it, line and column where it starts
-/// (and right after it).
-pub fn locate3(raw: &[u8], path: &str, want: &J) -> Option<((usize, usize), (usize, usize), (usize, usize))> {
+/// (and right after it), line and column where its name starts.
+pub fn locate3(raw: &[u8], path: &str, want: &J) -> Option<(Place, Place, Place, Place)> {
     let text = std::str::from_utf8(raw).ok()?;
     let mut s = Scan {
         b: text.as_bytes(),
@@ -15,11 +18,12 @@ pub fn locate3(raw: &[u8], path: &str, want: &J) -> Option<((usize, usize), (usi
         path,
         want,
         found: None,
+        key: 0,
     };
     s.ws();
     s.value(Some(0));
     s.found
-        .map(|(end, start, after)| (lc(text, end), lc(text, start), lc(text, after)))
+        .map(|(end, start, after)| (lc(text, end), lc(text, start), lc(text, after), lc(text, s.key)))
 }
 
 /// Line and column (from 1, counted in characters) of a byte offset.
@@ -36,6 +40,8 @@ struct Scan<'a> {
     path: &'a str,
     want: &'a J,
     found: Option<(usize, usize, usize)>,
+    /// where the last name that completes the path starts
+    key: usize,
 }
 
 impl Scan<'_> {
@@ -94,8 +100,13 @@ impl Scan<'_> {
                     }
                     let k = match at {
                         Some(at) => {
+                            let start = self.i;
                             let k = self.string();
-                            self.below(at, &k)
+                            let below = self.below(at, &k);
+                            if below == Some(self.path.len()) {
+                                self.key = start;
+                            }
+                            below
                         }
                         None => {
                             self.skip_string();
@@ -147,7 +158,9 @@ impl Scan<'_> {
                 end = start;
             }
         }
-        if at == Some(self.path.len()) {
+        // (only what can be equal is read: a value within many arrays would be read for each of them)
+        let alike = (c == b'[', c == b'{') == (self.want.is_array(), self.want.is_object());
+        if alike && at == Some(self.path.len()) {
             let got: Option<J> = crate::jsonin::from_slice(&self.b[start..self.i.min(self.b.len())]).ok();
             if got.as_ref() == Some(self.want) {
                 // (on an object or array the parser stands on its opening bracket)

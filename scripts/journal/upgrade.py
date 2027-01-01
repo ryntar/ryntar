@@ -21,7 +21,9 @@ class Server:
                 if call("GET", "/_cluster/health")[0] == 200:
                     return
             except OSError:
-                time.sleep(0.02)
+                pass
+            time.sleep(0.02)
+        self.p.kill()
         sys.exit("the server does not start")
 
     def put(self, i, v):

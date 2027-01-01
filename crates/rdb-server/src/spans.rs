@@ -21,6 +21,8 @@ pub enum SpanQ {
     /// every term of the field a pattern matches (`span_multi`, intervals `prefix` / `wildcard` / `regexp`)
     Multi {
         matcher: Arc<TermMatcher>,
+        /// of a rule of `intervals`: the pattern goes through the analyzer, that of the name or of the field
+        analyzer: Option<Option<String>>,
     },
     /// text analyzed with the field's search analyzer (intervals `match`): its terms as a `Near`
     Text {
@@ -219,6 +221,9 @@ pub fn parse_span(name: &str, body: &J) -> EsResult<(String, SpanQ)> {
             options(&["include", "exclude", "dist", "pre", "post", "boost", "_name"])?;
             let (inc, exc) = (part("include")?, part("exclude")?);
             let field = same_field(name, [inc.0, exc.0])?;
+            if !body["dist"].is_null() && !(body["pre"].is_null() && body["post"].is_null()) {
+                return Err(bad("spanNot can either use [dist] or [pre] & [post] (or none)"));
+            }
             let dist = match body.get("dist") {
                 Some(x) if !x.is_null() => Some(distance("dist")?),
                 _ => None,
@@ -308,6 +313,7 @@ pub fn parse_span(name: &str, body: &J) -> EsResult<(String, SpanQ)> {
                 field.clone(),
                 SpanQ::Multi {
                     matcher: Arc::new(matcher),
+                    analyzer: None,
                 },
             ))
         }
@@ -332,15 +338,10 @@ fn parse_rule(rule: &J) -> EsResult<SpanQ> {
         return Err(EsError::unsupported("intervals [use_field]"));
     }
     // max_gaps: -1 (the default) — any distance
-    let gaps = match p.get("max_gaps").and_then(|x| x.as_i64()) {
-        None | Some(-1) => UNBOUNDED,
-        Some(n) if (0..=i32::MAX as i64).contains(&n) => n as u32,
-        Some(n) if n > 0 => {
-            return Err(bad(format!(
-                "[intervals] [max_gaps] is out of the range of an integer: [{n}]"
-            )));
-        }
-        Some(n) => {
+    let gaps = match crate::query::int_option("intervals", p, "max_gaps", -1)? {
+        -1 => UNBOUNDED,
+        n if n >= 0 => n as u32,
+        n => {
             return Err(EsError::illegal(format!(
                 "[max_gaps] must be -1 or a positive number, got [{n}]"
             )))
@@ -356,12 +357,15 @@ fn parse_rule(rule: &J) -> EsResult<SpanQ> {
         },
         "prefix" => SpanQ::Multi {
             matcher: Arc::new(TermMatcher::prefix(&text("prefix")?, false)),
+            analyzer: Some(p.get("analyzer").and_then(|x| x.as_str()).map(String::from)),
         },
         "wildcard" => SpanQ::Multi {
             matcher: Arc::new(TermMatcher::wildcard(&text("pattern")?, false)),
+            analyzer: Some(p.get("analyzer").and_then(|x| x.as_str()).map(String::from)),
         },
         "regexp" => SpanQ::Multi {
             matcher: Arc::new(TermMatcher::regexp(&text("pattern")?, false)?),
+            analyzer: Some(p.get("analyzer").and_then(|x| x.as_str()).map(String::from)),
         },
         "all_of" | "any_of" => {
             let parts: Vec<SpanQ> = p
@@ -536,7 +540,7 @@ fn bind<'a>(q: &SpanQ, tf: &'a TextField, of_index: &Dicts<'_>, terms: &mut Vec<
                 None => Node::Empty,
             }
         }
-        SpanQ::Multi { matcher } => {
+        SpanQ::Multi { matcher, .. } => {
             crate::memgov::check_search("span_multi")?;
             let mut lists = Vec::new();
             let dict = tf.terms()?;
@@ -667,6 +671,7 @@ impl Node<'_> {
                 for p in lists {
                     if let Ok(i) = p.docs.binary_search(&doc) {
                         let range = p.pos_start[i] as usize..p.pos_start[i + 1] as usize;
+                        crate::util::paced(1 + range.len());
                         out.extend(p.positions[range].iter().map(|&pos| Span {
                             start: pos,
                             end: pos + 1,
@@ -707,6 +712,9 @@ impl Node<'_> {
             }
             Node::Containing(big, little) => {
                 let little = little.spans(doc);
+                if little.is_empty() {
+                    return little;
+                }
                 let mut at = 0;
                 let mut out = Vec::new();
                 for b in big.spans(doc) {
@@ -723,6 +731,9 @@ impl Node<'_> {
             }
             Node::Within(little, big) => {
                 let big = big.spans(doc);
+                if big.is_empty() {
+                    return big;
+                }
                 let mut at = 0;
                 let mut out = Vec::new();
                 for l in little.spans(doc) {
@@ -774,6 +785,7 @@ fn merged(mut lists: Vec<Vec<Span>>) -> Vec<Span> {
         .map(|(i, l)| Reverse(((l[0].start, l[0].end), i)))
         .collect();
     while let Some(Reverse((_, i))) = next.pop() {
+        crate::util::paced(1);
         out.push(lists[i][at[i]]);
         at[i] += 1;
         if let Some(s) = lists[i].get(at[i]) {
@@ -793,6 +805,7 @@ fn ordered(lists: &[(u32, Vec<Span>)], slop: i64) -> Vec<Span> {
     };
     let mut at = vec![0usize; rest.len()];
     for s in first.iter().filter(|s| s.start >= *gap) {
+        crate::util::paced(1 + rest.len());
         let (mut end, mut width) = (s.end, 0u32);
         for ((gap, l), i) in rest.iter().zip(at.iter_mut()) {
             while l.get(*i).is_some_and(|n| n.start < end + gap) {
@@ -835,6 +848,7 @@ fn near_unordered(lists: Vec<(u32, Vec<Span>)>, slop: i64) -> Vec<Span> {
         heap[k] = i;
     }
     while heap.len() > 1 {
+        crate::util::paced(1);
         let i = heap[1];
         let top = cur(&at, i);
         let width = end - top.0;
@@ -893,7 +907,13 @@ pub(crate) fn wanted(
 ) -> EsResult<()> {
     match q {
         SpanQ::Term { term } => out.push(Wanted::Is(term.clone())),
-        SpanQ::Multi { matcher } => out.push(Wanted::Fits(matcher.clone())),
+        SpanQ::Multi { matcher, analyzer } => out.push(Wanted::Fits(match analyzer {
+            None => matcher.clone(),
+            Some(by) => {
+                let of = matcher.source().analyzed(&mut |t| analyze(t, by.as_deref()))?;
+                Arc::new(of.matcher()?)
+            }
+        })),
         SpanQ::Text { text, analyzer, .. } => {
             out.extend(analyze(text, analyzer.as_deref())?.into_iter().map(Wanted::Is))
         }
@@ -981,7 +1001,7 @@ pub fn eval(ctx: &ShardCtx<'_>, q: &Positional, boost: f32, st: &SegState, need:
                 sum_idf += idf(df, dc) as f64;
             }
         }
-        Some(ctx.bm25(boost, sum_idf as f32, dc, ttf))
+        Some(ctx.bm25(f, boost, sum_idf as f32, dc, ttf))
     } else {
         None
     };

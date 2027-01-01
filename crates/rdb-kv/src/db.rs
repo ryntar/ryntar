@@ -1,4 +1,4 @@
-//! The keyspace: 64 shards, each a map ordered by the hash of the key, each under its own lock. The hash order
+//! The keyspace: 1024 shards, each a map ordered by the hash of the key, each under its own lock. The hash order
 //! gives `SCAN` a cursor that survives inserts and deletes, as Redis's reverse-binary cursor does.
 use crate::types::{Bytes, Value};
 use rdb_common::btree::BTreeMap;
@@ -28,6 +28,22 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// The minute of the last use of a key under a policy that counts uses. (A new key, or one of the time of another
+    /// policy, has the second.)
+    fn used_at(&self, minute: u32) -> u32 {
+        if self.lru > minute {
+            self.lru / 60
+        } else {
+            self.lru
+        }
+    }
+
+    /// The count of uses as it is now: it goes down by one with each minute without a use.
+    pub fn freq_at(&self, minute: u32) -> u8 {
+        let idle = minute.saturating_sub(self.used_at(minute));
+        self.freq.saturating_sub(idle.min(255) as u8)
+    }
+
     pub fn new(key: Bytes, val: Value, exp: i64, ver: u64, lru: u32) -> Entry {
         let mem = key.len() + 96 + val.mem();
         Entry {

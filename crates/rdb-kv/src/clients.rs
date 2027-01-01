@@ -34,7 +34,7 @@ pub struct Track {
 /// What a client is still to be told. (A copy of how it tracks has none of it.)
 #[derive(Default)]
 pub struct Later {
-    notes: Vec<Note>,
+    notes: crate::queue::Queue<Note>,
     bytes: crate::refuse::Waiting,
 }
 
@@ -78,17 +78,6 @@ struct Tables {
 }
 
 impl Tables {
-    /// The client has read nothing of what is there.
-    fn unread(&mut self, id: u64) {
-        self.keys.retain(|_, ids| {
-            if let Ok(i) = ids.binary_search(&id) {
-                ids.remove(i);
-            }
-            !ids.is_empty()
-        });
-        self.size = self.keys.iter().map(|(k, ids)| tracked(k, ids.capacity())).sum();
-    }
-
     fn without_prefixes(&mut self, id: u64) {
         let had = self.clients.get_mut(&id).map(|t| std::mem::take(&mut t.prefixes));
         self.nested = None;
@@ -232,7 +221,9 @@ impl Ctl {
             return false;
         }
         if end <= crate::now_ms() {
-            self.unpause();
+            let _ = self
+                .pause_end
+                .compare_exchange(end, 0, Ordering::Relaxed, Ordering::Relaxed);
             return false;
         }
         self.pause_all.load(Ordering::Relaxed) || may_write
@@ -300,15 +291,12 @@ impl Ctl {
         if t.bcast && new.is_empty() {
             new.push(b"");
         }
-        // (keys read before BCAST give no messages afterwards)
-        if t.bcast && !g.clients.contains_key(&id) {
-            g.unread(id);
-        }
         let mine = g.clients.entry(id).or_default();
         // (what it has, and what it is still to be told, stays)
         *mine = Track {
             prefixes: std::mem::take(&mut mine.prefixes),
-            busy: mine.busy,
+            // (a command of the client runs: what it is told waits for the reply, see `told`)
+            busy: true,
             later: std::mem::take(&mut mine.later),
             ..t
         };
@@ -342,8 +330,11 @@ impl Ctl {
         if g.clients.remove(&id).is_none() {
             return;
         }
-        g.unread(id);
+        // (what it read stays there until the keys change or make room: to look for it would go over all of them, while no
+        // client could write. Of one that is gone, or has BCAST now, nobody is told)
         if g.clients.is_empty() {
+            g.keys = IndexMap::default();
+            g.size = 0;
             self.tracking.store(false, Ordering::Relaxed);
         }
     }
@@ -363,10 +354,7 @@ impl Ctl {
             return Later::default();
         };
         t.busy = !over;
-        let mut later = std::mem::take(&mut t.later);
-        // (taken from its end)
-        later.notes.reverse();
-        later
+        std::mem::take(&mut t.later)
     }
 
     pub fn set_caching(&self, id: u64, v: Option<bool>) {
@@ -440,13 +428,13 @@ impl Ctl {
                 // before this, again and again, while the old ones stay)
                 let any = crate::rand_below(g.keys.len().max(1));
                 let Some((old, ids)) = g.keys.swap_remove_index(any) else {
-                    self.deliver(&mut g, id, &note(Some(&[k])));
+                    self.deliver(&mut g, id, &note(Some(&[k])), true);
                     break;
                 };
                 g.size = g.size.saturating_sub(tracked(&old, ids.capacity()));
                 let n = note(Some(&[&old]));
                 for id in ids {
-                    self.deliver(&mut g, id, &n);
+                    self.deliver(&mut g, id, &n, true);
                 }
             }
         }
@@ -479,13 +467,13 @@ impl Ctl {
                 Some((of, ks)) if *of == ids => ks.push(k),
                 _ => {
                     if let Some((of, ks)) = same.replace((ids, vec![k])) {
-                        self.tell(&mut g, of, &note(Some(&ks)), by);
+                        self.tell(&mut g, of, &note(Some(&ks)), by, true);
                     }
                 }
             }
         }
         if let Some((of, ks)) = same {
-            self.tell(&mut g, of, &note(Some(&ks)), by);
+            self.tell(&mut g, of, &note(Some(&ks)), by, true);
         }
         // (BCAST: one message for every prefix, as Redis sends them. There may be very many of both: the keys are in order,
         // so that those of a prefix are next to one another)
@@ -518,16 +506,16 @@ impl Ctl {
                     note(Some(&ks))
                 }
             };
-            self.tell(&mut g, ids, &n, by);
+            self.tell(&mut g, ids, &n, by, false);
             last = Some((of, n));
         }
     }
 
     /// Sends a message to `ids`, which client `by` gave rise to.
-    fn tell(&self, g: &mut Tables, ids: impl IntoIterator<Item = u64>, n: &Note, by: u64) {
+    fn tell(&self, g: &mut Tables, ids: impl IntoIterator<Item = u64>, n: &Note, by: u64, read: bool) {
         for id in ids {
             if id != by || !g.clients.get(&id).is_some_and(|t| t.noloop) {
-                self.deliver(g, id, n);
+                self.deliver(g, id, n, read);
             }
         }
     }
@@ -543,13 +531,17 @@ impl Ctl {
         let ids: Vec<u64> = g.clients.keys().copied().collect();
         let n = note(None);
         for id in ids {
-            self.deliver(&mut g, id, &n);
+            self.deliver(&mut g, id, &n, false);
         }
     }
 
     /// The message for a client that tracks: to itself (RESP3) or to its redirect client.
-    fn deliver(&self, g: &mut Tables, id: u64, n: &Note) {
+    /// Sends the client a message; `read`: about keys it read (else by a prefix).
+    fn deliver(&self, g: &mut Tables, id: u64, n: &Note, read: bool) {
         let Some(t) = g.clients.get_mut(&id) else { return };
+        if t.bcast && read {
+            return;
+        }
         let target = if t.redirect != 0 { t.redirect } else { id };
         let me = self.conn(id);
         let Some(c) = self.conn(target) else {
@@ -567,6 +559,8 @@ impl Ctl {
         let m = match (c.v3(), t.redirect) {
             (true, _) => &n[1],
             (false, 0) => return,
+            // (any client may name any other here: one that has not subscribed would take it for an answer)
+            _ if !c.subscribed.load(Ordering::Relaxed) => return,
             _ => &n[0],
         };
         if !t.busy || target != id {
@@ -674,7 +668,7 @@ mod tests {
         assert_eq!(size(&c).0, size(&c).1);
         c.untrack(7);
         c.changed(&ks[..10], 0);
-        assert_eq!((c.stats().0, c.stats().1), (90, 90 * 49));
+        assert_eq!((c.stats().0, c.stats().1), (90, 90 * 50));
         assert_eq!(size(&c).0, size(&c).1);
     }
 }

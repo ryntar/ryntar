@@ -163,6 +163,16 @@ pub fn options(kind: &str) -> Option<&'static [&'static str]> {
             "first_only",
             "download_database_on_pipeline_creation",
         ],
+        "attachment" => &[
+            "field",
+            "target_field",
+            "indexed_chars",
+            "indexed_chars_field",
+            "properties",
+            "ignore_missing",
+            "remove_binary",
+            "resource_name",
+        ],
         "user_agent" => &[
             "field",
             "target_field",
@@ -175,7 +185,8 @@ pub fn options(kind: &str) -> Option<&'static [&'static str]> {
     })
 }
 
-const FLAGS: [&str; 21] = [
+const FLAGS: [&str; 22] = [
+    "remove_binary",
     "skip_if_unlicensed",
     "trace_redact",
     "ignore_missing",
@@ -210,7 +221,9 @@ const LISTS: [&str; 7] = [
 ];
 
 /// Values that are texts wherever they stand (a number is taken for none of them).
-const TEXTS: [&str; 37] = [
+const TEXTS: [&str; 39] = [
+    "indexed_chars_field",
+    "resource_name",
     "suffix",
     "field",
     "target_field",
@@ -390,6 +403,20 @@ pub fn check(kind: &str, cfg: &J) -> EsResult<()> {
                 ));
             }
         }
+        "attachment" => {
+            for p in o.get("properties").and_then(|p| p.as_array()).into_iter().flatten() {
+                crate::attachment::property(p.as_str().unwrap_or("")).map_err(|e| wrong("properties", e))?;
+            }
+            if let Some(n) = o.get("indexed_chars").filter(|n| !n.is_null()) {
+                if crate::ingest::int_of(n).is_none() {
+                    let is = crate::ingest::text(n);
+                    return Err(wrong(
+                        "indexed_chars",
+                        format!("property cannot be converted to an int [{is}]"),
+                    ));
+                }
+            }
+        }
         "gsub" => regex("pattern")?,
         "split" => regex("separator")?,
         "kv" => {
@@ -508,6 +535,7 @@ pub fn check(kind: &str, cfg: &J) -> EsResult<()> {
         "set" | "append" => &["field", "value"],
         "remove" => &["field"],
         "rename" | "enrich" => &["field", "target_field"],
+        "network_direction" => &["internal_networks"],
         "fail" => &["message"],
         "pipeline" => &["name"],
         "date" => &["timezone", "locale"],

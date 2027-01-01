@@ -66,7 +66,8 @@ fn rank_keys(a: &Array) -> Vec<(bool, u64)> {
             order.sort_unstable_by(|x, y| dict.get(*x as usize).cmp(dict.get(*y as usize)));
             let mut rank = vec![0u64; dict.len()];
             for (r, c) in order.iter().enumerate() {
-                rank[*c as usize] = r as u64;
+                let same = r > 0 && dict.get(order[r - 1] as usize) == dict.get(*c as usize);
+                rank[*c as usize] = if same { rank[order[r - 1] as usize] } else { r as u64 };
             }
             (0..n)
                 .map(|i| {

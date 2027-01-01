@@ -44,6 +44,7 @@ impl ExecCtx {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(threads.max(1))
             .thread_name(|i| format!("rdb-exec-{i}"))
+            .stack_size(rdb_common::thread::STACK)
             .start_handler(move |i| {
                 if pin_threads {
                     pin_current_thread(i);
@@ -91,6 +92,7 @@ fn unreachable_ctx() -> ExecCtx {
         pool: Arc::new(
             rayon::ThreadPoolBuilder::new()
                 .num_threads(1)
+                .stack_size(rdb_common::thread::STACK)
                 .build()
                 .expect("thread pool"),
         ),
@@ -158,7 +160,6 @@ pub struct AggResult {
 
 fn slow_log(kind: &'static str, started: Instant, profile: &Profile, ctx: &ExecCtx, segments: usize, total: u64) {
     let el = started.elapsed();
-    METRICS.queries_total.inc();
     METRICS.query_seconds.observe(el);
     if el >= ctx.slow_threshold {
         METRICS.slow_queries_total.inc();
@@ -188,6 +189,7 @@ fn no_panic<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
 }
 
 fn fail<T>(r: Result<T>) -> Result<T> {
+    METRICS.queries_total.inc();
     if let Err(e) = &r {
         METRICS.queries_failed_total.inc();
         if matches!(e, Error::MemoryExceeded { .. }) {
@@ -234,6 +236,8 @@ fn exec_topn_inner(ctx: &ExecCtx, schema: &TableSchema, segs: &[SegmentView], q:
         .offset
         .checked_add(q.limit)
         .ok_or_else(|| Error::invalid("offset + limit overflows"))?;
+    // (more rows than there are take no memory)
+    let k = k.min(segs.iter().map(|s| s.reader.num_rows() as usize).sum());
     if let SortBy::Col(c) = &q.sort.by {
         if schema.ty(*c)? == ColType::Keyword {
             return Err(Error::Unsupported(
@@ -249,7 +253,7 @@ fn exec_topn_inner(ctx: &ExecCtx, schema: &TableSchema, segs: &[SegmentView], q:
     let est = k
         .saturating_mul(64)
         .saturating_mul(segs.len().max(1))
-        .saturating_add(ctx.pool.current_num_threads() * block_rows * 24);
+        .saturating_add(if par { ctx.pool.current_num_threads() } else { 1 } * block_rows * 24);
     let _res = ctx.budget.reserve(Pool::Query, est)?;
 
     let shared = AtomicU64::new(0);
@@ -428,7 +432,7 @@ fn exec_agg_inner(ctx: &ExecCtx, schema: &TableSchema, segs: &[SegmentView], q: 
         });
     }
     // memory: decompression buffers and expression registers per thread + group table (grows as groups appear)
-    let threads = ctx.pool.current_num_threads();
+    let threads = if par { ctx.pool.current_num_threads() } else { 1 };
     let res = ctx
         .budget
         .reserve(Pool::Query, threads * (expr_mem + block_rows * 32))?;

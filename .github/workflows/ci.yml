@@ -68,6 +68,8 @@ jobs:
       - run: cargo test --locked ${{ matrix.args }} --no-fail-fast -- --skip no_request_ends
         env:
           CARGO_BUILD_JOBS: 1 # (the server crate takes gigabytes of memory in each of its forms)
+      - if: matrix.part == 'server'
+        run: cargo test --locked -j 1 -p rdb-server --doc
 
   check:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
@@ -75,6 +77,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest] # x86-64 (AVX2 SIMD branch, cgroup, affinity) and ARM64 (Apple Silicon)
+        profile: [dev, release]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -82,16 +85,22 @@ jobs:
         with:
           toolchain: 1.100.0
           components: clippy
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      # one compiler at a time: the server crate is built as a library, as its test harness and into several programs,
-      # at gigabytes of memory each (over 3 GB with the link-time optimization of a release), and the macOS runner
-      # has 7 GB
-      - run: cargo test --workspace -- --skip no_request_ends
+      - if: matrix.profile == 'dev'
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      # one compiler at a time on macOS: the server crate is built as a library, as its test harness and into several
+      # programs, at gigabytes of memory each, and the runner has 7 GB. Without the link-time optimization of a release,
+      # which takes an hour for all of them: the program that is shipped is built and tried by release.yml
+      - if: matrix.profile == 'dev'
+        run: cargo test --workspace --no-fail-fast -- --skip no_request_ends
         env:
-          CARGO_BUILD_JOBS: 1
-      - run: cargo test --workspace --release -- --skip no_request_ends
+          CARGO_BUILD_JOBS: ${{ matrix.os == 'macos-latest' && 1 || 2 }}
+          CARGO_PROFILE_DEV_DEBUG: 0
+      - if: matrix.profile == 'release'
+        run: cargo test --workspace --release --no-fail-fast -- --skip no_request_ends
         env:
-          CARGO_BUILD_JOBS: 1
+          CARGO_BUILD_JOBS: ${{ matrix.os == 'macos-latest' && 1 || 2 }}
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
           RDB_FUZZ_ITERS: 20000 # mutation fuzzing of segment reads, more iterations in release
 
   memory:
@@ -101,6 +110,10 @@ jobs:
   miri:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: [codec, common, format]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
@@ -109,12 +122,13 @@ jobs:
           components: miri, rust-src
       # all unsafe code reachable by the interpreter; miri does not run tests that call external functions (zstd, sysctl, mmap)
       # the script exits non-zero if any step fails to build or any test fails (UB included)
-      - run: scripts/sanitizers.sh miri
+      - run: scripts/sanitizers.sh miri-${{ matrix.crate }}
 
   sanitizers:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         san: [asan, tsan]
     steps:
@@ -183,7 +197,8 @@ jobs:
 
   bench-regression:
     # Comparison with the base branch on the same runner: absolute numbers on shared machines are noisy,
-    # so two consecutive runs are compared and a regression of up to 1.5x is allowed.
+    # so the best of three runs of each, one after the other in turn, are compared, and a regression of up to 1.5x is
+    # allowed.
     if: inputs.base != ''
     runs-on: ubuntu-latest
     steps:
@@ -199,12 +214,16 @@ jobs:
         run: |
           git checkout --detach "$(git rev-parse --verify --end-of-options "origin/$BASE^{commit}" 2>/dev/null || git rev-parse --verify --end-of-options "$BASE^{commit}")"
           cargo build --release --bin ryntar
-          target/release/ryntar gen --data-dir /tmp/base --table t --rows 2000000 --doubles 30 --log-level warn
-          target/release/ryntar bench --data-dir /tmp/base --table t --iters 600 --cold-iters 20 --json base.json --log-level warn
+          cp target/release/ryntar /tmp/ryntar-base
       - name: head
         run: |
           git checkout ${{ github.sha }}
           cargo build --release --bin ryntar
-          target/release/ryntar gen --data-dir /tmp/head --table t --rows 2000000 --doubles 30 --log-level warn
-          target/release/ryntar bench --data-dir /tmp/head --table t --iters 600 --cold-iters 20 --json head.json --log-level warn
-      - run: python3 scripts/bench_compare.py base.json head.json --max-ratio 1.5 --metrics warm_p50,qps_n
+          cp target/release/ryntar /tmp/ryntar-head
+      - name: measure
+        run: |
+          for s in base head; do /tmp/ryntar-$s gen --data-dir /tmp/$s --table t --rows 2000000 --doubles 30 --log-level warn; done
+          for i in 1 2 3; do for s in base head; do
+            /tmp/ryntar-$s bench --data-dir /tmp/$s --table t --iters 600 --cold-iters 20 --json $s$i.json --log-level warn
+          done; done
+      - run: python3 scripts/bench_compare.py base1.json,base2.json,base3.json head1.json,head2.json,head3.json --max-ratio 1.5 --metrics warm_p50,qps_n

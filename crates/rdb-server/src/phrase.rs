@@ -31,8 +31,9 @@ impl Dict {
         /// (a snapshot is not kept alive for it)
         type ShardRef = rdb_common::sync::Weak<crate::index::ShardSnapshot>;
         static KEPT: rdb_common::sync::Mutex<Vec<Kept>> = rdb_common::sync::Mutex::new(Vec::new());
-        /// Terms of all dictionaries kept.
-        const MOST: usize = 1 << 20;
+        /// Bytes of all dictionaries kept.
+        const MOST: usize = 64 << 20;
+        let bytes = |d: &Dict| -> usize { d.terms.keys().map(|t| t.len() + 64).sum() };
         let same = |k: &Kept| {
             k.0 == field
                 && k.1.len() == targets.len()
@@ -50,12 +51,13 @@ impl Dict {
             return Ok(None);
         };
         let d = Arc::new(d);
+        let takes = bytes(&d);
         let mut kept = lock();
         kept.retain(|k| k.1.iter().all(|w| w.strong_count() > 0) && !same(k));
-        while !kept.is_empty() && kept.iter().map(|k| k.2.terms.len()).sum::<usize>() + d.terms.len() > MOST {
+        while !kept.is_empty() && kept.iter().map(|k| bytes(&k.2)).sum::<usize>() + takes > MOST {
             kept.remove(0);
         }
-        if d.terms.len() <= MOST {
+        if takes <= MOST {
             let snaps = targets.iter().map(|t| Arc::downgrade(&t.snap)).collect();
             kept.push((field.to_string(), snaps, d.clone()));
         }
@@ -97,6 +99,7 @@ impl Dict {
                 let tf = st.seg.text_field(f, &tg.index.analyzers)?;
                 let dict = tf.terms()?;
                 for (i, term) in dict.iter().enumerate() {
+                    crate::util::paced(1);
                     if st.deletes.is_none() {
                         // (the dictionary has the numbers)
                         let ti = tf.entry(i as u32)?;
@@ -108,6 +111,7 @@ impl Dict {
                     }
                     let p = tf.try_posting(i)?;
                     let (mut df, mut ttf) = (0u64, 0u64);
+                    crate::util::paced(p.docs.len() / 4);
                     for (d, fr) in p.docs.iter().zip(&p.freqs) {
                         if st.live(*d) {
                             df += 1;
@@ -253,6 +257,7 @@ fn similar(g: &Generator, dict: &Dict, word: &str) -> Vec<(String, f64)> {
     let head: String = w[..g.prefix_len.min(w.len())].iter().collect();
     let mut c: Vec<char> = Vec::new();
     for (cand, (df, _)) in &dict.terms {
+        crate::util::paced(1);
         if !cand.starts_with(&head)
             || cand.len() > (w.len() + g.max_edits) * 4
             || cand == word
@@ -274,7 +279,7 @@ fn similar(g: &Generator, dict: &Dict, word: &str) -> Vec<(String, f64)> {
             continue;
         }
         let score = 1.0 - ed as f32 / c.len().min(w.len()) as f32;
-        if score as f64 >= g.accuracy {
+        if score >= g.accuracy as f32 {
             out.push((score, *df, cand.clone()));
         }
     }
@@ -544,6 +549,7 @@ pub fn phrase(text: &str, p: &J, targets: &[Target]) -> EsResult<Vec<J>> {
                 });
             }
         }
+        crate::util::paced(cands.len());
         cands.sort_by(|a, b| b.score.total_cmp(&a.score).then(b.term.cmp(&a.term)));
         cands.dedup_by(|a, b| a.term == b.term);
         let mut seen = std::collections::HashSet::new();
@@ -586,6 +592,8 @@ pub fn phrase(text: &str, p: &J, targets: &[Target]) -> EsResult<Vec<J>> {
         }
         *budget -= 1;
         let pos = path.len();
+        // (the score looks up each word of a path)
+        crate::util::paced(if pos == sets.len() { 1 + 4 * pos } else { 1 });
         if pos == sets.len() {
             let s = model.score(path);
             if s > cutoff {

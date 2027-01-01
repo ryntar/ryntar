@@ -7,11 +7,10 @@
 //! this segment, into a sorted list of disjoint inclusive intervals of value-index keys (`vix.rs`): a row
 //! matches when any of its values (the column holds the smallest, `.mv` the others) has its key in one of them.
 //! The translation follows the comparisons of the core scan and of `MultiCol::matching` exactly; a predicate
-//! for which it is not provably the same (values of another type than the column, `Or` outside keyword
-//! columns, other predicates) is not translated, and the query becomes a `LegacyClause`.
+//! for which it is not provably the same (values of another type than the column, other
+//! predicates) is not translated, and the query becomes a `LegacyClause`.
 //!
-//! Doubles: `==` and the range comparisons treat `-0.0` and `+0.0` as equal while their keys differ, so a zero
-//! bound or value covers both keys; NaN satisfies no comparison and has the greatest key, so every interval
+//! Doubles: `-0.0` and `+0.0` have keys of their own, as points in Lucene; NaN has the greatest key, so every interval
 //! ends at the key of `+inf`.
 //!
 //! Physical plans per segment:
@@ -66,7 +65,7 @@ fn normalize(mut v: Ivs) -> Ivs {
 
 /// Whether `k` is in one of the intervals.
 #[inline]
-fn in_ivs(ivs: &[(i64, i64)], k: i64) -> bool {
+pub(super) fn in_ivs(ivs: &[(i64, i64)], k: i64) -> bool {
     if ivs.len() <= 4 {
         return ivs.iter().any(|&(a, b)| a <= k && k <= b);
     }
@@ -509,6 +508,7 @@ impl ColLeaf {
             if m.null_count >= n {
                 continue;
             }
+            crate::util::paced(16);
             let Some((lo, hi)) = block_keys(ty, m) else { continue };
             if !overlaps(&self.ivs, lo, hi) {
                 continue;
@@ -836,6 +836,10 @@ impl Clause for ColLeaf {
             }),
             _ => None,
         }
+    }
+
+    fn keys(&self, col: u32) -> Option<&[(i64, i64)]> {
+        self.col.as_ref().filter(|c| c.id() == col).map(|_| &self.ivs[..])
     }
 
     fn name(&self) -> &'static str {

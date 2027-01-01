@@ -398,7 +398,8 @@ impl Config {
     /// Effective configuration as TOML (all sizes in bytes).
     pub fn to_toml(&self) -> String {
         let mut s = String::new();
-        let _ = writeln!(s, "data_dir = {:?}", self.data_dir.display().to_string());
+        let q = |p: PathBuf| toml::Value::from(p.display().to_string());
+        let _ = writeln!(s, "data_dir = {}", q(self.data_dir.clone()));
         let _ = writeln!(s, "memory_limit = \"{}\"", self.memory_limit);
         let _ = writeln!(s, "threads = {}", self.threads);
         let _ = writeln!(s, "block_cache_size = \"{}\"", self.block_cache_size);
@@ -434,14 +435,7 @@ impl Config {
         let _ = writeln!(s, "pin_threads = {}", self.pin_threads);
         let _ = writeln!(s, "merge_threads = {}", self.merge_threads);
         let _ = writeln!(s, "merge_max_bytes_per_sec = {}", self.merge_max_bytes_per_sec);
-        let _ = writeln!(
-            s,
-            "metrics_path = {:?}",
-            self.metrics_path
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default()
-        );
+        let _ = writeln!(s, "metrics_path = {}", q(self.metrics_path.clone().unwrap_or_default()));
         s
     }
 }

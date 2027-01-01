@@ -171,7 +171,7 @@ soft_deletes.enabled fb;\
 soft_deletes.retention.operations dn 0;\
 soft_deletes.retention_lease.period dt 0;\
 sort.field fw;\
-sort.missing fe _first,_last;\
+sort.missing fx _first,_last;\
 sort.mode fe min,max;\
 sort.order fe asc,desc;\
 source_only p;\
@@ -265,6 +265,11 @@ fn known(name: &str) -> Option<Known> {
         takes: b'w',
         more: Vec::new(),
     })
+}
+
+/// Whether the setting of an index that is open can be changed; one that is not known can be removed.
+pub(crate) fn may_change(name: &str) -> bool {
+    !name.starts_with("index.analysis") && known(name).is_none_or(|k| k.change == b'd')
 }
 
 fn unknown(name: &str) -> EsError {
@@ -361,6 +366,9 @@ fn check_value(name: &str, value: &J, known: &Known) -> EsResult<()> {
                 if t.is_none() && known.more.first() == Some(&"0") {
                     return bad(", must be >= [0ms]");
                 }
+                if name.ends_with("translog.sync_interval") && t.is_none_or(|t| t < Duration::from_millis(100)) {
+                    return bad(", must be >= [100ms]");
+                }
             }
             b'z' if !is_size(&text) => {
                 return Err(EsError::illegal(format!(
@@ -377,6 +385,12 @@ fn check_value(name: &str, value: &J, known: &Known) -> EsResult<()> {
                 if let Some(least) = least.filter(|l| n < *l) {
                     return bad(&format!(" must be >= {least}"));
                 }
+            }
+            // (as it is written)
+            b'x' if !known.more.iter().any(|m| m.split(',').any(|a| a == text)) => {
+                return Err(EsError::illegal(format!(
+                    "Illegal missing value:[{text}], must be one of [_last, _first]"
+                )))
             }
             b'r' => {
                 crate::expandrep::range(&text)?;
@@ -407,6 +421,10 @@ fn by_name(settings: &J) -> BTreeMap<String, J> {
 /// The settings of a definition (an index, a template) as a request gives them, checked; analysis settings with dotted
 /// names (`index.analysis.analyzer.a.type`) are put into one object, as they are kept.
 pub fn new(settings: &mut J) -> EsResult<()> {
+    // (the order of the rows is read in small letters)
+    for (name, value) in settings.as_object_mut().into_iter().flatten() {
+        small_orders(name, value);
+    }
     let mut flat = by_name(settings);
     // (the analysis settings have names of their own, which the analysis checks)
     for (name, value) in flat.iter().filter(|(n, _)| *n != "index.analysis") {
@@ -432,8 +450,40 @@ pub fn new(settings: &mut J) -> EsResult<()> {
     for (name, def) in normalizers.into_iter().flatten() {
         normalizer(name, def)?;
     }
+    // (`snowball` has two names for its language. It is written down here: indices of before this keep their words)
+    let filters = flat.get_mut("index.analysis").and_then(|a| a.get_mut("filter"));
+    for (_, def) in filters.and_then(J::as_object_mut).into_iter().flatten() {
+        let named = def
+            .get("name")
+            .and_then(J::as_str)
+            .filter(|_| def.get("type").and_then(J::as_str) == Some("snowball"));
+        if let Some(language) = named.filter(|_| def.get("language").is_none()) {
+            let mut c = language.chars();
+            let language: String = c.next().into_iter().flat_map(char::to_uppercase).chain(c).collect();
+            def["language"] = J::String(language);
+        }
+    }
     *settings = J::Object(flat.into_iter().collect());
     Ok(())
+}
+
+/// Writes the values of `index.sort.order` in small letters, however the names above it are written.
+fn small_orders(name: &str, value: &mut J) {
+    if name == "order" || name.ends_with("sort.order") {
+        let small = |v: &mut J| {
+            if let J::String(s) = v {
+                s.make_ascii_lowercase();
+            }
+        };
+        match value {
+            J::Array(l) => l.iter_mut().for_each(small),
+            one => small(one),
+        }
+    } else if matches!(name, "index" | "sort" | "index.sort") {
+        for (k, v) in value.as_object_mut().into_iter().flatten() {
+            small_orders(k, v);
+        }
+    }
 }
 
 /// Puts the analysis settings with dotted names (`index.analysis.analyzer.a.type`) into the object of the others.

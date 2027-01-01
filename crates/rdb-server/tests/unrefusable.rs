@@ -52,13 +52,19 @@ const PLACES: &[(&str, &str, usize, &str)] = &[
          `from_lua`, lists of those by `more_room`",
     ),
     // server
-    ("rdb-server/src/byquery.rs", "unstoppable(", 5, "the numbers of an answer, a refresh, one error"),
+    ("rdb-server/src/byquery.rs", "unstoppable(", 6, "the numbers of an answer and of a task, a refresh, one error"),
     ("rdb-server/src/embed.rs", "unstoppable(", 1, "code of the program; its requests run on their own"),
     ("rdb-server/src/http.rs", "unstoppable(", 1, "a part of an answer is compressed, in a buffer of its size"),
     ("rdb-server/src/http.rs", "Firm::new(", 1, "the times of an answer"),
     ("rdb-server/src/kvglue.rs", "unstoppable(", 1, "`refuse::whole`"),
     ("rdb-server/src/kvglue.rs", "accepted(", 1, "`refuse::accepted`"),
     ("rdb-server/src/kvglue.rs", "acknowledged(", 1, "`refuse::stored`"),
+    (
+        "rdb-server/src/mapvalues_tests.rs",
+        "acknowledged(",
+        1,
+        "a test: a document that an older version took",
+    ),
     (
         "rdb-server/src/mcp.rs",
         "unstoppable(",
@@ -68,12 +74,29 @@ const PLACES: &[(&str, &str, usize, &str)] = &[
     ),
     ("rdb-server/src/pools.rs", "unstoppable(", 1, "threads are started"),
     ("rdb-server/src/analysis.rs", "acknowledged(", 1, "a text of a stored document, one at a time in the process"),
-    ("rdb-server/src/api.rs", "acknowledged(", 1, "the catalog at the start"),
+    (
+        "rdb-server/src/api.rs",
+        "acknowledged(",
+        2,
+        "the catalog at the start, and each index of it",
+    ),
+    (
+        "rdb-server/src/snaprestore.rs",
+        "acknowledged(",
+        1,
+        "the mapping of an index that a snapshot has, read before",
+    ),
+    (
+        "rdb-server/src/edge_tests.rs",
+        "acknowledged(",
+        1,
+        "a test: a mapping that an older version took",
+    ),
     (
         "rdb-server/src/cluster.rs",
         "acknowledged(",
-        4,
-        "indices of the cluster state, the journal at the start, an operation that is done",
+        5,
+        "indices of the cluster state and their mappings, the journal at the start, an operation that is done",
     ),
     (
         "rdb-server/src/cluster.rs",
@@ -103,7 +126,7 @@ const PLACES: &[(&str, &str, usize, &str)] = &[
         "the journal of a single node at the start: batch by batch, and the buffers are written out as they fill",
     ),
     ("rdb-server/src/journal.rs", "step(", 1, "a sync of what is in the queue of the journal"),
-    ("rdb-server/src/index.rs", "Firm::new(", 5, "a segment that is there, or one that failed: the names of its files"),
+    ("rdb-server/src/index.rs", "Firm::new(", 6, "a segment that is there, one that failed or an index given up: the names of its files"),
     ("rdb-server/src/util.rs", "firm(", 3, "the tables of one regular expression, which has a limit"),
     ("rdb-server/src/snapshot.rs", "step(", 4, "a marker or a description whose text was made and asked for before"),
     ("rdb-server/src/snaprepo.rs", "step(", 4, "a marker is written or removed"),
@@ -148,9 +171,16 @@ const THREADS: &[(&str, usize, &str)] = &[
     ),
     ("rdb-server/src/asyncs.rs", 1, "a job; its answer is moved, not copied"),
     (
+        "rdb-server/src/attachment.rs",
+        3,
+        "a file is read as a part of its request (`along`, `guarded`); the other two are in the process that reads one file, \
+         which has a limit of its own: a clock, and the reader",
+    ),
+    (
         "rdb-server/src/cluster.rs",
-        4,
-        "loops whose steps are jobs; the recovery of a shard; what is released",
+        5,
+        "loops whose steps are jobs; the recovery of a shard; what is released; the wait for another node, whose answer is \
+         read by the search",
     ),
     (
         "rdb-server/src/embed.rs",
@@ -158,6 +188,11 @@ const THREADS: &[(&str, usize, &str)] = &[
         "loops whose steps are jobs, and `http-accept`",
     ),
     ("rdb-server/src/http.rs", 1, "connections: each request is one"),
+    (
+        "rdb-server/src/transform/run.rs",
+        1,
+        "a pass whose steps are jobs; what it keeps between them is a definition and the keys of one bucket",
+    ),
     ("rdb-server/src/index.rs", 1, "a batch that was accepted is written out"),
     (
         "rdb-server/src/kvglue.rs",
@@ -277,8 +312,14 @@ fn every_thread_that_serves_no_request_is_known() {
         let n = code(text)
             .map(|l| l.matches("thread::Builder::new()").count() + l.matches("thread::spawn(").count())
             .sum::<usize>();
-        // (how a thread is started, and what the tests of the snapshots do)
-        if n > 0 && !["rdb-common/src/thread.rs", "rdb-server/src/snaptests.rs"].contains(&name) {
+        // (how a thread is started, and what files of tests do)
+        const NONE: [&str; 4] = [
+            "rdb-common/src/thread.rs",
+            "rdb-server/src/snaptests.rs",
+            "rdb-server/src/remote_tests.rs",
+            "rdb-server/src/semantic_tests.rs",
+        ];
+        if n > 0 && !NONE.contains(&name) {
             found.insert(name.to_string(), n);
         }
     });

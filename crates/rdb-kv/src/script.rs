@@ -181,8 +181,12 @@ fn shebang(code: &[u8], need_name: bool) -> Result<(u32, Option<String>, &[u8]),
         return Ok((0, None, code));
     }
     let end = code.iter().position(|&b| b == b'\n').unwrap_or(code.len());
+    // (it is told of in errors, more than once)
+    if end > 64 << 10 {
+        return Err("ERR The first line of a script is too long".into());
+    }
     let line = s(&code[2..end]);
-    let (engine, opts) = line.split_once(' ').unwrap_or((line.as_str(), ""));
+    let (engine, opts) = line.split_once(char::is_whitespace).unwrap_or((line.as_str(), ""));
     let parts = opts.split_whitespace();
     if !engine.eq_ignore_ascii_case("lua") {
         return Err(if need_name {
@@ -343,10 +347,6 @@ fn one_more<T>(out: &mut Vec<T>) -> bool {
 }
 
 fn from_lua_at(v: &Value, v3: bool, depth: usize) -> Reply {
-    // (a table that holds itself: Redis stops where its Lua stack ends)
-    if depth >= 200 {
-        return Reply::err("ERR reached lua stack limit");
-    }
     let size = match v {
         Value::String(x) => 32 + x.as_bytes().len(),
         // (what it takes, and for the time: a script holds every key)
@@ -357,6 +357,11 @@ fn from_lua_at(v: &Value, v3: bool, depth: usize) -> Reply {
     LEFT.set(left);
     if left == 0 {
         return Reply::Nil;
+    }
+    // (a table that holds itself: Redis stops where its Lua stack ends. What says so takes its place, too)
+    if depth >= 200 {
+        LEFT.set(left.saturating_sub(64));
+        return Reply::err("ERR reached lua stack limit");
     }
     // (the strings in tables that stand for a reply)
     let fits = |bytes: usize| {
@@ -508,6 +513,9 @@ fn made(lua: &Lua, out: Vec<u8>) -> mlua::Result<mlua::String> {
 
 /// `cjson.encode`: as lua-cjson writes it (numbers as `%.14g`, `/` escaped, an empty table is `{}`).
 fn json_enc(lua: &Lua, out: &mut Vec<u8>, v: &Value, depth: usize, cfg: JsonCfg) -> mlua::Result<()> {
+    if depth == 0 {
+        go_on(lua)?;
+    }
     let num = |out: &mut Vec<u8>, f: f64| -> mlua::Result<()> {
         if !f.is_finite() {
             if !cfg.invalid_numbers {
@@ -566,7 +574,7 @@ fn json_enc(lua: &Lua, out: &mut Vec<u8>, v: &Value, depth: usize, cfg: JsonCfg)
         Value::Nil => put(out, b"null")?,
         Value::LightUserData(p) if p.0.is_null() => put(out, b"null")?,
         Value::Boolean(b) => put(out, if *b { b"true" } else { b"false" })?,
-        Value::Integer(i) => put(out, i.to_string().as_bytes())?,
+        Value::Integer(i) => num(out, *i as f64)?,
         Value::Number(f) => num(out, *f)?,
         Value::String(x) => string(out, &x.as_bytes())?,
         Value::Table(t) => {
@@ -577,6 +585,9 @@ fn json_enc(lua: &Lua, out: &mut Vec<u8>, v: &Value, depth: usize, cfg: JsonCfg)
                 Some(n) => {
                     put(out, b"[")?;
                     for i in 1..=n {
+                        if i % 4096 == 0 {
+                            go_on(lua)?;
+                        }
                         if i > 1 {
                             put(out, b",")?;
                         }
@@ -598,7 +609,7 @@ fn json_enc(lua: &Lua, out: &mut Vec<u8>, v: &Value, depth: usize, cfg: JsonCfg)
                             Value::Integer(_) | Value::Number(_) => {
                                 let mut b = Vec::new();
                                 match k {
-                                    Value::Integer(i) => b.extend_from_slice(i.to_string().as_bytes()),
+                                    Value::Integer(i) => num(&mut b, i as f64)?,
                                     Value::Number(f) => num(&mut b, f)?,
                                     _ => {}
                                 }
@@ -862,9 +873,11 @@ fn mp_limit(lua: &Lua, b: &[u8], limit: i64, off: i64) -> mlua::Result<MultiValu
     if off < 0 || off as usize > b.len() {
         return Err(lerr("Start offset greater than input length"));
     }
+    let why = format!("Invalid request to unpack with offset of {off} and limit of {limit}.");
+    let most = usize::try_from(limit).map_err(|_| lerr(why))?;
     let mut pos = off as usize;
     let mut out = Vec::new();
-    while pos < b.len() && (limit <= 0 || (out.len() as i64) < limit) {
+    while pos < b.len() && (limit == 0 && off == 0 || out.len() < most) {
         if out.len() == MAX_RESULTS {
             return Err(too_many_results());
         }
@@ -1027,7 +1040,17 @@ fn register_function(_: &Lua, args: Variadic<Value>) -> mlua::Result<()> {
 /// The hook that stops a script SCRIPT KILL killed: every `n` instructions, and once killed on every one, so
 /// that a `pcall` of the script cannot keep it going.
 fn install_hook(lua: &Lua, n: u32) -> mlua::Result<()> {
-    lua.set_hook(mlua::HookTriggers::new().every_nth_instruction(n), |lua, _| {
+    // (of all threads: a coroutine takes the hook of the one that makes it)
+    lua.set_global_hook(mlua::HookTriggers::new().every_nth_instruction(n), |lua, _| {
+        go_on(lua)?;
+        Ok(mlua::VmState::Continue)
+    })
+}
+
+/// An error when the script has to end: its time is over, it was killed, or the server stops. The functions that are not
+/// written in Lua ask, too: a script may do nothing but call them, and few instructions of its own lie between.
+fn go_on(lua: &Lua) -> mlua::Result<()> {
+    {
         if LOAD_UNTIL
             .with(|d| d.get())
             .is_some_and(|t| std::time::Instant::now() > t)
@@ -1045,19 +1068,24 @@ fn install_hook(lua: &Lua, n: u32) -> mlua::Result<()> {
             // SAFETY: CUR points at the Run of the script this thread runs; only an atomic of the Kv is read
             let run = unsafe { &*(p as *const RefCell<Run<'static, 'static>>) };
             if let Ok(r) = run.try_borrow() {
+                // (it holds every key, and the server that stops waits for those)
+                if r.kv.stop.load(Ordering::Relaxed) {
+                    let _ = install_hook(lua, 1);
+                    return Err(lerr("ERR the server stops"));
+                }
                 if r.kv.script_kill.load(Ordering::Relaxed) {
                     let _ = install_hook(lua, 1);
                     return Err(lerr("ERR Script killed by user with SCRIPT KILL..."));
                 }
             }
         }
-        Ok(mlua::VmState::Continue)
-    })
+        Ok(())
+    }
 }
 
 /// A number as Lua BitOp takes it: the low 32 bits, signed.
 fn tobit(x: f64) -> i32 {
-    (x.round().rem_euclid(4_294_967_296.0) as u64) as u32 as i32
+    (x.round_ties_even().rem_euclid(4_294_967_296.0) as u64) as u32 as i32
 }
 
 /// Run once on the real globals: `redis.call`, and the sandbox of the scripts (their globals and the libraries
@@ -1214,13 +1242,16 @@ impl Engine {
         let redis = lua.create_table()?;
         redis.raw_set(
             "sha1hex",
-            lua.create_function(|lua, x: Variadic<Value>| match (x.len(), x.first()) {
-                (1, Some(Value::String(x))) => Ok(sha1_hex(&x.as_bytes())),
-                (1, Some(Value::Number(_) | Value::Integer(_))) => {
-                    let text = lua.coerce_string(x[0].clone())?;
-                    Ok(sha1_hex(&text.map(|t| t.as_bytes().to_vec()).unwrap_or_default()))
+            lua.create_function(|lua, x: Variadic<Value>| {
+                go_on(lua)?;
+                match (x.len(), x.first()) {
+                    (1, Some(Value::String(x))) => Ok(sha1_hex(&x.as_bytes())),
+                    (1, Some(Value::Number(_) | Value::Integer(_))) => {
+                        let text = lua.coerce_string(x[0].clone())?;
+                        Ok(sha1_hex(&text.map(|t| t.as_bytes().to_vec()).unwrap_or_default()))
+                    }
+                    _ => Err(lerr("wrong number of arguments")),
                 }
-                _ => Err(lerr("wrong number of arguments")),
             })?,
         )?;
         redis.raw_set(
@@ -1309,6 +1340,7 @@ impl Engine {
         cjson.raw_set(
             "decode",
             lua.create_function(move |lua, x: mlua::String| {
+                go_on(lua)?;
                 let cfg = *c.lock().unwrap_or_else(|p| p.into_inner());
                 crate::cjson::decode(lua, &x.as_bytes(), cfg.dec_depth.min(MAX_JSON_DEPTH))
             })?,
@@ -1393,6 +1425,7 @@ impl Engine {
                 if args.is_empty() {
                     return Err(lerr("MessagePack pack needs input."));
                 }
+                go_on(lua)?;
                 let mut out = Vec::new();
                 for a in args.iter() {
                     mp_pack(&mut out, a, 0)?;
@@ -1403,6 +1436,7 @@ impl Engine {
         mp.raw_set(
             "unpack",
             lua.create_function(|lua, x: mlua::String| {
+                go_on(lua)?;
                 let b = x.as_bytes();
                 let mut pos = 0;
                 let mut out = Vec::new();
@@ -2008,7 +2042,13 @@ impl Kv {
         }
         let mut c = match held.take() {
             Some(c) => c,
-            None => Ctx::new(self, self.db.lock_all(), now_ms()),
+            None => {
+                let lk = self.db.lock_all();
+                if let Some(e) = self.loading() {
+                    return (e, None);
+                }
+                Ctx::new(self, lk, now_ms())
+            }
         };
         c.client = o.client;
         c.v3 = false;
@@ -2158,9 +2198,9 @@ impl Kv {
             return None;
         }
         Some(Reply::err(if self.script_fn.load(Ordering::Relaxed) {
-            "BUSY Redis is busy running a script. You can only call FUNCTION KILL or SHUTDOWN NOSAVE."
+            "BUSY Redis is busy running a script. You can only call FUNCTION KILL or stop the server."
         } else {
-            "BUSY Redis is busy running a script. You can only call SCRIPT KILL or SHUTDOWN NOSAVE."
+            "BUSY Redis is busy running a script. You can only call SCRIPT KILL or stop the server."
         }))
     }
 
@@ -2174,11 +2214,9 @@ impl Kv {
                 .unwrap_or_else(|| Reply::err("NOTBUSY No scripts in execution right now."));
         }
         if self.script_wrote.load(Ordering::Relaxed) {
-            return Reply::err(if function {
-                "UNKILLABLE The busy script was sent by a master instance in the context of replication and cannot be killed."
-            } else {
-                "UNKILLABLE Sorry the script already executed write commands against the dataset. You can either wait the script termination or kill the server in a hard way using the SHUTDOWN NOSAVE command."
-            });
+            return Reply::err(
+                "UNKILLABLE Sorry the script already executed write commands against the dataset. You can either wait the script termination or stop the server, which ends it.",
+            );
         }
         self.script_kill.store(true, Ordering::Relaxed);
         Reply::Ok
@@ -2301,7 +2339,7 @@ impl Kv {
                         .filter(|(_, l)| {
                             pattern
                                 .as_ref()
-                                .is_none_or(|p| crate::glob::matches(p, l.name.as_bytes()))
+                                .is_none_or(|p| crate::glob::matches_nocase(p, l.name.as_bytes()))
                         })
                         .map(|(_, l)| {
                             let fs = l
@@ -2564,13 +2602,16 @@ impl Kv {
                 let _ = e.lua.gc_collect();
             }
             let mut fits = true;
-            for (name, code) in applied {
+            // (all that goes goes first: a function may move from one library to another)
+            for (name, _) in &applied {
                 if let Some(old) = e.libs.remove(&name.to_ascii_lowercase()) {
                     for f in old.funcs {
                         let _ = e.fn_tab.raw_set(f.as_str(), Value::Nil);
                         e.funcs.remove(&f);
                     }
                 }
+            }
+            for (name, code) in applied {
                 if let Some(c) = code {
                     match e.take_in(self, &c) {
                         Ok(()) => {}
@@ -2708,6 +2749,7 @@ fn rcall(lua: &Lua, run: &RefCell<Run>, args: Option<Vec<Bytes>>) -> mlua::Resul
     let fail = |m: &str| -> mlua::Result<(bool, Value, Option<i64>)> {
         Ok((false, Value::String(lua.create_string(m)?), line()))
     };
+    go_on(lua)?;
     let Some(argv) = args else {
         return fail("ERR Lua redis lib command arguments must be strings or integers");
     };
@@ -2764,6 +2806,9 @@ fn rcall(lua: &Lua, run: &RefCell<Run>, args: Option<Vec<Bytes>>) -> mlua::Resul
             "wait" if argv.len() == 3 => Reply::Int(0),
             "waitaof" if argv.len() == 4 => Reply::Array(vec![Reply::Int(0), Reply::Int(0)]),
             // (the database of the script only: the client keeps its own)
+            "select" if argv.len() == 2 && argv[1] != b"0" && r.kv.cluster().is_some() => {
+                Reply::err("ERR SELECT is not allowed in cluster mode")
+            }
             "select" if argv.len() == 2 => match crate::dbs::index(&argv[1]) {
                 Ok(n) => {
                     r.c.db = n;
@@ -2832,6 +2877,15 @@ fn check(r: &Run, spec: &Spec, argv: &[Bytes]) -> Option<Reply> {
         if r.kv.repl.replica.load(Ordering::Relaxed) {
             return Some(Reply::err("READONLY You can't write against a read only replica."));
         }
+    }
+    // (not in the middle of what it writes)
+    if spec.flags & cmd::DENYOOM != 0
+        && !r.o.loading
+        && !r.o.over_limit
+        && r.kv.crowded.load(Ordering::Relaxed)
+        && !r.kv.script_wrote.load(Ordering::Relaxed)
+    {
+        return Some(crate::behind());
     }
     if spec.flags & cmd::DENYOOM != 0
         && r.flags & ALLOW_OOM == 0

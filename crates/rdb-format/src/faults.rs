@@ -72,7 +72,7 @@ impl Slot {
         });
         *s.path.lock().unwrap_or_else(|p| p.into_inner()) = path.to_path_buf();
         s.failed.store(false, Ordering::Relaxed);
-        s.len.store(len, Ordering::Relaxed);
+        s.len.store(len, Ordering::Release);
         s.start.store(start, Ordering::Release);
         s
     }
@@ -123,16 +123,18 @@ extern "C" fn on_bus(sig: libc::c_int, info: *mut libc::siginfo_t, context: *mut
     let errno = std::io::Error::last_os_error().raw_os_error();
     let ours = slots().find(|s| {
         let start = s.start.load(Ordering::Acquire);
-        start != 0 && at >= start && at - start < s.len.load(Ordering::Relaxed).div_ceil(page) * page
+        let len = s.len.load(Ordering::Acquire).div_ceil(page) * page;
+        start != 0 && at >= start && at - start < len && s.start.load(Ordering::Acquire) == start
     });
     if let Some(s) = ours {
+        // (before the page reads as zeros: who sees them finds the failure told)
+        s.failed.store(true, Ordering::Release);
+        COUNT.fetch_add(1, Ordering::AcqRel);
         let flags = libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED;
         // SAFETY: the page lies inside a live mapping of ours (the faulting code borrows it, so it is not unmapped
         // meanwhile), whose memory is only ever read.
         let p = unsafe { libc::mmap((at / page * page) as *mut _, page, libc::PROT_READ, flags, -1, 0) };
         if p != libc::MAP_FAILED {
-            s.failed.store(true, Ordering::Release);
-            COUNT.fetch_add(1, Ordering::AcqRel);
             set_errno(errno);
             return;
         }

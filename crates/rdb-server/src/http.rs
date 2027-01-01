@@ -347,16 +347,32 @@ impl Gate {
     /// Whether a request has to wait its turn. Probes do not (a busy server is not a dead one), nor do the requests of
     /// other nodes: a client request there holds a place while it waits for this one, and two nodes full of client
     /// requests would wait for each other. The places of the clients bound them.
-    /// A request that waits for the health of the cluster does nothing meanwhile: 64 of them would shut out all others.
+    /// A request that waits for the health of the cluster, or for a task, does nothing meanwhile: 64 of them would shut out
+    /// all others.
     fn counts(req: &Request) -> bool {
         // (as the routes see it: `//_cluster/health` is the same request)
         let path = req.segments();
         let path: Vec<&str> = path.iter().map(String::as_str).collect();
         match path[..] {
-            ["_cluster", "health", ..] => !req.query.iter().any(|(k, _)| k == "wait_for_status"),
             ["_internal", ..] | ["_health", "live" | "ready"] => false,
-            _ => true,
+            _ => !Gate::idles(&path, req),
         }
+    }
+    /// Whether a request may do nothing but wait: for a status of the cluster, for an index that is not there yet (with no
+    /// parameter that says so), for the end of a task.
+    fn idles(path: &[&str], req: &Request) -> bool {
+        let has = |name: &str| req.query.iter().any(|(k, _)| k == name);
+        match path {
+            ["_cluster", "health"] => has("wait_for_status"),
+            ["_cluster", "health", ..] => true,
+            ["_tasks", _] => req.method == "GET" && has("wait_for_completion"),
+            ["_async_search", _] => req.method == "GET" && has("wait_for_completion_timeout"),
+            _ => false,
+        }
+    }
+    fn waits(req: &Request) -> bool {
+        let path = req.segments();
+        Gate::idles(&path.iter().map(String::as_str).collect::<Vec<_>>(), req)
     }
     /// A place among the requests that wait for the health of the cluster.
     fn wait(&self) -> Option<Waiting<'_>> {
@@ -1237,7 +1253,8 @@ impl Room {
 fn weight(target: &str, headers: &[(String, String)]) -> usize {
     // (two strings, each a piece of memory of its own of 16 bytes at least)
     const PAIR: usize = std::mem::size_of::<(String, String)>() + 32;
-    let params = target.split_once('?').map_or(0, |(_, q)| 1 + q.matches('&').count());
+    let parts = |(_, q): (_, &str)| 1 + q.matches(['&', ';']).count();
+    let params = target.split_once('?').map_or(0, parts);
     let text: usize = headers.iter().map(|(k, v)| k.len() + v.len()).sum();
     (params + headers.len()) * PAIR + 2 * target.len() + text
 }
@@ -1245,7 +1262,7 @@ fn weight(target: &str, headers: &[(String, String)]) -> usize {
 /// The path and the query parameters of a request target, decoded as [`Request`] has them.
 pub fn parse_target(target: &str) -> (String, Vec<(String, String)>) {
     let (p, q) = target.split_once('?').unwrap_or((target, ""));
-    let all = || q.split('&').filter(|s| !s.is_empty());
+    let all = || q.split(['&', ';']).filter(|s| !s.is_empty());
     let mut query = Vec::with_capacity(all().count());
     query.extend(all().map(|kv| match kv.split_once('=') {
         Some((k, v)) => (decode_pct(k, true), decode_pct(v, true)),
@@ -1581,6 +1598,9 @@ fn write_framed(
         ctype,
         body.iter().map(Vec::len).sum::<usize>()
     );
+    if resp.status == 204 && len == 0 {
+        head.truncate(head.find("content-type").unwrap_or(head.len()));
+    }
     if gz {
         head.push_str("content-encoding: gzip\r\n");
     }
@@ -1760,9 +1780,11 @@ fn talk<S: Read + Write + Slim>(stream: S, handler: Handler, gate: Arc<Gate>, li
         } else {
             !connection_has(&req, "close")
         };
+        // (`gzip;q=0` refuses it)
+        let takes = |e: &str| e.contains("gzip") && !e.split_once("q=").is_some_and(|q| q.1.trim().parse() == Ok(0f32));
         let accept_gzip = req
             .header("accept-encoding")
-            .is_some_and(|v| v.to_ascii_lowercase().contains("gzip"));
+            .is_some_and(|v| v.to_ascii_lowercase().split(',').any(takes));
         // (the content type of a JSON answer; read before the handler, which takes the request)
         let compat = json_type(&req);
         let counted = Gate::counts(&req);
@@ -1771,11 +1793,16 @@ fn talk<S: Read + Write + Slim>(stream: S, handler: Handler, gate: Arc<Gate>, li
             linger(&mut r);
             return;
         }
-        let waits = !counted && req.query.iter().any(|(k, _)| k == "wait_for_status") && !Gate::vital(&req);
+        // (one probe is all it is for: a client that sends them for ever would keep it from the nodes)
+        if spare && !req.path.starts_with("/_internal/") {
+            keep_alive = false;
+        }
+        let waits = !counted && Gate::waits(&req) && !Gate::vital(&req);
+        let door = gate.slow_door.get().filter(|_| counted || waits);
+        let refused = door.and_then(|door| door(&req));
         let place = waits.then(|| gate.wait());
-        let refused = gate.slow_door.get().filter(|_| counted).and_then(|door| door(&req));
         let admit = match counted {
-            true if refused.is_some() => Admit::Refused,
+            _ if refused.is_some() => Admit::Refused,
             true => gate.enter(),
             false if gate.is_closed() => Admit::Closed,
             false if matches!(place, Some(None)) => Admit::Rejected,
@@ -2132,6 +2159,9 @@ mod tests {
         for p in ["/_cluster/health/i", "//_cluster/health", "/_cluster//health/"] {
             assert!(!counts(p, &[("wait_for_status", "green")]), "{p}");
         }
+        // (one of an index waits for the index to be made)
+        assert!(!counts("/_cluster/health/i", &[]) && !counts("/_tasks/n:1", &[("wait_for_completion", "true")]));
+        assert!(counts("/_tasks/n:1", &[]) && counts("/_tasks", &[("wait_for_completion", "true")]));
     }
 
     /// Starts one connection handler on a loopback socket and returns the client end.

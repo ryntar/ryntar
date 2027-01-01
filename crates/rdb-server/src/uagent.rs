@@ -739,7 +739,7 @@ impl Of {
     /// What tells its results from those of another one, and of the same file before it was changed.
     fn key(&self) -> &str {
         match self {
-            Of::BuiltIn => "",
+            Of::BuiltIn => "\n", // (the name of a file does not begin with it)
             Of::File(_, k) => k,
         }
     }

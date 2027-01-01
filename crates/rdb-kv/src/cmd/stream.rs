@@ -1,5 +1,5 @@
 //! Streams and consumer groups.
-use super::{count, eq, int, syntax, wrong_args};
+use super::{eq, int, syntax, wrong_args};
 use crate::ctx::{note, Ctx};
 use crate::resp::Reply;
 use crate::stream::pending_record;
@@ -16,7 +16,7 @@ fn entry(id: Sid, f: Option<&[u8]>) -> Reply {
             let v: Vec<Reply> = crate::stream::items(f).map(|x| Reply::Bulk(x.to_vec())).collect();
             Reply::Array(vec![Reply::Bulk(id.fmt()), Reply::Array(v)])
         }
-        None => Reply::Array(vec![Reply::Bulk(id.fmt()), Reply::Nil]),
+        None => Reply::Array(vec![Reply::Bulk(id.fmt()), Reply::NilArray]),
     }
 }
 
@@ -63,7 +63,7 @@ fn parse_trim(a: &[Bytes], mut i: usize) -> Result<(Trim, usize), Reply> {
         }
         t.maxlen = Some(n as usize);
     } else {
-        t.minid = Some(Sid::parse_loose(&a[i], 0).ok_or_else(bad_id)?);
+        t.minid = Some(Sid::parse(&a[i], 0).ok_or_else(bad_id)?);
     }
     i += 1;
     if i + 1 < a.len() && eq(&a[i], "limit") {
@@ -233,6 +233,9 @@ fn xrange_generic(c: &mut Ctx, a: &[Bytes], rev: bool) -> Reply {
         Ok(None) => return Reply::Array(vec![]),
         Err(e) => return e,
     };
+    if n == 0 {
+        return Reply::NilArray;
+    }
     if s > e || n == 0 {
         return Reply::Array(vec![]);
     }
@@ -250,13 +253,19 @@ fn xrange_generic(c: &mut Ctx, a: &[Bytes], rev: bool) -> Reply {
 /// About what an entry takes that waits for its acknowledgement, at the group and at its consumer.
 const PENDING: usize = 200;
 
-fn some_entries(room: &mut super::Room, any: bool, it: impl Iterator<Item = Reply>) -> Vec<Reply> {
+fn some_entries<F: std::ops::Deref<Target = [u8]>>(
+    room: &mut super::Room,
+    any: bool,
+    it: impl Iterator<Item = (Sid, Option<F>)>,
+) -> Vec<Reply> {
     let mut v = Vec::new();
-    for r in it {
-        if room.take(r.mem()).is_err() && (any || !v.is_empty()) {
+    for (id, f) in it {
+        // (before it is copied: a large one may be asked for under many names)
+        let f = f.as_deref();
+        if room.take(f.map_or(64, |f| entry_mem(id, f))).is_err() && (any || !v.is_empty()) {
             break;
         }
-        v.push(r);
+        v.push(entry(id, f));
     }
     v
 }
@@ -286,7 +295,7 @@ pub fn xdel(c: &mut Ctx, a: &[Bytes]) -> Reply {
     let Ok(Some(st)) = c.stream_mut(&a[1], false) else {
         return Reply::Int(0);
     };
-    let n = ids.iter().filter(|i| st.delete(**i)).count();
+    let n = st.delete_all(ids);
     c.notify(note::STREAM, "xdel", &a[1]);
     Reply::Int(n as i64)
 }
@@ -438,10 +447,7 @@ pub fn xread(c: &mut Ctx, a: &[Bytes]) -> Reply {
         let v = some_entries(
             &mut room,
             !out.is_empty(),
-            st.entries
-                .range(start..)
-                .take(take)
-                .map(|(id, f)| entry(id, Some(&f[..]))),
+            st.entries.range(start..).take(take).map(|(id, f)| (id, Some(f))),
         );
         if !v.is_empty() {
             out.push((k.clone(), v));
@@ -455,7 +461,7 @@ pub fn xread(c: &mut Ctx, a: &[Bytes]) -> Reply {
         if resolved {
             let mut r = a.to_vec();
             let p = a.len() - ids.len();
-            for (j, (s, _)) in after.iter().enumerate() {
+            for (j, (s, _)) in after.iter().enumerate().filter(|(j, _)| ids[*j] == b"$") {
                 r[p + j] = s.fmt();
             }
             c.retry_as = Some(r);
@@ -592,17 +598,19 @@ pub fn xreadgroup(c: &mut Ctx, a: &[Bytes]) -> Reply {
                 let v = some_entries(
                     &mut room,
                     !out.is_empty(),
-                    ids.iter().map(|id| entry(*id, st.entries.get(id).as_deref())),
+                    ids.iter().map(|id| (*id, st.entries.get(id))),
                 );
                 // (no entries at all say that nothing is pending any more: a stream that did not fit is left out)
                 let cut = v.is_empty() && !ids.is_empty();
                 ids.truncate(v.len());
                 let mut moved = None;
                 if want.is_some() {
+                    // (nothing was delivered of an entry that is deleted)
+                    ids.retain(|id| st.entries.contains_key(id));
                     // (a delivery again: its time and count change, as in Redis)
                     for id in &ids {
                         if let Some(p) = grp.pel.get(id) {
-                            pending_record(&mut recs, [k, &g, &cons], *id, now, p.count + 1);
+                            pending_record(&mut recs, [k, &g, &cons], *id, now, once_more(p.count));
                         }
                     }
                     if !cut {
@@ -661,7 +669,7 @@ pub fn xreadgroup(c: &mut Ctx, a: &[Bytes]) -> Reply {
                     for id in &p.ids {
                         if let Some(x) = grp.pel.get_mut(id) {
                             x.time = now;
-                            x.count += 1;
+                            x.count = once_more(x.count);
                         }
                     }
                 } else if let Some((last, read)) = p.to {
@@ -769,7 +777,7 @@ pub fn xgroup(c: &mut Ctx, a: &[Bytes]) -> Reply {
                     mk = true;
                     i += 1;
                 } else if eq(&a[i], "entriesread") && i + 1 < a.len() {
-                    match int(&a[i + 1]) {
+                    match counter(c, &a[i + 1]) {
                         Ok(n) if n >= -1 => read = n,
                         Ok(_) => return Reply::err("ERR value for ENTRIESREAD must be positive or -1"),
                         Err(e) => return e,
@@ -787,7 +795,7 @@ pub fn xgroup(c: &mut Ctx, a: &[Bytes]) -> Reply {
             // (before the key is made)
             let at = match &a[4][..] {
                 b"$" => None,
-                id => match Sid::parse_loose(id, 0) {
+                id => match Sid::parse(id, 0) {
                     Some(s) => Some(s),
                     None => return bad_id(),
                 },
@@ -826,7 +834,7 @@ pub fn xgroup(c: &mut Ctx, a: &[Bytes]) -> Reply {
                 if a.len() != 7 || !eq(&a[5], "entriesread") {
                     return syntax();
                 }
-                read = match int(&a[6]) {
+                read = match counter(c, &a[6]) {
                     Ok(n) if n >= -1 => n,
                     Ok(_) => return Reply::err("ERR value for ENTRIESREAD must be positive or -1"),
                     Err(e) => return e,
@@ -976,9 +984,8 @@ pub fn xpending(c: &mut Ctx, a: &[Bytes]) -> Reply {
         }
         let min = g.pel.keys().next().copied().unwrap_or_default();
         let max = g.pel.keys().next_back().copied().unwrap_or_default();
-        let per: Vec<Reply> = g
-            .consumers
-            .iter()
+        let per: Vec<Reply> = sorted(g.consumers.iter())
+            .into_iter()
             .filter(|(_, cc)| !cc.pel.is_empty())
             .map(|(n, cc)| Reply::Array(vec![Reply::Bulk(n.clone()), Reply::Bulk(num(cc.pel.len()))]))
             .collect();
@@ -1026,7 +1033,7 @@ pub fn xpending(c: &mut Ctx, a: &[Bytes]) -> Reply {
         own.into_iter()
             .flatten()
             .chain(all.into_iter().flatten())
-            .filter(|(_, p)| now - p.time >= idle)
+            .filter(|(_, p)| idle == 0 || now - p.time >= idle)
             .take(n)
             .map(|(id, p)| {
                 room.take(p.consumer.len())?;
@@ -1078,7 +1085,8 @@ pub fn xclaim(c: &mut Ctx, a: &[Bytes]) -> Reply {
             } else if eq(o, "time") {
                 time = Some(v);
             } else {
-                retry = Some(v.max(0) as u64);
+                // (a negative one is as good as none, as in Redis)
+                retry = u64::try_from(v).ok();
             }
             i += 1;
         } else if eq(o, "lastid") && i + 1 < a.len() {
@@ -1175,7 +1183,7 @@ pub fn xclaim(c: &mut Ctx, a: &[Bytes]) -> Reply {
         if !new && min_idle > 0 && now - pend.time < min_idle {
             continue;
         }
-        let count = retry.unwrap_or(if justid { pend.count } else { pend.count + 1 });
+        let count = retry.unwrap_or(if justid { pend.count } else { once_more(pend.count) });
         g.assign(id, cons, time, count);
         pending_record(&mut recs, [key, gname, cons], id, time, count);
         if let Some(cc) = g.consumers.get_mut(cons) {
@@ -1286,7 +1294,7 @@ pub fn xautoclaim(c: &mut Ctx, a: &[Bytes]) -> Reply {
             }
             entry(id, f.as_deref())
         };
-        let count = if justid { p.count } else { p.count + 1 };
+        let count = if justid { p.count } else { once_more(p.count) };
         pending_record(&mut recs, [key, gname, cons], id, now, count);
         found.push((id, Some(count)));
         out.push(claimed);
@@ -1576,9 +1584,9 @@ pub fn xsetid(c: &mut Ctx, a: &[Bytes]) -> Reply {
     let mut i = 3;
     while i < a.len() {
         if eq(&a[i], "entriesadded") && i + 1 < a.len() {
-            match count(&a[i + 1]) {
-                Ok(n) => added = Some(n as u64),
-                Err(_) => return Reply::err("ERR entries_added must be positive"),
+            match counter(c, &a[i + 1]) {
+                Ok(n) if n >= 0 => added = Some(n as u64),
+                _ => return Reply::err("ERR entries_added must be positive"),
             }
             i += 2;
         } else if eq(&a[i], "maxdeletedid") && i + 1 < a.len() {
@@ -1617,6 +1625,10 @@ pub fn xsetid(c: &mut Ctx, a: &[Bytes]) -> Reply {
         }
     }
     st.last = id;
+    // (the nodes stay in the order of their last ids: the ids of deleted entries may come again)
+    if let Some(n) = st.nodes.back_mut() {
+        n.last = n.last.min(id);
+    }
     if let Some(n) = added {
         st.added = n;
     }
@@ -1627,13 +1639,30 @@ pub fn xsetid(c: &mut Ctx, a: &[Bytes]) -> Reply {
     Reply::Ok
 }
 
+/// The count of the deliveries of an entry after one more.
+fn once_more(n: u64) -> u64 {
+    n.saturating_add(1).min(i64::MAX as u64)
+}
+
+/// A counter of a stream. Records of versions before 1.5.3 may have one that had gone over the end of an `i64`: refused,
+/// everything after it would be missing.
+fn counter(c: &Ctx, b: &[u8]) -> Result<i64, Reply> {
+    let old = c.loading || c.fed || c.restores;
+    match int(b) {
+        // (from there it went on; the least one that means something is -1)
+        Ok(n) if old && n < INVALID => Ok(i64::MAX),
+        Err(_) if old && std::str::from_utf8(b).is_ok_and(|s| s.parse::<u64>().is_ok()) => Ok(i64::MAX),
+        r => r,
+    }
+}
+
 /// `RYNTAR.XPEL key group consumer id time count [id time count ...]`: pending entries, as the journal records
 /// deliveries and claims.
 pub fn xpel(c: &mut Ctx, a: &[Bytes]) -> Reply {
     let mut all = Vec::new();
     for e in a[4..].chunks(3) {
         let [id, time, count] = e else { return syntax() };
-        let (Some(id), Ok(time), Ok(count)) = (Sid::parse(id, 0), int(time), int(count)) else {
+        let (Some(id), Ok(time), Ok(count)) = (Sid::parse(id, 0), int(time), counter(c, count)) else {
             return syntax();
         };
         all.push((id, time, count));

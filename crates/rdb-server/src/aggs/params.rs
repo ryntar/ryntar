@@ -248,6 +248,7 @@ fn coerced(kind: &str) -> &'static [(&'static str, T)] {
             ("track_scores", Flag),
         ],
         "top_metrics" => &[("size", Int(i64::MIN, ""))],
+        "time_series" => &[("keyed", Flag), ("size", Int(i64::MIN, ""))],
         _ => &[],
     }
 }
@@ -379,7 +380,7 @@ fn value(agg: &str, parser: &str, name: &str, key: &str, v: &J, t: T) -> EsResul
             let int = matches!(t, Int(..));
             let most = if int { i32::MAX as i64 } else { i64::MAX };
             // (a fraction is cut off, also of a string)
-            let n = match v.as_i64() {
+            let n = match v.as_i64().or_else(|| v.as_str()?.trim().parse().ok()) {
                 Some(n) => Some(n),
                 None => number(v)?
                     .map(f64::trunc)

@@ -5,8 +5,9 @@
 //! `[NOT] IN (...)`, `[NOT] BETWEEN`, `MATCH(field, 'text')`, `QUERY('query string')`. Aggregates:
 //! `COUNT(*)`, `COUNT(f)`, `COUNT(DISTINCT f)`, `SUM`, `AVG`, `MIN`, `MAX`. Formats: `json`, `txt`, `csv`.
 //!
-//! Anything else (expressions in the select list, functions, joins, subqueries, cursors, `SHOW`,
-//! `DESCRIBE`, ...) is refused, as is a result larger than `fetch_size` (it would need a cursor).
+//! Expressions of columns and aggregates: arithmetic, `CASE`, `CAST` and the functions of `scalar_type`.
+//!
+//! Anything else (joins, subqueries, cursors, `SHOW`, `DESCRIBE`, ...) is refused, as is a result larger than `fetch_size` (it would need a cursor).
 
 use std::cmp::Ordering;
 
@@ -65,10 +66,13 @@ fn lex(text: &str) -> EsResult<Vec<Token>> {
         }
         if c.is_ascii_alphabetic() || c == '_' || c == '@' {
             let s = i;
+            // (`-` and `*` belong to index patterns such as `logs-*`; in an expression they are signs)
+            let table = matches!(out.last().map(|t: &Token| &t.tok), Some(Tok::Ident(w)) if ["from", "describe", "desc", "in"].iter().any(|k| w.eq_ignore_ascii_case(k)));
             while i < chars.len()
-                && (chars[i].is_ascii_alphanumeric() || matches!(chars[i], '_' | '@' | '.' | '-' | '*'))
+                && (chars[i].is_ascii_alphanumeric()
+                    || matches!(chars[i], '_' | '@' | '.')
+                    || table && matches!(chars[i], '-' | '*'))
             {
-                // (`-` and `*` belong to index patterns such as `logs-*`; in an expression they need spaces)
                 if matches!(chars[i], '-' | '*') && !(i + 1 < chars.len() && chars[i + 1].is_ascii_alphanumeric()) {
                     if chars[i] == '*' && chars[i - 1] == '-' {
                         i += 1;
@@ -652,6 +656,9 @@ impl Parser<'_> {
         let t = self.next();
         match t.tok.clone() {
             Tok::Num(n) if n.contains(['.', 'e', 'E']) => {
+                if n.parse::<f64>().is_ok_and(f64::is_infinite) {
+                    return Err(number_too_large(&t, &n));
+                }
                 Ok(Expr::Num(n.parse().map_err(|_| self.err(&t, "mismatched input"))?))
             }
             Tok::Num(n) => match n.parse::<i128>() {
@@ -802,6 +809,8 @@ fn is_integer(t: &str) -> bool {
 /// The fields of the target, with their SQL types: path → (type, field).
 struct Schema {
     fields: crate::btree::BTreeMap<String, (&'static str, FieldDef)>,
+    /// those that are of different types in the indices, with two of them
+    mixed: crate::btree::BTreeMap<String, (&'static str, &'static str)>,
 }
 
 impl Schema {
@@ -811,26 +820,45 @@ impl Schema {
         if indices.is_empty() {
             return Err(verification(vec![(at, format!("Unknown index [{from}]"))]));
         }
-        let mut fields = crate::btree::BTreeMap::new();
+        let mut fields: crate::btree::BTreeMap<String, (&'static str, FieldDef)> = Default::default();
+        let mut mixed = crate::btree::BTreeMap::new();
         for i in indices {
             for (p, f) in &i.mapping().fields {
                 if f.hidden || f.alias_of.is_some() {
                     continue;
                 }
                 if let Some(t) = sql_type(f) {
-                    fields.entry(p.clone()).or_insert((t, f.clone()));
+                    match fields.get(p) {
+                        Some((of, _)) if *of != t => {
+                            mixed.entry(p.clone()).or_insert((*of, t));
+                        }
+                        Some(_) => {}
+                        None => {
+                            fields.insert(p.clone(), (t, f.clone()));
+                        }
+                    }
                 }
             }
         }
-        Ok(Schema { fields })
+        fields.retain(|p, _| !mixed.contains_key(p));
+        Ok(Schema { fields, mixed })
     }
     fn col(&self, name: &str, at: (usize, usize)) -> EsResult<(&'static str, &FieldDef)> {
+        if let Some((a, b)) = self.mixed.get(name) {
+            let why = format!(
+                "Cannot use field [{name}] due to ambiguities being mapped as [2] incompatible types: [{a}] and [{b}]"
+            );
+            return Err(verification(vec![(at, why)]));
+        }
         match self.fields.get(name) {
             Some((t, f)) => Ok((t, f)),
             None => {
                 let mut scored: Vec<(f64, &String)> = self
                     .fields
                     .keys()
+                    // (a name that long is no slip of the pen)
+                    .filter(|k| name.len() <= 100 && k.len() <= 200)
+                    .take(10_000)
                     .map(|k| (similarity(name, k), k))
                     .filter(|(d, _)| *d >= 0.5)
                     .collect();
@@ -967,10 +995,43 @@ fn condition(e: &Expr, schema: &Schema) -> EsResult<J> {
                 Ok(json!({"term": {c: {"value": false}}}))
             }
             Expr::Not(b) if !matches!(**b, Expr::Col(..)) => condition(b, schema),
-            a => condition(a, schema).map(not),
+            Expr::And(..) | Expr::Or(..) => {
+                let of = |e: &&Expr| condition(&Expr::Not(Box::new((*e).clone())), schema);
+                let all = operands(a).iter().map(of).collect::<EsResult<Vec<J>>>()?;
+                Ok(match &**a {
+                    Expr::Or(..) => json!({"bool": {"filter": all}}),
+                    _ => json!({"bool": {"should": all, "minimum_should_match": 1}}),
+                })
+            }
+            a => match opposite(a) {
+                Some(e) => condition(&e, schema),
+                None => condition(a, schema).map(not),
+            },
         },
         e => single_condition(e, schema),
     }
+}
+
+/// The condition that is true where `e` is false: neither is where a value is missing.
+fn opposite(e: &Expr) -> Option<Expr> {
+    Some(match e {
+        Expr::Cmp(op, a, b) => {
+            let op = match *op {
+                "=" => "!=",
+                "!=" => "=",
+                "<" => ">=",
+                ">=" => "<",
+                ">" => "<=",
+                "<=" => ">",
+                _ => return None,
+            };
+            Expr::Cmp(op, a.clone(), b.clone())
+        }
+        Expr::IsNull(a, no) => Expr::IsNull(a.clone(), !no),
+        Expr::In(a, l, no) => Expr::In(a.clone(), l.clone(), !no),
+        Expr::Between(a, b, c, no) => Expr::Between(a.clone(), b.clone(), c.clone(), !no),
+        _ => return None,
+    })
 }
 
 fn single_condition(e: &Expr, schema: &Schema) -> EsResult<J> {
@@ -1310,6 +1371,21 @@ fn shape(v: J, typ: &str, name: &str) -> EsResult<J> {
     })
 }
 
+/// The order of two values where there is one. A text beside a number is the number it says, as in Elasticsearch.
+fn compare(a: &J, b: &J) -> Option<Ordering> {
+    let number = |s: &str| s.trim().parse::<f64>().ok().map(|x| json!(x));
+    match (a, b) {
+        (J::String(s), J::Number(_)) => Some(cmp_values(&number(s)?, b)),
+        (J::Number(_), J::String(s)) => Some(cmp_values(a, &number(s)?)),
+        (J::String(_), J::String(_))
+        | (J::Number(_), J::Number(_))
+        | (J::Bool(_), J::Bool(_))
+        | (J::Null, _)
+        | (_, J::Null) => Some(cmp_values(a, b)),
+        _ => None,
+    }
+}
+
 fn cmp_values(a: &J, b: &J) -> Ordering {
     match (a, b) {
         (J::Null, J::Null) => Ordering::Equal,
@@ -1446,6 +1522,13 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
         }
     }
 
+    if groups.len() > crate::aggs::MOST_SOURCES {
+        return Err(EsError::illegal(format!(
+            "GROUP BY has [{}] columns, more than the limit of [{}]",
+            groups.len(),
+            crate::aggs::MOST_SOURCES
+        )));
+    }
     let not_grouped = |c: &str| {
         crate::memgov::made(3 * groups.iter().map(|g| g.0.len() + 32).sum::<usize>(), "<sql>");
         let names: Vec<&str> = groups.iter().map(|g| g.0.as_str()).collect();
@@ -1472,6 +1555,7 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
             return None;
         }
         let plain = unplaced(e);
+        crate::util::paced(1 + hidden.borrow().len());
         if let Some(h) = hidden.borrow().iter().find(|h| h.0 == plain) {
             return Some(Ok(h.3));
         }
@@ -1495,6 +1579,7 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
         }
         crate::memgov::made(std::mem::size_of::<Column>() + 2 * item.text.len() + 64, "<sql>");
         crate::memgov::grow(&columns, 1, "<sql>");
+        crate::util::paced(1 + groups.len());
         match &item.expr {
             Expr::Star if !grouped => {
                 for c in schema.star() {
@@ -1582,19 +1667,22 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
             return Err(EsError::unsupported("HAVING without grouping"));
         }
         let mut sort = Vec::new();
+        // (by a column a second time changes nothing)
+        let mut sorted_by = std::collections::HashSet::new();
         for (e, desc) in &sel.order {
+            crate::util::paced(1 + columns.len());
             match e {
                 Expr::Col(c, at) => {
-                    let mut name = schema.col(c, *at).map(|_| c.clone()).or_else(|e| {
-                        columns
-                            .iter()
-                            .find(|x| &x.name == c)
-                            .and_then(|x| match &x.kind {
-                                Kind::Field(f) => Some(f.clone()),
-                                _ => None,
-                            })
-                            .ok_or(e)
-                    })?;
+                    // (the names of the result come first)
+                    let mut name = match columns.iter().find(|x| &x.name == c).map(|x| &x.kind) {
+                        Some(Kind::Field(f)) => f.clone(),
+                        Some(_) => {
+                            return Err(EsError::unsupported(format!(
+                                "ORDER BY of the column [{c}], which is computed"
+                            )))
+                        }
+                        None => schema.col(c, *at).map(|_| c.clone())?,
+                    };
                     if schema.fields.get(&name).is_some_and(|f| f.0 == "text") {
                         name = schema.keyword_of(&name).ok_or_else(|| {
                             let why = no_exact(&name);
@@ -1602,15 +1690,27 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
                             verification(vec![(*at, what)])
                         })?;
                     }
+                    if !sorted_by.insert(name.clone()) {
+                        continue;
+                    }
                     let order = if *desc { "desc" } else { "asc" };
                     let missing = if *desc { "_first" } else { "_last" };
-                    sort.push(json!({name: {"order": order, "missing": missing}}));
+                    let mut by = json!({"order": order, "missing": missing});
+                    // (an index without the field has rows, too)
+                    if let Some(f) = schema.fields.get(&name) {
+                        by["unmapped_type"] = if f.0 == "datetime" { "date" } else { f.0 }.into();
+                    }
+                    sort.push(json!({name: by}));
                 }
+                Expr::Func(f, ..) if f == "SCORE" && !sorted_by.insert("_score".into()) => {}
                 Expr::Func(f, ..) if f == "SCORE" => {
                     sort.push(json!({"_score": {"order": if *desc {"desc"} else {"asc"}}}))
                 }
                 _ => return Err(EsError::unsupported("ORDER BY other than columns")),
             }
+        }
+        if sort.is_empty() {
+            sort.push(json!("_doc"));
         }
         // (whether there are more rows tells the count of the hits: a row more might be past the window of the index)
         let size = sel.limit.unwrap_or(fetch).min(fetch);
@@ -1780,6 +1880,7 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
                             _ => {
                                 let plain = unplaced(x);
                                 let hid = hidden.borrow();
+                                crate::util::paced(1 + hid.len());
                                 let Some(j) = hid.iter().position(|h| h.0 == plain) else {
                                     return J::Null;
                                 };
@@ -1801,7 +1902,8 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
         false => vec![],
     };
     if let (Some(h), false) = (&sel.having, rows.is_empty()) {
-        let h = Having::new(h, &|e| column_index(e, &columns, &written))?;
+        let date = |i: usize| columns.get(i).is_some_and(|c| c.typ == "datetime");
+        let h = Having::new(h, &|e| column_index(e, &columns, &written), &date)?;
         let mut missing = None;
         rows.retain(|r| {
             missing.is_none()
@@ -1817,13 +1919,18 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
     // ordering: by output column (name, alias or the aggregate as written)
     if !sel.order.is_empty() {
         let mut keys = Vec::new();
+        let mut known = vec![false; columns.len()];
         for (e, desc) in &sel.order {
             let i = column_index(e, &columns, &written)
                 .ok_or_else(|| EsError::unsupported("ORDER BY a value that is not a column of the result"))?;
-            keys.push((i, *desc));
+            // (a column a second time decides nothing)
+            if !std::mem::replace(&mut known[i], true) {
+                keys.push((i, *desc));
+            }
         }
         rows.sort_by(|a, b| {
             for (i, desc) in &keys {
+                crate::util::paced(1);
                 let (a, b) = (&a[*i], &b[*i]);
                 // (a group without a key sorts before the others, one without a value of the aggregate always last)
                 let last = !matches!(columns[*i].kind, Kind::Group(_)) && a.is_null() != b.is_null();
@@ -1862,6 +1969,7 @@ fn unplaced(e: &Expr) -> Expr {
 
 /// The result column an expression of ORDER BY / HAVING stands for; `written`: the select items, [`unplaced`].
 fn column_index(e: &Expr, columns: &[Column], written: &[Expr]) -> Option<usize> {
+    crate::util::paced(1 + columns.len());
     if let Expr::Col(c, _) = e {
         if let Some(i) = columns.iter().position(|x| &x.name == c) {
             return Some(i);
@@ -1905,29 +2013,42 @@ impl Side {
 }
 
 impl<'a> Having<'a> {
-    fn new(e: &'a Expr, column: &dyn Fn(&Expr) -> Option<usize>) -> EsResult<Having<'a>> {
-        let of = |e| Having::new(e, column).map(Box::new);
+    /// `date`: whether a column has dates. What is compared with one is written as they are.
+    fn new(e: &'a Expr, column: &dyn Fn(&Expr) -> Option<usize>, date: &dyn Fn(usize) -> bool) -> EsResult<Having<'a>> {
+        let of = |e| Having::new(e, column, date).map(Box::new);
         let side = |x: &Expr| match (x, literal(x)) {
             (_, Some(v)) => Side::Is(v),
             (Expr::Null, _) => Side::Is(J::Null),
             _ => column(x).map_or(Side::Missing, Side::At),
         };
+        let beside = |x: Side, other: &Side| match (x, other) {
+            (Side::Is(v @ J::String(_)), Side::At(i)) if date(*i) => Side::Is(date_text(&v)),
+            (x, _) => x,
+        };
+        let cmp = |op: &'a str, l: &Expr, r: &Expr| {
+            let (l, r) = (side(l), side(r));
+            let l = beside(l, &r);
+            let r = beside(r, &l);
+            Having::Cmp(op, l, r)
+        };
         Ok(match e {
             Expr::And(a, b) => Having::And(of(a)?, of(b)?),
             Expr::Or(a, b) => Having::Or(of(a)?, of(b)?),
             Expr::Not(a) => Having::Not(of(a)?),
-            Expr::Cmp(op, l, r) => Having::Cmp(op, side(l), side(r)),
+            Expr::Cmp(op, l, r) => cmp(op, l, r),
             Expr::IsNull(a, not) => Having::IsNull(side(a), *not),
             Expr::In(a, list, not) => {
-                let of = Having::In(side(a), list.iter().map(side).collect());
+                let a = side(a);
+                let list = list.iter().map(|x| beside(side(x), &a)).collect();
+                let of = Having::In(a, list);
                 match not {
                     true => Having::Not(Box::new(of)),
                     false => of,
                 }
             }
             Expr::Between(a, least, most, not) => {
-                let from = Having::Cmp(">=", side(a), side(least));
-                let to = Having::Cmp("<=", side(a), side(most));
+                let from = cmp(">=", a, least);
+                let to = cmp("<=", a, most);
                 let of = Having::And(Box::new(from), Box::new(to));
                 match not {
                     true => Having::Not(Box::new(of)),
@@ -1940,6 +2061,7 @@ impl<'a> Having<'a> {
 
     /// `None`: a comparison with a missing value, which is neither true nor false, and so is its opposite.
     fn holds(&self, row: &[J]) -> EsResult<Option<bool>> {
+        crate::util::paced(1);
         // (`least`: the value that decides whatever the other side is)
         let both = |a: &Having, b: &Having, least: bool| -> EsResult<Option<bool>> {
             let a = a.holds(row)?;
@@ -1960,10 +2082,11 @@ impl<'a> Having<'a> {
                 let a = a.of(row)?;
                 let mut is = (!a.is_null()).then_some(false);
                 for x in list {
+                    crate::util::paced(1);
                     match x.of(row)? {
                         _ if a.is_null() => {}
                         x if x.is_null() => is = None,
-                        x if cmp_values(a, x) == Ordering::Equal => return Ok(Some(true)),
+                        x if compare(a, x) == Some(Ordering::Equal) => return Ok(Some(true)),
                         _ => {}
                     }
                 }
@@ -1975,7 +2098,7 @@ impl<'a> Having<'a> {
                 if a.is_null() || b.is_null() {
                     return Ok(None);
                 }
-                let o = cmp_values(a, b);
+                let Some(o) = compare(a, b) else { return Ok(None) };
                 Some(match *op {
                     "=" => o == Ordering::Equal,
                     "!=" => o != Ordering::Equal,
@@ -2259,6 +2382,21 @@ fn scalar_type(f: &str) -> Option<&'static str> {
     })
 }
 
+/// How many arguments a function takes, at least and at most; `None`: as many as there are.
+fn argument_count(f: &str) -> Option<(usize, usize)> {
+    Some(match f {
+        "PI" | "E" => (0, 0),
+        "RANDOM" | "RAND" | "COALESCE" | "GREATEST" | "LEAST" | "IIF" => return None,
+        "ROUND" | "TRUNCATE" | "TRUNC" => (1, 2),
+        "POWER" | "POW" | "ATAN2" | "MOD" | "CONCAT" | "LEFT" | "RIGHT" | "REPEAT" | "STARTS_WITH" | "IFNULL"
+        | "ISNULL" | "NVL" | "NULLIF" => (2, 2),
+        "LOCATE" => (2, 3),
+        "SUBSTRING" | "REPLACE" => (3, 3),
+        "INSERT" => (4, 4),
+        _ => (1, 1),
+    })
+}
+
 const AGGREGATES: [&str; 5] = ["COUNT", "SUM", "AVG", "MIN", "MAX"];
 
 /// The text an expression was written as, for the messages that quote it.
@@ -2452,10 +2590,14 @@ fn type_of(
             Some(r) => r?,
             None => return Err(format!("aggregate [{f}] outside of a grouped query")),
         },
-        Expr::Func(f, _, args) => {
+        Expr::Func(f, distinct, args) => {
             let Some(kind) = scalar_type(f) else {
+                if ES_FUNCTIONS.contains(&f.as_str()) {
+                    return Err(format!("\u{0}the function [{f}]"));
+                }
                 let mut scored: Vec<(f64, &str)> = ES_FUNCTIONS
                     .iter()
+                    .filter(|_| f.len() <= 100)
                     .map(|k| (similarity(f, k), *k))
                     .filter(|(d, _)| *d >= 0.5)
                     .collect();
@@ -2468,6 +2610,19 @@ fn type_of(
                 };
                 return Err(format!("Unknown function [{f}]{hint}"));
             };
+            if *distinct {
+                return Err(format!("[DISTINCT] is not supported in [{whole}]"));
+            }
+            if let Some((least, most)) = argument_count(f).filter(|(a, b)| !(*a..=*b).contains(&args.len())) {
+                let takes = match least == most {
+                    true => least.to_string(),
+                    false => format!("{least} or {most}"),
+                };
+                return Err(format!(
+                    "error building [{f}]: expects {takes} arguments, not {}",
+                    args.len()
+                ));
+            }
             let ts: Vec<&'static str> = args.iter().map(ty).collect::<Result<_, _>>()?;
             match kind {
                 "same" => ts.iter().copied().find(|t| *t != "null").unwrap_or("null"),
@@ -2498,8 +2653,30 @@ fn type_of(
                             | "POWER"
                             | "POW"
                             | "EXP"
+                            | "EXPM1"
                             | "LOG"
+                            | "LN"
                             | "LOG10"
+                            | "CBRT"
+                            | "SIN"
+                            | "COS"
+                            | "TAN"
+                            | "ASIN"
+                            | "ACOS"
+                            | "ATAN"
+                            | "ATAN2"
+                            | "SINH"
+                            | "COSH"
+                            | "COT"
+                            | "DEGREES"
+                            | "RADIANS"
+                            | "SIGN"
+                            | "SIGNUM"
+                            | "FLOOR"
+                            | "CEILING"
+                            | "CEIL"
+                            | "TRUNCATE"
+                            | "TRUNC"
                             | "ABS"
                             | "ROUND"
                             | "MOD"
@@ -2524,7 +2701,7 @@ fn type_of(
             }
         }
         Expr::Star => return Err("* in an expression".into()),
-        _ => return Err("this expression in SELECT".into()),
+        _ => return Err("\u{0}this expression in SELECT".into()),
     })
 }
 
@@ -2638,6 +2815,14 @@ fn cast(v: J, of: &str, ty: &str) -> EsResult<J> {
     })
 }
 
+/// [`compare`] of values of these types: a text beside a date is a date.
+fn compare_typed(a: &J, b: &J, types: (&str, &str)) -> Option<Ordering> {
+    match (types.0 == "datetime", types.1 == "datetime") {
+        (false, false) => compare(a, b),
+        _ => compare(&date_text(a), &date_text(b)),
+    }
+}
+
 /// Evaluates a scalar expression; `get` gives the values of columns and aggregates, `types` the types.
 fn eval_scalar(e: &Expr, get: &dyn Fn(&Expr) -> J, types: &dyn Fn(&Expr) -> &'static str) -> EsResult<J> {
     // (a chain from its first operand on, see `expr_type`)
@@ -2692,7 +2877,9 @@ fn eval_single(e: &Expr, get: &dyn Fn(&Expr) -> J, types: &dyn Fn(&Expr) -> &'st
                 let hit = match &base {
                     Some(b) => {
                         let wv = ev(w)?;
-                        !b.is_null() && cmp_values(b, &wv) == Ordering::Equal
+                        !b.is_null()
+                            && compare_typed(b, &wv, (operand.as_ref().map_or("null", |o| types(o)), types(w)))
+                                == Some(Ordering::Equal)
                     }
                     None => ev(w)? == J::Bool(true),
                 };
@@ -2710,7 +2897,9 @@ fn eval_single(e: &Expr, get: &dyn Fn(&Expr) -> J, types: &dyn Fn(&Expr) -> &'st
             if x.is_null() || y.is_null() {
                 return Ok(J::Null);
             }
-            let o = cmp_values(&x, &y);
+            let Some(o) = compare_typed(&x, &y, (types(a), types(b))) else {
+                return Ok(J::Null);
+            };
             J::Bool(match *op {
                 "=" => o == Ordering::Equal,
                 "!=" => o != Ordering::Equal,
@@ -2726,7 +2915,29 @@ fn eval_single(e: &Expr, get: &dyn Fn(&Expr) -> J, types: &dyn Fn(&Expr) -> &'st
         },
         Expr::IsNull(a, neg) => J::Bool(ev(a)?.is_null() != *neg),
         Expr::Func(f, _, args) => {
-            let vals: Vec<J> = args.iter().map(ev).collect::<EsResult<_>>()?;
+            let vals: Vec<J> = match f.as_str() {
+                // (what is not chosen is not computed: it may be an error)
+                "IIF" if args.len() > 1 => {
+                    let mut all = vec![J::Null; args.len()];
+                    all[0] = ev(&args[0])?;
+                    let i = if all[0] == J::Bool(true) { 1 } else { 2 };
+                    if let Some(a) = args.get(i) {
+                        all[i] = ev(a)?;
+                    }
+                    all
+                }
+                "COALESCE" | "IFNULL" | "ISNULL" | "NVL" => {
+                    let mut all = vec![J::Null; args.len()];
+                    for (i, a) in args.iter().enumerate() {
+                        all[i] = ev(a)?;
+                        if !all[i].is_null() {
+                            break;
+                        }
+                    }
+                    all
+                }
+                _ => args.iter().map(ev).collect::<EsResult<_>>()?,
+            };
             let ty = |i: usize| args.get(i).map_or("null", types);
             match vals.as_slice() {
                 // (what is computed once is a `long`; from the values of rows it stays a double)
@@ -2768,6 +2979,7 @@ fn makes(n: usize) -> EsResult<()> {
 }
 
 fn scalar_call(f: &str, a: &[J], t: &str, t0: &str) -> EsResult<J> {
+    crate::util::paced(a.iter().map(|x| 1 + x.as_str().map_or(0, str::len) / 8).sum());
     let arg = |i: usize| a.get(i).cloned().unwrap_or(J::Null);
     let n = |i: usize| a.get(i).and_then(num);
     let s = |i: usize| a.get(i).and_then(text_of);

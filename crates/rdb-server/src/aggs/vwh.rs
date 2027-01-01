@@ -243,11 +243,11 @@ impl VwhDef {
         Ok(match &self.missing {
             None => None,
             Some(J::Number(n)) => n.as_f64(),
-            Some(J::String(s)) => Some(
-                s.trim()
-                    .parse::<f64>()
-                    .map_err(|_| EsError::new(400, "number_format_exception", format!("For input string: \"{s}\"")))?,
-            ),
+            Some(J::String(s)) => {
+                Some(crate::util_fmt::parse_java_double(s).ok_or_else(|| {
+                    EsError::new(400, "number_format_exception", format!("For input string: \"{s}\""))
+                })?)
+            }
             Some(J::Bool(b)) => Some(if *b { 1.0 } else { 0.0 }),
             Some(other) => {
                 return Err(EsError::new(

@@ -6,7 +6,7 @@
 //! ([`crate::auth::Role`]), which are coarser, so a role of the cluster gives the greatest of them that does not go
 //! beyond what it says; a privilege that has no counterpart gives nothing. Security of documents and fields is refused.
 use crate::api::{body_json, Server};
-use crate::auth::{self, Caller, Credential, Role};
+use crate::auth::{self, is_restricted, Caller, Credential, IndexRole, Role};
 use crate::btree::BTreeMap;
 use crate::docapi::token_name;
 use crate::error::{EsError, EsResult};
@@ -364,7 +364,14 @@ fn built_in(name: &str) -> Option<J> {
 }
 
 /// What a role gives here: the role everywhere and those on indices.
-fn granted(role: &J) -> (Role, Vec<(Role, Vec<String>)>) {
+fn granted(role: &J) -> (Role, Vec<IndexRole>) {
+    let (everywhere, mut on) = granted_with_writes(role);
+    on.retain(|i| i.role != Role::None);
+    (everywhere, on)
+}
+
+/// As [`granted`]; a group that lets write and not read is there with [`Role::None`].
+fn granted_with_writes(role: &J) -> (Role, Vec<IndexRole>) {
     let monitor = cluster_kind().bits(&role["cluster"]) & cluster_kind().bit("monitor") != 0;
     let k = index_kind();
     let on = role["indices"]
@@ -377,19 +384,30 @@ fn granted(role: &J) -> (Role, Vec<(Role, Vec<String>)>) {
             let r = if has("all") {
                 Role::Admin
             } else if !has("read") {
-                return None;
+                if !(has("write") || (has("index") && has("delete"))) {
+                    return None;
+                }
+                Role::None
             } else if has("write") || (has("index") && has("delete")) {
                 Role::Write
             } else {
                 Role::Read
             };
-            Some((r, strings(&g["names"]).map(String::from).collect()))
+            Some(IndexRole {
+                role: r,
+                patterns: strings(&g["names"]).map(String::from).collect(),
+                restricted: g["allow_restricted_indices"] == true,
+            })
         })
         .collect();
     // (everything on everything, as the role `superuser`)
     let cluster_all = cluster_kind().bits(&role["cluster"]) & cluster_kind().bit("all") != 0;
-    let on: Vec<(Role, Vec<String>)> = on;
-    if cluster_all && on.iter().any(|(r, n)| *r == Role::Admin && n.iter().any(|n| n == "*")) {
+    let on: Vec<IndexRole> = on;
+    if cluster_all
+        && on
+            .iter()
+            .any(|i| i.role == Role::Admin && i.patterns.iter().any(|n| n == "*"))
+    {
         return (Role::Admin, on);
     }
     (if monitor { Role::Monitor } else { Role::None }, on)
@@ -397,17 +415,43 @@ fn granted(role: &J) -> (Role, Vec<(Role, Vec<String>)>) {
 
 /// What a user or a key with these roles may do here.
 pub(crate) fn rights_of<'a>(name: &str, roles: impl IntoIterator<Item = &'a J>) -> Credential {
-    together(name, roles.into_iter().map(granted))
+    together(name, roles.into_iter().map(granted_with_writes))
 }
 
-fn together(name: &str, roles: impl IntoIterator<Item = (Role, Vec<(Role, Vec<String>)>)>) -> Credential {
+fn together(name: &str, roles: impl IntoIterator<Item = (Role, Vec<IndexRole>)>) -> Credential {
     let mut cred = Credential::new(name, "", Role::None);
+    let mut writes = Vec::new();
     for (everywhere, on) in roles {
         cred.role = cred.role.max(everywhere);
-        for (role, names) in on {
-            cred = cred.on(role, names);
+        let (some, all): (Vec<_>, Vec<_>) = on.into_iter().partition(|i| i.role == Role::None);
+        writes.extend(some);
+        cred.indices.extend(all);
+    }
+    // (one group lets read, another write: the names that both have are written)
+    let mut both = Vec::new();
+    for w in &writes {
+        for r in cred.indices.iter().filter(|r| r.role == Role::Read) {
+            let names = |of: &[String], by: &[String]| -> Vec<String> {
+                of.iter()
+                    .filter(|n| by.iter().any(|b| b == *n || covers(b, n)))
+                    .cloned()
+                    .collect()
+            };
+            let mut patterns = names(&w.patterns, &r.patterns);
+            patterns.extend(names(&r.patterns, &w.patterns));
+            patterns.sort();
+            patterns.dedup();
+            if !patterns.is_empty() {
+                let restricted = w.restricted && r.restricted;
+                both.push(IndexRole {
+                    role: Role::Write,
+                    patterns,
+                    restricted,
+                });
+            }
         }
     }
+    cred.indices.extend(both);
     cred
 }
 
@@ -559,7 +603,7 @@ fn sign_in(srv: &Server, name: &[u8], secret: &[u8]) -> Option<Arc<Caller>> {
     }
     let Some(user) = user else {
         // (as long as for a user that exists)
-        std::hint::black_box(derive(secret, "none"));
+        std::hint::black_box((derive(secret, "none"), derive_as_1_3(secret, "none")));
         return None;
     };
     if !right_password(&user, secret) || user["enabled"] == J::Bool(false) {
@@ -587,7 +631,7 @@ fn sign_in(srv: &Server, name: &[u8], secret: &[u8]) -> Option<Arc<Caller>> {
         let of = |r: &str| match r == SUPERUSER {
             true => Some((Role::Admin, Vec::new())),
             // (stored before the name was reserved: nobody loses the rights it gave)
-            false => m.and_then(|m| m.get(r)).map(|r| granted(&r["role"])),
+            false => m.and_then(|m| m.get(r)).map(|r| granted_with_writes(&r["role"])),
         };
         roles_of(&user).into_iter().filter_map(of).collect::<Vec<_>>()
     });
@@ -754,12 +798,15 @@ struct Groups<'a> {
     names: Matcher<'a>,
     actions: Matcher<'a>,
     bits: Vec<u128>,
+    /// those that hold on the names of [`is_restricted`] too
+    restricted: Vec<bool>,
 }
 
 impl<'a> Groups<'a> {
     fn of(roles: &'a [J]) -> Groups<'a> {
         let k = index_kind();
         let (mut names, mut actions, mut bits) = (Matcher::default(), Matcher::default(), Vec::new());
+        let mut restricted = Vec::new();
         for (i, g) in roles
             .iter()
             .filter_map(|r| r["indices"].as_array())
@@ -778,8 +825,14 @@ impl<'a> Groups<'a> {
                 }
             }
             bits.push(k.bits(&g["privileges"]));
+            restricted.push(g["allow_restricted_indices"] == true);
         }
-        Groups { names, actions, bits }
+        Groups {
+            names,
+            actions,
+            bits,
+            restricted,
+        }
     }
 }
 
@@ -791,6 +844,7 @@ pub(crate) fn answer_privileges(srv: &Server, name: &str, roles: &[J], body: &J)
     let (ck, ik) = (cluster_kind(), index_kind());
     let cluster = roles.iter().fold(0, |acc, r| acc | ck.bits(&r["cluster"]));
     let groups = Groups::of(roles);
+    let everything = roles.iter().any(|r| granted(r).0 == Role::Admin);
     let none = J::Null;
     let asked = |k: &str| body.get(k).unwrap_or(&none);
     let count = |k: &str| asked(k).as_array().map_or(0, |a| a.len());
@@ -806,6 +860,7 @@ pub(crate) fn answer_privileges(srv: &Server, name: &str, roles: &[J], body: &J)
             .fold(0, usize::saturating_add)
     };
     let n = pairs("index", "names").saturating_add(pairs("application", "resources"));
+    let n = n.saturating_add(count("cluster"));
     if n > MAX_ASKED {
         return Err(EsError::illegal(format!(
             "too many privileges to check: [{n}], the limit is [{MAX_ASKED}]"
@@ -838,7 +893,10 @@ pub(crate) fn answer_privileges(srv: &Server, name: &str, roles: &[J], body: &J)
         }
         for n in strings(names) {
             crate::memgov::check_search("<has_privileges>")?;
-            let here = groups.names.of(n);
+            let mut here = groups.names.of(n);
+            if is_restricted(n) && !everything {
+                here.retain(|&i| groups.restricted[i]);
+            }
             let bits = joined(here.iter().fold(0, |acc, &i| acc | groups.bits[i]));
             let to = out_index.entry(n).or_default();
             for p in strings(privileges) {
@@ -857,7 +915,9 @@ pub(crate) fn answer_privileges(srv: &Server, name: &str, roles: &[J], body: &J)
     let applications = applications.map(appprivs::group).collect::<EsResult<Vec<_>>>()?;
     for (app, ..) in &applications {
         appprivs::check_application(app, false)?;
-        knowns.entry(app).or_insert_with(|| appprivs::stored(srv, app));
+        if !knowns.contains_key(app) {
+            knowns.insert(app, appprivs::stored(srv, app)?);
+        }
     }
     let mut judges = BTreeMap::new();
     let mut out_app = Map::new();
@@ -988,8 +1048,10 @@ fn own_privileges(srv: &Server) -> EsResult<J> {
     let roles = sides.pop().unwrap_or_default();
     let all = |k: &str| -> Vec<J> {
         let mut out: Vec<J> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         for v in roles.iter().filter_map(|r| r[k].as_array()).flatten() {
-            if !out.contains(v) {
+            crate::util::paced(1);
+            if seen.insert(v) {
                 out.push(v.clone());
             }
         }
@@ -1070,6 +1132,9 @@ pub(crate) fn put_user(srv: &Server, name: &str, body: &J) -> EsResult<J> {
             "[{name}] is a user of the auth file: it is changed there"
         )));
     }
+    if !o.contains_key("roles") {
+        return Err(validation("roles are missing"));
+    }
     if let Some(k) = o.keys().find(|k| {
         !matches!(
             k.as_str(),
@@ -1135,7 +1200,8 @@ pub(crate) fn changed(
 ) -> EsResult<()> {
     for _ in 0..50 {
         let old = srv.meta_doc(section, name);
-        let new = f(old.as_deref())?;
+        // (a request that changes many records may have changed one already: each of them is made while it can still end)
+        let new = crate::api::guarded_reading(|| f(old.as_deref()))?;
         if new.as_ref() == old.as_deref() || srv.meta_replace(section, name, old.as_deref(), new)? {
             return Ok(());
         }
@@ -1208,10 +1274,8 @@ pub(crate) fn routed(srv: &Server, req: &Request, rest: &[&str]) -> Option<EsRes
                 "remote_cluster": ["monitor_enrich", "monitor_stats"],
             }))
         }),
-        ("GET", ["privilege", of @ ..]) if of.len() < 3 => {
-            let (status, found) = appprivs::get(srv, of.first().copied(), of.get(1).copied());
-            answer(status, &found)
-        }
+        ("GET", ["privilege", of @ ..]) if of.len() < 3 => appprivs::get(srv, of.first().copied(), of.get(1).copied())
+            .and_then(|(status, found)| answer(status, &found)),
         ("PUT" | "POST", ["privilege"]) => run(&|| appprivs::put(srv, &body_json(req)?)),
         ("DELETE", ["privilege", app, names]) => {
             appprivs::delete(srv, app, names).and_then(|(status, found)| answer(status, &found))
@@ -1287,6 +1351,9 @@ pub(crate) fn routed(srv: &Server, req: &Request, rest: &[&str]) -> Option<EsRes
         ("PUT" | "POST", ["user", name]) => run(&|| put_user(srv, name, &body_json(req)?)),
         ("PUT" | "POST", ["user", name, "_password"]) => run(&|| set_password(srv, name, &body_json(req)?)),
         ("PUT" | "POST", ["user", name, what @ ("_enable" | "_disable")]) => run(&|| {
+            if srv.meta_doc(USERS, name).is_none() {
+                return Err(validation(&format!("only existing users can be {}d", &what[1..])));
+            }
             change(srv, name, |u| {
                 u["enabled"] = (*what == "_enable").into();
             })
@@ -1490,6 +1557,29 @@ mod tests {
     }
 
     #[test]
+    fn restricted_indices_need_their_own_word() {
+        let of = |all: bool| {
+            let i = json!({"names": ["*"], "privileges": ["read"], "allow_restricted_indices": all});
+            role_of("r", &json!({ "indices": [i] })).unwrap()
+        };
+        for (all, want) in [(false, Role::None), (true, Role::Read)] {
+            let cred = rights_of("u", [&of(all)]);
+            assert_eq!(cred.role_on("logs"), Role::Read);
+            assert_eq!(cred.role_on(".mine"), Role::Read);
+            for n in [".kibana_1", ".security-7", ".enrich-p"] {
+                assert_eq!(cred.role_on(n), want, "{n}");
+            }
+            let s = crate::oracle::server();
+            let ask = json!({"index": [{"names": ["logs", ".kibana_1"], "privileges": ["read"]}]});
+            let v = answer_privileges(&s, "u", &[of(all)], &ask).unwrap();
+            assert_eq!(v["index"]["logs"]["read"], true);
+            assert_eq!(v["index"][".kibana_1"]["read"], all);
+        }
+        // (the superuser, and a role of the auth file, have everything)
+        assert_eq!(rights_of("u", [&superuser()]).role_on(".security-7"), Role::Admin);
+    }
+
+    #[test]
     fn a_role_never_gives_more_than_it_says() {
         let g = |cluster: J, privileges: J| {
             granted(
@@ -1502,15 +1592,22 @@ mod tests {
         };
         assert_eq!(
             g(json!([]), json!(["read"])),
-            (Role::None, vec![(Role::Read, vec!["a*".into()])])
+            (
+                Role::None,
+                vec![IndexRole {
+                    role: Role::Read,
+                    patterns: vec!["a*".into()],
+                    restricted: false
+                }]
+            )
         );
         // (the cluster privileges say nothing about documents)
         assert_eq!(g(json!(["all"]), json!(["write"])), (Role::Monitor, vec![]));
-        assert_eq!(g(json!(["manage_ml"]), json!(["read", "write"])).1[0].0, Role::Write);
-        assert_eq!(g(json!([]), json!(["read", "index", "delete"])).1[0].0, Role::Write);
-        assert_eq!(g(json!([]), json!(["read", "manage"])).1[0].0, Role::Read);
-        assert_eq!(g(json!([]), json!(["read", "create"])).1[0].0, Role::Read);
-        assert_eq!(g(json!([]), json!(["all"])).1[0].0, Role::Admin);
+        assert_eq!(g(json!(["manage_ml"]), json!(["read", "write"])).1[0].role, Role::Write);
+        assert_eq!(g(json!([]), json!(["read", "index", "delete"])).1[0].role, Role::Write);
+        assert_eq!(g(json!([]), json!(["read", "manage"])).1[0].role, Role::Read);
+        assert_eq!(g(json!([]), json!(["read", "create"])).1[0].role, Role::Read);
+        assert_eq!(g(json!([]), json!(["all"])).1[0].role, Role::Admin);
         for bad in [
             json!({"indices": [{"names": ["a"], "privileges": ["read"], "query": "{}"}]}),
             json!({"indices": [{"names": ["a"], "privileges": ["read"], "field_security": {"grant": ["x"]}}]}),

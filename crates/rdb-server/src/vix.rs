@@ -340,8 +340,20 @@ pub struct VxWriter {
 impl VxWriter {
     /// Starts writing `path` (through a temporary file renamed by `finish`).
     pub fn new(storage: &Arc<dyn Storage>, path: &str, kind: VxKind) -> EsResult<VxWriter> {
+        VxWriter::to(storage.create(&format!("{path}.tmp"))?, storage, path, kind)
+    }
+
+    /// [`VxWriter::new`] of a new segment, whose files go into its pack before it is published: that is what is made
+    /// durable, not each of them.
+    pub fn of_segment(storage: &Arc<dyn Storage>, path: &str, kind: VxKind) -> EsResult<VxWriter> {
+        match storage.packs() {
+            true => VxWriter::to(storage.create_scratch(&format!("{path}.tmp"))?, storage, path, kind),
+            false => VxWriter::new(storage, path, kind),
+        }
+    }
+
+    fn to(out: Box<dyn StorageWrite>, storage: &Arc<dyn Storage>, path: &str, kind: VxKind) -> EsResult<VxWriter> {
         let tmp = format!("{path}.tmp");
-        let out = storage.create(&tmp)?;
         let mut sink = Sink {
             out: Some(out),
             written: 0,
@@ -1086,6 +1098,7 @@ impl ValueIndex {
             Acc::Sparse(Vec::with_capacity((leaf_n as usize).min(SPARSE_CHUNK)))
         };
         for b in s.b..last {
+            crate::util::paced(1 + ix.n(b) / 8);
             if ix.is_run(b) {
                 match &mut acc {
                     Acc::Dense(d) if runs > 1 => ix.run(b).or_dense(d),
@@ -1144,6 +1157,7 @@ impl ValueIndex {
             }
             let last = if e.j == 0 { e.b } else { e.b + 1 };
             for b in s.b..last {
+                crate::util::paced(1 + ix.n(b) / 8);
                 if ix.is_run(b) {
                     match &mut acc {
                         Acc::Dense(d) => ix.run(b).or_dense(d),
@@ -1197,6 +1211,7 @@ impl ValueIndex {
             }
             let last = if e.j == 0 { e.b } else { e.b + 1 };
             for b in s.b..last {
+                crate::util::paced(1 + ix.n(b) / 8);
                 if ix.is_run(b) {
                     ix.run(b).or_dense(&mut d);
                     continue;
@@ -1224,6 +1239,7 @@ impl ValueIndex {
         }
         let last = if e.j == 0 { e.b } else { e.b + 1 };
         for b in s.b..last {
+            crate::util::paced(1 + ix.n(b));
             if ix.is_run(b) {
                 let k = ix.kmin(b);
                 for r in ix.run(b).iter() {
@@ -1626,13 +1642,14 @@ impl<'a> RunView<'a> {
         let (Some(lo), Some(hi)) = (out.min(), out.max()) else {
             return Ok(());
         };
-        if out.len() * 32 < self.len {
+        let c0 = self.find(lo >> 16);
+        let c1 = first_true(c0, self.nc, |c| self.ckey(c) > hi >> 16);
+        // (a container is put together in the time of about a hundred lookups: rows that lie close to each other are met there)
+        if out.len() * 32 < self.len && out.len() < 128 * (c1 - c0) as u64 {
             let kept = RoaringBitmap::from_sorted_iter(out.iter().filter(|&r| self.contains(r)));
             *out = kept.unwrap_or_default();
             return Ok(());
         }
-        let c0 = self.find(lo >> 16);
-        let c1 = first_true(c0, self.nc, |c| self.ckey(c) > hi >> 16);
         *out &= self.containers(c0, c1)?;
         Ok(())
     }

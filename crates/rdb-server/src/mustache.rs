@@ -109,7 +109,7 @@ fn parse<'t>(mut text: &'t str, open: Option<&str>, depth: usize) -> EsResult<(V
     }
 }
 
-/// The value a name stands for: the innermost scope that has its first part.
+/// The value a name stands for: the innermost scope that has it as it is written, or all of its parts but the last.
 fn lookup<'v>(scopes: &[&'v J], name: &str, left: &mut Budget) -> EsResult<Option<&'v J>> {
     if name == "." {
         return Ok(scopes.last().copied());
@@ -121,10 +121,28 @@ fn lookup<'v>(scopes: &[&'v J], name: &str, left: &mut Budget) -> EsResult<Optio
         J::Array(a) => part.parse::<usize>().ok().and_then(|i| a.get(i)),
         _ => None,
     };
-    let mut parts = name.split('.');
-    let first = parts.next().unwrap_or("");
-    let start = scopes.iter().rev().find_map(|s| step(s, first));
-    Ok(start.and_then(|v| parts.try_fold(v, step)))
+    let (path, last) = match name.rsplit_once('.') {
+        Some((path, last)) => (Some(path), last),
+        None => (None, name),
+    };
+    for s in scopes.iter().rev() {
+        if let Some(v) = s.as_object().and_then(|o| o.get(name)) {
+            return Ok(Some(v));
+        }
+        match path {
+            None => {
+                if let Some(v) = step(s, last) {
+                    return Ok(Some(v));
+                }
+            }
+            Some(path) => {
+                if let Some(v) = path.split('.').try_fold(*s, step) {
+                    return Ok(step(v, last));
+                }
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// A value as text, as Java prints it.
@@ -459,6 +477,9 @@ pub fn render_in(template: &str, mut scopes: Vec<&J>, escape: Escape, most: usiz
         escape,
     };
     run(&parts, &mut scopes, &mut out, &mut left)?;
+    if out.len() > most {
+        return Err(too_long());
+    }
     Ok(out)
 }
 

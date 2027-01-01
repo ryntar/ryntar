@@ -111,6 +111,7 @@ pub fn resolve_at(name: &str, now: i64) -> EsResult<String> {
                 }
                 let (format, zone) = match spec.as_deref() {
                     None => (None, None),
+                    Some("") => return Err(invalid(inner, "missing date format")),
                     Some(s) => match s.split_once('|') {
                         Some((f, z)) => (Some(f), Some(z)),
                         None => (Some(s), None),
@@ -118,6 +119,8 @@ pub fn resolve_at(name: &str, now: i64) -> EsResult<String> {
                 };
                 out.push_str(&eval(&expr, format, zone, now)?);
             }
+            // (as it is only after a backslash)
+            '}' => return Err(invalid(&name[1..], "`{` and `}` are reserved characters")),
             c => out.push(c),
         }
     }
@@ -134,7 +137,12 @@ pub fn resolve_list(names: &str) -> EsResult<String> {
         return Ok(names.to_string());
     }
     let now = now_ms();
-    let parts: EsResult<Vec<String>> = names.split(',').map(|n| resolve_at(n, now)).collect();
+    // (`-<name-{now/d}>` takes the name away)
+    let one = |n: &str| match n.strip_prefix('-') {
+        Some(rest) if rest.starts_with('<') => Ok(format!("-{}", resolve_at(rest, now)?)),
+        _ => resolve_at(n, now),
+    };
+    let parts: EsResult<Vec<String>> = names.split(',').map(one).collect();
     Ok(parts?.join(","))
 }
 

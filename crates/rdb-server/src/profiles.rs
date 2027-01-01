@@ -130,7 +130,8 @@ fn errors<'a>(gone: impl Iterator<Item = &'a str>) -> Option<J> {
 
 pub(crate) fn get(srv: &Server, uids: &str, data: Option<&str>) -> EsResult<J> {
     let (mut found, mut gone) = (Vec::new(), Vec::new());
-    for uid in uids.split(',').filter(|u| !u.is_empty()) {
+    let mut seen = std::collections::HashSet::new();
+    for uid in uids.split(',').filter(|u| !u.is_empty() && seen.insert(*u)) {
         match srv.meta_doc(SECTION, uid) {
             Some(p) => found.push(shown(uid, &p, data)?),
             None => gone.push(uid),

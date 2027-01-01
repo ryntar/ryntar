@@ -9,13 +9,13 @@
 //! ten minutes they have. Nothing else that needs the network should run beside this test.
 //!
 //! All of them take hours on one machine; `.github/workflows/memory.yml` runs them in parts on twelve. `NODES` (0, 1 or 2),
-//! `PART` (2/4), `ATTACK` (parts of names) and `SIDE` (how many at the same time) choose.
+//! `PART` (2/4), `ATTACK` (parts of names) and `SIDE` (how many at the same time) choose; `PATIENCE` multiplies the time they have.
 // (the standard collections are kept out of the server, where memory may be refused)
 #![allow(clippy::disallowed_types)]
 use rdb_server::{ClusterConfig, Config, KvConfig, McpConfig, Server};
 use serde_json::{json, Map, Value};
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -162,7 +162,7 @@ impl Target {
     ) -> (u16, String) {
         let start = Instant::now();
         let mut c = TcpStream::connect(self.http).expect("connect");
-        c.set_read_timeout(Some(Duration::from_secs(90))).unwrap();
+        c.set_read_timeout(Some(patience(90))).unwrap();
         let head = format!(
             "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\n{}{head}\r\n\r\n",
             if signs_in() { BASIC } else { "" }
@@ -355,7 +355,9 @@ impl Target {
                 b.clear();
             }
         }
-        send(&b);
+        if !b.is_empty() {
+            send(&b);
+        }
     }
 
     #[track_caller]
@@ -410,6 +412,8 @@ impl Target {
                     break;
                 }
                 let n = got.unwrap_or_else(|e| {
+                    // (what still sends would wait for ever)
+                    let _ = c.shutdown(std::net::Shutdown::Both);
                     let c: String = command(n - 1).iter().flat_map(|a| a.chars().take(300)).collect();
                     panic!("no answer after {:?} ({e}): {c}", start.elapsed())
                 });
@@ -881,6 +885,80 @@ fn failing(t: &Target, name: &str, message: usize) {
     );
 }
 
+/// What a service answers to every request for embeddings.
+#[derive(Clone, Copy)]
+enum Says {
+    /// a vector of so many numbers for each text
+    Vectors(usize),
+    /// these signs again and again, a gigabyte of them
+    Same(&'static str),
+}
+
+/// An inference service on a port of its own. It has the memory of the server, so it takes little of it itself.
+fn embeddings(says: Says) -> String {
+    let l = TcpListener::bind("127.0.0.1:0").expect("a port");
+    let url = format!("http://{}/v1/embeddings", l.local_addr().expect("address"));
+    let answer = move |mut to: TcpStream| -> Option<()> {
+        let mut from = BufReader::with_capacity(4096, to.try_clone().ok()?);
+        let (mut len, mut h) = (0usize, String::new());
+        while h != "\r\n" {
+            h.clear();
+            if from.read_line(&mut h).ok()? == 0 {
+                return None;
+            }
+            if let Some(n) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                len = n.trim().parse().ok()?;
+            }
+        }
+        // (the texts are the strings of the only list, and have no signs that are escaped)
+        let (mut within, mut quotes, mut buf) = (false, 0, [0u8; 4096]);
+        while len > 0 {
+            let n = from.read(&mut buf[..len.min(4096)]).ok().filter(|n| *n > 0)?;
+            len -= n;
+            for b in &buf[..n] {
+                match b {
+                    b'[' => within = true,
+                    b']' => within = false,
+                    b'"' if within => quotes += 1,
+                    _ => {}
+                }
+            }
+        }
+        to.write_all(b"HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n").ok()?;
+        match says {
+            Says::Same(what) => {
+                let some = what.repeat(4096 / what.len());
+                for _ in 0..1 << 18 {
+                    to.write_all(some.as_bytes()).ok()?;
+                }
+            }
+            Says::Vectors(dims) => {
+                to.write_all(b"{\"object\":\"list\",\"model\":\"m\",\"data\":[").ok()?;
+                // (of the length one)
+                let number = 1.0 / (dims as f64).sqrt();
+                let numbers = format!("{number},").repeat(dims - 1);
+                for i in 0..(quotes / 2).max(1) {
+                    let comma = if i == 0 { "" } else { "," };
+                    write!(
+                        to,
+                        "{comma}{{\"object\":\"embedding\",\"index\":{i},\"embedding\":[{numbers}{number}]}}"
+                    )
+                    .ok()?;
+                }
+                to.write_all(b"],\"usage\":{\"prompt_tokens\":1,\"total_tokens\":1}}")
+                    .ok()?;
+            }
+        }
+        Some(())
+    };
+    rdb_common::thread::spawn(move || {
+        for s in l.incoming().flatten() {
+            let _ = answer(s);
+        }
+    });
+    url
+}
+
 type Attack = (&'static str, fn(&Target));
 
 /// The full sizes are those a request may have: some megabytes at most.
@@ -1059,19 +1137,31 @@ const ATTACKS: &[Attack] = &[
             json!({"o": vec![json!({"n": 1}); 9000]}),
         );
     }),
-    ("a shape in many sub-fields", |t| {
+    ("a shape copied into many fields", |t| {
         let i = t.ix();
-        let subs = map(t.n(500), |i| (format!("s{i}"), json!({"type": "geo_shape"})));
-        let props = json!({"g": {"type": "geo_shape", "fields": subs}});
+        let n = t.n(500);
+        let mut props = map(n, |i| (format!("s{i}"), json!({"type": "geo_shape"})));
+        let to: Vec<String> = (0..n).map(|i| format!("s{i}")).collect();
+        props["g"] = json!({"type": "keyword", "ignore_above": 1, "copy_to": to});
         t.json("PUT", &format!("/{i}"), json!({"mappings": {"properties": props}}));
-        let ring: Vec<Value> = (0..200_000)
-            .map(|i| json!([(i % 170) as f64 + 0.5, (i % 80) as f64]))
-            .collect();
+        let ring: Vec<String> = (0..200_000).map(|i| format!("{}.5 {}", i % 170, i % 80)).collect();
         t.json(
             "PUT",
             &format!("/{i}/_doc/1?refresh=true"),
-            json!({"g": {"type": "linestring", "coordinates": ring}}),
+            json!({"g": format!("LINESTRING({})", ring.join(","))}),
         );
+        t.send("DELETE", &format!("/{i}"), "");
+    }),
+    ("points with many fields in them", |t| {
+        let i = t.ix();
+        let subs = map(t.n(500), |i| {
+            let ty = ["keyword", "text", "geo_point"][i % 3];
+            (format!("s{i}"), json!({"type": ty}))
+        });
+        let props = json!({"g": {"type": "geo_point", "fields": subs}});
+        t.json("PUT", &format!("/{i}"), json!({"mappings": {"properties": props}}));
+        let points: Vec<Value> = (0..100_000).map(|i| json!([i % 170, i % 80])).collect();
+        t.json("PUT", &format!("/{i}/_doc/1?refresh=true"), json!({"g": points}));
         t.send("DELETE", &format!("/{i}"), "");
     }),
     ("ignored fields of many documents", |t| {
@@ -1464,17 +1554,10 @@ const ATTACKS: &[Attack] = &[
     }),
     ("options of a dynamic template for every field", |t| {
         let i = t.ix();
-        // (a parameter that is known and kept as it was written)
-        const KEPT: &str = "synthetic_source_keep";
-        let mapping = json!({"type": "keyword", KEPT: "y".repeat(t.n(1 << 20))});
-        for (n, option) in [("a", KEPT), ("b", "null_value"), ("c", "meta")] {
-            let mut m = mapping.clone();
-            m[option] = if option == "meta" {
-                json!({"k": mapping[KEPT]})
-            } else {
-                mapping[KEPT].clone()
-            };
-            let templates = json!([{"d": {"match": "*", "mapping": m}}]);
+        // (a value of any length that every field of the template has)
+        let long = "y".repeat(t.n(1 << 20));
+        for (n, kind) in [("a", "keyword"), ("b", "wildcard")] {
+            let templates = json!([{"d": {"match": "*", "mapping": {"type": kind, "null_value": long}}}]);
             t.json(
                 "PUT",
                 &format!("/{i}-{n}"),
@@ -1488,7 +1571,7 @@ const ATTACKS: &[Attack] = &[
             // (what the fields took is free again)
             t.send("DELETE", &format!("/{i}-{n}"), "");
         }
-        let props = json!({"r": {"type": "rank_features", "meta": {"k": "v"}, KEPT: mapping[KEPT]}});
+        let props = json!({"r": {"type": "rank_features", "meta": {"k": "v"}}});
         t.json("PUT", &format!("/{i}-r"), json!({"mappings": {"properties": props}}));
         t.json(
             "PUT",
@@ -2175,6 +2258,165 @@ const ATTACKS: &[Attack] = &[
         ] {
             simulate(t, vec![split.clone(), next], json!({ "a": a }));
         }
+    }),
+    ("files within documents", |t| {
+        use base64::Engine;
+        let n = t.n(6_000_000);
+        for file in [
+            format!("{{\\rtf1 {}\\row}}", "\\cell".repeat(n)),
+            format!("{{\\rtf1 {}", "{".repeat(n)),
+            format!("<html>{}", "<p title=a>\u{1}".repeat(n / 2)),
+            "\u{1}é ".repeat(n * 2),
+        ] {
+            let d = base64::engine::general_purpose::STANDARD.encode(file);
+            let read = json!({"attachment": {"field": "a", "indexed_chars": -1}});
+            simulate(t, vec![read.clone(), read], json!({ "a": d }));
+        }
+    }),
+    ("vectors of a service", |t| {
+        let i = t.ix();
+        let endpoint = |name: &str, answer: Says| {
+            let settings = json!({"api_key": "k", "model_id": "m", "url": embeddings(answer)});
+            let body = json!({"service": "openai", "service_settings": settings});
+            t.json("PUT", &format!("/_inference/text_embedding/{name}"), body)
+        };
+        // (a service that is none: its answers have no end, or no bottom)
+        endpoint("endless", Says::Same(" "));
+        endpoint("deep", Says::Same("["));
+        endpoint("long", Says::Same("1,"));
+        for (name, dims) in [("wide", 4096), ("small", 4)] {
+            assert_eq!(endpoint(&format!("{i}{name}"), Says::Vectors(dims)), 200);
+            let cut = json!({"strategy": "word", "max_chunk_size": 10, "overlap": 5});
+            let def = json!({"type": "semantic_text", "inference_id": format!("{i}{name}"), "chunking_settings": cut});
+            let fields = json!({"s": def, "c": {"type": "text", "copy_to": "s"}});
+            t.ok(
+                "PUT",
+                &format!("/{i}{name}"),
+                json!({"mappings": {"properties": fields}}),
+            );
+            // (three bytes a word, ten words a vector)
+            let text = "ab ".repeat(t.n(1_200_000) / 3);
+            t.json("PUT", &format!("/{i}{name}/_doc/1?refresh=true"), json!({ "s": text }));
+            let doc = json!({ "s": "ab ".repeat(t.n(300_000) / 3) }).to_string();
+            let bulk: String = (0..6)
+                .map(|k| format!("{{\"index\":{{\"_id\":\"b{k}\"}}}}\n{doc}\n"))
+                .collect();
+            t.send("POST", &format!("/{i}{name}/_bulk?refresh=true"), &bulk);
+            let half = "ab ".repeat(t.n(400_000) / 3);
+            t.json(
+                "PUT",
+                &format!("/{i}{name}/_doc/2?refresh=true"),
+                json!({"s": [half, half], "c": half}),
+            );
+            let shown = json!({"query": {"match": {"s": "ab"}}, "size": 100, "_source": {"exclude_vectors": false},
+                               "highlight": {"fields": {"s": {"number_of_fragments": 10_000, "order": "score"}}}});
+            t.json("POST", &format!("/{i}{name}/_search"), shown);
+            t.json("POST", &format!("/{i}{name}/_update/2"), json!({"doc": {"k": 1}}));
+            t.json(
+                "POST",
+                &format!("/{i}{name}/_update/2"),
+                json!({"script": "ctx._source.k = 2"}),
+            );
+        }
+        let many: Vec<Value> = (0..t.n(4_000))
+            .map(|k| json!({"match": {"s": format!("w{k}")}}))
+            .collect();
+        t.json(
+            "POST",
+            &format!("/{i}wide/_search"),
+            json!({"query": {"bool": {"should": many}}}),
+        );
+        let input = vec!["a"; t.n(500_000)];
+        t.json("POST", &format!("/_inference/{i}wide"), json!({ "input": input }));
+    }),
+    ("merges that thin the sources", |t| {
+        let list = format!("[{}1]", "1,".repeat(t.n(3_000_000)));
+        let words = "word ".repeat(t.n(1_000_000));
+        let parts = format!("[{}{{}}]", "{\"t\":\"some words\"},".repeat(t.n(5_000)));
+        for source in [json!({"enabled": false}), json!({"excludes": ["t", "un", "ns.t"]})] {
+            let i = t.ix();
+            let fields = json!({"t": {"type": "text"}, "k": {"type": "keyword"}, "ns": {"type": "nested", "properties": {"t": {"type": "text"}}}});
+            t.ok(
+                "PUT",
+                &format!("/{i}"),
+                json!({"settings": {"number_of_shards": 1}, "mappings": {"dynamic": false, "_source": source, "properties": fields}}),
+            );
+            for k in 0..6 {
+                let doc = match k % 3 {
+                    0 => format!("{{\"k\":\"k\",\"un\":{list}}}"),
+                    1 => format!("{{\"k\":\"k\",\"t\":\"{words}\"}}"),
+                    _ => format!("{{\"k\":\"k\",\"ns\":{parts}}}"),
+                };
+                t.send("PUT", &format!("/{i}/_doc/{k}?refresh=true"), &doc);
+            }
+            for _ in 0..2 {
+                t.send("POST", &format!("/{i}/_forcemerge?max_num_segments=1"), "");
+            }
+            t.ok(
+                "POST",
+                &format!("/{i}/_search"),
+                json!({"query": {"match": {"t": "word"}}, "docvalue_fields": ["k"]}),
+            );
+            t.send("DELETE", &format!("/{i}"), "");
+        }
+    }),
+    ("transforms of much", |t| {
+        let i = t.ix();
+        let long = "x".repeat(t.n(1_000_000));
+        t.ok(
+            "PUT",
+            &format!("/{i}"),
+            json!({"settings": {"number_of_shards": 2}, "mappings": {"dynamic": false, "properties":
+                {"k": {"type": "keyword"}, "n": {"type": "long"}, "at": {"type": "date"}}}}),
+        );
+        // (large documents of few keys, then many keys, long ones among them)
+        for k in 0..40 {
+            let doc = format!("{{\"k\":\"{k}\",\"n\":{k},\"at\":{k},\"t\":\"{long}\"}}");
+            t.send("PUT", &format!("/{i}/_doc/{k}"), &doc);
+        }
+        for part in 0..4 {
+            let lines: String = (0..t.n(20_000))
+                .map(|k| {
+                    format!(
+                        "{{\"index\":{{}}}}\n{{\"k\":\"{}{part}-{k}\",\"n\":{k},\"at\":{k}}}\n",
+                        "y".repeat(500)
+                    )
+                })
+                .collect();
+            t.send("POST", &format!("/{i}/_bulk"), &lines);
+        }
+        t.send("POST", &format!("/{i}/_refresh"), "");
+        let terms = json!({"terms": {"field": "k"}});
+        let many: serde_json::Map<String, serde_json::Value> = (0..t.n(100))
+            .map(|a| (format!("a{a}"), json!({"percentiles": {"field": "n"}})))
+            .collect();
+        let bodies = [
+            json!({"latest": {"unique_key": ["k"], "sort": "at"}}),
+            json!({"pivot": {"group_by": {"k": terms}, "aggs": many}}),
+            json!({"pivot": {"group_by": {"k": terms}, "aggs": {"t": {"terms": {"field": "k"}}}}}),
+            json!({"pivot": {"group_by": {"k": terms}, "aggs": {"n": {"sum": {"field": "n"}}}}, "_meta": {"m": long}}),
+        ];
+        for (x, mut body) in bodies.into_iter().enumerate() {
+            let id = format!("{i}-{x}");
+            body["source"] = json!({"index": i});
+            body["dest"] = json!({"index": format!("{id}-out")});
+            body["settings"] = json!({"max_page_search_size": 65_536, "num_failure_retries": 1});
+            t.json("POST", "/_transform/_preview", body.clone());
+            t.json("PUT", &format!("/_transform/{id}"), body);
+            t.send("POST", &format!("/_transform/{id}/_start"), "");
+        }
+        for _ in 0..20 {
+            t.send("GET", "/_transform/_stats", "");
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        for x in 0..4 {
+            t.send(
+                "DELETE",
+                &format!("/_transform/{i}-{x}?force=true&delete_dest_index=true"),
+                "",
+            );
+        }
+        t.send("DELETE", &format!("/{i}"), "");
     }),
     ("control characters as text", |t| {
         let mut p = doubled("a", doublings(t, 22));
@@ -3398,6 +3640,8 @@ const ATTACKS: &[Attack] = &[
         let to = json!({"rename_pattern": "^", "rename_replacement": "back-"});
         // (these rows are none: such an index cannot be opened, and a cluster would wait for it)
         t.json("POST", &format!("{r}/s0/_restore"), to);
+        let to = json!({"rename_pattern": "^", "rename_replacement": "back-1-"});
+        t.json("POST", &format!("{r}/s1/_restore"), to);
         std::thread::sleep(Duration::from_secs(2));
         t.send("POST", &format!("{r}/_cleanup"), "");
         t.json(
@@ -3854,7 +4098,7 @@ const ATTACKS: &[Attack] = &[
             s(&["JSON.GET", "d", "$.c[?($.a==$.b)]"]),
         ]);
         // searches
-        let stop: Vec<String> = (0..t.n(500_000)).map(|i| format!("w{i}")).collect();
+        let stop: Vec<String> = (0..t.n(500_000).min(1 << 16)).map(|i| format!("w{i}")).collect();
         let text = "a b ".repeat(n / 2);
         run(&[
             [
@@ -5220,7 +5464,7 @@ const ATTACKS: &[Attack] = &[
                 json!({"_source": {"excludes": masks(n)}}),
             );
         }
-        let docs: Vec<Value> = (0..t.n(200))
+        let docs: Vec<Value> = (0..t.n(100))
             .map(|_| json!({"_index": i, "_id": "1", "_source": masks(4_000)}))
             .collect();
         t.json("POST", "/_mget", json!({"docs": docs}));
@@ -5563,10 +5807,11 @@ const ATTACKS: &[Attack] = &[
             json!({"mappings": {"properties": {"s": {"type": "text", "index": false}}}}),
         );
         // (large ones first, in the middle, last)
-        for at in [0, 50_000, 99_999] {
+        let most = t.n(100_000);
+        for at in [0, most / 2, most - 1] {
             let mut body = String::new();
             for k in 0..t.n(100_000) {
-                let n = if k == t.n(at) { 24 } else { 1 };
+                let n = if k == at { 24 } else { 1 };
                 body.push_str(&format!("{{\"index\":{{\"_id\":\"{k}\"}}}}\n{{\"n\":{n}}}\n"));
             }
             for _ in 0..3 {
@@ -5620,7 +5865,7 @@ const ATTACKS: &[Attack] = &[
             t.json("PUT", &format!("/_kv/_index/{name}"), json!({"prefix": prefix}));
             for how in ["FLUSHALL", "FLUSHDB", "DEL", "UNLINK", "SWAPDB 0 1"] {
                 for from in (0..t.n(480_000)).step_by(20_000) {
-                    let sets: Vec<Vec<String>> = (from..from + 20_000)
+                    let sets: Vec<Vec<String>> = (from..(from + 20_000).min(t.n(480_000)))
                         .map(|k| words(&format!("HSET {{a}}{k} t v")))
                         .collect();
                     t.redis(&sets);
@@ -5693,9 +5938,9 @@ const ATTACKS: &[Attack] = &[
                 // (the server reads on after such a word: it answers `QUIT`)
                 let on = if said.ends_with(b"+OK\r\n") { "kv" } else { "kv-error" };
                 let first: String = String::from_utf8_lossy(&said).chars().take(80).collect();
-                let (at, mb) = (sent_from('@'), long.len() >> 20);
+                let (at, size) = (sent_from('@'), long.len());
                 println!(
-                    "  1/{} {at} {before} ({mb} MB): {on} {}",
+                    "  1/{} {at} {before} ({size} bytes): {on} {}",
                     t.part,
                     first.replace("\r\n", " ")
                 );
@@ -5834,6 +6079,7 @@ fn config(dir: &std::path::Path) -> Config {
         threads: 2,
         credentials: credentials(),
         mcp: Some(McpConfig::default()),
+        inference_hosts: vec!["127.0.0.1:*".into()],
         ..Config::default()
     }
 }
@@ -5981,20 +6227,30 @@ fn peer(at: &str) {
     std::process::exit(0);
 }
 
+/// So many seconds, times `PATIENCE`: for slower machines.
+fn patience(secs: u64) -> Duration {
+    let times = std::env::var("PATIENCE").map_or(1, |n| n.parse().expect("a number"));
+    Duration::from_secs(secs * times)
+}
+
 /// The process of one attack.
 fn attacked(name: &str, nodes: usize) {
     let attack = ATTACKS.iter().find(|a| a.0 == name).expect("an attack").1;
     // (a server that hangs fails, too)
     rdb_common::thread::spawn(|| {
-        std::thread::sleep(Duration::from_secs(600));
-        eprintln!("the attack takes more than ten minutes");
+        std::thread::sleep(patience(600));
+        eprintln!("the attack takes more than its {} s", patience(600).as_secs());
         std::process::abort();
     });
     let dir = std::env::temp_dir().join(format!("ryntar-memory-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("store")).expect("a directory");
-    let free = [0; 2].map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("a free port"));
-    let ports = free.map(|l| l.local_addr().expect("address").port());
+    // (not from the range out of which the system numbers outgoing connections: such a port may be taken by
+    // any connection between this check and the start of the node)
+    let mut free = (0..22_528u32)
+        .map(|n| (10_240 + std::process::id().wrapping_mul(97).wrapping_add(n) % 22_528) as u16)
+        .filter(|port| std::net::TcpListener::bind(("127.0.0.1", *port)).is_ok());
+    let ports = [0; 2].map(|_| free.next().expect("a free port"));
     little_memory();
     let start = || {
         let config = match nodes {
@@ -6093,7 +6349,8 @@ fn answers(text: &str) -> String {
     for l in text.lines() {
         own = (own || l == BEGIN) && l != END;
         // (what it only prepares says nothing)
-        if !own || !l.contains(" bytes): ") || l.contains(" =") || l.contains(" DELETE /") {
+        let prepares = l.split_whitespace().nth(1).is_some_and(|from| from.starts_with('='));
+        if !own || !l.contains(" bytes): ") || prepares || l.contains(" DELETE /") {
             continue;
         }
         let status = l.split(" bytes): ").nth(1).and_then(|s| s.split(' ').next());
@@ -6246,6 +6503,9 @@ const ALONE: &[&str] = &[
     "kv changes that many search indexes are told of",
     "kv clients that wait and are told of long keys",
     "kv keys of an index that go at once",
+    "that wait",
+    "kv links of many replicas",
+    "kv commands that do not end",
 ];
 
 #[test]

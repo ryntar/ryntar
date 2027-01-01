@@ -23,7 +23,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     cp target/$T/release/ryntar-server /ryntar-server
 
 FROM alpine:${ALPINE_VERSION}
-RUN apk add --no-cache ca-certificates tini && \
+RUN apk add --no-cache tini && \
     addgroup -S -g 65532 ryntar && adduser -S -D -H -u 65532 -G ryntar ryntar && \
     mkdir /data && chown ryntar:ryntar /data
 COPY --from=build /ryntar-server /usr/local/bin/ryntar-server
@@ -34,6 +34,6 @@ EXPOSE 9200
 # (a server with TLS answers on https only. With another port or with client certificates give `docker run` its own
 # --health-cmd, or --no-healthcheck)
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s \
-    CMD wget -q -O /dev/null http://127.0.0.1:9200/_health/live || wget -q -O /dev/null --no-check-certificate https://127.0.0.1:9200/_health/live
+    CMD wget -Y off -q -O /dev/null http://127.0.0.1:9200/_health/live || wget -Y off -q -O /dev/null --no-check-certificate https://127.0.0.1:9200/_health/live
 ENTRYPOINT ["/sbin/tini", "--", "/usr/local/bin/ryntar-server"]
 CMD ["--http-addr", "0.0.0.0:9200", "--data-dir", "/data"]

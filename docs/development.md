@@ -2,6 +2,8 @@
 
 ## Build
 
+It needs Rust 1.100 or later and a C compiler (zstd, mimalloc, Lua and QuickJS are built from source).
+
 ```bash
 cargo build --release -p rdb-server
 target/release/ryntar-server --http-addr 127.0.0.1:9200 --data-dir ./data --memory-limit 4GB
@@ -43,5 +45,7 @@ cargo build --release -p rdb-cli && target/release/ryntar help
 | `rdb-codec` | column codecs, bitmaps, blocks with skipping, SIMD kernels |
 | `rdb-format` | storage, segments, block cache, manifests |
 | `rdb-engine` | expressions, scanning, top-N, aggregations, tables, sharding, replication |
-| `rdb-cli` | the `ryntar` binary: `config`, `serve`, `gen`, `compact`, `bench` |
+| `rdb-kv` | the key-value store, pub/sub and queues over the Redis protocol |
+| `rdb-client`, `rdb-alloc` | a small typed client for searches; what happens when an allocation fails |
+| `rdb-cli` | the `ryntar` binary: `config`, `serve`, `gen`, `compact`, `bench`, `export`, `e2e`, `hwprobe` |
 | `rdb-server` | the `ryntar-server` binary and its library: Elasticsearch REST API on top of the core |

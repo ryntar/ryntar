@@ -222,6 +222,7 @@ impl NaiveTable {
                 .collect();
             let sum: i128 = iv.iter().map(|x| *x as i128).sum();
             return match a.func {
+                AggFunc::Sum if i64::try_from(sum).is_err() => AggOut::Float(Some(sum as f64)),
                 AggFunc::Sum => AggOut::Int((n > 0).then_some(sum as i64)),
                 AggFunc::Min => AggOut::Int(iv.iter().min().copied()),
                 AggFunc::Max => AggOut::Int(iv.iter().max().copied()),

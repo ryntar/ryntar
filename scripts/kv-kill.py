@@ -49,11 +49,11 @@ def main():
                 v = call(s, f, "INCR", f"c:{i}")
                 if not isinstance(v, int):
                     raise RuntimeError(f"INCR replied {v!r}")
+                acked[i] = v  # (at once: the kill may come before the next reply; the key is of this thread alone)
                 x = call(s, f, "XADD", "log", "*", "w", str(i), "v", str(v))
                 if not x:
                     raise RuntimeError("XADD got no reply")
                 with lock:
-                    acked[i] = v
                     ids.append(x)
         except Exception as e:
             errs.append(repr(e))
@@ -75,6 +75,9 @@ def main():
     subprocess.run(kill, shell=True, check=True)
     for t in ts:
         t.join()
+    if len(errs) < len(ts):
+        print("a writer went on after the kill: the server was not killed")
+        sys.exit(2)
     subprocess.run(start, shell=True, check=True)
     for _ in range(100):
         try:

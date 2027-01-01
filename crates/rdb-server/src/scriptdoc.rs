@@ -115,7 +115,7 @@ impl SegCols {
     pub fn bind(names: &Names, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<SegCols> {
         let mut fields = Vec::with_capacity(names.fields.len());
         for name in &names.fields {
-            let (col, of) = SegCols::col(name, ctx, st)?;
+            let (col, of) = SegCols::col(name, names.own, ctx, st)?;
             fields.push((name.as_str().into(), col, of));
         }
         // (what makes the numbers of `randomScore` others in every shard)
@@ -132,7 +132,7 @@ impl SegCols {
         })
     }
 
-    fn col(name: &str, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<(Col, Classes)> {
+    fn col(name: &str, own: bool, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<(Col, Classes)> {
         let keyword = FType::Keyword { ignore_above: None };
         let refused = |e| Ok((Col::Refused(e), classes(&keyword)));
         if name == "_index" {
@@ -144,7 +144,7 @@ impl SegCols {
         if name == "_id" {
             return refused(crate::search::id_fielddata());
         }
-        if let Some(rf) = ctx.runtime_field(name) {
+        if let Some(rf) = ctx.runtime_field(name).filter(|_| !own) {
             // (an error of the script that reads it)
             if let Some(e) = crate::runtime::refused(name) {
                 return refused(e);
@@ -163,12 +163,21 @@ impl SegCols {
                     Col::Written(st.seg.clone(), false),
                     classes!(painless::LONGS, "VersionDocValuesField"),
                 ),
+                // (a key of a flattened object that no document had yet)
+                _ if (name.match_indices('.')).any(|(i, _)| ctx.mapping.flattened.contains(&name[..i])) => {
+                    (Col::Values(As::Text, Arc::new(Dv::Missing), None), classes(&keyword))
+                }
                 _ => (Col::Unmapped, classes(&keyword)),
             });
         };
         if crate::fielddata::enabled(f) {
             let (dv, multi) = crate::fielddata::column(ctx, st, f)?;
             return Ok((Col::Values(As::Text, dv, Some(multi)), classes(&keyword)));
+        }
+        if !f.ty.is_text() {
+            if let Err(e) = crate::fielddata::check_doc_values(ctx.mapping, f) {
+                return refused(e);
+            }
         }
         let col = match &f.ty {
             t if t.is_text() => return refused(crate::fielddata::disabled(f, ctx)),
@@ -181,12 +190,7 @@ impl SegCols {
                     f.type_name()
                 )))
             }
-            ty => {
-                if matches!(ty, FType::Ip) {
-                    crate::ip::check_doc_values(f)?;
-                }
-                Col::Values(SegDoc::kind(ty), st.seg.dv(f.col)?, st.seg.multi.get(&f.col).cloned())
-            }
+            ty => Col::Values(SegDoc::kind(ty), st.seg.dv(f.col)?, st.seg.multi.get(&f.col).cloned()),
         };
         Ok((col, classes(&f.ty)))
     }
@@ -352,11 +356,7 @@ impl Row for SegDoc {
                 true => 1 + multi.as_ref().map_or(0, |m| m.range(row).len()),
                 false => self.plain as usize,
             },
-            Col::Geo(pts) => {
-                let mut n = 0;
-                pts.each(row, |_, _| n += 1);
-                n
-            }
+            Col::Geo(pts) => pts.len(row),
             Col::One(_) | Col::Written(..) => 1,
             Col::Vector(v) => v.has(row) as usize,
             Col::Range(r) => r.has(row) as usize,
@@ -392,10 +392,11 @@ impl Row for SegDoc {
                 .map_or(V::Null, |(v, elem)| painless::vector_value(v, elem)),
             Col::Range(_) => V::Null,
             Col::Geo(pts) => {
-                let mut all = Vec::new();
-                pts.each(row, |lat, lon| all.push(crate::geo::quantize(lat, lon)));
-                let Some((lat, lon)) = all.get(i) else { return V::Null };
-                painless::point_of(*lat, *lon)
+                let Some((lat, lon)) = pts.at(row, i) else {
+                    return V::Null;
+                };
+                let (lat, lon) = crate::geo::quantize(lat, lon);
+                painless::point_of(lat, lon)
             }
             Col::One(s) => V::read(Rc::from(&**s)),
             Col::Written(seg, seq) => {
@@ -437,32 +438,112 @@ impl Record {
         }
     }
 
-    /// The fields `names` of a document of an index.
-    pub fn read(names: &Names, source: &J, mapping: &crate::mapping::Mapping, index: &str) -> Record {
+    /// The fields `names` of a document of an index; `new`: one that is being written, where a word that is there twice is
+    /// two values yet.
+    pub fn read(names: &Names, source: &J, mapping: &crate::mapping::Mapping, index: &str, new: bool) -> Record {
         let mut out = Record {
             fields: Vec::new(),
             refused: Vec::new(),
             asked: names.others.then(|| names.fields.clone().into()),
         };
         for name in &names.fields {
-            let Some(f) = mapping.get(name) else { continue };
-            let mut found = Vec::new();
-            crate::runtime::collect(source, &f.source_path, &mut found);
+            if name == "_index" {
+                let of = classes!(painless::STRINGS, "DelegateDocValuesField");
+                out.fields.push((name.clone(), vec![V::str(index)], of));
+            }
+            let Some(f) = mapping.get(name) else {
+                // (a key of a flattened object that no document had yet)
+                let mut above = name.match_indices('.').map(|(i, _)| &name[..i]);
+                if above.any(|p| mapping.flattened.contains(p)) {
+                    let of = classes(&FType::Keyword { ignore_above: None });
+                    let mut found = Vec::new();
+                    crate::hitfields::source_values(source, name, &mut found);
+                    let l = found.into_iter().map(|v| V::str(crate::mustache::text_of(v)));
+                    out.fields.push((name.clone(), l.collect(), of));
+                }
+                continue;
+            };
             if f.ty.is_text() {
                 let e = crate::fielddata::disabled_in(&f.path, index);
                 out.refused.push((name.clone(), e));
                 continue;
             }
-            let mut l: Vec<V> = found.iter().filter_map(|v| Record::value_of(f, v)).collect();
+            let mut l = match Record::values_of(f, source, mapping, index, new) {
+                Ok(l) => l,
+                Err(e) => {
+                    out.refused.push((name.clone(), e));
+                    continue;
+                }
+            };
             if !matches!(f.ty, FType::GeoPoint) {
                 l.sort_by(|a, b| painless::natural(a, b).unwrap_or(std::cmp::Ordering::Equal));
             }
-            if matches!(f.ty, FType::Keyword { .. } | FType::Ip | FType::Version) {
+            if !new && matches!(f.ty, FType::Keyword { .. } | FType::Ip | FType::Version) {
                 l.dedup_by(|a, b| painless::natural(a, b).is_ok_and(|o| o.is_eq()));
             }
             out.fields.push((name.clone(), l, classes(&f.ty)));
         }
         out
+    }
+
+    fn values_of(
+        f: &crate::mapping::FieldDef,
+        source: &J,
+        mapping: &crate::mapping::Mapping,
+        index: &str,
+        new: bool,
+    ) -> EsResult<Vec<V>> {
+        // (what is in a nested object is not of the document)
+        if !f.in_scope(None) {
+            return Ok(Vec::new());
+        }
+        if let Some(c) = &f.constant {
+            return Ok(vec![V::str(c.as_str())]);
+        }
+        if let Some(def) = crate::fieldscript::of(f) {
+            let made = crate::fieldscript::run(f, def, source, mapping, index, new)?;
+            let one = |v: &J| match &f.ty {
+                FType::Date { .. } => v.as_i64().map(|ms| V::time(Time::of_millis(ms))),
+                _ => Record::value_of(f, v),
+            };
+            return Ok(made.iter().filter_map(one).collect());
+        }
+        let mut found = Vec::new();
+        // (a key of a flattened object has the path of the object)
+        let paths = match f.hidden {
+            true => vec![f.path.as_str()],
+            false => crate::present::paths(mapping, f),
+        };
+        for path in paths {
+            match &f.null_value {
+                Some(null) if matches!(f.ty, FType::GeoPoint) => {
+                    crate::hitfields::source_holders_or(source, path, null, &mut found)
+                }
+                _ if matches!(f.ty, FType::GeoPoint) => crate::hitfields::source_holders(source, path, &mut found),
+                Some(null) => crate::hitfields::source_values_or(source, path, null, &mut found),
+                None => crate::hitfields::source_values(source, path, &mut found),
+            }
+        }
+        if matches!(f.ty, FType::GeoPoint) {
+            let points = found.into_iter().flat_map(|v| crate::present::points_of(f, v));
+            let mut points: Vec<_> = points.collect();
+            points.sort_by_key(|p| crate::geo::doc_value(p.0, p.1));
+            return Ok(points
+                .into_iter()
+                .map(|(lat, lon)| crate::geo::quantize(lat, lon))
+                .map(|(lat, lon)| painless::point_of(lat, lon))
+                .collect());
+        }
+        if matches!(f.ty, FType::Range(_)) {
+            // (all of them are one value, in a form no script reads)
+            return Ok(found.first().map(|_| V::Null).into_iter().collect());
+        }
+        // (as the index takes them)
+        crate::hitfields::empty_strings_as_null(f, &mut found);
+        if f.ignore_malformed {
+            found.retain(|v| !crate::present::passed_over(f, v));
+        }
+        Ok(found.into_iter().filter_map(|v| Record::value_of(f, v)).collect())
     }
 
     /// A value of a document as its field has it.
@@ -480,13 +561,23 @@ impl Record {
         Some(match &f.ty {
             FType::Long | FType::Integer | FType::Short | FType::Byte => {
                 let whole = v.as_i64().or_else(|| v.as_str()?.trim().parse().ok());
-                V::Int(whole.or_else(|| number().map(|x| x as i64))?)
+                let n = whole.or_else(|| number().map(|x| x as i64))?;
+                let (least, most) = match &f.ty {
+                    FType::Byte => (i8::MIN as i64, i8::MAX as i64),
+                    FType::Short => (i16::MIN as i64, i16::MAX as i64),
+                    FType::Integer => (i32::MIN as i64, i32::MAX as i64),
+                    _ => (i64::MIN, i64::MAX),
+                };
+                V::Int(Some(n).filter(|n| (least..=most).contains(n))?)
             }
+            FType::Double if f.scaling.is_some() => V::Num(crate::present::value(f, v, None, true)?.as_f64()?),
             FType::Double => V::Num(number()?),
-            FType::Float | FType::HalfFloat => V::Num(number()? as f32 as f64),
+            FType::Float => V::Num(number()? as f32 as f64),
+            FType::HalfFloat => V::Num(crate::query::half(number()?)),
             FType::Boolean => V::Bool(match v {
                 J::Bool(b) => *b,
-                J::String(s) => s == "true",
+                J::String(s) if s == "true" => true,
+                J::String(s) if s == "false" || s.is_empty() => false,
                 _ => return None,
             }),
             FType::Date { format } => {
@@ -504,9 +595,9 @@ impl Record {
             }
             FType::Ip => V::str(crate::ip::format(&crate::ip::parse(&text()?)?)),
             FType::Version | FType::Text { .. } | FType::SearchAsYouType { .. } => V::str(text()?),
-            FType::Keyword { ignore_above } => {
+            FType::Keyword { .. } => {
                 let s = text()?;
-                if ignore_above.is_some_and(|n| s.chars().count() > n) {
+                if crate::present::too_long(f, &s) {
                     return None;
                 }
                 V::str(&*f.normalize(&s))
@@ -694,6 +785,33 @@ impl Bound {
         v
     }
 
+    /// Runs the script at the first of `rows`, as many as have a short way together ([`Plan::add_all`]), and gives how many.
+    #[inline]
+    pub fn many(&mut self, rows: &[u32]) -> usize {
+        match self.plan {
+            None | Some(Some(Plan::Add(..))) => self.many_added(rows),
+            _ => 0,
+        }
+    }
+
+    fn many_added(&mut self, rows: &[u32]) -> usize {
+        #[cfg(test)]
+        if NO_PLANS.load(std::sync::atomic::Ordering::Relaxed) {
+            return 0;
+        }
+        if self.source.is_some() || self.score.is_some() {
+            return 0;
+        }
+        if self.plan.is_none() {
+            self.plan = Some(self.planned());
+        }
+        let Some(Some(plan)) = &self.plan else { return 0 };
+        let n = plan.add_all(&self.row, &self.vars, rows, |r| self.at.set(r));
+        #[cfg(test)]
+        PLANNED.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        n
+    }
+
     /// (once for many rows, and apart from them)
     #[cold]
     #[inline(never)]
@@ -719,7 +837,8 @@ impl Bound {
     #[inline(never)]
     fn read_source(&self, row: u32, params: &V) -> EsResult<()> {
         let V::Map(params) = params else { return Ok(()) };
-        let src: J = crate::util::read_back(&self.seg.source(row)?, "the source of a document")?;
+        let mut src: J = crate::util::read_back(&self.seg.seen(row)?, "the source of a document")?;
+        crate::semantic::show(&mut src, false);
         params.inside()?.insert("_source", V::from_json(&src));
         Ok(())
     }
@@ -756,6 +875,8 @@ pub struct Names {
     pub fields: Vec<String>,
     /// some name is made while the script runs: it is one of the texts of the script or its parameters, or refused
     pub others: bool,
+    /// only of the fields of the index, see [`painless::OWN`]
+    pub own: bool,
 }
 
 impl Names {
@@ -788,6 +909,7 @@ impl Names {
         Names {
             fields,
             others: reads.others,
+            own: false,
         }
     }
 }

@@ -56,13 +56,13 @@
 - name: RYNTAR_LOG_FORMAT
   value: {{ .Values.logFormat | quote }}
 - name: RYNTAR_HTTP_MAX_INFLIGHT
-  value: {{ .Values.http.maxInflight | quote }}
+  value: {{ .Values.http.maxInflight | int64 | quote }}
 - name: RYNTAR_HTTP_QUEUE
-  value: {{ .Values.http.queue | quote }}
+  value: {{ .Values.http.queue | int64 | quote }}
 - name: RYNTAR_HTTP_MAX_BODY
   value: {{ .Values.http.maxBody | quote }}
 - name: RYNTAR_SLOWLOG_MS
-  value: {{ .Values.slowlogMs | quote }}
+  value: {{ .Values.slowlogMs | int64 | quote }}
 {{- if .Values.otel.endpoint }}
 - name: OTEL_EXPORTER_OTLP_ENDPOINT
   value: {{ .Values.otel.endpoint | quote }}
@@ -133,3 +133,13 @@ would share the pods of the first. */}}
 {{- end }}
 {{- end }}
 {{- end -}}
+
+{{/* The service account of the pods, for Workload Identity. The server itself never calls the API of Kubernetes. */}}
+{{- define "ryntar.serviceAccount" -}}
+automountServiceAccountToken: false
+{{- /* (none with the values of an earlier chart) */}}
+{{- $sa := .Values.serviceAccount | default dict }}
+{{- with $sa.name | default (ternary .Release.Name "" ($sa.create | default false)) }}
+serviceAccountName: {{ . }}
+{{- end }}
+{{- end }}

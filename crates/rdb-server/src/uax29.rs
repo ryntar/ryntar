@@ -35,6 +35,10 @@ struct Scanner<'a> {
 struct Joiners {
     ends: std::collections::HashMap<usize, usize>,
     taken: std::collections::HashSet<usize>,
+    /// the ends that are known, without and with the presentation selector behind them: what follows them in their run is
+    /// known too
+    plain: std::collections::HashSet<usize>,
+    chosen: std::collections::HashSet<usize>,
 }
 
 impl Scanner<'_> {
@@ -196,6 +200,19 @@ impl Scanner<'_> {
         }
     }
 
+    /// As [`Scanner::extend_ends`], up to an end that is among `known`.
+    fn new_ends(&self, mut i: usize, ends: &mut Vec<usize>, known: &mut std::collections::HashSet<usize>) {
+        while known.insert(i) {
+            ends.push(i);
+            let Some(c) = self.char_at(i) else { return };
+            let class = class_of(c) & WORD_BREAK;
+            if !matches!(class, EXTEND | FORMAT | ZWJ) || c == SELECTOR_TEXT || c == SELECTOR_EMOJI {
+                return;
+            }
+            i += c.len_utf8();
+        }
+    }
+
     /// Where one element of an emoji sequence that starts at `i` may end: joiners, then an emoji with an
     /// optional emoji presentation selector, or a modifier (after an optional modifier base).
     /// `known`: where runs of joiners end, by the places in them that were asked for, and the elements that were
@@ -221,8 +238,7 @@ impl Scanner<'_> {
         let mut after = Vec::new();
         if let Some((class, next)) = self.at(at) {
             if class & EMOJI_CHAR != 0 {
-                after.clear();
-                self.extend_ends(next, &mut after);
+                self.new_ends(next, &mut after, &mut known.chosen);
                 for &j in &after {
                     ends.push(j);
                     if self.char_at(j) == Some(SELECTOR_EMOJI) {
@@ -235,8 +251,10 @@ impl Scanner<'_> {
                 self.extend_ends(next, &mut after);
                 for &j in &after {
                     if let Some((c, n)) = self.at(j) {
+                        // (the ends after another one further on are among those of the first)
                         if c & EMOJI_MODIFIER != 0 {
-                            self.extend_ends(n, ends);
+                            self.new_ends(n, ends, &mut known.plain);
+                            break;
                         }
                     }
                 }
@@ -244,7 +262,7 @@ impl Scanner<'_> {
         }
         if let Some((class, next)) = self.at(i) {
             if class & EMOJI_MODIFIER != 0 {
-                self.extend_ends(next, ends);
+                self.new_ends(next, ends, &mut known.plain);
             }
         }
     }
@@ -719,6 +737,9 @@ fn long_runs_of_connectors_joiners_and_marks_are_read_once() {
         (format!("1{}\u{20e3}", "\u{fe0f}".repeat(N)), 255),
         ("1\u{fe0f}\u{20e3}".repeat(N), 255),
         (flag, 255),
+        (format!("🏥{}", "\u{200d}🏽".repeat(N)), N * 8),
+        (format!("👩{}", "🏽".repeat(N)), N * 8),
+        ("👩🏽\u{200d}".repeat(N), N * 16),
     ] {
         let t = std::time::Instant::now();
         scan_with(&text, max_len, true, |_, _, _| ());

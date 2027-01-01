@@ -276,6 +276,8 @@ impl XDef {
     pub(super) fn format_field(&self) -> Option<&str> {
         match self {
             XDef::Stats(def) => def.format_field(),
+            XDef::RareTerms { field, .. } => Some(field),
+            XDef::SigTerms(def) => Some(&def.field),
             _ => None,
         }
     }
@@ -386,6 +388,18 @@ pub struct SigSt {
 }
 
 impl SigSt {
+    /// What was reduced already is one part of what is to be reduced again.
+    fn reopen(&mut self) {
+        if self.parts.is_empty() && self.superset > 0 {
+            self.parts.push(SigPart {
+                subset: self.subset,
+                superset: self.superset,
+                mapped: true,
+                buckets: std::mem::take(&mut self.merged),
+            });
+        }
+    }
+
     /// The buckets after the reduce.
     pub(super) fn buckets_mut(&mut self) -> impl Iterator<Item = &mut Bucket> {
         self.merged.iter_mut().map(|(_, b, _)| b)
@@ -542,7 +556,11 @@ pub(super) fn parse(kind: &str, name: &str, v: &J, subs: &[AggDef]) -> EsResult<
             let Some(sort) = v.get("sort") else {
                 return Err(EsError::request("Required [sort]"));
             };
-            let req = crate::search::SearchReq::parse(&json!({ "sort": sort }), &[])?;
+            let mut req = crate::search::SearchReq::parse(&json!({ "sort": sort }), &[])?;
+            // (by the score alone, best first, is no sort of a search)
+            if req.sort.is_empty() && sort.as_array().is_none_or(|s| !s.is_empty()) {
+                req.sort.push(crate::search::SortSpec::score());
+            }
             let built = |why: &str| {
                 let mut e = EsError::x_content("Failed to build [top_metrics] after last required field arrived");
                 e.extra = vec![(
@@ -672,8 +690,9 @@ pub(super) fn parse(kind: &str, name: &str, v: &J, subs: &[AggDef]) -> EsResult<
                     },
                 }
             };
-            if !text && (v.get("filter_duplicate_text").is_some() || v.get("source_fields").is_some()) {
-                return Err(EsError::x_content(format!("[{kind}] unknown field [source_fields]")));
+            let given = |k: &&&str| !text && v.get(**k).is_some();
+            if let Some(key) = ["filter_duplicate_text", "source_fields"].iter().find(given) {
+                return Err(EsError::x_content(format!("[{kind}] unknown field [{key}]")));
             }
             if text && v.get("filter_duplicate_text").and_then(|x| x.as_bool()) == Some(true) {
                 return Err(EsError::unsupported(
@@ -1009,7 +1028,7 @@ pub(super) fn prep(
                 }
                 p.unmapped = false;
                 column(&mut p, f)?;
-                p.missing_instant = def.missing_value(Some(&f.ty))?;
+                p.missing_instant = def.missing_value(Some(&f.ty), d.format.as_deref())?;
             }
         }
         XDef::Vwh(def) => {
@@ -1351,7 +1370,7 @@ pub(super) fn collect(
             }
             sig.subset += 1;
             let keys = match (&xp.text, xp.dv.as_deref()) {
-                (Some((analyzer, paths)), _) => text_terms(analyzer, paths, &st.seg.source(row)?),
+                (Some((analyzer, paths)), _) => text_terms(analyzer, paths, &st.seg.seen(row)?),
                 (None, Some(dv)) => {
                     let mut keys = row_terms(dv, xp.multi.as_deref(), row);
                     keys.dedup();
@@ -1504,7 +1523,7 @@ fn metric_values(xp: &XPrep, row: u32) -> Vec<TmVal> {
                                 MvVals::K(_) => first,
                             };
                             // (Java's Math.round)
-                            TmVal::I((total as f64 / n + 0.5).floor() as i64)
+                            TmVal::I(crate::present::java_round(total as f64 / n) as i64)
                         }
                     }
                 }
@@ -1587,6 +1606,9 @@ impl DiverseQueue {
                 if let Some(k) = self.key_of.remove(&worst) {
                     if let Some(g) = self.by_key.get_mut(&k) {
                         g.pop_first();
+                        if g.is_empty() {
+                            self.by_key.remove(&k);
+                        }
                     }
                 }
             }
@@ -1716,7 +1738,7 @@ pub(super) struct Walk<'d> {
     /// some enclosing aggregation has several buckets
     many: bool,
     /// the background statistics of the `significant_terms` of the shard, by the address of the definition
-    backgrounds: HashMap<usize, Arc<Background>>,
+    backgrounds: HashMap<(usize, bool), Arc<Background>>,
 }
 
 /// After the last segment of a shard: every aggregation that waited for the whole shard finishes its
@@ -1846,9 +1868,29 @@ struct Background {
     /// the documents of the background
     superset: u64,
     /// per term, the documents of the background that have it
-    freq: HashMap<TKey, u64, rustc_hash::FxBuildHasher>,
+    freq: HashMap<TKey, u64, TermHash>,
     /// `min_doc_count: 0` over terms: every term of the shard, ascending
     terms: Vec<TKey>,
+    /// for a text: the documents of the background in each segment, where they are not all of them
+    counted: Vec<RoaringBitmap>,
+}
+
+impl Background {
+    /// In how many documents of the background a text field has the term.
+    fn of_text(&self, ctx: &ShardCtx<'_>, f: &FieldDef, t: &str) -> EsResult<u64> {
+        let mut n = 0;
+        for (i, st) in ctx.snap.segs.iter().enumerate() {
+            let tf = ctx.seg_text_field(st, f)?;
+            n += match self.counted.get(i) {
+                None => tf.term_info(t)?.map_or(0, |x| x.df as u64),
+                Some(there) => tf.term(t).map_or(0, |p| {
+                    crate::util::paced(1 + p.docs.len() / 8);
+                    p.docs.iter().filter(|d| there.contains(**d)).count() as u64
+                }),
+            };
+        }
+        Ok(n)
+    }
 }
 
 /// The background of a `significant_terms` on this shard, as Elasticsearch counts it. The background is the
@@ -1857,11 +1899,13 @@ struct Background {
 /// index with nested fields is always filtered, to leave the nested objects out), and in the frequency of a
 /// term where that is read from the terms dictionary (keyword and boolean fields, no filter). A term of a
 /// nested field is counted in the documents that have it in some object.
-fn background(def: &SigDef, ctx: &ShardCtx<'_>) -> EsResult<Background> {
+/// `terms`: whether the documents of each term are wanted, not only how many documents there are.
+fn background(def: &SigDef, ctx: &ShardCtx<'_>, terms: bool) -> EsResult<Background> {
     let mut bg = Background {
         superset: 0,
         freq: HashMap::default(),
         terms: Vec::new(),
+        counted: Vec::new(),
     };
     let field = ctx.mapping.get(&def.field);
     let filtered = def.background.is_some() || !ctx.mapping.nested.is_empty();
@@ -1881,20 +1925,30 @@ fn background(def: &SigDef, ctx: &ShardCtx<'_>) -> EsResult<Background> {
             None if filtered || !from_dictionary => live(all.clone()),
             None => all.clone(),
         };
+        crate::util::in_time();
         bg.superset += if filtered { counted.len() } else { st.seg.rows as u64 };
-        let Some(f) = field else { continue };
+        let Some(f) = field.filter(|_| terms) else { continue };
         if def.text.is_some() {
             // (the frequencies of a text are those of its index, asked for the terms a shard sends)
+            if filtered {
+                bg.counted.push(counted);
+            }
             continue;
         }
         match &f.nested {
             None => {
                 let (dv, multi) = column_of(ctx, st, f, &mut None)?;
                 if let (0, Dv::K { dict, .. }) = (def.min_doc_count, dv.whole()) {
+                    crate::memgov::check_room(dict.len() * std::mem::size_of::<TKey>(), "<agg>")?;
                     bg.terms.extend(dict.iter().map(|t| TKey::S(t.clone())));
                 }
-                for row in &counted {
+                for (n, row) in counted.iter().enumerate() {
+                    if n % 1024 == 0 {
+                        crate::util::paced(1024);
+                        crate::memgov::check_search("<agg>")?;
+                    }
                     let mut keys = row_terms(&dv, multi.as_deref(), row);
+                    crate::util::paced(keys.len());
                     keys.dedup();
                     for k in keys {
                         *bg.freq.entry(k).or_default() += 1;
@@ -1907,13 +1961,20 @@ fn background(def: &SigDef, ctx: &ShardCtx<'_>) -> EsResult<Background> {
                 };
                 let (dv, multi) = column_of(ctx, &level.st, f, &mut None)?;
                 if let (0, Dv::K { dict, .. }) = (def.min_doc_count, dv.whole()) {
+                    crate::memgov::check_room(dict.len() * std::mem::size_of::<TKey>(), "<agg>")?;
                     bg.terms.extend(dict.iter().map(|t| TKey::S(t.clone())));
                 }
-                for row in &counted {
+                for (n, row) in counted.iter().enumerate() {
+                    if n % 1024 == 0 {
+                        crate::util::paced(1024);
+                        crate::memgov::check_search("<agg>")?;
+                    }
                     let mut keys = Vec::new();
                     for object in crate::nested::children(&level.join, row) {
                         keys.extend(row_terms(&dv, multi.as_deref(), object as u32));
+                        crate::util::paced(1);
                     }
+                    crate::util::paced(keys.len());
                     keys.sort();
                     keys.dedup();
                     for k in keys {
@@ -1980,11 +2041,14 @@ fn text_terms(analyzer: &crate::analysis::Analyzer, paths: &[String], raw: &[u8]
 /// What a shard sends for a `significant_terms`: its `shard_size` best terms by the score they have on the
 /// shard, taken through the same queue, in the same order, as Elasticsearch takes them.
 fn sig_shard<'d>(d: &'d AggDef, def: &SigDef, sig: &mut SigSt, ctx: &ShardCtx<'_>, w: &mut Walk<'d>) -> EsResult<()> {
-    let bg = match w.backgrounds.get(&(d as *const AggDef as usize)) {
+    // (a bucket without a term compares nothing: the values of the whole shard are not read for it)
+    let terms = !sig.map.is_empty() || def.min_doc_count == 0;
+    let of = (d as *const AggDef as usize, terms);
+    let bg = match w.backgrounds.get(&of) {
         Some(bg) => bg.clone(),
         None => {
-            let bg = Arc::new(background(def, ctx)?);
-            w.backgrounds.insert(d as *const AggDef as usize, bg.clone());
+            let bg = Arc::new(background(def, ctx, terms)?);
+            w.backgrounds.insert(of, bg.clone());
             bg
         }
     };
@@ -2020,7 +2084,7 @@ fn sig_shard<'d>(d: &'d AggDef, def: &SigDef, sig: &mut SigSt, ctx: &ShardCtx<'_
             continue;
         }
         let freq = match (&def.text, field, k) {
-            (Some(_), Some(f), TKey::S(t)) => ctx.doc_freq(f, t)?,
+            (Some(_), Some(f), TKey::S(t)) => bg.of_text(ctx, f, t)?,
             _ => bg.freq.get(k).copied().unwrap_or(0),
         };
         let score = def.heuristic.score(b.count, sig.subset, freq, bg.superset)?;
@@ -2090,7 +2154,11 @@ pub(super) fn merge(d: &AggDef, into: &mut XSt, from: XSt) {
             }
         }
         (XSt::Sampler { bucket: a, .. }, XSt::Sampler { bucket: b, .. }) => merge_bucket(&d.subs, a, b, false),
-        (XSt::Sig(a), XSt::Sig(b)) => a.parts.extend(b.parts),
+        (XSt::Sig(a), XSt::Sig(mut b)) => {
+            a.reopen();
+            b.reopen();
+            a.parts.extend(b.parts);
+        }
         (XSt::Auto(a), XSt::Auto(b)) => a.merge(b),
         (XSt::Vwh(a), XSt::Vwh(b)) => a.merge(b),
         (XSt::Random(a), XSt::Random(b)) => merge_bucket(&d.subs, a, b, false),
@@ -2202,6 +2270,10 @@ pub(super) fn finalize(d: &AggDef, s: &mut XSt) {
         XSt::Sig(sig) => {
             // the shards that map the field, in order: sizes add up, and so do the buckets and background
             // frequencies of a term, over the shards that sent the term
+            // (one that was reduced before stays as it is)
+            if sig.parts.is_empty() {
+                return;
+            }
             let parts: Vec<SigPart> = std::mem::take(&mut sig.parts)
                 .into_iter()
                 .filter(|p| p.mapped)
@@ -2283,8 +2355,10 @@ pub(super) fn finalize(d: &AggDef, s: &mut XSt) {
 
 /// The value a path through a `top_metrics` names: the metric of its first row.
 pub(super) fn metric_value(x: &XDef, s: &XSt, sub: Option<&str>) -> Option<f64> {
-    let (XDef::TopMetrics { metrics, .. }, XSt::TopM { rows, .. }) = (x, s) else {
-        return None;
+    let (metrics, rows) = match (x, s) {
+        (XDef::TopMetrics { metrics, .. }, XSt::TopM { rows, .. }) => (metrics, rows),
+        (XDef::Stats(def), XSt::Stats(st)) => return xstats::rate_value(def, st),
+        _ => return None,
     };
     let at = metrics.iter().position(|m| Some(m.as_str()) == sub)?;
     match rows.first()?.vals.get(at)? {

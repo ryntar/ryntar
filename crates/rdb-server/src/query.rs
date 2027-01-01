@@ -99,8 +99,9 @@ pub mod limits {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub enum Fuzz {
+    #[default]
     None,
     Fixed(u32),
     Auto(u32, u32),
@@ -379,6 +380,8 @@ pub enum Q {
     /// `nested`: documents (or enclosing nested objects) one of whose nested objects matches a query
     /// (see `nested`)
     Nested(Arc<crate::nested::NestedQ>),
+    /// (see `semantic`)
+    Semantic(Arc<crate::semantic::SemanticQ>),
 }
 
 impl Q {
@@ -651,6 +654,23 @@ pub(crate) fn and_option(name: &str, body: &J, key: &str) -> EsResult<bool> {
     }
 }
 
+pub(crate) fn no_id_prefix() -> EsError {
+    let why = "Can only use prefix queries on keyword, text and wildcard fields - not on [_id] which is of type [_id]";
+    EsError::new(400, "query_shard_exception", why)
+}
+
+/// The text of a value that is searched for, where the query gives it beside the name of its field.
+fn wanted(name: &str, v: &J) -> EsResult<String> {
+    match v {
+        J::String(_) | J::Number(_) | J::Bool(_) => Ok(json_text(v)),
+        J::Null if name == "match" => Err(EsError::illegal(format!("[{name}] requires query value"))),
+        J::Null => Err(EsError::illegal("value cannot be null")),
+        _ => Err(EsError::parsing(format!(
+            "[{name}] query malformed, no start_object after query name"
+        ))),
+    }
+}
+
 /// The text a query of the full-text kind searches for.
 fn text_option(name: &str, body: &J) -> EsResult<String> {
     match body.get("query") {
@@ -847,7 +867,55 @@ pub(crate) fn rewrite_method(v: Option<&J>) -> EsResult<()> {
 }
 
 /// What a shard cannot make a query of.
-fn unmade(why: String) -> EsError {
+/// Refuses a text that `combined_fields` cannot search.
+fn combinable(f: &FieldDef) -> EsResult<()> {
+    if f.extra.get("similarity").and_then(J::as_str) == Some("boolean") {
+        return Err(EsError::illegal(
+            "[combined_fields] queries cannot be used with per-field similarities",
+        ));
+    }
+    if matches!(f.ty, FType::SearchAsYouType { .. }) {
+        return Err(EsError::illegal(format!(
+            "Field [{}] of type [search_as_you_type] does not support [combined_fields] queries",
+            f.path
+        )));
+    }
+    Ok(())
+}
+
+/// Refuses a text whose words have no places, for spans and intervals.
+fn with_positions(f: &FieldDef, intervals: bool) -> EsResult<()> {
+    let why = match intervals {
+        true if matches!(f.ty, FType::SearchAsYouType { .. }) => format!(
+            "Can only use interval queries on text fields - not on [{}] which is of type [search_as_you_type]",
+            f.path
+        ),
+        true if !has_positions(f) => format!(
+            "Cannot create intervals over field [{}] with no positions indexed",
+            f.path
+        ),
+        false if !has_positions(f) || f.type_name() == "match_only_text" => format!(
+            "Span term query requires position data, but field {} was indexed without position data",
+            f.path
+        ),
+        _ => return Ok(()),
+    };
+    Err(EsError::illegal(why))
+}
+
+/// The words of the longest field of shingles of a `search_as_you_type`.
+fn most_words(f: &FieldDef) -> usize {
+    let given = f.extra.get("max_shingle_size").and_then(J::as_u64);
+    given.map_or(3, |n| n.clamp(2, 4) as usize)
+}
+
+/// Whether the places of the words of a text are known to searches.
+pub(crate) fn has_positions(f: &FieldDef) -> bool {
+    let options = f.extra.get("index_options").and_then(J::as_str);
+    !crate::ip::disabled(f, "index") && !matches!(options, Some("docs" | "freqs"))
+}
+
+pub(crate) fn unmade(why: String) -> EsError {
     let mut e = EsError::new(400, "query_shard_exception", format!("failed to create query: {why}"));
     e.extra
         .push(("caused_by".into(), J::Object(EsError::illegal(why).cause())));
@@ -971,7 +1039,6 @@ pub(crate) fn check_limits(q: &Q, depth: usize, clauses: &mut usize) -> EsResult
             let n = match leaf {
                 Q::Terms { values, .. } => values.len(),
                 Q::TermsSet { terms, .. } => terms.len(),
-                Q::Ids(ids, _) => ids.len(),
                 Q::Listed(l) => l.ids.len(),
                 Q::Runtime { pred, .. } => pred.terms(),
                 _ => 0,
@@ -1258,7 +1325,8 @@ fn parse_q(v: &J) -> EsResult<Q> {
             return Err(no_such_kind(name, "_name", n, "a text"));
         }
     }
-    let named = one.and_then(|(_, b)| query_name(b));
+    // (a query on a runtime field stands inside another one)
+    let named = one.and_then(|(k, b)| query_name(if k == "__runtime" { &b["query"] } else { b }));
     Ok(match named {
         Some(name) => Q::Named {
             name,
@@ -1519,7 +1587,7 @@ pub(crate) type Expanded = Arc<rdb_common::sync::Mutex<HashMap<usize, Arc<Q>>>>;
 
 impl crate::querystring::Words for ShardCtx<'_> {
     fn graph(&self, f: &FieldDef, text: &str, analyzer: Option<&str>) -> EsResult<Vec<Vec<Vec<String>>>> {
-        Ok(self.query_graph(&*self.search_analyzer(f, analyzer)?, text))
+        Ok(self.query_graph(f.shingle, &*self.search_analyzer(f, analyzer)?, text))
     }
 
     fn analyzer<'x>(&self, f: &'x FieldDef) -> std::borrow::Cow<'x, str> {
@@ -1529,6 +1597,34 @@ impl crate::querystring::Words for ShardCtx<'_> {
     fn knows(&self, analyzer: &str) -> bool {
         self.index.analyzers.get(analyzer).is_ok()
     }
+}
+
+/// The rows that are in `min` of the sets or more.
+fn at_least(sets: &[RoaringBitmap], min: i64, rows: u32) -> EsResult<RoaringBitmap> {
+    if min > sets.len() as i64 {
+        return Ok(RoaringBitmap::new());
+    }
+    if min <= 1 {
+        return Ok(sets.iter().fold(RoaringBitmap::new(), |mut all, s| {
+            all |= s;
+            all
+        }));
+    }
+    if min == sets.len() as i64 {
+        let mut all = sets[0].clone();
+        sets[1..].iter().for_each(|s| all &= s);
+        return Ok(all);
+    }
+    crate::memgov::try_made(rows as usize * 4, "bool")?;
+    let mut counts = vec![0u32; rows as usize];
+    for s in sets {
+        crate::util::paced(1 + s.len() as usize / 16);
+        for d in s {
+            counts[d as usize] += 1;
+        }
+    }
+    let enough = counts.iter().enumerate().filter(|(_, c)| i64::from(**c) >= min);
+    Ok(RoaringBitmap::from_sorted_iter(enough.map(|(d, _)| d as u32)).unwrap_or_default())
 }
 
 impl ShardCtx<'_> {
@@ -1758,6 +1854,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                         .get("value")
                         .cloned()
                         .ok_or_else(|| EsError::parsing("[term] query does not support value missing"))?;
+                    wanted(name, &value)?;
                     if bool_option(name, p, "case_insensitive")? == Some(true) {
                         // the value as a pattern that matches only itself, in any letter case
                         let mut pattern = String::new();
@@ -1783,7 +1880,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                 }
                 v => Q::Term {
                     field,
-                    value: v.clone(),
+                    value: wanted(name, v).map(|_| v.clone())?,
                     boost: 1.0,
                 },
             }
@@ -1809,6 +1906,11 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                 return Err(e);
             }
             let (field, p) = single_field(name, body)?;
+            if !p.is_object() {
+                return Err(EsError::parsing(format!(
+                    "[{name}] query malformed: [{field}] has no bounds"
+                )));
+            }
             if let J::Object(m) = p {
                 only(
                     name,
@@ -1980,11 +2082,9 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                 J::Object(m) => m
                     .get("value")
                     .or_else(|| m.get(name.as_str()))
-                    .and_then(|x| x.as_str())
-                    .ok_or_else(|| EsError::parsing(format!("[{name}] query requires a string [value]")))?
-                    .to_string(),
-                J::String(s) => s.clone(),
-                _ => return Err(EsError::parsing(format!("[{name}] query malformed"))),
+                    .map(|v| wanted(name, v))
+                    .ok_or_else(|| EsError::parsing(format!("[{name}] query requires a string [value]")))??,
+                v => wanted(name, v)?,
             };
             let ci = bool_option(name, p, "case_insensitive")? == Some(true);
             let (matcher, name) = if name == "wildcard" {
@@ -2024,9 +2124,9 @@ fn parse_plain(v: &J) -> EsResult<Q> {
             let value = match p {
                 J::Object(m) => m
                     .get("value")
-                    .map(json_text)
-                    .ok_or_else(|| EsError::illegal("query value cannot be null"))?,
-                v => json_text(v),
+                    .map(|v| wanted(name, v))
+                    .ok_or_else(|| EsError::illegal("query value cannot be null"))??,
+                v => wanted(name, v)?,
             };
             rewrite_method(p.get("rewrite"))?;
             // a fuzzy query without `fuzziness` means AUTO (unlike `match`, where it means exact)
@@ -2147,7 +2247,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                 )?,
                 v => Q::Match {
                     field,
-                    query: json_text(v),
+                    query: wanted(name, v)?,
                     and: false,
                     fuzz: Fuzz::None,
                     prefix_length: 0,
@@ -2178,7 +2278,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                 )?,
                 v => Q::MatchPhrase {
                     field,
-                    query: json_text(v),
+                    query: wanted(name, v)?,
                     slop: 0,
                     boost: 1.0,
                     analyzer: None,
@@ -2201,7 +2301,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
             )?;
             let query = match p {
                 J::Object(_) => text_option(name, p)?,
-                v => json_text(v),
+                v => wanted(name, v)?,
             };
             let most = int_option(name, p, "max_expansions", 50)?;
             if most < 0 {
@@ -2235,20 +2335,22 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                     "_name",
                 ],
             )?;
-            fuzzy_options(name, p)?;
-            parse_fuzz(p.get("fuzziness"))?;
-            transpositions(name, p)?;
+            let (max_expansions, prefix_length) = fuzzy_options(name, p)?;
             Q::BoolPrefix {
                 field,
                 query: match p {
                     J::Object(_) => text_option(name, p)?,
-                    v => json_text(v),
+                    v => wanted(name, v)?,
                 },
                 boost: boost_of(name, p)?,
                 more: Arc::new(crate::scoreform::PrefixMore {
                     analyzer: analyzer_option(p),
                     and: and_option(name, p, "operator")?,
                     msm: p.get("minimum_should_match").cloned(),
+                    fuzz: parse_fuzz(p.get("fuzziness"))?,
+                    prefix_length,
+                    max_expansions,
+                    transpositions: transpositions(name, p)?,
                 }),
             }
         }
@@ -2282,8 +2384,8 @@ fn parse_plain(v: &J) -> EsResult<Q> {
             )?;
             let query = body
                 .get("query")
-                .map(json_text)
-                .ok_or_else(|| EsError::parsing(format!("[{name}] requires query")))?;
+                .map(|q| wanted(name, q))
+                .ok_or_else(|| EsError::parsing(format!("[{name}] requires query")))??;
             let field_spec = |s: &str| -> EsResult<(String, f32)> {
                 Ok(match s.split_once('^') {
                     Some((f, b)) => {
@@ -2374,12 +2476,15 @@ fn parse_plain(v: &J) -> EsResult<Q> {
             let (field, p) = geo_field(name, body, &["validation_method", "type", "ignore_unmapped"])?;
             let bad = |what: &str| EsError::parsing(format!("failed to parse [geo_bounding_box] query. {what}"));
             let pt = |k: &str| {
-                p.get(k)
-                    .map(|x| crate::geo::parse_point(x).ok_or_else(|| bad(&format!("could not parse [{k}]"))))
+                let (top, right) = (k.starts_with("top"), k.ends_with("ight"));
+                p.get(k).map(|x| {
+                    crate::geo::parse_corner(x, top, right).ok_or_else(|| bad(&format!("could not parse [{k}]")))
+                })
             };
             let num = |k: &str| {
+                let of = |x: &J| x.as_f64().or_else(|| crate::util_fmt::parse_java_double(x.as_str()?));
                 p.get(k)
-                    .map(|x| x.as_f64().ok_or_else(|| bad(&format!("[{k}] must be a number"))))
+                    .map(|x| of(x).ok_or_else(|| bad(&format!("[{k}] must be a number"))))
             };
             // corners in any of the accepted spellings: two opposite corners, or the four edges
             let (top, left, bottom, right) = match (
@@ -2408,7 +2513,8 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                                 .and_then(|x| x.strip_prefix('('))
                                 .and_then(|x| x.strip_suffix(')'))
                                 .ok_or_else(|| bad("could not parse [wkt]"))?;
-                            let n: Vec<f64> = inner.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                            let n: Option<Vec<f64>> = inner.split(',').map(|x| x.trim().parse().ok()).collect();
+                            let n = n.unwrap_or_default();
                             if n.len() != 4 {
                                 return Err(bad("could not parse [wkt]"));
                             }
@@ -2561,6 +2667,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                     .and_then(crate::geo::parse_point)
                     .map(around)
                     .ok_or_else(|| EsError::parsing("failed to parse geo_shape shape"))?;
+                taken_by_lucene(&field, lat, lon)?;
                 let meters = match shape.get("radius") {
                     None => {
                         let mut e = geojson_error("parse_exception", "radius is not specified".into());
@@ -2572,6 +2679,9 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                         return Err(e);
                     }
                     Some(J::String(r)) => match crate::geo::parse_distance(&J::String(r.clone())) {
+                        Some(m) if m == f64::INFINITY => {
+                            return Err(on_field(&field, "radiusMeters: 'Infinity' is invalid".into()))
+                        }
                         Some(m) if m >= 0.0 => m,
                         Some(m) => {
                             return Err(geojson_error(
@@ -2611,7 +2721,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                     boost: shape_score(boost_of(name, body)?),
                 });
             }
-            let mut rings = crate::index::parse_shape(shape, true)
+            let mut rings = crate::index::parse_shape(shape, true, false)
                 .ok_or_else(|| EsError::parsing("failed to parse geo_shape shape"))?;
             for part in rings.iter_mut().flatten().filter(|r| r.len() == 1) {
                 let (lat, lon) = around((part[0].1, part[0].0));
@@ -2689,6 +2799,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                     Validation::Coerce => (*lat, *lon) = crate::geo::normalize_point(*lat, *lon, true),
                     Validation::IgnoreMalformed => {}
                 }
+                taken_by_lucene(&field, *lat, *lon)?;
             }
             if ring.len() < 3 {
                 return Err(EsError::parsing("too few points defined for geo_polygon query"));
@@ -2932,8 +3043,9 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                 boost,
             )
         }
+        "semantic" => crate::semantic::parse(body)?,
         "knn" => Q::Knn(Arc::new(crate::vectors::parse_knn(body, false)?.0)),
-        other @ ("has_child" | "has_parent" | "parent_id" | "percolate" | "semantic" | "text_expansion" | "shape") => {
+        other @ ("has_child" | "has_parent" | "parent_id" | "percolate" | "text_expansion" | "shape") => {
             return Err(EsError::unsupported(format!("query [{other}]")))
         }
         other => return Err(unknown_query(other)),
@@ -3082,6 +3194,8 @@ pub(crate) struct Expansion {
     pub(crate) sum_idf: f64,
     /// documents that have the field (for keyword fields; text fields take it from the field statistics)
     doc_count: u64,
+    /// values of those documents
+    values: u64,
     /// for a fuzzy term of a text field: by segment file, the numbers in `terms` (ascending) of the terms its
     /// dictionary has, with their entries. A segment left out has none of them.
     pub(crate) entries: HashMap<u64, Vec<(u32, crate::textfmt::TermInfo)>>,
@@ -3275,7 +3389,12 @@ fn meaning(f: &FieldDef, v: &J, date: &crate::datemath::DateOpts) -> EsResult<Me
     }
     Ok(match core_value(f, v)? {
         // (its values are whole numbers of a part, which have one zero)
-        Some(Value::F64(x)) if f.scaling.is_some() => Meaning::One(Value::F64(x + 0.0)),
+        // (and is looked for as it was written)
+        Some(Value::F64(x)) if f.scaling.is_some() => {
+            let factor = f.scaling.unwrap_or(1.0);
+            let kept = crate::present::java_round(x * factor) / factor;
+            Meaning::One(Value::F64(if kept.is_finite() { kept } else { x } + 0.0))
+        }
         Some(Value::F64(h)) if matches!(f.ty, FType::HalfFloat) && h.is_finite() => {
             let (lo, a, hi, b) = half_around(h);
             Meaning::Span(lo, a, hi, b)
@@ -3286,7 +3405,7 @@ fn meaning(f: &FieldDef, v: &J, date: &crate::datemath::DateOpts) -> EsResult<Me
 }
 
 /// A date of a query as the field reads it, unless the query has a `format` of its own; `up`: the end of what it names.
-fn date_value(f: &FieldDef, v: &J, up: bool, date: &crate::datemath::DateOpts) -> EsResult<i64> {
+pub(crate) fn date_value(f: &FieldDef, v: &J, up: bool, date: &crate::datemath::DateOpts) -> EsResult<i64> {
     let own;
     let opts = match &f.ty {
         FType::Date { format } if date.format.is_none() && format != "strict_date_optional_time||epoch_millis" => {
@@ -3475,7 +3594,7 @@ pub(crate) fn range_pred(
                         json_text(v)
                     ))),
                 },
-                FType::Float | FType::HalfFloat => Ok(Some(Value::F64(float_value(v)? as f32 as f64))),
+                FType::Float => Ok(Some(Value::F64(float_value(v)? as f32 as f64))),
                 // (see `meaning`)
                 t if t.is_numeric() && f.scaling.is_some() => float_value(v).map(|x| Some(Value::F64(x + 0.0))),
                 t if t.is_numeric() => float_value(v).map(|x| Some(Value::F64(x))),
@@ -3483,6 +3602,33 @@ pub(crate) fn range_pred(
             },
         }
     };
+    if matches!(f.ty, FType::HalfFloat) {
+        // (a bound has the precision of the values, and segments of older versions hold them as given)
+        let around = |x: &Option<J>| -> EsResult<Option<(Value, bool, Value, bool)>> {
+            let Some(v) = x else { return Ok(None) };
+            let h = half(float_value(v)?);
+            Ok(Some(match h.is_finite() {
+                true => half_around(h),
+                false => (Value::F64(h), true, Value::F64(h), true),
+            }))
+        };
+        let lo = match (around(gte)?, around(gt)?) {
+            (Some((from, with, ..)), _) => Some((from, with)),
+            (None, Some((_, _, to, with))) => Some((to, !with)),
+            _ => None,
+        };
+        let hi = match (around(lte)?, around(lt)?) {
+            (Some((_, _, to, with)), _) => Some((to, with)),
+            (None, Some((from, with, ..))) => Some((from, !with)),
+            _ => None,
+        };
+        let nan = |b: &Option<(Value, bool)>| matches!(b, Some((Value::F64(x), _)) if x.is_nan());
+        if nan(&lo) {
+            return Ok(None);
+        }
+        let hi = hi.filter(|b| !nan(&Some(b.clone())));
+        return Ok(Some(Pred::range(f.col, lo, hi)));
+    }
     let lo = match (conv(gte, false)?, conv(gt, true)?) {
         (Some(a), _) => Some((a, true)),
         (None, Some(b)) => Some((b, false)),
@@ -3667,12 +3813,13 @@ impl<'a> ShardCtx<'a> {
 
     /// A BM25 scorer as this index scores. The temporary index of a `percolate` query scores as Lucene's
     /// memory index does, without the `k1 + 1` multiplier Elasticsearch's own similarity adds.
-    pub fn bm25(&self, boost: f32, idf: f32, doc_count: u64, sum_ttf: u64) -> Bm25 {
-        if crate::percolate::is_live(&self.index.name) {
+    pub fn bm25(&self, f: &FieldDef, boost: f32, idf: f32, doc_count: u64, sum_ttf: u64) -> Bm25 {
+        let sim = if crate::percolate::is_live(&self.index.name) {
             Bm25::plain(boost, idf, doc_count, sum_ttf)
         } else {
             Bm25::new(boost, idf, doc_count, sum_ttf)
-        }
+        };
+        sim.ruled(crate::text::Rule::of(f), boost)
     }
 
     /// The runtime field of the request of this name (a mapped field of the same name is shadowed).
@@ -3703,10 +3850,36 @@ impl<'a> ShardCtx<'a> {
         self.mapping.get(name)
     }
 
+    /// The fields an `exists` over `field` looks at: it and those below it. What is neither indexed nor has doc values has
+    /// left no trace of itself in Elasticsearch, unless it is stored.
+    pub(crate) fn exists_fields(&self, field: &str) -> Vec<&'a FieldDef> {
+        let mapping: &'a Mapping = self.mapping;
+        let traced = |f: &&FieldDef| {
+            // (a key of a flattened object is found by its terms)
+            if let Some(root) = f.hidden.then(|| mapping.get(&f.source_path)).flatten() {
+                return !crate::ip::disabled(root, "index");
+            }
+            let stored = f.extra.get("store") == Some(&J::Bool(true)) && !f.ty.is_text();
+            stored || !crate::fielddata::unsearchable(f)
+        };
+        // (a field is there or not whatever the fields within it have; an object is there with any of its fields)
+        let one = mapping.fields.contains_key(field) || mapping.is_binary(field);
+        let below = mapping.matching(&format!("{field}.*"));
+        let below = below.into_iter().filter(|s| !one || s.hidden || s.source_path != field);
+        mapping
+            .matching(field)
+            .into_iter()
+            .chain(below)
+            .filter(traced)
+            .collect()
+    }
+
     /// Evaluate the query on a segment. `scored` — whether _score is needed (query context, not filter).
     pub fn eval(&self, q: &Q, st: &SegState, scored: bool) -> EsResult<Res> {
         let need = scored && self.scores;
         let rows = st.seg.rows;
+        // (each clause may go over all of them)
+        crate::util::paced(rows as usize);
         let filt = |docs: RoaringBitmap, boost: f32| -> Res {
             let scores = need.then(|| const_scores(&docs, rows, boost));
             Res { docs, scores }
@@ -3749,6 +3922,8 @@ impl<'a> ShardCtx<'a> {
             Q::MatchAll(b) => filt(all_rows(st), *b),
             Q::IndexName { names, pattern, boost } if self.index_named(names, pattern) => filt(all_rows(st), *boost),
             Q::Sparse(s) => crate::sparse::eval(self, st, s, need)?,
+            // (it was made into another query above)
+            Q::Semantic(_) => return self.eval(&Q::MatchNone, st, scored),
             Q::RankFeature { field, func, boost } => self.eval_rank_feature(st, field, *func, *boost, need)?,
             Q::Runtime { field, pred, boost } => {
                 let mut docs = RoaringBitmap::new();
@@ -3861,8 +4036,7 @@ impl<'a> ShardCtx<'a> {
                         }
                         let tf = st.seg.text_field(f, &self.index.analyzers)?;
                         let ids = tf.terms()?.between(lo.as_ref(), hi.as_ref());
-                        let lists: Vec<&[u32]> = ids.map(|ti| tf.posting(ti).docs.as_slice()).collect();
-                        let mut docs = union_of_postings(&lists, rows);
+                        let mut docs = tf.docs_of(ids, rows)?;
                         if let Some(d) = &st.deletes {
                             docs -= &**d;
                         }
@@ -3875,15 +4049,12 @@ impl<'a> ShardCtx<'a> {
             }
             Q::Exists { field, boost } => {
                 let mut docs = RoaringBitmap::new();
-                for f in self
-                    .mapping
-                    .matching(field)
-                    .into_iter()
-                    .chain(self.mapping.matching(&format!("{field}.*")))
-                {
+                for f in self.exists_fields(field) {
+                    crate::util::in_time();
                     if f.ty.is_text() {
                         let tf = st.seg.text_field(f, &self.index.analyzers)?;
                         for r in tf.present.iter() {
+                            crate::util::paced(1);
                             if r < rows && st.live(r) {
                                 docs.insert(r);
                             }
@@ -3900,6 +4071,7 @@ impl<'a> ShardCtx<'a> {
                 }
                 let mut docs = RoaringBitmap::new();
                 for id in ids {
+                    crate::util::paced(16);
                     if let Some(r) = st.seg.idt.row_of(id.as_str()) {
                         if st.live(r) {
                             docs.insert(r);
@@ -4083,7 +4255,19 @@ impl<'a> ShardCtx<'a> {
                 boost,
                 more,
             } => {
-                let resolved = self.multi_match_resolve(fields, query);
+                let mut resolved = self.multi_match_resolve(fields, query);
+                let unindexed = |f: &str| {
+                    self.field(f)
+                        .is_some_and(|f| f.ty.is_text() && crate::ip::disabled(f, "index"))
+                };
+                if typ == "combined_fields" && resolved.iter().any(|(f, _)| unindexed(f)) {
+                    resolved = resolved
+                        .iter()
+                        .filter(|(f, _)| !unindexed(f))
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .into();
+                }
                 if resolved.is_empty() {
                     return Ok(Res {
                         docs: RoaringBitmap::new(),
@@ -4103,8 +4287,12 @@ impl<'a> ShardCtx<'a> {
                         Some(f) => self.search_analyzer(f, more.analyzer.as_deref())?.terms(query),
                         None => vec![query.clone()],
                     };
+                    // (a text without words, "the" or "!!!", is found nowhere: a `bool` without clauses would be found everywhere)
+                    if terms.is_empty() {
+                        return Ok(filt(RoaringBitmap::new(), 0.0));
+                    }
                     // (a clause for every word in every field)
-                    limits::check_clauses(terms.len())?;
+                    limits::check_clauses(terms.len().saturating_mul(resolved.len()))?;
                     if words_least(more.msm.as_ref(), *and, terms.len())? > terms.len() as i64 {
                         return Ok(filt(RoaringBitmap::new(), 0.0));
                     }
@@ -4172,6 +4360,9 @@ impl<'a> ShardCtx<'a> {
                         FType::GeoPoint => {
                             let pts = crate::index::GeoPts::open(&st.seg, f.col)?;
                             for r in 0..rows {
+                                if r % 1024 == 0 {
+                                    crate::util::paced(1024);
+                                }
                                 if st.live(r)
                                     && pts.any(r, |lat, lon| {
                                         crate::geo::point_in_box(lat, lon, *top, *left, *bottom, *right)
@@ -4185,6 +4376,9 @@ impl<'a> ShardCtx<'a> {
                             let shapes = st.seg.shapes.get(&f.path).cloned();
                             if let Some(sh) = shapes {
                                 for r in 0..rows {
+                                    if r % 1024 == 0 {
+                                        crate::util::paced(1024);
+                                    }
                                     if st.live(r) {
                                         if let Some(Some(rings)) = sh.get(r as usize) {
                                             if crate::geo::shape_intersects_box(rings, *top, *left, *bottom, *right) {
@@ -4274,6 +4468,9 @@ impl<'a> ShardCtx<'a> {
                             d <= *meters
                         };
                         for r in 0..rows {
+                            if r % 1024 == 0 {
+                                crate::util::paced(1024);
+                            }
                             if st.live(r) && pts.any(r, near) {
                                 docs.insert(r);
                             }
@@ -4316,6 +4513,9 @@ impl<'a> ShardCtx<'a> {
                             docs = crate::geo::hex_docs(*h, &pts, rows, |r| st.live(r));
                         } else {
                             for r in 0..rows {
+                                if r % 1024 == 0 {
+                                    crate::util::paced(1024);
+                                }
                                 if st.live(r) && pts.any(r, |lat, lon| crate::geo::GridCell::holds(&rect, lat, lon)) {
                                     docs.insert(r);
                                 }
@@ -4335,6 +4535,9 @@ impl<'a> ShardCtx<'a> {
                         let qb = crate::geo::bbox(&cell_rings);
                         if let Some(sh) = st.seg.shapes.get(&f.path) {
                             for r in 0..rows {
+                                if r % 1024 == 0 {
+                                    crate::util::paced(1024);
+                                }
                                 if let (true, Some(Some(x))) = (st.live(r), sh.get(r as usize)) {
                                     if crate::geo::shapes_intersect(x, &cell_rings, qb) {
                                         docs.insert(r);
@@ -4372,6 +4575,9 @@ impl<'a> ShardCtx<'a> {
                             (y - lat).abs() <= band && crate::geo::haversine_m(*lat, *lon, y, x) <= *meters
                         };
                         for r in 0..rows {
+                            if r % 1024 == 0 {
+                                crate::util::paced(1024);
+                            }
                             if !st.live(r) || pts.first(r).is_none() {
                                 continue;
                             }
@@ -4431,6 +4637,9 @@ impl<'a> ShardCtx<'a> {
                             outline.holds(lat, lon)
                         };
                         for r in 0..rows {
+                            if r % 1024 == 0 {
+                                crate::util::paced(1024);
+                            }
                             if !st.live(r) || pts.first(r).is_none() {
                                 continue;
                             }
@@ -4449,6 +4658,9 @@ impl<'a> ShardCtx<'a> {
                     FType::GeoShape => {
                         if let Some(sh) = st.seg.shapes.get(&f.path) {
                             for r in 0..rows {
+                                if r % 1024 == 0 {
+                                    crate::util::paced(1024);
+                                }
                                 if !st.live(r) {
                                     continue;
                                 }
@@ -4744,7 +4956,7 @@ impl<'a> ShardCtx<'a> {
             _ => self.eval(q, st, scored),
         };
         for q in must.iter().filter(|q| !scripted(q)) {
-            let r = self.eval(q, st, true)?;
+            let r = self.eval(q, st, need)?;
             and(&mut docs, &r.docs);
             add(&mut scores, &r);
         }
@@ -4753,32 +4965,20 @@ impl<'a> ShardCtx<'a> {
             and(&mut docs, &r.docs);
         }
         for q in must.iter().filter(scripted) {
-            let r = left(&docs, q, true)?;
+            let r = left(&docs, q, need)?;
             and(&mut docs, &r.docs);
             add(&mut scores, &r);
         }
         let required = !must.is_empty() || !filter.is_empty();
         let mut should_res: Vec<RoaringBitmap> = Vec::with_capacity(should.len());
         for q in should {
-            let r = left(&docs, q, true)?;
+            let r = left(&docs, q, need)?;
             add(&mut optional, &r);
             should_res.push(r.docs);
         }
         let min_should = crate::scoreform::least(msm, should.len(), required)?;
         if !should_res.is_empty() && min_should > 0 {
-            // rows where at least min_should of the optional conditions matched
-            let mut counts: HashMap<u32, i64> = HashMap::new();
-            for r in &should_res {
-                for d in r {
-                    *counts.entry(d).or_default() += 1;
-                }
-            }
-            let mut ok = RoaringBitmap::new();
-            for (d, c) in counts {
-                if c >= min_should {
-                    ok.insert(d);
-                }
-            }
+            let ok = at_least(&should_res, min_should, rows)?;
             and(&mut docs, &ok);
         } else if min_should > 0 {
             docs = Some(RoaringBitmap::new());
@@ -4842,7 +5042,13 @@ impl<'a> ShardCtx<'a> {
         local: &dyn Fn(&FieldDef, &str) -> EsResult<(u64, u64, u64)>,
     ) -> EsResult<f32> {
         let Some(f) = self.field(field) else { return Ok(0.0) };
-        let v = value_text(value);
+        // (a key of a flattened object is as the object)
+        let root = f.hidden.then(|| self.field(&f.source_path)).flatten();
+        if crate::text::Rule::of(root.unwrap_or(f)).flat {
+            return Ok(boost);
+        }
+        // (the terms of the field went through its normalizer)
+        let v = f.normalize(&value_text(value)).into_owned();
         let key = (f.col, Box::<str>::from(v.as_str()));
         let cached = self.kw_stats.lock().ok().and_then(|m| m.get(&key).copied());
         let (df, dc, values) = match cached {
@@ -4870,13 +5076,46 @@ impl<'a> ShardCtx<'a> {
         if let Some(x) = self.dfs_stats.as_ref().and_then(|d| d.keywords.get(&f.path)?.get(v)) {
             return Ok(*x);
         }
-        let x = local(f, v)?;
+        let mut x = local(f, v)?;
+        // the keys of a flattened object are one field, whose values are the keys with their values
+        let root = f.hidden.then(|| self.field(&f.source_path)).flatten();
+        if let Some(root) = root.filter(|r| r.declared.as_deref() == Some("flattened")) {
+            (x.1, x.2) = self.flattened_stats(root)?;
+        }
         if let Some(c) = &self.dfs_collect {
             if let Ok(mut c) = c.lock() {
                 c.keywords.entry(f.path.clone()).or_default().insert(v.to_string(), x);
             }
         }
         Ok(x)
+    }
+
+    /// The documents that have the flattened object, and how many values its keys have in all of them.
+    fn flattened_stats(&self, root: &FieldDef) -> EsResult<(u64, u64)> {
+        let (mut docs, mut values) = (0, 0);
+        let below = format!("{}.", root.path);
+        for st in self.stat_segments_of(root).iter() {
+            let of = |col: u32| -> EsResult<u64> {
+                let n = st.seg.view(&None).filter(&Pred::Exists(col)).map_err(EsError::from)?;
+                Ok(n.len())
+            };
+            let made = crate::index::STRUCTS.get_or_build((st.seg.reader.file_id(), 24, root.col), || {
+                let mut n = (of(root.col)?, 0u64);
+                let keys = self.mapping.fields.range(below.clone()..);
+                for (_, k) in keys.take_while(|(k, _)| k.starts_with(&below)) {
+                    if k.hidden && k.source_path == root.path {
+                        n.1 += of(k.col)?;
+                        if let Some(m) = st.seg.multi.get(&k.col) {
+                            n.1 += m.iter().map(|(_, r)| r.len() as u64).sum::<u64>();
+                        }
+                    }
+                }
+                Ok((n, 32))
+            })?;
+            docs += made.0;
+            values += made.1;
+        }
+        Ok((docs, values))
     }
 
     pub(crate) fn local_keyword_term_stats(&self, f: &FieldDef, v: &str) -> EsResult<(u64, u64, u64)> {
@@ -4933,11 +5172,68 @@ impl<'a> ShardCtx<'a> {
         self.index.analyzers.get(analyzer_name(f))
     }
 
+    /// The analyzer of a phrase: that for quoted texts, if the field has one.
+    pub(crate) fn phrase_analyzer(
+        &self,
+        f: &FieldDef,
+        explicit: Option<&str>,
+    ) -> EsResult<Arc<crate::analysis::Analyzer>> {
+        let quoted = f.extra.get("search_quote_analyzer").and_then(J::as_str);
+        self.search_analyzer(f, explicit.or(quoted))
+    }
+
+    /// The words of a phrase and the field they are looked for in: `index_phrases` keeps the pairs of words of a text in
+    /// a field of its own, where a phrase without gaps is searched.
+    pub(crate) fn phrase_words<'f>(
+        &'f self,
+        f: &'f FieldDef,
+        an: &crate::analysis::Analyzer,
+        query: &str,
+        slop: u32,
+    ) -> (&'f FieldDef, Vec<crate::analysis::Token>) {
+        let toks = an.analyze(query);
+        if f.shingle != 0 && f.shingle != 255 {
+            return (f, crate::text::shingle_for(f.shingle, toks));
+        }
+        let whole = slop == 0 && toks.len() > 1 && toks.windows(2).all(|w| w[1].pos == w[0].pos + 1);
+        if whole && matches!(f.ty, FType::SearchAsYouType { .. }) {
+            let size = most_words(f).min(toks.len());
+            if let Some(p) = self.mapping.get(&format!("{}._{size}gram", f.path)) {
+                return (p, crate::text::shingle_for(size as u8, toks));
+            }
+        }
+        let pairs = (whole && f.extra.get("index_phrases") == Some(&J::Bool(true)))
+            .then(|| self.mapping.get(&format!("{}{}", f.path, crate::mapping::PAIRS)))
+            .flatten();
+        match pairs {
+            Some(p) => (p, crate::text::shingle_for(2, toks)),
+            None => (f, toks),
+        }
+    }
+
+    /// The beginning of a phrase in a `search_as_you_type`: a term of its field of prefixes, if it is short enough.
+    pub(crate) fn phrase_start<'f>(
+        &'f self,
+        f: &FieldDef,
+        toks: &[crate::analysis::Token],
+        slop: u32,
+    ) -> Option<(&'f FieldDef, String)> {
+        let whole = slop == 0 && toks.len() > 1 && toks.windows(2).all(|w| w[1].pos == w[0].pos + 1);
+        if !whole || !matches!(f.ty, FType::SearchAsYouType { .. }) || toks.len() > most_words(f).min(3) {
+            // (the field of prefixes has those of three words)
+            return None;
+        }
+        let words: Vec<&str> = toks.iter().map(|t| t.term.as_str()).collect();
+        let start = words.join(" ");
+        let of = self.mapping.get(&format!("{}._index_prefix", f.path))?;
+        (start.chars().count() <= 20).then_some((of, start))
+    }
+
     /// Field statistics per shard: (doc_count, sum_ttf).
     /// BM25 term scorer from shard statistics (as in term_res).
     pub(crate) fn term_sim(&self, f: &FieldDef, term: &str, boost: f32) -> EsResult<Bm25> {
         let (dc, ttf) = self.field_stats(f)?;
-        Ok(self.bm25(boost, idf(self.doc_freq(f, term)?, dc), dc, ttf))
+        Ok(self.bm25(f, boost, idf(self.doc_freq(f, term)?, dc), dc, ttf))
     }
 
     pub(crate) fn field_stats(&self, f: &FieldDef) -> EsResult<(u64, u64)> {
@@ -4968,10 +5264,15 @@ impl<'a> ShardCtx<'a> {
 
     fn local_field_stats(&self, f: &FieldDef) -> EsResult<(u64, u64)> {
         let (mut dc, mut ttf) = (0, 0);
+        let freqs = crate::text::Rule::of(f).freqs;
         for st in self.stat_segments_of(f).iter() {
             let tf = self.seg_text_field(st, f)?;
             dc += tf.doc_count;
-            ttf += tf.sum_ttf;
+            // (where frequencies are left out each term of a document counts once)
+            ttf += match freqs {
+                true => tf.sum_ttf,
+                false => tf.sum_df()?,
+            };
         }
         Ok((dc, ttf))
     }
@@ -5064,6 +5365,7 @@ impl<'a> ShardCtx<'a> {
                 let mut docs = RoaringBitmap::new();
                 let mut sc = need.then(|| vec![0f64; rows as usize]);
                 for a in alts {
+                    crate::util::paced(rows as usize);
                     let r = if a.len() == 1 {
                         self.term_res(st, &tf, f, &a[0], boost, dc, ttf, need)?
                     } else {
@@ -5114,7 +5416,7 @@ impl<'a> ShardCtx<'a> {
         let mut scores = need.then(|| vec![0f32; rows as usize]);
         if let Some(p) = tf.term(term) {
             let sim = if need {
-                Some(self.bm25(boost, idf(self.doc_freq(f, term)?, dc), dc, ttf))
+                Some(self.bm25(f, boost, idf(self.doc_freq(f, term)?, dc), dc, ttf))
             } else {
                 None
             };
@@ -5162,7 +5464,7 @@ impl<'a> ShardCtx<'a> {
         }
         let docs: RoaringBitmap = freq.keys().copied().collect();
         let scores = need.then(|| {
-            let sim = self.bm25(boost, idf(df, dc), dc, ttf);
+            let sim = self.bm25(f, boost, idf(df, dc), dc, ttf);
             let mut s = vec![0f32; rows as usize];
             for (d, fr) in &freq {
                 s[*d as usize] = sim.score(*fr as f32, tf.norms[*d as usize]);
@@ -5201,7 +5503,7 @@ impl<'a> ShardCtx<'a> {
             }
         }
         let words: Vec<&[String]> = terms.iter().map(std::slice::from_ref).collect();
-        self.phrase_lists(st, tf, &lists, offs, &words, slop, boost, dc, ttf, need, || {
+        self.phrase_lists(st, tf, f, &lists, offs, &words, slop, boost, dc, ttf, need, || {
             let mut sum_idf = 0f64;
             for t in terms {
                 sum_idf += idf(self.doc_freq(f, t)?, dc) as f64;
@@ -5218,6 +5520,7 @@ impl<'a> ShardCtx<'a> {
         &self,
         st: &SegState,
         tf: &TextField,
+        f: &FieldDef,
         lists: &[&crate::text::Postings],
         offs: &[u32],
         words: &[&[T]],
@@ -5298,7 +5601,7 @@ impl<'a> ShardCtx<'a> {
             }
         }
         let scores = if need {
-            let sim = self.bm25(boost, sum_idf()? as f32, dc, ttf);
+            let sim = self.bm25(f, boost, sum_idf()? as f32, dc, ttf);
             let mut s = vec![0f32; rows as usize];
             for (d, fr) in &freqs {
                 s[*d as usize] = sim.score(*fr, tf.norms[*d as usize]);
@@ -5311,7 +5614,11 @@ impl<'a> ShardCtx<'a> {
     }
 
     /// Query graph: text analysis with synonym extraction (if the analyzer has a synonym filter).
-    pub(crate) fn query_graph(&self, an: &crate::analysis::Analyzer, text: &str) -> Vec<Vec<Vec<String>>> {
+    pub(crate) fn query_graph(&self, shingle: u8, an: &crate::analysis::Analyzer, text: &str) -> Vec<Vec<Vec<String>>> {
+        if shingle != 0 && shingle != 255 {
+            let made = crate::text::shingle_for(shingle, an.analyze(text));
+            return made.into_iter().map(|t| vec![vec![t.term]]).collect();
+        }
         use crate::analysis::Filter;
         if let Some(Filter::Synonyms(syn)) = an.filters.last() {
             let mut base = an.clone();
@@ -5402,7 +5709,7 @@ impl<'a> ShardCtx<'a> {
         }
         let an = self.search_analyzer(f, analyzer)?;
         if matches!(fuzz, Fuzz::None | Fuzz::Fixed(0)) {
-            let graph = self.query_graph(&an, query);
+            let graph = self.query_graph(f.shingle, &an, query);
             if graph.is_empty() {
                 return Ok(none());
             }
@@ -5410,7 +5717,7 @@ impl<'a> ShardCtx<'a> {
         }
         // fuzzy search: each single term → FuzzyQuery (TopTermsBlendedFreqScoringRewrite);
         // graph positions with synonyms are built as without fuzziness (multi-word synonyms — phrases, as in ES)
-        let graph = self.query_graph(&an, query);
+        let graph = self.query_graph(f.shingle, &an, query);
         if graph.is_empty() {
             return Ok(none());
         }
@@ -5425,7 +5732,7 @@ impl<'a> ShardCtx<'a> {
             }
             let t = &seg[0][0];
             let exp = self.fuzzy_expansion(f, t, fuzz_edits(fuzz, t), prefix_length, max_exp, transpositions, need)?;
-            parts.push(self.blended_res(st, &tf, &exp, boost, dc, ttf, need));
+            parts.push(self.blended_res(st, &tf, f, &exp, boost, dc, ttf, need));
         }
         parts.finish(and, msm)
     }
@@ -5458,11 +5765,7 @@ impl<'a> ShardCtx<'a> {
             if need {
                 for t in &terms {
                     // (from the dictionaries: the postings are not read)
-                    let mut df = 0u64;
-                    for x in &tfs {
-                        df += x.term_info(t)?.map_or(0, |i| i.df as u64);
-                    }
-                    sum_idf += idf(df, dc) as f64;
+                    sum_idf += idf(self.doc_freq(f, t)?, dc) as f64;
                 }
             }
             Ok(Expansion {
@@ -5470,6 +5773,7 @@ impl<'a> ShardCtx<'a> {
                 df: 0,
                 sum_idf,
                 doc_count: 0,
+                values: 0,
                 entries: HashMap::new(),
             })
         })
@@ -5516,7 +5820,7 @@ impl<'a> ShardCtx<'a> {
             let blended = blend_dfs(&dfs, &stats);
             let mut docs = RoaringBitmap::new();
             let mut per_field: Vec<Vec<f32>> = Vec::with_capacity(fields.len());
-            for (i, (_, b)) in fields.iter().enumerate() {
+            for (i, (f, b)) in fields.iter().enumerate() {
                 crate::memgov::check_room(rows as usize * 12, "<scores>")?;
                 let (dc, ttf) = stats[i];
                 let exp = Expansion {
@@ -5524,9 +5828,10 @@ impl<'a> ShardCtx<'a> {
                     df: blended[i],
                     sum_idf: 0.0,
                     doc_count: 0,
+                    values: 0,
                     entries: HashMap::new(),
                 };
-                let r = self.blended_res(st, &tfs[i], &exp, boost * b, dc, ttf, true);
+                let r = self.blended_res(st, &tfs[i], f, &exp, boost * b, dc, ttf, true);
                 docs |= &r.docs;
                 per_field.push(r.scores.unwrap_or_else(|| vec![0.0; rows as usize]));
             }
@@ -5606,7 +5911,8 @@ impl<'a> ShardCtx<'a> {
         if texts.len() + usize::from(!values.is_empty()) < 2 && values.is_empty() {
             return Ok(None);
         }
-        self.expand_once(Arc::as_ptr(more) as usize, || {
+        // (kept with the boost 1: one clause may be asked for with several, by itself and in a `bool` with a boost)
+        let one = self.expand_once(Arc::as_ptr(more) as usize, || {
             let mut queries: Vec<Q> = texts
                 .into_iter()
                 .map(|(_, fields)| Q::MultiMatch {
@@ -5631,10 +5937,17 @@ impl<'a> ShardCtx<'a> {
             Ok(Q::DisMax {
                 queries,
                 tie: *tie,
-                boost: *boost,
+                boost: 1.0,
             })
-        })
-        .map(Some)
+        })?;
+        Ok(Some(match &*one {
+            Q::DisMax { queries, tie, .. } if *boost != 1.0 => Arc::new(Q::DisMax {
+                queries: queries.clone(),
+                tie: *tie,
+                boost: *boost,
+            }),
+            _ => one,
+        }))
     }
 
     /// The fields a `multi_match` searches, with their boosts: the patterns resolved in the mapping.
@@ -5672,7 +5985,7 @@ impl<'a> ShardCtx<'a> {
                     _ => false,
                 };
                 let hidden = d.ty.is_text() && crate::ip::disabled(d, "index");
-                if hidden && f.contains('*') {
+                if (hidden || crate::semantic::is_semantic(d)) && f.contains('*') {
                     continue;
                 }
                 if d.shingle == 0
@@ -5754,6 +6067,10 @@ impl<'a> ShardCtx<'a> {
                     analyzer: more.analyzer.clone(),
                     and,
                     msm: more.msm.clone(),
+                    fuzz: fuzz.clone(),
+                    prefix_length,
+                    max_expansions: more.max_expansions,
+                    transpositions: more.transpositions,
                 }),
             },
             "phrase" => Q::MatchPhrase {
@@ -5896,6 +6213,30 @@ impl<'a> ShardCtx<'a> {
     }
     /// Refuses a query that no index of the field can answer.
     fn searchable(&self, f: &FieldDef, q: &Q) -> EsResult<()> {
+        if let Some(e) = crate::semantic::refused(f, q) {
+            return Err(e);
+        }
+        let phrase = match q {
+            Q::MatchPhrase { query, analyzer, .. } | Q::MatchPhrasePrefix { query, analyzer, .. } => {
+                Some((query, analyzer))
+            }
+            Q::MultiMatch { query, typ, more, .. } if typ.starts_with("phrase") => Some((query, &more.analyzer)),
+            _ => None,
+        };
+        if let Some((query, analyzer)) = phrase.filter(|_| f.ty.is_text() && !has_positions(f)) {
+            let analyzer = analyzer.as_deref().filter(|a| self.index.analyzers.get(a).is_ok());
+            if self
+                .phrase_words(f, &*self.phrase_analyzer(f, analyzer)?, query, 1)
+                .1
+                .len()
+                > 1
+            {
+                return Err(EsError::illegal(format!(
+                    "field:[{}] was indexed without position data; cannot run PhraseQuery",
+                    f.path
+                )));
+            }
+        }
         match q {
             Q::Range { .. } if matches!(f.ty, FType::GeoPoint | FType::GeoShape) => {
                 Err(no_ranges(&f.path, f.type_name()))
@@ -5903,6 +6244,9 @@ impl<'a> ShardCtx<'a> {
             q if f.ty.is_text() && crate::ip::disabled(f, "index") => {
                 let more = match q {
                     Q::Fuzzy { .. } | Q::Range { .. } => "",
+                    Q::Match { fuzz, .. } if !matches!(fuzz, Fuzz::None | Fuzz::Fixed(0)) => "",
+                    // (a single word: what no term of the field begins with)
+                    Q::MatchPhrasePrefix { .. } => return Ok(()),
                     _ => " nor has doc values",
                 };
                 Err(unmade(format!(
@@ -5910,6 +6254,20 @@ impl<'a> ShardCtx<'a> {
                     f.path
                 )))
             }
+            // (a range field says so where it is searched, and nothing is asked of a field by no terms)
+            q if crate::fielddata::unsearchable(f)
+                && !f.ty.is_text()
+                && !matches!(f.ty, FType::Range(_))
+                && !matches!(q, Q::Terms { values, .. } if values.is_empty()) =>
+            {
+                Err(unmade(format!(
+                    "Cannot search on field [{}] since it is not indexed nor has doc values.",
+                    f.path
+                )))
+            }
+            _ if !f.hidden && self.mapping.flattened.contains(&f.path) && crate::ip::disabled(f, "index") => Err(
+                unmade(format!("Cannot search on field [{}] since it is not indexed.", f.path)),
+            ),
             _ => Ok(()),
         }
     }
@@ -5919,6 +6277,9 @@ impl<'a> ShardCtx<'a> {
     pub(crate) fn own_check(&self, q: &Q, forgiven: bool) -> EsResult<()> {
         crate::util::paced(1);
         let forgiven = forgiven || matches!(q, Q::Tolerant { lenient: true, .. });
+        if matches!(q, Q::Semantic(_)) {
+            crate::semantic::form(self, q)?;
+        }
         if !forgiven {
             if let Some(f) = q.searched_field().and_then(|f| self.field(f)) {
                 self.searchable(f, q)?;
@@ -5927,6 +6288,9 @@ impl<'a> ShardCtx<'a> {
                 if matches!(field.as_str(), "_id" | "_index") {
                     return Err(no_ranges(field, field));
                 }
+            }
+            if matches!(q, Q::Prefix { field, .. } if field == "_id") {
+                return Err(no_id_prefix());
             }
         }
         if let Q::Match {
@@ -5938,6 +6302,18 @@ impl<'a> ShardCtx<'a> {
             if query.split_whitespace().nth(1).is_some() {
                 parse_msm(least, 2)?;
             }
+        }
+        let read: Vec<&str> = match q {
+            Q::FunctionScore(fs) => fs.functions.iter().filter_map(|f| f.kind.field()).collect(),
+            Q::DistanceFeature { field, .. } => vec![field],
+            _ => vec![],
+        };
+        for f in read
+            .into_iter()
+            .filter_map(|f| self.field(f))
+            .filter(|f| !f.ty.is_text())
+        {
+            crate::fielddata::check_doc_values(self.mapping, f)?;
         }
         let analyzer = match q {
             Q::Match { analyzer, .. } => Some(("match", analyzer)),
@@ -5953,10 +6329,18 @@ impl<'a> ShardCtx<'a> {
                 return Err(EsError::new(400, "query_shard_exception", why));
             }
         }
-        if let (Q::MultiMatch { fields, more, .. }, false) = (q, forgiven) {
+        if let (Q::MultiMatch { fields, more, typ, .. }, false) = (q, forgiven) {
             let named = fields.iter().filter_map(|(f, _)| self.field(f));
             for f in named.filter(|_| !more.lenient) {
-                self.searchable(f, q)?;
+                match typ == "combined_fields" {
+                    true => combinable(f)?,
+                    false => self.searchable(f, q)?,
+                }
+            }
+        }
+        if let Q::Positional(p, _) = q {
+            if let Some(f) = self.field(&p.field).filter(|f| f.ty.is_text()) {
+                with_positions(f, p.interval_scoring)?;
             }
         }
         if let Q::QueryString { ast, opts } = q {
@@ -6277,6 +6661,7 @@ impl<'a> ShardCtx<'a> {
             // the entries of the selected terms, only in the segments that have them (most terms near a word are
             // rare: looking every one up in every segment costs more than finding them); blended frequency:
             // df = maximum over the terms
+            let constant = crate::text::Rule::of(f).constant;
             let mut df = 0u64;
             let mut terms = Vec::with_capacity(near.len());
             let mut entries: HashMap<u64, Vec<(u32, crate::textfmt::TermInfo)>> = HashMap::new();
@@ -6290,13 +6675,14 @@ impl<'a> ShardCtx<'a> {
                     entries.entry(file).or_default().push((n as u32, ti));
                 }
                 df = df.max(d);
-                terms.push((t, b));
+                terms.push((t, if constant { 1.0 } else { b }));
             }
             Ok(Expansion {
                 terms,
                 df: if need { df } else { 0 },
                 sum_idf: 0.0,
                 doc_count: 0,
+                values: 0,
                 entries,
             })
         })
@@ -6321,7 +6707,7 @@ impl<'a> ShardCtx<'a> {
         let sims = exp
             .terms
             .iter()
-            .map(|(_, b)| self.bm25(boost * b, idf(exp.df, dc), dc, ttf))
+            .map(|(_, b)| self.bm25(f, boost * b, idf(exp.df, dc), dc, ttf))
             .collect();
         Ok((sims, exp))
     }
@@ -6333,6 +6719,7 @@ impl<'a> ShardCtx<'a> {
         &self,
         st: &SegState,
         tf: &TextField,
+        f: &FieldDef,
         exp: &Expansion,
         boost: f32,
         dc: u64,
@@ -6344,7 +6731,8 @@ impl<'a> ShardCtx<'a> {
         let mut sc = need.then(|| vec![0f64; rows as usize]);
         for (term, b) in &exp.terms {
             if let Some(p) = tf.term(term) {
-                let sim = self.bm25(boost * b, idf(exp.df, dc), dc, ttf);
+                crate::util::paced(p.docs.len() + 1);
+                let sim = self.bm25(f, boost * b, idf(exp.df, dc), dc, ttf);
                 for (i, &d) in p.docs.iter().enumerate() {
                     if st.live(d) {
                         docs.insert(d);
@@ -6362,14 +6750,29 @@ impl<'a> ShardCtx<'a> {
     }
 
     /// [`ShardCtx::keyword_rows`] of the given codes (ascending).
+    /// (Deleted ones too.)
     pub(crate) fn keyword_rows_of(&self, st: &SegState, f: &FieldDef, codes: Vec<u32>) -> EsResult<RoaringBitmap> {
-        self.keyword_rows(st, f, |_| codes)
+        self.all_keyword_rows(st, f, |_| codes)
+    }
+
+    /// [`ShardCtx::all_keyword_rows`] without the deleted ones.
+    fn keyword_rows(
+        &self,
+        st: &SegState,
+        f: &FieldDef,
+        pick: impl FnOnce(&[Arc<str>]) -> Vec<u32>,
+    ) -> EsResult<RoaringBitmap> {
+        let mut docs = self.all_keyword_rows(st, f, pick)?;
+        if let Some(d) = &st.deletes {
+            docs -= &**d;
+        }
+        Ok(docs)
     }
 
     /// Rows of a keyword column one of whose values has one of the dictionary codes chosen by `pick`
     /// (ascending). The scan compares integers; a handful of codes is answered from the inverted index of the
     /// column when it has one.
-    fn keyword_rows(
+    fn all_keyword_rows(
         &self,
         st: &SegState,
         f: &FieldDef,
@@ -6440,9 +6843,6 @@ impl<'a> ShardCtx<'a> {
                 }
             }
         }
-        if let Some(d) = &st.deletes {
-            docs -= &**d;
-        }
         Ok(docs)
     }
 
@@ -6501,8 +6901,7 @@ impl<'a> ShardCtx<'a> {
             let tf = st.seg.text_field(f, &self.index.analyzers)?;
             let terms = tf.terms()?;
             let ids = terms.matching(m);
-            let lists: Vec<&[u32]> = ids.iter().map(|&ti| tf.posting(ti as usize).docs.as_slice()).collect();
-            let mut docs = union_of_postings(&lists, st.seg.rows);
+            let mut docs = tf.docs_of(ids.iter().map(|&ti| ti as usize), st.seg.rows)?;
             if let Some(d) = &st.deletes {
                 docs -= &**d;
             }
@@ -6518,6 +6917,7 @@ impl<'a> ShardCtx<'a> {
             return self.keyword_rows(st, f, |dict| {
                 dict.iter()
                     .enumerate()
+                    .inspect(|(_, k)| crate::util::paced(1 + k.len()))
                     .filter(|(_, k)| m.is_match(&crate::version::text(k.as_ref())))
                     .map(|(i, _)| i as u32)
                     .collect()
@@ -6596,6 +6996,9 @@ impl<'a> ShardCtx<'a> {
         let mut docs = RoaringBitmap::new();
         let mut scores = need.then(|| vec![0f32; rows as usize]);
         for r in 0..rows {
+            if r % 1024 == 0 {
+                crate::util::paced(1024);
+            }
             if !st.live(r) {
                 continue;
             }
@@ -6610,10 +7013,11 @@ impl<'a> ShardCtx<'a> {
                         // (as Lucene computes it)
                         boost * (1.0 - p / (x + p))
                     }
-                    RankFn::Log(sf) => boost * (sf + x).ln(),
+                    RankFn::Log(sf) => (boost as f64 * ((sf + x) as f64).ln()) as f32,
                     RankFn::Sigmoid(p, a) => {
                         let xa = (x as f64).powf(a as f64);
-                        (boost as f64 * xa / (xa + (p as f64).powf(a as f64))) as f32
+                        let pa = (p as f64).powf(a as f64);
+                        (boost as f64 * (1.0 - pa / (xa + pa))) as f32
                     }
                     RankFn::Linear => boost * x,
                 };
@@ -6648,7 +7052,7 @@ impl<'a> ShardCtx<'a> {
             let tf = st.seg.text_field(f, &self.index.analyzers)?;
             let (dc, ttf) = if need { self.field_stats(f)? } else { (0, 0) };
             let exp = self.fuzzy_expansion(f, value, edits, prefix_length, max_exp, transpositions, need)?;
-            return Ok(self.blended_res(st, &tf, &exp, boost, dc, ttf, need));
+            return Ok(self.blended_res(st, &tf, f, &exp, boost, dc, ttf, need));
         }
         if !matches!(f.ty, FType::Keyword { .. }) {
             return Err(no_text_query(f, field, NO_FUZZY));
@@ -6713,17 +7117,18 @@ impl<'a> ShardCtx<'a> {
                     });
                 }
             }
+            let constant = crate::text::Rule::of(f).constant;
             let terms: Vec<(String, f32)> =
                 Self::fuzzy_terms(dicts.iter(), value, edits, prefix_length, max_exp, transpositions)
                     .into_iter()
-                    .map(|x| (x.0, x.1))
+                    .map(|x| (x.0, if constant { 1.0 } else { x.1 }))
                     .collect();
-            let (mut df, mut doc_count) = (0u64, 0u64);
+            let (mut df, mut doc_count, mut values) = (0u64, 0u64, 0u64);
             if need {
                 for (t, _) in &terms {
-                    let (d, dc, _) = self.keyword_term_stats(f, t, &|f, v| self.local_keyword_term_stats(f, v))?;
+                    let (d, dc, of) = self.keyword_term_stats(f, t, &|f, v| self.local_keyword_term_stats(f, v))?;
                     df = df.max(d);
-                    doc_count = dc;
+                    (doc_count, values) = (dc, of);
                 }
             }
             Ok(Expansion {
@@ -6731,6 +7136,7 @@ impl<'a> ShardCtx<'a> {
                 df,
                 sum_idf: 0.0,
                 doc_count,
+                values,
                 entries: HashMap::new(),
             })
         })?;
@@ -6751,7 +7157,7 @@ impl<'a> ShardCtx<'a> {
         if need {
             let idf = idf(exp.df, exp.doc_count);
             for w in weights.iter_mut() {
-                w.1 = self.bm25(boost * w.1, idf, exp.doc_count, exp.doc_count).score(1.0, 1);
+                w.1 = self.bm25(f, boost * w.1, idf, exp.doc_count, exp.values).score(1.0, 1);
             }
         } else {
             weights.iter_mut().for_each(|w| w.1 = 0.0);
@@ -6782,9 +7188,17 @@ impl<'a> ShardCtx<'a> {
         if !f.ty.is_text() {
             return Err(no_text_query(f, field, NO_PHRASE_PREFIX));
         }
-        let an = self.search_analyzer(f, analyzer)?;
+        let an = self.phrase_analyzer(f, analyzer)?;
         let toks = an.analyze(query);
         let Some(last) = toks.last() else { return Ok(none()) };
+        if crate::ip::disabled(f, "index") {
+            return Ok(none());
+        }
+        if let Some((f, start)) = self.phrase_start(f, &toks, slop) {
+            let tf = st.seg.text_field(f, &self.index.analyzers)?;
+            let (dc, ttf) = if need { self.field_stats(f)? } else { (0, 0) };
+            return self.term_res(st, &tf, f, &start, boost, dc, ttf, need);
+        }
         let tf = st.seg.text_field(f, &self.index.analyzers)?;
         let (dc, ttf) = if need { self.field_stats(f)? } else { (0, 0) };
         let exp = self.prefix_expansion(f, &last.term, max_exp, need, dc)?;
@@ -6798,7 +7212,7 @@ impl<'a> ShardCtx<'a> {
                 crate::util::paced(p.docs.len() + 1);
                 docs |= postings_bitmap(&p.docs, rows);
                 if let Some(s) = sum.as_mut() {
-                    let sim = self.bm25(boost, idf(self.doc_freq(f, t)?, dc), dc, ttf);
+                    let sim = self.bm25(f, boost, idf(self.doc_freq(f, t)?, dc), dc, ttf);
                     for (i, &d) in p.docs.iter().enumerate() {
                         s[d as usize] += sim.score(p.freqs[i] as f32, tf.norms[d as usize]) as f64;
                     }
@@ -6826,7 +7240,7 @@ impl<'a> ShardCtx<'a> {
         let last: Vec<&str> = exp.terms.iter().map(|(t, _)| t.as_str()).collect();
         let words: Vec<[&str; 1]> = lead.iter().map(|t| [t.term.as_str()]).collect();
         let words: Vec<&[&str]> = words.iter().map(|w| &w[..]).chain([&last[..]]).collect();
-        self.phrase_lists(st, &tf, &lists, &offs, &words, slop, boost, dc, ttf, need, || {
+        self.phrase_lists(st, &tf, f, &lists, &offs, &words, slop, boost, dc, ttf, need, || {
             let mut sum = exp.sum_idf;
             for t in lead {
                 sum += idf(self.doc_freq(f, &t.term)?, dc) as f64;
@@ -6857,6 +7271,7 @@ impl<'a> ShardCtx<'a> {
                     df: 0,
                     sum_idf: 0.0,
                     doc_count: 0,
+                    values: 0,
                     entries: HashMap::new(),
                 })
             })?;
@@ -6910,7 +7325,7 @@ impl<'a> ShardCtx<'a> {
         }
         let offs: Vec<u32> = positions.iter().map(|p| p.1).collect();
         let words: Vec<&[String]> = positions.iter().map(|p| &p.0[..]).collect();
-        self.phrase_lists(st, &tf, &lists, &offs, &words, slop, boost, dc, ttf, need, || {
+        self.phrase_lists(st, &tf, f, &lists, &offs, &words, slop, boost, dc, ttf, need, || {
             let mut sum = 0f64;
             for t in positions.iter().flat_map(|p| &p.0) {
                 // (a term no document holds weighs nothing: another one of its position matched)
@@ -6951,8 +7366,8 @@ impl<'a> ShardCtx<'a> {
                 need,
             );
         }
-        let an = self.search_analyzer(f, analyzer)?;
-        let toks = an.analyze(query);
+        let an = self.phrase_analyzer(f, analyzer)?;
+        let (f, toks) = self.phrase_words(f, &an, query, slop);
         if toks.is_empty() {
             return Ok(none());
         }
@@ -7071,13 +7486,9 @@ impl<'a> ShardCtx<'a> {
                 Res { docs, scores }
             }
             None => {
-                let mut docs = RoaringBitmap::new();
-                for (ti, _) in tf.prefix(&last) {
-                    for d in &tf.posting(ti).docs {
-                        if st.live(*d) {
-                            docs.insert(*d);
-                        }
-                    }
+                let mut docs = tf.docs_of(tf.prefix(&last).map(|t| t.0), rows)?;
+                if let Some(d) = &st.deletes {
+                    docs -= &**d;
                 }
                 let scores = need.then(|| const_scores(&docs, rows, boost));
                 Res { docs, scores }
@@ -7297,10 +7708,17 @@ pub(crate) fn phrase_starts(pos: &[&[u32]], offs: &[u32], mut f: impl FnMut(u32)
         (Some(a), Some(b)) => (b - a) as usize + 1,
         _ => return,
     };
-    if first.len().saturating_mul(pos.len()) <= MANY_PAIRS || span / 64 >= first.len() {
+    let few = first.len().saturating_mul(pos.len()) <= MANY_PAIRS;
+    if few || span / 64 >= first.len() {
         'p: for &p0 in first {
             let start = p0 as i64 - off;
+            if !few {
+                crate::util::paced(1);
+            }
             for k in 1..pos.len() {
+                if k % 64 == 0 {
+                    crate::util::paced(64);
+                }
                 if pos[k].binary_search(&((start + offs[k] as i64) as u32)).is_err() {
                     continue 'p;
                 }
@@ -7363,11 +7781,9 @@ pub(crate) fn phrase_starts(pos: &[&[u32]], offs: &[u32], mut f: impl FnMut(u32)
         }
         last = Some(of);
     }
-    for (i, mut x) in on.into_iter().enumerate() {
-        while x != 0 {
-            f((base + (i * 64) as i64 + x.trailing_zeros() as i64) as u32);
-            x &= x - 1;
-        }
+    let there = |i: usize| on[i / 64] >> (i % 64) & 1 == 1;
+    for p in first.iter().filter(|p| there((**p as i64 - base) as usize)) {
+        f(*p); // (a place that has the first word twice counts twice)
     }
 }
 
@@ -7700,7 +8116,8 @@ struct EditWalk<'q> {
     q: &'q [char],
     max: u32,
     transpositions: bool,
-    /// rows of `q.len() + 1` cells: row `i` holds the distances of the first `i` characters of `chars`
+    /// row `i` holds the distances of the first `i` characters of `chars` from the first `i - max` to `i + max` of `q`
+    /// (from all others it is more than `max`)
     rows: Vec<u32>,
     /// the minimum of each row
     mins: Vec<u32>,
@@ -7725,10 +8142,30 @@ impl<'q> EditWalk<'q> {
         w
     }
 
+    /// The cells of a row.
+    fn band(&self) -> usize {
+        2 * self.max as usize + 1
+    }
+
+    /// The distance of the first `i` characters of the term from the first `j` of the query; one that is over the budget is
+    /// some number that is.
+    #[inline]
+    fn cell(&self, i: usize, j: usize) -> u32 {
+        let max = self.max as usize;
+        match (j + max).checked_sub(i) {
+            Some(at) if at <= 2 * max && j <= self.q.len() => self.rows[i * self.band() + at],
+            _ => self.max + 1,
+        }
+    }
+
     /// Forgets the previous term (a new dictionary starts).
     fn reset(&mut self) {
         self.rows.clear();
-        self.rows.extend(0..=self.q.len() as u32);
+        let max = self.max as usize;
+        self.rows.extend((0..self.band()).map(|at| match at.checked_sub(max) {
+            Some(j) if j <= self.q.len() => j as u32,
+            _ => self.max + 1,
+        }));
         self.mins.clear();
         self.mins.push(0);
         self.chars.clear();
@@ -7736,7 +8173,8 @@ impl<'q> EditWalk<'q> {
     }
 
     fn feed(&mut self, t: &str) -> Step {
-        let w = self.q.len() + 1;
+        let w = self.band();
+        crate::util::paced(1 + t.len() / 16);
         let mut it = t.char_indices().peekable();
         // the rows of the prefix shared with the previous term stay
         let mut k = 0;
@@ -7760,23 +8198,24 @@ impl<'q> EditWalk<'q> {
             let i = self.chars.len() + 1;
             self.chars.push(c);
             self.ends.push(b + c.len_utf8());
-            self.rows.resize((i + 1) * w, 0);
-            let (before, cur) = self.rows.split_at_mut(i * w);
-            let prev = &before[(i - 1) * w..];
-            let prev2 = if i > 1 {
-                &before[(i - 2) * w..(i - 1) * w]
-            } else {
-                &[][..]
-            };
-            cur[0] = i as u32;
-            let mut min = cur[0];
-            for j in 1..w {
-                let cost = (c != self.q[j - 1]) as u32;
-                let mut v = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + cost);
-                if self.transpositions && i > 1 && j > 1 && c == self.q[j - 2] && self.chars[i - 2] == self.q[j - 1] {
-                    v = v.min(prev2[j - 2] + 1);
-                }
-                cur[j] = v;
+            let over = self.max + 1;
+            self.rows.resize((i + 1) * w, over);
+            let max = self.max as usize;
+            let mut min = over;
+            for j in i.saturating_sub(max)..=(i + max).min(self.q.len()) {
+                let v = if j == 0 {
+                    i as u32
+                } else {
+                    let cost = (c != self.q[j - 1]) as u32;
+                    let mut v = self.cell(i - 1, j) + 1;
+                    v = v.min(self.cell(i, j - 1) + 1).min(self.cell(i - 1, j - 1) + cost);
+                    if self.transpositions && i > 1 && j > 1 && c == self.q[j - 2] && self.chars[i - 2] == self.q[j - 1]
+                    {
+                        v = v.min(self.cell(i - 2, j - 2) + 1);
+                    }
+                    v
+                };
+                self.rows[i * w + j + max - i] = v;
                 min = min.min(v);
             }
             self.mins.push(min);
@@ -7784,7 +8223,7 @@ impl<'q> EditWalk<'q> {
                 return Step::Dead(b + c.len_utf8());
             }
         }
-        let ed = self.rows[self.rows.len() - 1];
+        let ed = self.cell(self.chars.len(), self.q.len());
         if ed <= self.max {
             Step::Match(ed, self.chars.len())
         } else {
@@ -7802,7 +8241,8 @@ impl<'q> EditWalk<'q> {
     /// are all dead.
     fn after_dead(&self) -> AfterDead {
         let d = self.chars.len();
-        let w = self.q.len() + 1;
+        // (the cells that may be within the budget)
+        let near = |i: usize| i.saturating_sub(self.max as usize)..=(i + self.max as usize).min(self.q.len());
         if d == 0 || self.mins.len() != d + 1 || self.mins[d - 1] != self.max {
             return AfterDead::Run;
         }
@@ -7813,18 +8253,16 @@ impl<'q> EditWalk<'q> {
                 next = Some(c);
             }
         };
-        let row = &self.rows[(d - 1) * w..d * w];
-        for j in 1..w {
-            if row[j - 1] <= self.max {
-                allow(self.q[j - 1]);
+        for j in near(d - 1).filter(|j| *j < self.q.len()) {
+            if self.cell(d - 1, j) <= self.max {
+                allow(self.q[j]);
             }
         }
         if self.transpositions && d >= 2 {
-            let before = &self.rows[(d - 2) * w..(d - 1) * w];
             let last = self.chars[d - 2];
-            for j in 2..w {
-                if last == self.q[j - 1] && before[j - 2] < self.max {
-                    allow(self.q[j - 2]);
+            for j in near(d - 2).filter(|j| j + 1 < self.q.len()) {
+                if last == self.q[j + 1] && self.cell(d - 2, j) < self.max {
+                    allow(self.q[j]);
                 }
             }
         }
@@ -7978,6 +8416,19 @@ pub(crate) fn match_words(q: &Q, field: &str, ctx: &ShardCtx<'_>) -> EsResult<(V
         return Ok((out, None));
     };
     match q {
+        // (one word, as it is indexed)
+        Q::Match {
+            query, analyzer: None, ..
+        }
+        | Q::BoolPrefix { query, .. }
+            if !fd.norm_ops.is_empty() =>
+        {
+            let word = fd.normalize(query).into_owned();
+            match q {
+                Q::Match { .. } => out.push(vec![word]),
+                _ => out.push(vec![format!("{word}*")]),
+            }
+        }
         Q::Match {
             query,
             fuzz,
@@ -7989,7 +8440,7 @@ pub(crate) fn match_words(q: &Q, field: &str, ctx: &ShardCtx<'_>) -> EsResult<(V
         } => {
             let an = ctx.search_analyzer(fd, analyzer.as_deref())?;
             let exact = matches!(fuzz, Fuzz::None | Fuzz::Fixed(0));
-            for seg in ctx.query_graph(&an, query) {
+            for seg in ctx.query_graph(fd.shingle, &an, query) {
                 if exact || !(seg.len() == 1 && seg[0].len() == 1) {
                     // (a multi-word synonym is a phrase, highlighted as a whole)
                     out.push(seg.into_iter().map(|alt| alt.join(PHRASE_SEP)).collect());
@@ -8040,7 +8491,13 @@ pub fn highlight_terms(q: &Q, field: &str, ctx: &ShardCtx<'_>, out: &mut Vec<Str
         }
         Q::ConstantScore { filter, .. } => highlight_terms(filter, field, ctx, out)?,
         Q::Nested(n) => highlight_terms(&n.query, field, ctx, out)?,
-        Q::Term { field: f, value, .. } if f == field => out.push(value_text(value)),
+        Q::Term { field: f, value, .. } if f == field => {
+            let text = value_text(value);
+            out.push(match ctx.mapping.get(field) {
+                Some(f) => f.normalize(&text).into_owned(),
+                None => text,
+            })
+        }
         Q::Match { field: f, .. }
         | Q::MatchPhrase { field: f, .. }
         | Q::MatchPhrasePrefix { field: f, .. }
@@ -8055,6 +8512,15 @@ pub fn highlight_terms(q: &Q, field: &str, ctx: &ShardCtx<'_>, out: &mut Vec<Str
             for (i, (terms, _)) in positions.iter().enumerate() {
                 let room = 1024 / phrases.len();
                 let sep = if i == 0 { "" } else { PHRASE_SEP };
+                crate::util::paced(phrases.len());
+                crate::memgov::made(phrases.len() * terms.first().map_or(0, |t| t.len() + 1), "highlight");
+                if let ([one], _) | ([one, ..], 0 | 1) = (&terms[..], room) {
+                    for p in &mut phrases {
+                        p.push_str(sep);
+                        p.push_str(one);
+                    }
+                    continue;
+                }
                 phrases = phrases
                     .iter()
                     .flat_map(|p| terms.iter().take(room.max(1)).map(move |t| format!("{p}{sep}{t}")))
@@ -8073,7 +8539,7 @@ pub fn highlight_terms(q: &Q, field: &str, ctx: &ShardCtx<'_>, out: &mut Vec<Str
         } if f == field => {
             if let Some(fd) = ctx.mapping.get(f) {
                 // a phrase is highlighted as a single fragment (weight matches mode in ES); phrase terms are separated by \u{1}
-                let ts = ctx.search_analyzer(fd, analyzer.as_deref())?.terms(query);
+                let ts = ctx.phrase_analyzer(fd, analyzer.as_deref())?.terms(query);
                 if !ts.is_empty() {
                     out.push(ts.join(PHRASE_SEP));
                 }
@@ -8107,7 +8573,7 @@ pub fn highlight_terms(q: &Q, field: &str, ctx: &ShardCtx<'_>, out: &mut Vec<Str
                     transpositions: more.transpositions,
                     msm: None,
                     boost: 1.0,
-                    analyzer: None,
+                    analyzer: more.analyzer.clone(),
                     split_synonyms: false,
                 }
             };
@@ -8138,7 +8604,7 @@ pub fn highlight_terms(q: &Q, field: &str, ctx: &ShardCtx<'_>, out: &mut Vec<Str
             ..
         } if f == field => {
             if let Some(fd) = ctx.mapping.get(field).filter(|fd| fd.ty.is_text()) {
-                let an = ctx.search_analyzer(fd, analyzer.as_deref())?;
+                let an = ctx.phrase_analyzer(fd, analyzer.as_deref())?;
                 let mut terms: Vec<String> = an.analyze(query).into_iter().map(|t| t.term).collect();
                 if let Some(last) = terms.last_mut() {
                     last.push('*');
@@ -8197,59 +8663,9 @@ fn postings_bitmap(docs: &[u32], rows: u32) -> RoaringBitmap {
     RoaringBitmap::from_lsb0_bytes(0, &bytes)
 }
 
-/// The rows of any of several sorted postings lists (the terms a multi-term query expands to). Rows are laid
-/// out as bits when there are many of them, else sorted once: inserting them list by list into a bitmap
-/// shifted its containers again and again.
-fn union_of_postings(lists: &[&[u32]], rows: u32) -> RoaringBitmap {
-    match lists {
-        [] => RoaringBitmap::new(),
-        [one] => postings_bitmap(one, rows),
-        _ => {
-            let n: u64 = lists.iter().map(|l| l.len() as u64).sum();
-            if n * 64 < rows as u64 {
-                let mut all: Vec<u32> = Vec::with_capacity(n as usize);
-                lists.iter().for_each(|l| all.extend_from_slice(l));
-                all.sort_unstable();
-                all.dedup();
-                return RoaringBitmap::from_sorted_iter(all).unwrap_or_default();
-            }
-            let mut bytes = vec![0u8; (rows as usize).div_ceil(8)];
-            for l in lists {
-                for &d in *l {
-                    bytes[d as usize / 8] |= 1 << (d % 8);
-                }
-            }
-            RoaringBitmap::from_lsb0_bytes(0, &bytes)
-        }
-    }
-}
-
 #[cfg(test)]
 mod postings_bitmap_tests {
-    use super::{postings_bitmap, union_of_postings};
-
-    #[test]
-    fn union_of_lists_holds_every_row_once() {
-        for rows in [1u32, 64, 1000, 70_000, 200_003] {
-            for (steps, offset) in [
-                (vec![], 0u32),
-                (vec![3u32], 1),
-                (vec![2, 3, 7], 0),
-                (vec![5000, 7001], 3),
-            ] {
-                let lists: Vec<Vec<u32>> = steps
-                    .iter()
-                    .map(|s| (offset.min(rows - 1)..rows).step_by(*s as usize).collect())
-                    .collect();
-                let refs: Vec<&[u32]> = lists.iter().map(|l| l.as_slice()).collect();
-                let mut want: Vec<u32> = lists.concat();
-                want.sort_unstable();
-                want.dedup();
-                let got: Vec<u32> = union_of_postings(&refs, rows).iter().collect();
-                assert_eq!(got, want, "rows {rows} steps {steps:?}");
-            }
-        }
-    }
+    use super::postings_bitmap;
 
     #[test]
     fn dense_and_sparse_lists_give_the_same_rows() {

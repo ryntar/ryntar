@@ -69,7 +69,8 @@ impl Bitmap {
     }
     #[inline]
     pub fn set(&mut self, i: usize) {
-        if let Some(w) = self.words.get_mut(i >> 6) {
+        // (the last word may have room for more: what is past the end stays zero)
+        if let Some(w) = self.words.get_mut(i >> 6).filter(|_| i < self.len) {
             *w |= 1 << (i & 63);
         }
     }

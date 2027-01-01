@@ -837,6 +837,97 @@ fn a_part_with_a_minus_takes_away_what_was_named_before_it() {
 }
 
 /// A kill leaves files of segments that no manifest has; a damaged shard is no reason for the other indices not to open.
+/// Whatever goes wrong at a start, the files stay as they are: once it is put right, all is there.
+#[test]
+fn a_start_that_fails_deletes_nothing() {
+    use rdb_format::storage::{FaultyStorage, LocalFs};
+    let dir = crate::snaptests::Dir::new("starts");
+    let open = || crate::snaptests::server(&dir.0);
+    let s = open();
+    good(
+        &s,
+        "PUT /a",
+        r#"{"settings":{"refresh_interval":"-1"},"mappings":{"properties":{"n":{"type":"nested"}}}}"#,
+    );
+    for k in 0..3 {
+        good(&s, &format!("PUT /a/_doc/{k}?refresh=true"), r#"{"a":1,"n":[{"x":1}]}"#);
+    }
+    good(&s, "PUT /b/_doc/1?refresh=true", r#"{"a":1}"#);
+    s.save_catalog().unwrap();
+    let index = s.cat().indices["a"].clone();
+    let base = dir.0.join(&index.shard_segments(0)[2].0.base);
+    assert_eq!(index.shard_segments(0).len(), 3);
+    drop(index);
+    let mapping = dir.0.join(format!("{}/mapping.json", s.cat().indices["b"].uuid));
+    s.close_data();
+    drop(s);
+    let whole = |why: &str| {
+        let s = open();
+        assert_eq!(
+            (count(&s, "/a/_count"), count(&s, "/b/_count")),
+            (json!(3), json!(1)),
+            "{why}"
+        );
+        s.close_data();
+    };
+    // a segment that does not open, with others before it
+    let of = |ext: &str| std::path::PathBuf::from(format!("{}.{ext}", base.display()));
+    let file = ["pack", "meta"].map(of).into_iter().find(|f| f.exists()).unwrap();
+    let bytes = std::fs::read(&file).unwrap();
+    std::fs::write(&file, "broken").unwrap();
+    let s = open();
+    assert!(s.cat().indices["a"].broken().is_some());
+    drop(s);
+    std::fs::write(&file, bytes).unwrap();
+    whole("a damaged segment");
+    // the last index of the catalog
+    let bytes = std::fs::read(&mapping).ok();
+    std::fs::write(&mapping, "{").unwrap();
+    let fs = std::sync::Arc::new(LocalFs::with_options(&dir.0, false, false).unwrap());
+    let start = |fs| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::snaptests::server_on(fs, 256 << 20)
+        }))
+    };
+    drop(start(fs.clone()));
+    match bytes {
+        Some(b) => std::fs::write(&mapping, b).unwrap(),
+        None => std::fs::remove_file(&mapping).unwrap(),
+    }
+    whole("a damaged mapping");
+    // a full disk
+    let disk = std::sync::Arc::new(FaultyStorage::new(fs, i64::MAX));
+    disk.set_disk_full_mode(true, 0);
+    drop(start(disk));
+    whole("a full disk");
+}
+
+/// A deleted index leaves nothing on the disk, and neither does the one a percolate query makes.
+#[test]
+fn deleted_indices_leave_no_folders() {
+    let dir = crate::snaptests::Dir::new("gone");
+    let s = crate::snaptests::server(&dir.0);
+    good(
+        &s,
+        "PUT /q",
+        r#"{"mappings":{"properties":{"q":{"type":"percolator"},"a":{"type":"long"}}}}"#,
+    );
+    good(&s, "PUT /q/_doc/1?refresh=true", r#"{"q":{"term":{"a":1}}}"#);
+    let folders = || {
+        std::fs::read_dir(&dir.0)
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().path().is_dir())
+            .count()
+    };
+    let before = folders();
+    let ask = r#"{"query":{"percolate":{"field":"q","document":{"a":1}}}}"#;
+    good(&s, "POST /q/_search", ask);
+    good(&s, "PUT /x/_doc/1?refresh=true", r#"{"a":1}"#);
+    assert_eq!(folders(), before + 1);
+    good(&s, "DELETE /x", "");
+    assert_eq!(folders(), before);
+}
+
 #[test]
 fn a_start_removes_leftovers_and_leaves_out_only_what_is_damaged() {
     let dir = crate::snaptests::Dir::new("leftovers");
@@ -994,7 +1085,9 @@ fn values_of_queries_are_read_exactly_and_by_the_type_of_the_field() {
                 &["1"],
             ),
             (json!({"term": {"h": 0.1}}), &["1"]),
-            (json!({"range": {"h": {"lt": 0.1}}}), &["1"]),
+            (json!({"range": {"h": {"lt": 0.1}}}), &[]),
+            (json!({"range": {"h": {"gte": 0.1, "lt": 0.3}}}), &["1"]),
+            (json!({"range": {"h": {"gt": 0.1, "lte": 0.3}}}), &["2"]),
             (json!({"range": {"f": {"gte": "NaN"}}}), &[]),
             // integers past 2^53
             (json!({"term": {"l": "9007199254740993"}}), &["1"]),

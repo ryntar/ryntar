@@ -95,6 +95,27 @@ impl Stream {
         }
     }
 
+    /// Counts `by` steps around it, at itself and at what it reads from.
+    fn deepen(&mut self, by: u32) {
+        self.steps += by;
+        match &mut self.from {
+            From::Concat(a, b) => {
+                a.deepen(by);
+                b.deepen(by);
+            }
+            From::Map(s, ..)
+            | From::Conv(s, _)
+            | From::Filter(s, _)
+            | From::Peek(s, _)
+            | From::Flat(s, ..)
+            | From::Limit(s, _)
+            | From::Skip(s, _)
+            | From::Distinct(s, _)
+            | From::Sorted(s, ..) => s.deepen(by),
+            From::Used | From::Iter(_) | From::Range(..) => {}
+        }
+    }
+
     pub fn inner(&self, f: &mut dyn FnMut(&V)) {
         self.ahead.iter().for_each(&mut *f);
         match &self.from {
@@ -137,7 +158,7 @@ impl Stream {
         }
         stack()?;
         run.tick()?;
-        let of = self.of;
+        let (of, steps) = (self.of, self.steps);
         Ok(match &mut self.from {
             From::Used => None,
             From::Iter(i) => i.next(run)?,
@@ -181,7 +202,13 @@ impl Stream {
                         Obj::Stream(s) => {
                             let of = s.of;
                             s.inner(&mut |v| keep(run, [v]));
-                            *now = Some(Box::new(std::mem::replace(s, Stream::from(of, From::Used, 0))));
+                            let mut s = std::mem::replace(s, Stream::from(of, From::Used, 0));
+                            // (a stream in a stream in a stream: each is a call within a call, as the steps are)
+                            if s.steps + steps >= MAX_STEPS {
+                                return Err(super::err(format!("more than [{MAX_STEPS}] steps of a stream")));
+                            }
+                            s.deepen(steps + 1);
+                            *now = Some(Box::new(s));
                         }
                         o => return Err(call::class_cast_name(o.class_name(), "java.util.stream.Stream")),
                     },
@@ -299,10 +326,7 @@ pub fn method(run: &mut Run, o: &Shared<Obj>, name: &str, a: &[V]) -> EsResult<O
         "mapToLong" => return next(N::Long, From::Map(Box::new(s), f(), N::Long)),
         "mapToDouble" => return next(N::Double, From::Map(Box::new(s), f(), N::Double)),
         "mapToObj" => return next(N::Def, From::Map(Box::new(s), f(), N::Def)),
-        "boxed" => {
-            s.of = N::Def;
-            return next(N::Def, From::Skip(Box::new(s), 0));
-        }
+        "boxed" => return next(N::Def, From::Skip(Box::new(s), 0)),
         "asLongStream" => return next(N::Long, From::Conv(Box::new(s), Prim::Long)),
         "asDoubleStream" => return next(N::Double, From::Conv(Box::new(s), Prim::Double)),
         "filter" => return next(n, From::Filter(Box::new(s), f())),
@@ -604,7 +628,8 @@ impl Collector {
             }
             Joining(sep, before, after) => {
                 for v in &l {
-                    if !matches!(v, V::Str(_) | V::Null | V::Obj(_)) {
+                    let text = matches!(v, V::Obj(o) if matches!(&*o.borrow(), Obj::Text(..)));
+                    if !text && !matches!(v, V::Str(_) | V::Null) {
                         return Err(call::class_cast(v, "java.lang.CharSequence"));
                     }
                 }

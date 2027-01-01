@@ -82,6 +82,10 @@ fn only_allowed_countries(call: &Call<'_>, body: &mut serde_json::Value) -> Resu
         .get::<User>()
         .ok_or_else(|| Error::Rejected("a search without a user".into()))?;
     if let Some(countries) = user.countries {
+        // (these look past the query, and so past the filter)
+        if let Some(part) = rdb_client::beside_query(body) {
+            return Err(Error::Rejected(format!("[{part}] is not open to users")));
+        }
         let query = body.get("query").cloned().unwrap_or_else(|| json!({"match_all": {}}));
         body["query"] = json!({"bool": {"must": [query], "filter": [{"terms": {"country": countries}}]}});
     }
@@ -90,7 +94,7 @@ fn only_allowed_countries(call: &Call<'_>, body: &mut serde_json::Value) -> Resu
 
 /// Before every search: no page asks for more than 100 documents.
 fn cap_size(_: &Call<'_>, body: &mut serde_json::Value) -> Result<(), Error> {
-    if body.get("size").and_then(|s| s.as_u64()).is_none_or(|s| s > 100) {
+    if body.get("size").is_some_and(|s| s.as_u64().is_none_or(|s| s > 100)) {
         body["size"] = 100.into();
     }
     Ok(())

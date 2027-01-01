@@ -552,7 +552,7 @@ fn add_field(base: &mut Map<String, J>, name: &str, def: &J, depth: usize) {
         }
     }
     for (k, v) in o {
-        if k != "properties" || !v.is_object() {
+        if k != "properties" || !(v.is_object() || v.as_array().is_some_and(Vec::is_empty)) {
             new.insert(k.clone(), v.clone());
         }
     }
@@ -631,6 +631,12 @@ impl Layers {
         let legacy = self.legacy;
         for (k, v) in m {
             match (k.as_str(), all.get_mut(k), v) {
+                // (an empty list is no fields, as an empty object)
+                ("properties", slot, J::Array(none)) if none.is_empty() => {
+                    if slot.is_none() {
+                        all.insert(k.clone(), json!({}));
+                    }
+                }
                 ("properties", slot, J::Object(fields)) if !legacy => {
                     let mut now = match slot.map(J::take) {
                         Some(J::Object(p)) => p,
@@ -675,7 +681,9 @@ pub fn flat(kind: Kind, mut answer: J) -> J {
         }
     };
     for t in answer[list].as_array_mut().into_iter().flatten() {
-        part(&mut t[body]["template"]);
+        if let Some(p) = t.get_mut(body).and_then(|b| b.get_mut("template")) {
+            part(p);
+        }
     }
     answer
 }
@@ -774,12 +782,13 @@ impl Templates {
                         "index_template [{name}] invalid, cause [index patterns are missing]"
                     )));
                 }
+                let never = [' ', ',', '#', '"', ':', '?', '\\', '/', '|', '<', '>'];
                 if let Some(bad) = pats
                     .iter()
-                    .find(|p| p.is_empty() || p.contains([' ', ',', '#', '"', ':']) || p.starts_with('_'))
+                    .find(|p| p.is_empty() || p.contains(never) || p.starts_with('_'))
                 {
                     return Err(invalid(format!(
-                        "index_template [{name}] invalid, cause [index_pattern [{bad}] must not contain a space, a comma, '\"', ':' or '#' or start with '_']"
+                        "index_template [{name}] invalid, cause [index_pattern [{bad}] must not contain a space, a comma, '\"', ':', '#', '?', '\\', '/', '|', '<' or '>' or start with '_']"
                     )));
                 }
             }
@@ -797,6 +806,7 @@ impl Templates {
                 }
             }
             let may_miss = names(body.get("ignore_missing_component_templates"));
+            let may_miss: std::collections::HashSet<String> = may_miss.into_iter().collect();
             let mut missing = names(body.get("composed_of"));
             missing.retain(|c| !self.component.contains_key(c) && !may_miss.contains(c));
             if !missing.is_empty() {
@@ -984,7 +994,13 @@ impl Templates {
     /// What a composable template and its components give.
     fn composed(&self, t: &J) -> Layers {
         let mut out = Layers::new(false);
-        for c in names(t.get("composed_of")) {
+        // (one that is named again is laid over the others once, where it comes last)
+        let mut of = names(t.get("composed_of"));
+        let mut seen = std::collections::HashSet::new();
+        of.reverse();
+        of.retain(|c| seen.insert(c.clone()));
+        for c in of.into_iter().rev() {
+            crate::util::in_time();
             if let Some(part) = self.component.get(&c).and_then(|c| c.get("template")) {
                 out.add(part);
             }
@@ -1152,7 +1168,12 @@ impl Templates {
     }
 
     /// `POST /_index_template/_simulate_index/{name}`: what an index of this name would get.
-    pub fn simulate_index(&self, index: &str) -> EsResult<J> {
+    /// `more`: a template that is looked at as if it was put.
+    pub fn simulate_index(&self, index: &str, more: Option<J>) -> EsResult<J> {
+        if let Some(body) = more {
+            let made = format!("simulate_index_template_{}", crate::util::uuid().to_lowercase());
+            return self.with(&made, body)?.simulate_index(index, None);
+        }
         match self.winner(index) {
             Some((name, t)) => self.simulated(name, t),
             None => Ok(json!({})),
@@ -1173,6 +1194,15 @@ impl Templates {
         };
         let made = format!("simulate_template_{}", crate::util::uuid().to_lowercase());
         let name = name.unwrap_or(&made);
+        let with = self.with(name, body)?;
+        match with.index.get(name) {
+            Some(t) => with.simulated(name, t),
+            None => Ok(json!({})),
+        }
+    }
+
+    /// These templates and one more.
+    fn with(&self, name: &str, body: J) -> EsResult<Templates> {
         let mut with = Templates {
             index: self.index.clone(),
             component: self.component.clone(),
@@ -1180,10 +1210,7 @@ impl Templates {
         };
         with.check(Kind::Index, name, &body)?;
         with.put(Kind::Index, name, body, false)?;
-        match with.index.get(name) {
-            Some(t) => with.simulated(name, t),
-            None => Ok(json!({})),
-        }
+        Ok(with)
     }
 
     fn simulated(&self, name: &str, t: &J) -> EsResult<J> {
@@ -1431,7 +1458,7 @@ mod tests {
         );
         assert_eq!(t.delete(Kind::Legacy, "a*").unwrap_err().status, 404);
         t.delete(Kind::Legacy, "*").unwrap();
-        let sim = t.simulate_index("logs-app-7").unwrap();
+        let sim = t.simulate_index("logs-app-7", None).unwrap();
         assert_eq!(sim["template"]["settings"]["index"]["number_of_shards"], json!("1"));
         assert_eq!(sim["overlapping"][0]["name"], json!("logs"));
         t.delete(Kind::Index, "logs*").unwrap();

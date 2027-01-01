@@ -239,7 +239,9 @@ pub mod flag {
         use serde_json::Value as J;
         let text = match v {
             None => return Ok(-1),
-            Some(J::Number(n)) => return Ok(n.as_i64().or(n.as_f64().map(|x| x as i64)).unwrap_or(-1) as i32),
+            Some(J::Number(_)) => {
+                return crate::query::int_option("simple_query_string", &serde_json::json!({"flags": v}), "flags", -1)
+            }
             Some(J::String(s)) => s.clone(),
             Some(J::Bool(b)) => b.to_string(),
             Some(J::Null) => {
@@ -447,13 +449,11 @@ pub(crate) fn escape(text: &str) -> String {
 /// Parses the body of a `query_string` query.
 pub fn parse_query_string(p: &J) -> EsResult<Q> {
     let text = query_text("query_string", p)?;
-    let escaped = (p.get("escape").and_then(|x| x.as_bool()) == Some(true)).then(|| escape(text));
+    let flag = |k: &str| crate::query::bool_option("query_string", p, k);
+    let escaped = (flag("escape")? == Some(true)).then(|| escape(text));
     let text = escaped.as_deref().unwrap_or(text);
     let opts = Opts::parse("query_string", p)?;
-    let allow_leading = p
-        .get("allow_leading_wildcard")
-        .and_then(|x| x.as_bool())
-        .unwrap_or(true);
+    let allow_leading = flag("allow_leading_wildcard")?.unwrap_or(true);
     let mut parser = Classic {
         s: text.chars().collect(),
         at: 0,
@@ -550,7 +550,10 @@ pub fn from_url(params: &[(String, String)]) -> Option<J> {
         }
     }
     if let Some(v) = get("lenient") {
-        body["lenient"] = json!(v != "false");
+        // (what is neither true nor false is refused with the query)
+        body["lenient"] = v
+            .parse::<bool>()
+            .map_or_else(|_| if v.is_empty() { json!(true) } else { json!(v) }, J::Bool);
     }
     Some(json!({ "query_string": body }))
 }
@@ -568,7 +571,7 @@ struct Classic {
 
 /// Characters that end a bare word.
 fn is_special(c: char) -> bool {
-    matches!(c, '(' | ')' | '"' | '^' | '[' | ']' | '{' | '}' | '~' | ':' | '/') || c.is_whitespace()
+    matches!(c, '(' | ')' | '"' | '^' | '[' | ']' | '{' | '}' | '~' | ':' | '/' | '!') || c.is_whitespace()
 }
 
 /// Words in parentheses are a query of their own, not clauses of the query around them.
@@ -642,7 +645,7 @@ impl Classic {
             let mods = if self.word("NOT") {
                 Mods::Not
             } else {
-                match self.peek() {
+                match self.peek().filter(|_| !self.lone_sign()) {
                     Some('+') => {
                         self.at += 1;
                         Mods::Req
@@ -659,7 +662,15 @@ impl Classic {
                 return Err("an operator or modifier without a clause".into());
             }
             let before = self.clauses;
-            let (node, bare) = self.clause(field)?;
+            let (node, bare) = match self.lone_sign() {
+                true => {
+                    let text = self.s[self.at].to_string();
+                    self.at += 1;
+                    let field = field.cloned();
+                    (self.boost(Node::Text { field, text })?, false)
+                }
+                false => self.clause(field)?,
+            };
             // Adjacent words with no operator between them are one piece of text for the analyzer
             // (the classic parser with split_on_whitespace = false).
             let plain = conj == Conj::None && mods == Mods::None;
@@ -701,6 +712,11 @@ impl Classic {
         })
     }
 
+    /// A sign with a space behind it: a word like others, not an operator (`a - b`).
+    fn lone_sign(&self) -> bool {
+        matches!(self.peek(), Some('+' | '-' | '!')) && self.s.get(self.at + 1).is_some_and(|c| c.is_whitespace())
+    }
+
     fn two(&mut self, op: &str) -> bool {
         let c: Vec<char> = op.chars().collect();
         if self.s.get(self.at) == Some(&c[0]) && self.s.get(self.at + 1) == Some(&c[1]) {
@@ -738,15 +754,16 @@ impl Classic {
     }
 
     /// An optional number after `~`: `None` — just `~`.
-    fn tilde(&mut self) -> Option<Option<f32>> {
+    fn tilde(&mut self) -> Option<String> {
         if !self.eat('~') {
             return None;
         }
         let start = self.at;
-        while self.peek().is_some_and(|c| c.is_ascii_digit() || c == '.') {
+        // (all of the word: `~AUTO`, `~0.8`)
+        while self.peek().is_some_and(|c| !is_special(c)) {
             self.at += 1;
         }
-        Some(self.s[start..self.at].iter().collect::<String>().parse().ok())
+        Some(self.s[start..self.at].iter().collect())
     }
 
     /// Reads a bare word: its text and whether it has an unescaped `*` or `?`. Escapes are removed — except,
@@ -813,6 +830,7 @@ impl Classic {
 
     fn range_bound(&mut self) -> Result<Option<String>, String> {
         self.skip_ws();
+        let from = self.at;
         let v = if self.eat('"') {
             let start = self.at;
             while self.peek().is_some_and(|c| c != '"') {
@@ -842,7 +860,7 @@ impl Classic {
         if v.is_empty() {
             return Err("a range bound is expected".into());
         }
-        Ok((v != "*").then_some(v))
+        Ok((self.s[from..self.at] != ['*']).then_some(v))
     }
 
     fn primary(&mut self, field: Option<&Arc<str>>) -> Result<(Node, bool), String> {
@@ -871,7 +889,7 @@ impl Classic {
                 }
             }
             self.at += 1;
-            let slop = self.tilde().map(|n| n.unwrap_or(0.0) as u32);
+            let slop = self.tilde().and_then(|n| n.parse::<f32>().ok()).map(|n| n as u32);
             return Ok((self.boost(Node::Phrase { field: f, text, slop })?, false));
         }
         if c == '[' || c == '{' {
@@ -906,10 +924,11 @@ impl Classic {
         // `field:>=10`
         if field.is_some() && (c == '>' || c == '<') {
             self.at += 1;
-            let inclusive = self.eat('=');
+            let inclusive = self.s.get(self.at + 1).is_some_and(|c| !is_special(*c)) && self.eat('=');
             let (v, _) = self.bare();
             if v.is_empty() {
-                return Err("a value is expected after a comparison".into());
+                let text = c.to_string();
+                return Ok((self.boost(Node::Text { field: f, text })?, false));
             }
             let bound = Some((v, inclusive));
             let node = if c == '>' {
@@ -932,7 +951,7 @@ impl Classic {
             return Err(format!("unexpected [{c}] at position {}", self.at));
         }
         if wild {
-            if !self.allow_leading && text.starts_with(['*', '?']) && text.len() > 1 {
+            if !self.allow_leading && text.starts_with(['*', '?']) && text != "*" {
                 return Err("'*' or '?' not allowed as first character in WildcardQuery".into());
             }
             let node = if text == "*" {
@@ -959,10 +978,17 @@ impl Classic {
             return Ok((self.boost(node)?, false));
         }
         if let Some(n) = self.tilde() {
+            let edits = match n.as_str() {
+                "" => None,
+                n => match crate::query::parse_fuzz(Some(&json!(n))).map_err(|e| e.reason)? {
+                    Fuzz::Fixed(n) => Some(n),
+                    _ => None,
+                },
+            };
             let node = Node::Fuzzy {
                 field: f,
                 term: text,
-                edits: n.map(|x| x as u32),
+                edits,
             };
             return Ok((self.boost(node)?, false));
         }
@@ -1071,6 +1097,8 @@ impl Simple {
         // not known here: it counts as another one than `+` and `|` are)
         let (mut height, mut last, mut current) = (0usize, None::<Option<Occur>>, None::<Occur>);
         while self.at < end {
+            crate::util::paced(1);
+            crate::memgov::check_growth(&items, 1, "query")?;
             let c = self.s[self.at];
             let clause = match c {
                 '(' if self.has(flag::PRECEDENCE) => {
@@ -1102,7 +1130,10 @@ impl Simple {
                     if last.is_some() || height > 0 {
                         current = current.or(Some(op));
                     }
-                    items.push(Item::Op(op));
+                    // (the first of several counts)
+                    if !matches!(items.last(), Some(Item::Op(_))) {
+                        items.push(Item::Op(op));
+                    }
                     None
                 }
                 '-' if self.has(flag::NOT) => {
@@ -1251,7 +1282,8 @@ const EXISTS: &str = "_exists_";
 /// Whether a field takes part in a pattern of fields: values that queries can address by term.
 pub(crate) fn searchable(f: &FieldDef) -> bool {
     f.shingle == 0
-        && !(f.ty.is_text() && crate::ip::disabled(f, "index"))
+        && !crate::fielddata::unsearchable(f)
+        && !crate::semantic::is_semantic(f)
         && (f.ty.is_text()
             || f.ty.is_keyword_column()
             || f.ty.is_numeric()
@@ -1397,13 +1429,21 @@ impl<'a> Expander<'a> {
     /// Whether a word can be a value of the field (numbers, dates and booleans are picky).
     fn fits(&self, f: &FieldDef, v: &str) -> bool {
         match &f.ty {
-            FType::Date { .. } => crate::datemath::resolve(&json!(v), false, &self.opts.date).is_ok(),
+            FType::Date { .. } => crate::query::date_value(f, &json!(v), false, &self.opts.date).is_ok(),
             FType::Boolean => matches!(v, "true" | "false"),
             FType::Ip => crate::ip::parse(v).is_some() || (v.contains('/') && crate::ip::cidr(v).is_ok()),
             FType::Range(kind) => crate::ranges::fits(f, kind, v, &self.opts.date),
             // nothing is a term of a vector
             FType::DenseVector(_) => false,
-            t if t.is_numeric() => v.trim().parse::<f64>().is_ok(),
+            t if t.is_numeric() => {
+                let v = v.trim();
+                // (a lenient query passes over a number the type cannot hold)
+                let held = || {
+                    let v = Some(json!(v));
+                    crate::query::range_pred(f, &None, &v, &None, &None, &self.opts.date).is_ok()
+                };
+                v.parse::<f64>().is_ok() && (!self.opts.lenient || held())
+            }
             _ => true,
         }
     }
@@ -1418,6 +1458,7 @@ impl<'a> Expander<'a> {
         let mut queries: Vec<Out> = Vec::new();
         let mut misfit = fields.is_empty();
         for (f, boost) in fields.iter() {
+            crate::util::paced(256);
             let (q, boolean) = match leaf(f)? {
                 Leaf::Misfit => {
                     misfit = true;
@@ -1452,6 +1493,12 @@ impl<'a> Expander<'a> {
     /// A value for a field of a strict type; `Ok(None)` — the field is skipped.
     fn typed(&self, f: &FieldDef, v: &str) -> EsResult<Option<J>> {
         if self.fits(f, v) {
+            // (no number has a space around it)
+            let v = if self.opts.lenient && f.ty.is_numeric() {
+                v.trim()
+            } else {
+                v
+            };
             return Ok(Some(J::String(v.to_string())));
         }
         // (range and vector fields are skipped by any clause whose value does not fit, as in Elasticsearch)
@@ -1792,6 +1839,14 @@ impl<'a> Expander<'a> {
             Node::MatchAll => Some(Out::of(Q::MatchAll(1.0))),
             Node::MatchNone => Some(Out::of(Q::MatchNone)),
             Node::Kql(k) => Some(Out::of(k.expand(self.mapping)?)),
+            // (an object is there with any of its fields)
+            Node::Exists(field) if self.mapping.objects.contains(&**field) => {
+                self.count(1)?;
+                Some(Out::of(Q::Exists {
+                    field: field.to_string(),
+                    boost: 1.0,
+                }))
+            }
             Node::Exists(field) => {
                 let fields = self.mapping.matching(field);
                 let n = fields.len();
@@ -1842,17 +1897,22 @@ impl<'a> Expander<'a> {
                     }),
                 })
             })?,
-            Node::Wildcard { field, pattern } => self.over_fields(self.fields(field)?, Kind::Pattern, |f| {
-                Ok(match self.patterned(f, "wildcard")? {
-                    false => Leaf::Misfit,
-                    true => Leaf::Is(Q::MultiTerm {
-                        field: f.path.clone(),
-                        matcher: Arc::new(crate::multiterm::TermMatcher::wildcard(&normalized(f, pattern), false)),
-                        name: "wildcard",
-                        boost: 1.0,
-                    }),
-                })
-            })?,
+            Node::Wildcard { field, pattern } => {
+                // (one for the fields of text and one for the others, however many there are)
+                let made = [std::cell::OnceCell::new(), std::cell::OnceCell::new()];
+                let new = |f| Arc::new(crate::multiterm::TermMatcher::wildcard(&normalized(f, pattern), false));
+                self.over_fields(self.fields(field)?, Kind::Pattern, |f| {
+                    Ok(match self.patterned(f, "wildcard")? {
+                        false => Leaf::Misfit,
+                        true => Leaf::Is(Q::MultiTerm {
+                            field: f.path.clone(),
+                            matcher: made[usize::from(f.ty.is_text())].get_or_init(|| new(f)).clone(),
+                            name: "wildcard",
+                            boost: 1.0,
+                        }),
+                    })
+                })?
+            }
             Node::Regex { field, pattern } => {
                 let effort = self.opts.effort.unwrap_or(crate::multiterm::EFFORT);
                 let matcher = match crate::multiterm::TermMatcher::regexp_within(pattern, false, effort) {

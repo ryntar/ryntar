@@ -28,7 +28,13 @@ impl Member {
     }
 
     pub(crate) fn roles(&self) -> Vec<&'static str> {
-        let all = [("data", self.data), ("ingest", true), ("master", self.master)];
+        let all = [
+            ("data", self.data),
+            ("ingest", true),
+            ("master", self.master),
+            // (whichever of these leads the cluster runs them)
+            ("transform", self.master),
+        ];
         all.into_iter().filter(|r| r.1).map(|r| r.0).collect()
     }
 
@@ -105,7 +111,11 @@ impl Layout {
     /// The nodes, and the shards of the indices of `expr`; with documents and sizes, which other nodes have to be asked
     /// for, when they are `measured`.
     pub(crate) fn of(srv: &Server, expr: Option<&str>, measured: bool) -> EsResult<Layout> {
-        let list = srv.cat().resolve(expr.unwrap_or("_all"), true)?;
+        // (without names all there are: hidden and closed ones have shards too)
+        let list = match expr {
+            Some(e) => srv.cat().resolve(e, true)?,
+            None => srv.cat().resolve_with("*", crate::ixopts::IndicesOptions::ALL)?,
+        };
         let nodes = members(srv);
         if let Some(n) = srv.node.get() {
             let indices = crate::cluster::shards_of(n, &list, measured);
@@ -162,7 +172,8 @@ impl Layout {
 fn percent(part: usize, of: usize) -> String {
     match of {
         0 => "100.0%".into(),
-        _ => format!("{:.1}%", part as f64 * 100.0 / of as f64),
+        // (a half goes up, as in Java)
+        _ => format!("{:.1}%", (part as f64 * 1000.0 / of as f64).round() / 10.0),
     }
 }
 
@@ -213,7 +224,9 @@ pub(crate) fn cat_health(srv: &Server, req: &Request) -> EsResult<Response> {
         "max_task_wait_time",
         "active_shards_percent",
     ];
-    table(req, &cols, vec![row])
+    // (`ts=false`: without the two columns of the time)
+    let from = if req.param("ts") == Some("false") { 2 } else { 0 };
+    table(req, &cols[from..], vec![row[from..].to_vec()])
 }
 
 pub(crate) fn cat_master(srv: &Server, req: &Request) -> EsResult<Response> {
@@ -359,6 +372,9 @@ pub(crate) fn cat_recovery(srv: &Server, req: &Request, expr: Option<&str>) -> E
     let l = Layout::of(srv, expr, true)?;
     let mut rows: Vec<Vec<Cell>> = Vec::new();
     for (i, sh, s, c) in l.copies() {
+        if c.started && req.flag("active_only") {
+            continue;
+        }
         let from = s.primary().filter(|_| !c.primary).and_then(|p| l.node(&p.node));
         let to = l.node(&c.node);
         let (bytes, files) = s.numbers.as_ref().map_or((0, 0), |n| (n.bytes, n.segments));
@@ -439,11 +455,22 @@ pub(crate) fn recovery(srv: &Server, req: &Request, expr: Option<&str>) -> EsRes
 }
 
 /// `GET|POST /{index}/_search_shards`.
-pub(crate) fn search_shards(srv: &Server, expr: Option<&str>) -> EsResult<Response> {
+pub(crate) fn search_shards(srv: &Server, req: &Request, expr: Option<&str>) -> EsResult<Response> {
     let l = Layout::of(srv, expr, false)?;
+    let routes = srv.search_routes(expr.unwrap_or("_all"), req)?;
+    let mut chosen: std::collections::HashMap<&str, Vec<u32>> = Default::default();
+    for i in &l.indices {
+        let index = srv.cat().indices.get(&i.name).cloned();
+        if let Some(only) = index.map(|x| routes.shards(&x)).transpose()?.flatten() {
+            chosen.insert(&i.name, only);
+        }
+    }
     let mut nodes = Map::new();
     let mut shards = Vec::new();
     for (i, sh, s) in l.shards() {
+        if chosen.get(i.name.as_str()).is_some_and(|c| !c.contains(&(sh as u32))) {
+            continue;
+        }
         crate::memgov::made((1 + s.copies.len()) << 10, "_search_shards");
         let copies = s.copies.iter().map(|c| {
             if let Some(n) = l.node(&c.node).filter(|_| !nodes.contains_key(&c.node)) {
@@ -491,7 +518,9 @@ pub(crate) fn allocation_explain(srv: &Server, req: &Request) -> EsResult<Respon
         .get("primary")
         .map(|v| crate::sparse::boolean(v).ok_or_else(|| refused("primary")));
     let primary = primary.transpose()?;
-    let current = o.get("current_node").and_then(J::as_str);
+    let node = |v: &'_ J| v.as_str().map(String::from).ok_or_else(|| refused("current_node"));
+    let current = o.get("current_node").map(node).transpose()?;
+    let current = current.as_deref();
     let l = Layout::of(srv, None, false)?;
     let found = if o.is_empty() {
         let first = |primary: bool| {
@@ -655,7 +684,9 @@ fn pick<'a>(srv: &Server, all: &'a [Member], expr: Option<&str>) -> Vec<&'a Memb
         "_local" => n.id == crate::obs::node_id(),
         "_master" => *master.get_or_insert_with(|| elected(srv)) == Some(n.id.clone()),
         _ => match x.split_once(':') {
-            Some((role @ ("master" | "data" | "ingest"), v)) => n.roles().contains(&role).to_string() == v,
+            Some((role @ ("master" | "data" | "ingest" | "transform"), v)) => {
+                n.roles().contains(&role).to_string() == v
+            }
             Some(("zone", v)) => crate::util::named(v, &n.zone),
             _ => n.id == x || [&n.name, n.host(), &n.addr].iter().any(|v| crate::util::named(x, v)),
         },

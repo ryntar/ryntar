@@ -75,6 +75,29 @@ pub fn inputs(v: &J) -> Result<Vec<(String, i64)>, String> {
 /// A completion field of an index: where in a document its values are.
 struct Inputs {
     paths: Vec<String>,
+    longest: usize,
+}
+
+/// `max_input_length` of a completion field.
+pub fn longest(f: &crate::mapping::FieldDef) -> usize {
+    let given = f.extra.get("max_input_length").and_then(J::as_u64);
+    given.map_or(50, |n| n as usize)
+}
+
+/// What a completion field keeps of an input: its first `longest` UTF-16 units, no character cut in two.
+pub fn kept(mut input: String, longest: usize) -> String {
+    if input.len() > longest {
+        let mut units = 0;
+        let over = input.char_indices().find(|(_, c)| {
+            let before = units;
+            units += c.len_utf16();
+            before >= longest
+        });
+        if let Some((at, _)) = over {
+            input.truncate(at);
+        }
+    }
+    input
 }
 
 impl Inputs {
@@ -96,7 +119,8 @@ impl Inputs {
             )));
         }
         let paths = [&f.source_path].into_iter().chain(&f.copy_from).cloned().collect();
-        Ok(Inputs { paths })
+        let longest = longest(f);
+        Ok(Inputs { paths, longest })
     }
 
     fn read(&self, source: &J) -> Vec<(String, i64)> {
@@ -104,7 +128,8 @@ impl Inputs {
         for p in &self.paths {
             crate::hitfields::source_values(source, p, &mut found);
         }
-        found.into_iter().flat_map(|v| inputs(v).unwrap_or_default()).collect()
+        let all = found.into_iter().flat_map(|v| inputs(v).unwrap_or_default());
+        all.map(|(input, weight)| (kept(input, self.longest), weight)).collect()
     }
 }
 
@@ -305,79 +330,99 @@ struct Near<'w> {
     max: usize,
     /// the characters the rows are of
     term: Vec<char>,
-    /// the rows of the table, one after another: the first is that of no character
-    rows: Vec<usize>,
+    /// The rows of the table, one after another: the first is that of no character. Of row `i` only the cells from `i -
+    /// max` to `i + max` are there, as all others are too far; and what is too far is `max + 1`.
+    rows: Vec<u8>,
     /// where all distances are too large
     dead: Vec<u8>,
 }
 
 impl<'w> Near<'w> {
     fn new(word: &'w [char], max: usize) -> Near<'w> {
+        let first = (0..=2 * max).map(|k| {
+            if k < max || k - max > word.len() {
+                max + 1
+            } else {
+                k - max
+            }
+        });
         Near {
             word,
             max,
             term: Vec::new(),
-            rows: (0..=word.len()).collect(),
+            rows: first.map(|d| d as u8).collect(),
             dead: Vec::new(),
         }
     }
 
-    /// Whether `term` is another word no more than `max` away.
-    fn holds(&mut self, term: &str) -> bool {
+    /// How far `term` is, if it is another word no more than `max` away.
+    fn within(&mut self, term: &str) -> Option<usize> {
         if !self.dead.is_empty() && term.as_bytes().starts_with(&self.dead) {
-            return false;
+            return None;
         }
         self.dead.clear();
-        let (w, wide) = (self.word, self.word.len() + 1);
+        let (w, max, wide) = (self.word, self.max, 2 * self.max + 1);
+        let far = max as u8 + 1;
         let same = term.chars().zip(&self.term).take_while(|(a, b)| a == *b).count();
         self.term.truncate(same);
         self.rows.truncate((same + 1) * wide);
         for (at, c) in term.char_indices().skip(same) {
             self.term.push(c);
             let i = self.term.len();
-            self.rows.push(i);
-            let (one, mut least) = ((i - 1) * wide, i);
-            for j in 1..wide {
+            let (one, mut least) = ((i - 1) * wide, far);
+            for k in 0..wide {
                 let r = &self.rows;
-                let cost = usize::from(c != w[j - 1]);
-                let mut d = (r[one + j] + 1).min(r[r.len() - 1] + 1).min(r[one + j - 1] + cost);
-                if i > 1 && j > 1 && c == w[j - 2] && self.term[i - 2] == w[j - 1] {
-                    d = d.min(r[one - wide + j - 2] + 1);
-                }
+                let d = match (i + k).checked_sub(max) {
+                    Some(0) => (i as u8).min(far),
+                    Some(j) if j <= w.len() => {
+                        let mut d = r[one + k] + u8::from(c != w[j - 1]);
+                        if k + 1 < wide {
+                            d = d.min(r[one + k + 1] + 1);
+                        }
+                        if k > 0 {
+                            d = d.min(r[one + wide + k - 1] + 1);
+                        }
+                        if i > 1 && j > 1 && c == w[j - 2] && self.term[i - 2] == w[j - 1] {
+                            d = d.min(r[one - wide + k] + 1);
+                        }
+                        d.min(far)
+                    }
+                    _ => far,
+                };
                 self.rows.push(d);
                 least = least.min(d);
             }
             // (a transposition reaches over one row)
-            if least > self.max && self.rows[one..one + wide].iter().all(|d| *d >= self.max) {
+            if least == far && self.rows[one..one + wide].iter().all(|d| usize::from(*d) >= max) {
                 self.dead.extend_from_slice(&term.as_bytes()[..at + c.len_utf8()]);
-                return false;
+                return None;
             }
         }
-        let d = self.rows[self.rows.len() - 1];
-        d > 0 && d <= self.max
+        let k = (w.len() + max).checked_sub(self.term.len()).filter(|k| *k < wide)?;
+        let d = usize::from(self.rows[self.term.len() * wide + k]);
+        (d > 0 && d <= max).then_some(d)
     }
 }
 
 /// Edit distance with transpositions (optimal string alignment), as Lucene's fuzzy automata count it.
 pub fn edits(a: &[char], b: &[char]) -> usize {
-    let (n, m) = (a.len(), b.len());
-    let mut d = vec![vec![0usize; m + 1]; n + 1];
-    for (i, row) in d.iter_mut().enumerate() {
+    let m = b.len();
+    // (the row being made and the two before it)
+    let (mut far, mut last, mut row) = (vec![0usize; m + 1], (0..=m).collect::<Vec<_>>(), vec![0usize; m + 1]);
+    for i in 1..=a.len() {
+        crate::util::paced(1 + m / 8);
         row[0] = i;
-    }
-    for j in 0..=m {
-        d[0][j] = j;
-    }
-    for i in 1..=n {
         for j in 1..=m {
             let cost = usize::from(a[i - 1] != b[j - 1]);
-            d[i][j] = (d[i - 1][j] + 1).min(d[i][j - 1] + 1).min(d[i - 1][j - 1] + cost);
+            row[j] = (last[j] + 1).min(row[j - 1] + 1).min(last[j - 1] + cost);
             if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
-                d[i][j] = d[i][j].min(d[i - 2][j - 2] + 1);
+                row[j] = row[j].min(far[j - 2] + 1);
             }
         }
+        std::mem::swap(&mut far, &mut last);
+        std::mem::swap(&mut last, &mut row);
     }
-    d[n][m]
+    last[m]
 }
 
 /// The `term` suggester: for every term of the analyzed text, the terms of the field's dictionary within a
@@ -467,9 +512,25 @@ fn term(text: &str, t: &J, targets: &[crate::search::Target]) -> EsResult<Vec<J>
             segs.push((st, st.seg.text_field(f, &tg.index.analyzers)?));
         }
     }
-    // live documents of a term over all segments
+    // live documents of a term over all segments; the lists of a segment with deletions are gone over once for all tokens
+    const KEPT: usize = 100_000;
+    let known = std::cell::RefCell::new(rustc_hash::FxHashMap::<(usize, usize), u64>::default());
     let live_freq = |i: usize, st: &crate::index::SegState, tf: &crate::text::TextField| -> EsResult<u64> {
-        Ok(tf.try_posting(i)?.docs.iter().filter(|d| st.live(**d)).count() as u64)
+        let docs = &tf.try_posting(i)?.docs;
+        if st.live_count() == st.seg.rows as u64 {
+            return Ok(docs.len() as u64);
+        }
+        let key = (std::ptr::from_ref(st) as usize, i);
+        if let Some(n) = known.borrow().get(&key) {
+            return Ok(*n);
+        }
+        crate::util::paced(docs.len());
+        let n = docs.iter().filter(|d| st.live(**d)).count() as u64;
+        let mut known = known.borrow_mut();
+        if known.len() < KEPT {
+            known.insert(key, n);
+        }
+        Ok(n)
     };
     let threshold = |x: f64| if x < 1.0 { x * num_docs as f64 } else { x };
     let Some(analyzer) = analyzer else { return Ok(vec![]) };
@@ -489,6 +550,7 @@ fn term(text: &str, t: &J, targets: &[crate::search::Target]) -> EsResult<Vec<J>
     for tok in analyzer.analyze(text) {
         // (the text of the request may serve any number of suggestions)
         crate::memgov::check_search("suggest")?;
+        crate::util::paced(16 * (1 + segs.len()));
         let word: Vec<char> = tok.term.chars().collect();
         let mut own = 0u64;
         for (st, tf) in &segs {
@@ -500,30 +562,30 @@ fn term(text: &str, t: &J, targets: &[crate::search::Target]) -> EsResult<Vec<J>
         let skip = word.len() < min_word
             || word.len() < prefix_len
             || (mode == "missing" && own > 0)
-            || (mode != "missing" && own as f64 > threshold(max_tf));
+            || (mode != "missing" && own as f64 > threshold(max_tf).ceil());
         if !skip {
             // candidates within `max_edits` sharing the first `prefix_length` characters: term → live documents
             let prefix: String = word[..prefix_len].iter().collect();
-            let mut cands: crate::btree::BTreeMap<String, u64> = crate::btree::BTreeMap::new();
+            let mut cands: crate::btree::BTreeMap<String, (u64, usize)> = crate::btree::BTreeMap::new();
             for (st, tf) in &segs {
                 let mut near = Near::new(&word, max_edits);
                 tf.each_prefixed(&prefix, |i, cand| {
-                    if near.holds(cand) {
+                    if let Some(ed) = near.within(cand) {
                         let n = live_freq(i, st, tf)?;
                         if n > 0 {
-                            *cands.entry(cand.to_string()).or_default() += n;
+                            cands.entry(cand.to_string()).or_insert((0, ed)).0 += n;
                         }
                     }
                     Ok(())
                 })?;
             }
-            for (cand, freq) in cands {
-                if (freq as f64) < threshold(min_df) || (mode == "popular" && freq <= own) {
+            // (Lucene asks for more documents than a number, and for no fewer than a share)
+            let least = threshold(min_df).trunc() + f64::from(min_df >= 1.0);
+            for (cand, (freq, ed)) in cands {
+                if (freq as f64) < least || (mode == "popular" && freq <= own) {
                     continue;
                 }
-                let c: Vec<char> = cand.chars().collect();
-                let ed = edits(&word, &c);
-                let score = 1.0 - ed as f32 / c.len().min(word.len()) as f32;
+                let score = 1.0 - ed as f32 / cand.chars().count().min(word.len()) as f32;
                 if score >= accuracy {
                     options.push((score, freq, cand));
                 }
@@ -651,7 +713,7 @@ fn near_agrees_with_the_whole_table() {
             let mut near = Near::new(a, max);
             for b in &terms {
                 let ed = edits(a, &b.chars().collect::<Vec<_>>());
-                assert_eq!(near.holds(b), ed > 0 && ed <= max, "{a:?} {b:?} {max}");
+                assert_eq!(near.within(b), (ed > 0 && ed <= max).then_some(ed), "{a:?} {b:?} {max}");
             }
         }
     }

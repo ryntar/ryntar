@@ -31,6 +31,7 @@ pub fn accept(kv: Arc<Kv>, l: TcpListener) {
                     let _ = std::io::Write::write_all(&mut &s, why);
                 };
                 if n >= kv.cfg.maxclients {
+                    kv.stats.turned_away.fetch_add(1, Ordering::Relaxed);
                     refuse(b"-ERR max number of clients reached\r\n");
                     continue;
                 }
@@ -139,7 +140,7 @@ struct Session {
     subs: BTreeSet<Bytes>,
     psubs: BTreeSet<Bytes>,
     /// Subscriptions of a transaction, which begin after its reply: whether to a pattern, and the name.
-    queued_subs: Vec<(bool, Bytes)>,
+    queued_subs: rdb_common::btree::BTreeSet<(bool, Bytes)>,
     /// The bytes of `subs` and `psubs`.
     sub_bytes: usize,
     /// What it is about to be told of the keys it read.
@@ -277,7 +278,7 @@ impl Session {
             watch_bytes: 0,
             subs: BTreeSet::new(),
             psubs: BTreeSet::new(),
-            queued_subs: Vec::new(),
+            queued_subs: Default::default(),
             sub_bytes: 0,
             told: 0,
             names: 0,
@@ -354,9 +355,7 @@ impl Session {
             let safe = self.seq == 0 || self.kv.wait_durable(self.seq);
             self.seq = 0;
             // (writes wait for replicas too, as many as asked of those there are)
-            let want = self.kv.cfg.min_replicas.min(self.kv.repl.ready());
-            let taken =
-                want == 0 || fed == 0 || self.kv.repl.wait(fed, want, Some(self.kv.cfg.replica_timeout)) >= want;
+            let taken = fed == 0 || self.kv.taken(fed);
             if !safe || !taken {
                 // (what the replies say did not happen: the client gets an error and has to look again)
                 let e = if safe {
@@ -386,6 +385,7 @@ impl Session {
         let _ = self.sock.set_read_timeout(Some(Duration::from_millis(250)));
         let mut out = Vec::new();
         let mut reader = resp::Reader::default();
+        let began = Instant::now();
         loop {
             let mut at = 0;
             loop {
@@ -459,6 +459,9 @@ impl Session {
                 tmp = vec![0; BUFFER];
             }
             (self.buffers, self.outs) = (buf.capacity() + tmp.len(), out.capacity());
+            if self.too_long_unknown(began) {
+                return;
+            }
             let got = {
                 let _waits = self.waits(reader.held());
                 self.sock.read(&mut tmp)
@@ -700,6 +703,9 @@ impl Session {
         } else {
             let all = crate::proxy::primaries(&v);
             match name {
+                "flushall" | "flushdb" | "dbsize" | "keys" if !crate::proxy::whole(&v) => {
+                    crate::proxy::err(crate::proxy::NOT_WHOLE)
+                }
                 "flushall" | "flushdb" => self.broadcast(&all, argv),
                 "dbsize" => {
                     let mut n = 0i64;
@@ -1336,7 +1342,9 @@ impl Session {
             self.reply(out, &Reply::err("NOAUTH Authentication required."));
             return Flow::Go;
         }
-        if let Some(busy) = self.kv.script_too_long(busy_threshold()) {
+        let running = self.kv.script_busy.load(Ordering::Relaxed);
+        let most = if running { busy_threshold() } else { 0 };
+        if let Some(busy) = (most > 0).then(|| self.kv.script_too_long(most)).flatten() {
             let sub = argv.get(1).map(|x| cmd::word(x)).unwrap_or_default();
             let allowed = match name.as_str() {
                 "script" | "function" => matches!(sub.as_str(), "kill" | "stats"),
@@ -1344,6 +1352,14 @@ impl Session {
                 _ => false,
             };
             if !allowed {
+                if name == "exec" && self.multi.is_some() {
+                    // (the transaction ends with it, as it does in Redis)
+                    self.drop_multi();
+                    self.multi_err = false;
+                    let why = "EXECABORT Transaction discarded because of: BUSY Redis is busy running a script.";
+                    self.reply(out, &Reply::err(why));
+                    return Flow::Go;
+                }
                 if self.multi.is_some() {
                     self.multi_err = true;
                 }
@@ -1434,7 +1450,8 @@ impl Session {
                 return Flow::Go;
             }
             "ryntar.publish" if argv.len() == 3 => {
-                let r = self.kv.ps.publish(&argv[1], &argv[2]);
+                let r = self.kv.not_of_sentinel(&argv[1]);
+                let r = r.and_then(|_| self.kv.ps.publish(&argv[1], &argv[2]));
                 self.reply(out, &r.map_or_else(|e| e, Reply::Int));
                 return Flow::Go;
             }
@@ -1466,6 +1483,8 @@ impl Session {
             }
             "subscribe" | "psubscribe" | "unsubscribe" | "punsubscribe" => {
                 self.pubsub(&name, argv, out);
+                // (CLIENT REPLY SKIP was for this command)
+                self.is_silent();
                 self.note_pubsub();
                 return Flow::Go;
             }
@@ -1665,7 +1684,10 @@ impl Session {
                     "blmove" | "brpoplpush" => 1,
                     _ => usize::MAX,
                 };
-                let keys: Vec<Bytes> = spec.keys(&argv).take(all).map(|i| argv[i].clone()).collect();
+                // (a key that is there twice is waited for once: each stands in a line of its own)
+                let mut known = std::collections::HashSet::new();
+                let keys = spec.keys(&argv).take(all).filter(|i| known.insert(argv[*i].as_slice()));
+                let keys: Vec<Bytes> = keys.map(|i| argv[i].clone()).collect();
                 let nokey = name == "xreadgroup";
                 let line = match name {
                     "xread" => Line::READERS,
@@ -1755,6 +1777,16 @@ impl Session {
             Ok(_) => has_ended(&self.sock),
             Err(e) => e.kind() != ErrorKind::WouldBlock,
         }
+    }
+
+    /// Whether the client has had its time to say who it is: places are few, and those who need none could take them all.
+    fn too_long_unknown(&self, since: Instant) -> bool {
+        let since = since.elapsed();
+        if self.authed || since < Duration::from_secs(3) {
+            return false;
+        }
+        let open = self.kv.clients.lock().unwrap_or_else(|p| p.into_inner()).len();
+        since > Duration::from_secs(30) || open >= self.kv.cfg.maxclients.div_ceil(4) * 3
     }
 
     /// Why a user who may only read cannot run a command: it writes, or changes the server or other clients.
@@ -1909,6 +1941,7 @@ impl Session {
                 }
                 // (in a transaction it says how many there are and does not wait)
                 "wait" => wait(&self.kv, &a, Some(Duration::ZERO), &|| false),
+                "waitaof" => waitaof(&self.kv, &a, &|| true),
                 "subscribe" | "psubscribe" | "unsubscribe" | "punsubscribe" => self.pubsub_queued(name, a),
                 "bgsave" | "bgrewriteaof" if self.kv.aof.is_some() => {
                     snapshot = Some(a);
@@ -2028,17 +2061,19 @@ impl Session {
             (true, false) => self.subs.iter().cloned().collect(),
         };
         let mut told = Vec::with_capacity(names.len().max(1));
-        for t in names {
+        for mut t in names {
             let mine = if pattern { &mut self.psubs } else { &mut self.subs };
             let size = NAME + t.len();
             if !unsub {
                 if mine.insert(t.clone()) {
                     self.sub_bytes += size;
-                    self.queued_subs.push((pattern, t.clone()));
+                    self.queued_subs.insert((pattern, t.clone()));
                 }
             } else if mine.remove(&t) {
                 self.sub_bytes = self.sub_bytes.saturating_sub(size);
-                self.queued_subs.retain(|(p, x)| *p != pattern || *x != t);
+                let queued = (pattern, t);
+                self.queued_subs.remove(&queued);
+                t = queued.1;
                 match pattern {
                     true => self.kv.ps.punsubscribe(&t, self.id),
                     false => self.kv.ps.unsubscribe(&t, self.id),
@@ -2083,6 +2118,7 @@ impl Session {
     /// Whether this client has subscriptions, as others see it.
     fn note_pubsub(&self) {
         let any = !self.subs.is_empty() || !self.psubs.is_empty();
+        self.conn.subscribed.store(any, Ordering::Relaxed);
         let mut clients = self.kv.clients.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(c) = clients.get_mut(&self.id) {
             c.pubsub = any;
@@ -2195,14 +2231,23 @@ impl Session {
                     marks: self.from_proxy,
                     ..self.opts(false)
                 };
-                let r = self.kv.script(a, &o);
+                // (who may only read cannot end a script either, and one that runs holds up all others)
+                const READERS: Duration = Duration::from_secs(5);
+                let r = match self.read_only {
+                    true => {
+                        let end = Instant::now() + READERS;
+                        let end = crate::call_end().map_or(end, |e| e.min(end));
+                        crate::until(end, || self.kv.script(a, &o))
+                    }
+                    false => self.kv.script(a, &o),
+                };
                 self.seq = self.seq.max(r.seq);
                 r.reply
             }
             "wait" => {
                 // (the replies before it go out first: the client may wait long)
                 if !self.flush(out) {
-                    return None;
+                    return Some(Reply::Int(0));
                 }
                 let _waits = self.waits(0);
                 wait(&self.kv, a, None, &|| self.gone())
@@ -2613,11 +2658,16 @@ impl Session {
                 .sum::<usize>();
         let line = |id: u64, c: &ClientInfo| {
             format!(
-                "id={id} addr={} laddr={} fd=0 name={} age={} idle=0 flags=N db={} sub=0 psub=0 ssub=0 multi=-1 watch=0 qbuf={} qbuf-free=0 argv-mem=0 multi-mem=0 rbs=0 rbp=0 obl=0 oll=0 omem=0 tot-mem=0 events=r cmd={} user={} redir=-1 resp={} lib-name={} lib-ver={}",
+                "id={id} addr={} laddr={} fd=0 name={} age={} idle=0 flags={} db={} sub=0 psub=0 ssub=0 multi=-1 watch=0 qbuf={} qbuf-free=0 argv-mem=0 multi-mem=0 rbs=0 rbp=0 obl=0 oll=0 omem=0 tot-mem=0 events=r cmd={} user={} redir=-1 resp={} lib-name={} lib-ver={}",
                 c.addr,
                 c.laddr,
                 c.name,
                 crate::aof::now_secs().saturating_sub(c.created),
+                match c.kind() {
+                    "replica" => "S",
+                    "pubsub" => "P",
+                    _ => "N",
+                },
                 c.db,
                 if id == me { qbuf } else { 0 },
                 c.last_cmd.lock().unwrap_or_else(|p| p.into_inner()),
@@ -2664,10 +2714,13 @@ impl Session {
                 Reply::Ok
             }
             "list" => {
-                let mut s = String::new();
+                let (mut s, most, mut fits) = (String::new(), cmd::max_reply(), true);
                 let mut tell = |id: u64, c: &ClientInfo| {
-                    s.push_str(&line(id, c));
-                    s.push('\n');
+                    fits &= s.len() <= most;
+                    if fits {
+                        s.push_str(&line(id, c));
+                        s.push('\n');
+                    }
                 };
                 match a.get(2).map(|x| cmd::word(x)).as_deref() {
                     None => clients.iter().for_each(|(id, c)| tell(*id, c)),
@@ -2691,6 +2744,9 @@ impl Session {
                         }
                     }
                     _ => return cmd::syntax(),
+                }
+                if !fits {
+                    return cmd::too_large();
                 }
                 Reply::Verbatim(s)
             }
@@ -2980,7 +3036,6 @@ fn is_other_command(name: &[u8]) -> bool {
             | "function"
             | "slowlog"
             | "memory"
-            | "lolwut"
             | "unwatch"
             | "subscribe"
             | "psubscribe"
@@ -3051,6 +3106,8 @@ const LONG: usize = 64 << 10;
 fn count_error(e: &str) {
     let code = e.split(' ').next().unwrap_or("ERR");
     let code: String = code.chars().take(128).collect();
+    // (as Redis writes them: they stand in lines of INFO)
+    let code = code.replace(['#', ':', '\r', '\n'], "_");
     let mut all = ERRORS.lock().unwrap_or_else(|p| p.into_inner());
     // (a script makes as many kinds as it likes: Redis does not count more of them either)
     const KINDS: usize = 128;
@@ -3087,7 +3144,10 @@ fn info(kv: &Kv, want: &[String], held: Option<&mut crate::db::Locked>) -> Strin
     let used = kv.used_memory();
     let st = &kv.stats;
     let ld = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
-    let clients = kv.clients.lock().unwrap_or_else(|p| p.into_inner()).len();
+    let (clients, subscribed) = {
+        let all = kv.clients.lock().unwrap_or_else(|p| p.into_inner());
+        (all.len(), all.values().filter(|c| c.pubsub).count())
+    };
     let keyspace = crate::dbs::counts(kv, held);
     let (keys, expires) = keyspace.iter().fold((0, 0), |(k, x), d| (k + d.1, x + d.2));
     let aof = kv.aof.as_ref();
@@ -3109,6 +3169,7 @@ fn info(kv: &Kv, want: &[String], held: Option<&mut crate::db::Locked>) -> Strin
             e[3] += c.failed.load(Ordering::Relaxed);
         }
     }
+    let cluster = kv.cluster().is_some() && !kv.proxy.load(Ordering::Relaxed);
     let sections: Vec<(&str, Vec<(String, String)>)> = vec![
         (
             "Server",
@@ -3117,12 +3178,7 @@ fn info(kv: &Kv, want: &[String], held: Option<&mut crate::db::Locked>) -> Strin
                 ("ryntar_version".into(), env!("CARGO_PKG_VERSION").into()),
                 (
                     "redis_mode".into(),
-                    if kv.cluster().is_some() {
-                        "cluster"
-                    } else {
-                        "standalone"
-                    }
-                    .into(),
+                    if cluster { "cluster" } else { "standalone" }.into(),
                 ),
                 (
                     "os".into(),
@@ -3145,7 +3201,7 @@ fn info(kv: &Kv, want: &[String], held: Option<&mut crate::db::Locked>) -> Strin
                     (kv.blk.count.load(Ordering::Relaxed) + kv.ctl.paused.load(Ordering::Relaxed)).to_string(),
                 ),
                 ("tracking_clients".into(), kv.ctl.stats().3.to_string()),
-                ("pubsub_clients".into(), "0".into()),
+                ("pubsub_clients".into(), subscribed.to_string()),
                 ("total_blocking_keys".into(), kv.blk.key_counts().0.to_string()),
                 ("total_blocking_keys_on_nokey".into(), kv.blk.key_counts().1.to_string()),
             ],
@@ -3170,9 +3226,12 @@ fn info(kv: &Kv, want: &[String], held: Option<&mut crate::db::Locked>) -> Strin
         (
             "Persistence",
             vec![
-                ("loading".into(), "0".into()),
+                ("loading".into(), (kv.loading().is_some() as u8).to_string()),
                 ("rdb_changes_since_last_save".into(), ld(&st.dirty).to_string()),
-                ("rdb_bgsave_in_progress".into(), "0".into()),
+                (
+                    "rdb_bgsave_in_progress".into(),
+                    (aof.is_some_and(|a| a.rewriting.load(Ordering::Relaxed)) as u8).to_string(),
+                ),
                 (
                     "rdb_last_save_time".into(),
                     aof.map(|a| a.last_save.load(Ordering::Relaxed))
@@ -3209,7 +3268,7 @@ fn info(kv: &Kv, want: &[String], held: Option<&mut crate::db::Locked>) -> Strin
                     "total_error_replies".into(),
                     errors.iter().map(|(_, n)| n).sum::<u64>().to_string(),
                 ),
-                ("rejected_connections".into(), "0".into()),
+                ("rejected_connections".into(), ld(&st.turned_away).to_string()),
                 ("expired_keys".into(), ld(&st.expired).to_string()),
                 ("evicted_keys".into(), ld(&st.evicted).to_string()),
                 ("tracking_total_keys".into(), kv.ctl.stats().0.to_string()),
@@ -3287,7 +3346,7 @@ fn info(kv: &Kv, want: &[String], held: Option<&mut crate::db::Locked>) -> Strin
         ),
         (
             "Cluster",
-            vec![("cluster_enabled".into(), u8::from(kv.cluster().is_some()).to_string())],
+            vec![("cluster_enabled".into(), u8::from(cluster).to_string())],
         ),
         ("Keyspace", {
             let _ = (keys, expires);
@@ -3302,7 +3361,7 @@ fn info(kv: &Kv, want: &[String], held: Option<&mut crate::db::Locked>) -> Strin
     let mut s = String::new();
     for (name, kvs) in sections {
         let lname = name.to_ascii_lowercase();
-        let extra = name == "Errorstats" || name == "Commandstats";
+        let extra = name == "Commandstats";
         if !(all || (default && !extra) || want.contains(&lname)) {
             continue;
         }
@@ -3425,6 +3484,7 @@ fn change<'a>(kv: &'a Kv, name: &'static str, v: &str) -> Result<Change<'a>, &'s
             let also = match name {
                 "hll-sparse-max-bytes" => Some(put(&crate::cmd::hll::SPARSE_MAX, count()?)),
                 "min-replicas-to-write" => Some(put(&crate::MIN_TO_WRITE, count()?)),
+                "min-replicas-max-lag" => Some(put(&crate::MAX_LAG, count()?)),
                 _ => None,
             };
             let v = v.to_string();
@@ -3719,13 +3779,7 @@ fn admin_in(kv: &Arc<Kv>, a: &[Bytes], _client: bool) -> Option<Reply> {
                         Reply::err("ERR Invalid number of arguments specified for command")
                     }
                     Some(sp) => {
-                        let mut ks: Vec<Reply> = sp.keys(&a[2..]).map(|i| Reply::Bulk(a[2 + i].clone())).collect();
-                        // (the STORE key of SORT is an option)
-                        if sp.name == "sort" {
-                            if let Some(i) = (4..a.len().saturating_sub(1)).rev().find(|&i| cmd::eq(&a[i], "store")) {
-                                ks.push(Reply::Bulk(a[i + 1].clone()));
-                            }
-                        }
+                        let ks: Vec<Reply> = sp.keys(&a[2..]).map(|i| Reply::Bulk(a[2 + i].clone())).collect();
                         Reply::Array(ks)
                     }
                     // (scripts: the keys follow their number)
@@ -3766,7 +3820,7 @@ fn admin_in(kv: &Arc<Kv>, a: &[Bytes], _client: bool) -> Option<Reply> {
         },
         // (over HTTP nobody can go away: a minute at most)
         "wait" => wait(kv, a, Some(Duration::from_secs(60)), &crate::time_is_up),
-        "waitaof" => Reply::Array(vec![Reply::Int(kv.aof.is_some() as i64), Reply::Int(0)]),
+        "waitaof" => waitaof(kv, a, &crate::time_is_up),
         "slowlog" => {
             let sub = a.get(1).map(|x| cmd::word(x)).unwrap_or_default();
             match sub.as_str() {
@@ -3813,6 +3867,38 @@ pub(crate) fn is_script_cmd(a: &[Bytes]) -> bool {
 }
 
 /// `WAIT numreplicas timeout`: at most `cap`, and only while the client is there.
+/// `WAITAOF numlocal numreplicas timeout`. What replicas have on their disks is not known: none is counted, nor waited for.
+fn waitaof(kv: &Kv, a: &[Bytes], gone: &dyn Fn() -> bool) -> Reply {
+    let num = |i: usize| a.get(i).and_then(|x| std::str::from_utf8(x).ok()?.parse::<i64>().ok());
+    if a.len() != 4 {
+        return Reply::err("ERR wrong number of arguments for 'waitaof' command");
+    }
+    let local = match (num(1), num(2), num(3)) {
+        (Some(l), _, _) if !(0..=1).contains(&l) => {
+            return Reply::err("ERR value is out of range, must be between 0 and 1")
+        }
+        (Some(l), Some(r), Some(t)) if r >= 0 && t >= 0 => (l, t as u64),
+        (_, _, Some(t)) if t < 0 => return Reply::err("ERR timeout is negative"),
+        _ => return Reply::err("ERR value is out of range, must be positive"),
+    };
+    let on_disk = match (&kv.aof, local) {
+        (None, (1, _)) => {
+            return Reply::err("ERR WAITAOF cannot be used when numlocal is set but appendonly is disabled.")
+        }
+        (None, _) => false,
+        // (only asked how it is)
+        (Some(aof), (0, _)) => aof.on_disk(Some(Instant::now()), gone),
+        (Some(aof), (_, t)) => {
+            // (over HTTP nobody can go away: a minute at most)
+            let most = Duration::from_millis(if t == 0 { 60_000 } else { t.min(60_000) });
+            aof.on_disk(Some(Instant::now() + most), &|| {
+                gone() || kv.stop.load(Ordering::Relaxed)
+            })
+        }
+    };
+    Reply::Array(vec![Reply::Int(on_disk as i64), Reply::Int(0)])
+}
+
 fn wait(kv: &Kv, a: &[Bytes], cap: Option<Duration>, gone: &dyn Fn() -> bool) -> Reply {
     let num = |i: usize| a.get(i).and_then(|x| std::str::from_utf8(x).ok()?.parse::<i64>().ok());
     let (n, t) = match (a.len(), num(1), num(2)) {
@@ -3827,6 +3913,9 @@ fn wait(kv: &Kv, a: &[Bytes], cap: Option<Duration>, gone: &dyn Fn() -> bool) ->
     };
     let (t0, off) = (Instant::now(), kv.repl.end());
     loop {
+        if kv.repl.replica.load(Ordering::Relaxed) {
+            return Reply::err("ERR WAIT cannot be used with replica instances. Please also note that since Redis 4.0 if a replica is configured to be writable (which is not the default) writes to replicas are just local and are not propagated.");
+        }
         let left = max.map(|m| m.saturating_sub(t0.elapsed()));
         let slice = left.unwrap_or(Duration::MAX).min(Duration::from_millis(100));
         let have = kv.repl.wait(off, n, Some(slice));

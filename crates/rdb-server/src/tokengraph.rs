@@ -147,7 +147,10 @@ impl<'a> Sequences<'a> {
         if whole == 0 {
             return None;
         }
-        let words: Vec<&str> = self.toks[i..i + whole as usize]
+        // (what a hash says may be wrong)
+        let words: Vec<&str> = self
+            .toks
+            .get(i..i + whole as usize)?
             .iter()
             .map(|t| t.term.as_str())
             .collect();
@@ -551,7 +554,9 @@ impl Flatten {
 /// where the next one starts (what an index can hold).
 pub fn flatten(mut toks: Vec<Token>) -> Vec<Token> {
     // (two nodes for a position, with a list each)
-    crate::analysis::charge(toks.len() * (std::mem::size_of::<InputNode>() + std::mem::size_of::<OutputNode>() + 64));
+    let ends = toks.iter().map(|t| t.pos as usize + t.len as usize);
+    let nodes = ends.fold(toks.len(), usize::max);
+    crate::analysis::charge(nodes * (std::mem::size_of::<InputNode>() + std::mem::size_of::<OutputNode>() + 64));
     let mut f = Flatten {
         inputs: Nodes {
             list: Vec::new(),

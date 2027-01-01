@@ -86,6 +86,11 @@ fn limited() -> Option<Arc<Caller>> {
     CALLER.with(|c| c.borrow().as_ref().filter(|c| c.limited()).cloned())
 }
 
+/// Who the request of this thread comes from.
+pub(crate) fn caller() -> Option<Arc<Caller>> {
+    CALLER.with(|c| c.borrow().clone())
+}
+
 pub(crate) fn is_limited() -> bool {
     CALLER.with(|c| c.borrow().as_ref().is_some_and(|c| c.limited()))
 }
@@ -122,6 +127,8 @@ pub(crate) enum Names {
     One,
     /// Indices only (their deletion).
     Indices,
+    /// Indices and data streams by their own names (their aliases are changed).
+    Own,
     Aliases,
     Streams,
 }
@@ -177,7 +184,7 @@ pub(crate) fn place(method: &str, parts: &[&str]) -> Option<Place> {
         ["_cat", "indices" | "count" | "shards" | "segments" | "recovery"] => Insert(2, Any),
         ["_cat", "indices" | "count" | "shards" | "segments" | "recovery", _] => Path(&[(2, Any)]),
         ["_cat", "aliases", ..] => AliasList,
-        ["_cat", "snapshots" | "repositories" | "tasks" | "templates" | "component_templates", ..] => cluster,
+        ["_cat", "snapshots" | "repositories" | "transforms", ..] => cluster,
         ["_cat", ..] => monitor,
         ["_resolve", "index" | "cluster", _] => Path(&[(2, Listed)]),
         ["_resolve", "cluster"] | ["_remote", "info"] | ["_streams", "status"] | ["_xpack", "usage"] => monitor,
@@ -243,8 +250,8 @@ pub(crate) fn place(method: &str, parts: &[&str]) -> Option<Place> {
         [_, "_rollover"] => Rollover(&[(0, One)]),
         [_, "_rollover", _] => Rollover(&[(0, One), (2, One)]),
         [_, "_alias"] | [_, "_alias", _] if matches!(method, "GET" | "HEAD") => FIRST,
-        [_, "_alias" | "_aliases", _] if method == "DELETE" => Path(&[(0, Any), (2, Aliases)]),
-        [_, "_alias" | "_aliases", _] => Path(&[(0, Any), (2, One)]),
+        [_, "_alias" | "_aliases", _] if method == "DELETE" => Path(&[(0, Own), (2, Aliases)]),
+        [_, "_alias" | "_aliases", _] => Path(&[(0, Own), (2, One)]),
         _ => return None,
     })
 }
@@ -400,6 +407,20 @@ fn action(method: &str, parts: &[&str]) -> (&'static str, &'static str) {
                 _ if method == "DELETE" => ("cluster:admin/xpack/enrich/delete", ENRICH),
                 _ => ("cluster:admin/xpack/enrich/put", ENRICH),
             },
+            "_transform" if get => (
+                "cluster:monitor/transform/get",
+                "monitor_data_frame_transforms,monitor_transform,manage_data_frame_transforms,manage_transform,monitor,\
+                 manage,all",
+            ),
+            "_transform" => (
+                "cluster:admin/transform",
+                "manage_data_frame_transforms,manage_transform,manage,all",
+            ),
+            "_inference" if get || method == "POST" => (
+                "cluster:monitor/xpack/inference",
+                "monitor_inference,manage_inference,monitor,manage,all",
+            ),
+            "_inference" => ("cluster:admin/xpack/inference/put", "manage_inference,manage,all"),
             "_scripts" if get => ("cluster:admin/script/get", MANAGE),
             "_scripts" if method == "DELETE" => ("cluster:admin/script/delete", MANAGE),
             "_scripts" => ("cluster:admin/script/put", MANAGE),
@@ -499,7 +520,7 @@ fn expand(
             }
             continue;
         }
-        if matches!(names, Names::Any | Names::Listed | Names::Indices) {
+        if matches!(names, Names::Any | Names::Listed | Names::Indices | Names::Own) {
             for n in cat.indices_like(part, &o).filter(|n| ok(n)) {
                 add(n, &mut out);
             }
@@ -509,7 +530,7 @@ fn expand(
                 add(n, &mut out);
             }
         }
-        if matches!(names, Names::Any | Names::Listed | Names::Streams) {
+        if matches!(names, Names::Any | Names::Listed | Names::Streams | Names::Own) {
             for (n, _) in cat.streams_like(part, &o).filter(|(n, _)| ok(n)) {
                 add(n, &mut out);
             }
@@ -540,6 +561,25 @@ pub(crate) fn denies(srv: &Server, name: &str) -> bool {
     !name.contains(['*', '?']) && limited().is_some_and(|c| !permitted(&srv.cat(), &c, Role::Read, name))
 }
 
+/// Whether the caller may still read the indices a context was opened over, by their names or by an alias of them; as if
+/// the context was not there, if not.
+pub(crate) fn still_read<'a>(srv: &Server, names: impl IntoIterator<Item = &'a str>) -> EsResult<()> {
+    let Some(cred) = limited().filter(|c| c.role < Role::Read) else {
+        return Ok(());
+    };
+    let cat = srv.cat();
+    for name in names {
+        let by_alias = || {
+            let mut of = cat.aliases.iter().filter(|(_, m)| m.contains_key(name));
+            of.any(|(a, _)| permitted(&cat, &cred, Role::Read, a))
+        };
+        if !permitted(&cat, &cred, Role::Read, name) && !by_alias() {
+            return Err(denied(&cred, action("POST", &["_search"]), &[name]));
+        }
+    }
+    Ok(())
+}
+
 /// Whether an index expression made by [`narrow`] leaves nothing to read.
 pub(crate) fn is_nothing(expr: &str) -> bool {
     expr == nothing(Names::Any)
@@ -563,7 +603,7 @@ pub(crate) fn narrow<'a>(
         act,
         expr.unwrap_or("_all"),
         Names::Any,
-        false,
+        crate::ixopts::now().ignore_unavailable,
     )?;
     Ok(Some(Cow::Owned(e)))
 }
@@ -603,10 +643,43 @@ fn hidden_behind(srv: &Server, cred: &Caller, need: Role, name: &str) -> Vec<Str
 /// filter of an alias: they would show the words of the documents it hides. `filtered`: the filter of a point in time.
 /// (The completion suggester finds documents and obeys the filter.)
 pub(crate) fn check_suggest(srv: &Server, target: &str, suggest: &J, filtered: bool) -> EsResult<()> {
-    let Some(cred) = limited() else { return Ok(()) };
-    if crate::suggest::split_by_shard(suggest).0.is_none() {
+    match limited() {
+        Some(_) if crate::suggest::split_by_shard(suggest).0.is_some() => behind_a_filter(srv, target, filtered),
+        _ => Ok(()),
+    }
+}
+
+/// The same for the aggregations that show or count the terms of documents which the search does not find: `terms` with
+/// buckets of no document, and `significant_terms` with its background.
+pub(crate) fn check_aggs(srv: &Server, target: &str, body: &J, filtered: bool) -> EsResult<()> {
+    fn looks_past(aggs: &J, depth: usize) -> bool {
+        // (one that is deeper is refused where it is read)
+        let Some(named) = aggs.as_object().filter(|_| depth < 200) else {
+            return false;
+        };
+        named
+            .values()
+            .filter_map(J::as_object)
+            .flatten()
+            .any(|(kind, x)| match kind.as_str() {
+                "aggs" | "aggregations" => looks_past(x, depth + 1),
+                "significant_terms" | "significant_text" => true,
+                "terms" | "multi_terms" => x.get("min_doc_count").is_some_and(|n| match n {
+                    J::String(n) => n.trim().parse::<f64>().is_ok_and(|n| n < 1.0),
+                    n => n.as_f64().is_some_and(|n| n < 1.0),
+                }),
+                _ => false,
+            })
+    }
+    if limited().is_none() || !["aggs", "aggregations"].iter().any(|k| looks_past(&body[*k], 0)) {
         return Ok(());
     }
+    behind_a_filter(srv, target, filtered)
+}
+
+/// Refuses a caller who reaches an index of `target` only through a filter.
+fn behind_a_filter(srv: &Server, target: &str, filtered: bool) -> EsResult<()> {
+    let Some(cred) = limited() else { return Ok(()) };
     let asked: Vec<&str> = target.split(',').collect();
     let named = |a: &str| asked.iter().any(|p| matches!(*p, "" | "_all") || util::named(p, a));
     let aliases: Vec<String> = srv.cat().aliases.keys().filter(|a| named(a)).cloned().collect();
@@ -664,7 +737,10 @@ pub(crate) fn check_doc(
                 "size": 1, "_source": false, "seq_no_primary_term": true,
                 "query": {"bool": {"filter": [{"ids": {"values": [id]}}], "should": [through.filter]}},
             });
-            let (_, found) = srv.call("POST", &format!("/{own}/_search"), vec![], &find);
+            // (on the shard of this document only: others may have one of the same id)
+            let shard = routing.clone().unwrap_or_else(|| id.to_string());
+            let on = vec![("routing".to_string(), shard)];
+            let (_, found) = srv.call("POST", &format!("/{own}/_search"), on, &find);
             let hit = &found["hits"]["hits"][0];
             let now = hit["_seq_no"].is_u64() && hit["_seq_no"] == doc["_seq_no"];
             let shown = || hit["matched_queries"][0] == SHOWN && through.routes(id, hit["_routing"].as_str());
@@ -767,6 +843,10 @@ fn gate_of(srv: &Server, cred: &Caller, req: &Request) -> EsResult<Option<Reques
     if parts.last() == Some(&"_bulk") && !cred.grants(Role::Write) {
         return Err(denied(cred, ("indices:data/write/bulk", act.1), &[]));
     }
+    // (before it reads anything, another cluster above all)
+    if parts.as_slice() == ["_reindex"] && !cred.grants(Role::Write) {
+        return Err(denied(cred, act, &[]));
+    }
     // (whatever it names, and also when that is nothing)
     if method == "POST" && matches!(parts.as_slice(), ["_query"] | ["_query", "async"]) && !cred.grants(Role::Read) {
         let act = ("indices:data/read/esql", "read_cross_cluster,read,all");
@@ -802,7 +882,9 @@ fn gate_of(srv: &Server, cred: &Caller, req: &Request) -> EsResult<Option<Reques
         Place::Open | Place::Handler | Place::AliasList => Ok(None),
         Place::Cluster(role) if cred.role >= role => Ok(None),
         Place::Cluster(_) => Err(denied(cred, act, &[])),
-        Place::Insert(..) if parts == ["_search"] && searches_pit(req) => Ok(None),
+        Place::Insert(..) if matches!(parts.as_slice(), ["_search"] | ["_async_search"]) && searches_pit(req) => {
+            Ok(None)
+        }
         Place::Insert(at, names) => {
             let e = expand(&srv.cat(), cred, need, act, "_all", names, lenient);
             if state {
@@ -895,13 +977,13 @@ fn gate_of(srv: &Server, cred: &Caller, req: &Request) -> EsResult<Option<Reques
                     let mut of: Vec<String> = Vec::new();
                     for e in ["index", "indices"].iter().filter_map(|k| p.get(*k)).flat_map(strings) {
                         let cat = srv.cat();
-                        let e = expand(&cat, cred, need, act, &e, Names::Any, false)?;
+                        let e = expand(&cat, cred, need, act, &e, Names::Own, false)?;
                         of.extend(cat.resolve(&e, true).into_iter().flatten().map(|i| i.name.clone()));
                     }
                     for (k, v) in p.as_object_mut().into_iter().flatten() {
                         let names = match k.as_str() {
                             "index" | "indices" if kind == "remove_index" => Names::Indices,
-                            "index" | "indices" => Names::Any,
+                            "index" | "indices" => Names::Own,
                             "alias" | "aliases" if adds => Names::One,
                             "alias" | "aliases" => Names::Aliases,
                             _ => continue,
@@ -1217,6 +1299,70 @@ mod tests {
             3,
             "{i}"
         );
+    }
+
+    /// What an alias hides is reached neither by another alias over it nor by the terms of the index behind it.
+    #[test]
+    fn a_filtered_alias_is_no_way_to_what_it_hides() {
+        let s = seeded();
+        let m = cred(Credential::new("m", "x", Role::None).on(Role::Admin, ["open*"]));
+        let act = r#"{"actions":[{"add":{"index":"openalias","alias":"openall"}}]}"#;
+        for (line, body) in [
+            ("PUT /openalias/_alias/openall", ""),
+            ("DELETE /openalias/_alias/openalias", ""),
+            ("POST /_aliases", act),
+        ] {
+            assert_eq!(call(&s, m, line, body).0, 400, "{line}");
+        }
+        let r = reader();
+        for a in [
+            r#"{"terms":{"field":"k","min_doc_count":0}}"#,
+            r#"{"terms":{"field":"k","min_doc_count":"0"}}"#,
+            r#"{"significant_terms":{"field":"k"}}"#,
+        ] {
+            refused(&s, r, "POST /openalias/_search", &format!(r#"{{"aggs":{{"a":{a}}}}}"#));
+            let below = format!(r#"{{"aggs":{{"f":{{"filter":{{"match_all":{{}}}},"aggs":{{"a":{a}}}}}}}}}"#);
+            refused(&s, r, "POST /openalias/_search", &below);
+            good(&s, r, "POST /open1/_search", &format!(r#"{{"aggs":{{"a":{a}}}}}"#));
+        }
+        let terms = r#"{"aggs":{"a":{"terms":{"field":"k"}}}}"#;
+        good(&s, r, "POST /openalias/_search", terms);
+    }
+
+    /// A script that ends with an error at what the alias hides tells whether it ran there.
+    #[test]
+    fn scripts_on_nested_objects_see_only_what_an_alias_shows() {
+        let (s, r) = (seeded(), reader());
+        let m = r#"{"settings":{"number_of_shards":1},"mappings":{"properties":{"k":{"type":"keyword"},"o":{"type":"nested","properties":{"v":{"type":"long"}}}}}}"#;
+        good(&s, None, "PUT /objs", m);
+        for (i, k, v) in [(1, "hidden", 77), (2, "shown", 1), (3, "gone", 77)] {
+            let doc = format!(r#"{{"k":"{k}","o":[{{"v":{v}}},{{"v":2}}]}}"#);
+            good(&s, None, &format!("PUT /objs/_doc/{i}?refresh=true"), &doc);
+        }
+        good(&s, None, "DELETE /objs/_doc/3?refresh=true", "");
+        let a = r#"{"actions":[{"add":{"index":"objs","alias":"openobjs","filter":{"term":{"k":"shown"}}}}]}"#;
+        good(&s, None, "POST /_aliases", a);
+        let q = r#"{"script":{"script":"if (doc['o.v'].value == 77) { throw new Exception('seen') } return true"}}"#;
+        let sort = format!(r#""sort":[{{"o.v":{{"nested":{{"path":"o","filter":{q}}}}}}}]"#);
+        let below = format!(r#""n":{{"nested":{{"path":"o"}},"aggs":{{"f":{{"filter":{q}}}}}}}"#);
+        for body in [
+            format!(r#"{{"query":{{"nested":{{"path":"o","query":{q}}}}}}}"#),
+            format!(r#"{{"query":{{"nested":{{"path":"o","query":{q},"inner_hits":{{}}}}}}}}"#),
+            format!("{{{sort}}}"),
+            format!(r#"{{{sort},"track_scores":true,"collapse":{{"field":"k"}}}}"#),
+            format!(r#"{{"aggs":{{{below}}}}}"#),
+            format!(r#"{{"aggs":{{{below},"g":{{"global":{{}}}}}}}}"#),
+            format!(r#"{{"aggs":{{"g":{{"global":{{}},"aggs":{{{below}}}}}}}}}"#),
+        ] {
+            let (st, v) = call(&s, r, "POST /openobjs/_search", &body);
+            assert_eq!(st, 200, "{body}");
+            assert_eq!(v["hits"]["total"]["value"], 1, "{body}");
+            for n in ["/aggregations/n/f/doc_count", "/aggregations/g/n/f/doc_count"] {
+                assert!(v.pointer(n).is_none_or(|n| *n == 2), "{body}: {v}");
+            }
+        }
+        let found = format!(r#"{{"query":{{"nested":{{"path":"o","query":{q}}}}}}}"#);
+        assert_eq!(call(&s, None, "POST /objs/_search", &found).0, 400);
     }
 
     /// Nothing of `secret` that the alias does not show is in any answer to a reader of `open*`, whatever way it asks.
@@ -1785,8 +1931,14 @@ mod tests {
         Read DELETE /_search/scroll/x
         Write DELETE /x/_doc/x
         Write GET /_flush
+        Admin GET /_cache/clear
+        Admin GET /x/_cache/clear
+        Read POST /_cluster/allocation/explain
+        Read POST /x/_lifecycle/explain
         Admin GET /_ingest/pipeline/_simulate
         Admin GET /_ingest/pipeline/x/_simulate
+        Admin GET /_transform/_preview
+        Admin GET /_transform/x/_preview
         Write GET /_refresh
         Admin GET /_security
         Admin GET /_security/_query/role
@@ -1897,11 +2049,12 @@ mod tests {
             (&[], include_str!("kvglue.rs")),
             (&["_ingest", "pipeline"], include_str!("ingest.rs")),
             (&["_enrich"], include_str!("enrich.rs")),
+            (&["_transform"], include_str!("transform.rs")),
             (&["_query_rules"], include_str!("qrules.rs")),
             (&["_application", "search_application"], include_str!("searchapp.rs")),
             (&["_security"], include_str!("rights.rs")),
         ] {
-            let source = source.split("\nmod tests").next().unwrap();
+            let source = source.split("\nmod tests {").next().unwrap();
             let before = all.len();
             for c in arm.captures_iter(source) {
                 let methods: Vec<&str> = match &c[1] {

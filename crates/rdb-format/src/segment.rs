@@ -1385,8 +1385,11 @@ impl SegmentReader {
         if let Some(h) = self.cache.get_as::<Vec<u64>>(&key) {
             return Ok(Some(h));
         }
-        let all = self.dict_all(meta)?;
-        let h: Arc<Vec<u64>> = Arc::new(all.iter().map(rdb_common::hash::hash_bytes).collect());
+        let hashes = |c| (self.dict_chunk_at(meta, c)).map(|s| s.iter().map(rdb_common::hash::hash_bytes).collect());
+        let h = (0..n.div_ceil(DICT_CHUNK))
+            .map(hashes)
+            .collect::<Result<Vec<Vec<u64>>>>()?;
+        let h = Arc::new(h.concat());
         self.cache.insert(key, h.clone(), 32 + n * 8);
         Ok(Some(h))
     }

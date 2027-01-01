@@ -121,6 +121,60 @@ pub fn line_part(r: Vec<(f64, f64)>) -> Rings {
     }
 }
 
+/// The points and lines of a shape brought back to the earth: a point past the date line is on the other side of it, and
+/// a line over it becomes several (polygons are cut where they are read, see [`polygon`]).
+pub fn on_earth(parts: Vec<Rings>) -> Vec<Rings> {
+    let outside = |r: &[(f64, f64)]| r.iter().any(|c| !valid_lon(c.0));
+    let mut out = Vec::with_capacity(parts.len());
+    for part in parts {
+        let line = part.get(1).is_some_and(Vec::is_empty) || part.len() == 1 && part[0].first() != part[0].last();
+        match part.first() {
+            Some(r) if r.len() == 1 => {
+                let (lat, lon) = normalize_point(r[0].1, r[0].0, true);
+                out.push(vec![vec![(lon, lat)]]);
+            }
+            Some(r) if line && outside(r) => out.extend(cut_line(r).into_iter().map(line_part)),
+            _ => out.push(part),
+        }
+    }
+    out
+}
+
+/// The parts of a line between the meridians of 180 degrees, each within the earth.
+fn cut_line(r: &[(f64, f64)]) -> Vec<Vec<(f64, f64)>> {
+    let turn = |x: f64| ((x + 180.0) / 360.0).floor();
+    let (least, most) = r.iter().fold((f64::MAX, f64::MIN), |m, c| (m.0.min(c.0), m.1.max(c.0)));
+    // (so far out that nothing can be brought back from there)
+    if !(least.abs() < 1e9 && most.abs() < 1e9 && most - least <= 3600.0) {
+        return vec![r.to_vec()];
+    }
+    let mut out = Vec::new();
+    let mut k = turn(r[0].0);
+    let mut now = vec![(r[0].0 - 360.0 * k, r[0].1)];
+    for w in r.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        loop {
+            let (west, east) = (360.0 * k - 180.0, 360.0 * k + 180.0);
+            let end = match b.0 {
+                x if x > east => east,
+                x if x < west => west,
+                _ => break,
+            };
+            let lat = a.1 + (b.1 - a.1) * (end - a.0) / (b.0 - a.0);
+            now.push((end - 360.0 * k, lat));
+            let on = if end == east { 1.0 } else { -1.0 };
+            k += on;
+            let next = vec![(-180.0 * on, lat)];
+            out.push(std::mem::replace(&mut now, next));
+        }
+        now.push((b.0 - 360.0 * k, b.1));
+    }
+    out.push(now);
+    // (one that only touches the meridian has a part without a length)
+    out.retain(|l| l.len() > 1 && l.iter().any(|c| c != &l[0]));
+    out
+}
+
 /// The corners of an envelope as parts of a shape: one that ends west of where it begins goes over the date line.
 pub fn envelope(west: f64, north: f64, east: f64, south: f64) -> Vec<Rings> {
     let part = |w: f64, e: f64| vec![vec![(w, north), (e, north), (e, south), (w, south), (w, north)]];
@@ -162,7 +216,9 @@ pub fn polygon(mut p: Rings, left: bool) -> Vec<Rings> {
 /// The parts of a polygon that goes beyond the range of longitudes, from `west` to `east`, each brought into it.
 fn around(p: Rings, west: f64, east: f64) -> Vec<Rings> {
     let turn = |x: f64| ((x + 180.0) / 360.0).floor();
-    if !west.is_finite() || !east.is_finite() || east - west > 360.0 {
+    // (so far out that the turns are no whole numbers any more: nothing can be brought back from there)
+    let far = |x: f64| x.abs() > 1e9 || !x.is_finite();
+    if far(west) || far(east) || east - west > 360.0 {
         return vec![p];
     }
     let mut all = Vec::new();
@@ -254,10 +310,17 @@ fn beside(p: &Rings, x: f64, east: bool) -> Vec<Rings> {
         }
     }
     let mut parts: Vec<Rings> = shells.into_iter().map(|s| vec![s]).collect();
+    let around: Vec<_> = parts.iter().map(|p| bbox(std::slice::from_ref(p))).collect();
     for h in holes {
-        let of = parts
-            .iter()
-            .position(|s| h.iter().any(|c| point_in_ring(c.0, c.1, &s[0])));
+        let of = parts.iter().zip(&around).position(|(s, (south, north, west, east))| {
+            crate::util::paced(h.len());
+            h.iter()
+                .filter(|(x, y)| x >= west && x <= east && y >= south && y <= north)
+                .any(|(x, y)| {
+                    crate::util::paced(s[0].len());
+                    point_in_ring(*x, *y, &s[0])
+                })
+        });
         if let Some(i) = of {
             parts[i].push(h);
         }
@@ -772,7 +835,7 @@ impl Outline {
             return point_in_shape(lat, lon, shape);
         }
         // the rings the point is on, and those it is in, as `point_in_ring` finds it: an odd number of edges beside it
-        let mut odd: Vec<u32> = Vec::new();
+        let mut passes: Vec<u32> = Vec::new();
         let mut on: Vec<u32> = Vec::new();
         for e in self.near(lat, lat) {
             let side = passed(e.a, e.b, lon, lat);
@@ -780,20 +843,20 @@ impl Outline {
                 on.push(e.ring);
             }
             if side == Beside::East && self.rings[e.ring as usize].2 {
-                match odd.iter().position(|r| *r == e.ring) {
-                    Some(at) => {
-                        odd.swap_remove(at);
-                    }
-                    None => odd.push(e.ring),
-                }
+                passes.push(e.ring);
             }
         }
-        let of = |r: &u32| self.rings[*r as usize];
-        let held = || odd.iter().chain(&on);
-        held().any(|r| {
-            let (part, hole, _) = of(r);
-            !hole && !held().any(|h| of(h).0 == part && of(h).1)
-        })
+        passes.sort_unstable();
+        let odd = passes
+            .chunk_by(|a, b| a == b)
+            .filter(|c| c.len() % 2 == 1)
+            .map(|c| &c[0]);
+        let held: Vec<_> = odd.chain(&on).map(|r| self.rings[*r as usize]).collect();
+        crate::util::paced(held.len());
+        // (the parts with a hole there; there may be many parts, one over the other)
+        let mut holed: Vec<_> = held.iter().filter(|r| r.1).map(|r| r.0).collect();
+        holed.sort_unstable();
+        held.iter().any(|r| !r.1 && holed.binary_search(&r.0).is_err())
     }
 }
 
@@ -897,7 +960,9 @@ pub fn shape_within_of(inner: &[Rings], outer: &[Rings], outline: Option<&Outlin
     }
     // a hole of `outer` that lies in `inner` whole
     let mut holes = outer.iter().filter(|p| !is_line(p)).flat_map(|p| p.iter().skip(1));
-    let area = inner.iter().any(|p| !is_line(p) && p[0].len() > 1);
+    let area = inner
+        .iter()
+        .any(|p| !is_line(p) && p.first().is_some_and(|r| r.len() > 1));
     any && !(area
         && holes.any(|h| {
             crate::util::paced(inner.iter().flatten().map(Vec::len).sum());
@@ -1117,12 +1182,7 @@ impl SloppyFrom {
 }
 
 struct Sloppy {
-    delta_hi: f64,
-    delta_lo: f64,
-    indexer: f64,
-    max_modulo: f64,
-    sin: Vec<f64>,
-    cos: Vec<f64>,
+    tabs: &'static crate::sloppy::Tabs,
     asin_max: f64,
     asin_delta: f64,
     asin_indexer: f64,
@@ -1132,25 +1192,6 @@ struct Sloppy {
 fn sloppy_tables() -> &'static Sloppy {
     static T: rdb_common::sync::OnceLock<Sloppy> = rdb_common::sync::OnceLock::new();
     T.get_or_init(|| {
-        let pio2_hi = f64::from_bits(4609753056924401664);
-        let pio2_lo = f64::from_bits(4454258360616903473);
-        let (twopi_hi, twopi_lo) = (4.0 * pio2_hi, 4.0 * pio2_lo);
-        let delta_hi = twopi_hi / 2048.0;
-        let delta_lo = twopi_lo / 2048.0;
-        let indexer = 1.0 / (delta_hi + delta_lo);
-        let mut sin = vec![0.0; 2049];
-        let mut cos = vec![0.0; 2049];
-        for i in 0..2049usize {
-            let a = i as f64 * delta_hi + i as f64 * delta_lo;
-            let (mut sv, mut cv) = (libm::sin(a), libm::cos(a));
-            match i {
-                1024 | 2048 => sv = 0.0,
-                512 | 1536 => cv = 0.0,
-                _ => {}
-            }
-            sin[i] = sv;
-            cos[i] = cv;
-        }
         let asin_max = libm::sin(73.0f64.to_radians());
         let asin_delta = asin_max / 8192.0;
         let mut tabs: [Vec<f64>; 5] = std::array::from_fn(|_| vec![0.0; 8193]);
@@ -1168,12 +1209,7 @@ fn sloppy_tables() -> &'static Sloppy {
             tabs[4][i] = (5.0 + 2.0 * x * (2.0 + x * (5.0 - 2.0 * x))) * inv35 * 0.041666666666666664;
         }
         Sloppy {
-            delta_hi,
-            delta_lo,
-            indexer,
-            max_modulo: 4194303.0 / indexer * 0.99,
-            sin,
-            cos,
+            tabs: crate::sloppy::tabs(),
             asin_max,
             asin_delta,
             asin_indexer: 1.0 / asin_delta,
@@ -1185,15 +1221,7 @@ fn sloppy_tables() -> &'static Sloppy {
 impl Sloppy {
     #[inline]
     fn cos(&self, a: f64) -> f64 {
-        let a = a.abs();
-        if a > self.max_modulo {
-            return a.cos();
-        }
-        let mut i = (a * self.indexer + 0.5) as i32;
-        let d = (a - i as f64 * self.delta_hi) - i as f64 * self.delta_lo;
-        i &= 2047;
-        let (c, s) = (self.cos[i as usize], self.sin[i as usize]);
-        c + d * (-s + d * (-c * 0.5 + d * (s * 0.16666666666666666 + d * c * 0.041666666666666664)))
+        self.tabs.cos(a)
     }
 
     #[inline]
@@ -1402,6 +1430,39 @@ pub fn parse_point(v: &serde_json::Value) -> Option<(f64, f64)> {
             // a geohash stands for the south-west corner of its cell (Elasticsearch's `resetFromGeoHash`)
             let (min_lat, _, min_lon, _) = geohash_bounds(s)?;
             Some((min_lat, min_lon))
+        }
+        _ => None,
+    }
+}
+
+/// [`parse_point`] for a corner of a box: a geohash stands for that corner of its cell.
+pub fn parse_corner(v: &serde_json::Value, top: bool, right: bool) -> Option<(f64, f64)> {
+    let hash = v.as_str().map(str::trim).filter(|s| !s.contains(','));
+    let hash = hash.filter(|s| !s.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("point")));
+    let Some(s) = hash else { return parse_point(v) };
+    let (min_lat, max_lat, min_lon, max_lon) = geohash_bounds(s)?;
+    Some((
+        if top { max_lat } else { min_lat },
+        if right { max_lon } else { min_lon },
+    ))
+}
+
+/// The first third coordinate of a point or shape, in any of the forms they are written.
+pub fn altitude(v: &serde_json::Value) -> Option<f64> {
+    use serde_json::Value as J;
+    match v {
+        J::Array(a) if a.first().is_some_and(J::is_number) => a.get(2)?.as_f64(),
+        J::Array(a) => a.iter().find_map(altitude),
+        J::Object(o) => match o.get("z") {
+            Some(z) => z.as_f64(),
+            None => altitude(o.get("coordinates").or_else(|| o.get("geometries"))?),
+        },
+        J::String(s) => {
+            let numbers = |t: &str| -> Option<f64> { t.split_whitespace().nth(2)?.parse().ok() };
+            match s.contains('(') {
+                true => s.split(['(', ')', ',']).find_map(numbers),
+                false => s.split(',').nth(2)?.trim().parse().ok(),
+            }
         }
         _ => None,
     }

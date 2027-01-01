@@ -1,4 +1,11 @@
 {{- include "ryntar.alone" . }}
+{{- with lookup "apps/v1" "StatefulSet" .Release.Namespace (printf "%s-master" .Release.Name) }}
+{{- $now := int .spec.replicas }}
+{{- $new := int $.Values.master.replicas }}
+{{- if and (gt $now 0) (ne $now $new) }}
+{{- fail (printf "master.replicas: this release has %d masters; the voters of a cluster cannot be changed to %d while it runs, two halves of them could lead at once." $now $new) }}
+{{- end }}
+{{- end }}
 apiVersion: v1
 kind: Service
 metadata: {name: {{ .Release.Name }}-master, labels: {app: ryntar, role: master}}
@@ -19,8 +26,16 @@ spec:
   template:
     metadata:
       labels: {app: ryntar, role: master}
-      annotations: {prometheus.io/scrape: "true", prometheus.io/scheme: {{ include "ryntar.scrapeScheme" . }}, prometheus.io/port: "9200", prometheus.io/path: /_prometheus/metrics}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/scheme: {{ include "ryntar.scrapeScheme" . }}
+        prometheus.io/port: "9200"
+        prometheus.io/path: /_prometheus/metrics
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
     spec:
+      {{- include "ryntar.serviceAccount" . | nindent 6 }}
       terminationGracePeriodSeconds: 30
       securityContext: {{ toYaml .Values.podSecurityContext | nindent 8 }}
       affinity:
@@ -33,7 +48,7 @@ spec:
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args: ["--http-addr", "0.0.0.0:9200", "--data-dir", "/data", "--roles", "master",
-                 "--advertise", "$(POD_NAME).{{ .Release.Name }}-master.{{ .Release.Namespace }}.svc:9200", "--memory-limit", "60%"]
+                 "--advertise", "$(POD_NAME).{{ .Release.Name }}-master.{{ .Release.Namespace }}.svc:9200", "--memory-limit", "60%", "--drain-timeout-s", "15"]
           env:
 {{ include "ryntar.env" . | indent 12 }}
           ports: [{name: http, containerPort: 9200}]
@@ -44,6 +59,7 @@ spec:
           livenessProbe:
             httpGet: {path: /_health/live, port: http{{ include "ryntar.probeScheme" . }}}
             periodSeconds: 10
+            timeoutSeconds: 3
           readinessProbe:
             # ready once it follows a leader and has all that was decided: a rolling update stops the next master then
             httpGet: {path: /_health/ready, port: http{{ include "ryntar.probeScheme" . }}}
@@ -59,6 +75,7 @@ spec:
   volumeClaimTemplates:
     - metadata: {name: data}
       spec: {accessModes: [ReadWriteOnce], resources: {requests: {storage: {{ .Values.master.persistence.size }}}}}
+{{- if ge (int .Values.master.replicas) 3 }}
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget
@@ -67,3 +84,4 @@ spec:
   # Raft quorum: only a minority may be unavailable
   minAvailable: {{ add1 (div (int .Values.master.replicas) 2) }}
   selector: {matchLabels: {app: ryntar, role: master}}
+{{- end }}

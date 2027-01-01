@@ -85,8 +85,9 @@ impl Histogram {
     #[inline]
     pub fn observe(&self, d: Duration) {
         let ns = d.as_nanos() as u64;
-        let us = ns / 1000;
-        let idx = if us == 0 { 0 } else { 64 - us.leading_zeros() as usize };
+        // (a time that is just a bound belongs to the bucket of that bound)
+        let us = ns.div_ceil(1000).max(1) - 1;
+        let idx = 64 - us.leading_zeros() as usize;
         // (what is longer than the last bound is in the count alone)
         if let Some(b) = self.buckets.get(idx) {
             b.fetch_add(1, Ordering::Relaxed);
@@ -165,7 +166,7 @@ metrics! {
         Counter queries_rejected_memory_total "Queries rejected by memory budget",
         Counter slow_queries_total "Queries slower than the slow-log threshold",
         Histogram query_seconds "Query latency",
-        Counter rows_scanned_total "Rows examined by scans",
+        Counter rows_scanned_total "Rows selected by filters",
         Counter blocks_read_total "Blocks read from storage",
         Counter blocks_pruned_total "Blocks skipped by min/max or index",
         Counter bytes_read_total "Bytes read from storage",

@@ -81,6 +81,19 @@ fn region(z: &str) -> Option<Zone> {
     (tz.iana_name() == Some(z)).then(|| Zone::Named(Arc::from(z), tz))
 }
 
+/// What a time lies beyond those the library knows, in whole rounds of the calendar (400 years): the rules of a zone are
+/// the same in each of them.
+#[inline]
+fn beyond(ms: i64) -> i64 {
+    const ROUND: i64 = 146_097 * 86_400_000;
+    // (a year or so before the end of the last one)
+    const LAST: i64 = 253_370_764_800_000;
+    match ms > LAST {
+        true => ((ms - LAST) / ROUND + 1) * ROUND,
+        false => 0,
+    }
+}
+
 impl Zone {
     pub const UTC: Zone = Zone::Fixed(0);
 
@@ -165,10 +178,10 @@ impl Zone {
     pub fn offset_at(&self, utc: i64) -> i64 {
         match self {
             Zone::Fixed(ms) => *ms,
-            Zone::Named(_, tz) => match jiff::Timestamp::from_millisecond(utc) {
-                Ok(ts) => tz.to_offset(ts).seconds() as i64 * 1000,
-                Err(_) => 0,
-            },
+            Zone::Named(_, tz) => {
+                let at = jiff::Timestamp::from_millisecond(utc - beyond(utc)).unwrap_or(jiff::Timestamp::MIN);
+                tz.to_offset(at).seconds() as i64 * 1000
+            }
         }
     }
 
@@ -178,9 +191,10 @@ impl Zone {
         match self {
             Zone::Fixed(_) => None,
             Zone::Named(_, tz) => {
-                let ts = jiff::Timestamp::from_millisecond(utc).ok()?;
+                let more = beyond(utc);
+                let ts = jiff::Timestamp::from_millisecond(utc - more).ok()?;
                 tz.following(ts)
-                    .map(|t| t.timestamp().as_millisecond())
+                    .map(|t| t.timestamp().as_millisecond() + more)
                     .find(|&t| t > utc)
             }
         }
@@ -199,13 +213,15 @@ impl Zone {
         match self {
             Zone::Fixed(ms) => local.saturating_sub(*ms),
             Zone::Named(_, tz) => {
-                let dt = match jiff::Timestamp::from_millisecond(local) {
+                let more = beyond(local);
+                let before = || local.saturating_sub(self.offset_at(local));
+                let dt = match jiff::Timestamp::from_millisecond(local - more) {
                     Ok(ts) => ts.to_zoned(jiff::tz::TimeZone::UTC).datetime(),
-                    Err(_) => return local,
+                    Err(_) => return before(),
                 };
                 match tz.to_ambiguous_timestamp(dt).compatible() {
-                    Ok(ts) => ts.as_millisecond(),
-                    Err(_) => local,
+                    Ok(ts) => ts.as_millisecond() + more,
+                    Err(_) => before(),
                 }
             }
         }
@@ -218,6 +234,30 @@ impl Zone {
             Some(t) if self.offset_at(t) == offset => t,
             _ => self.to_utc(local),
         }
+    }
+
+    /// Whether the offset of the zone may change.
+    pub fn changes(&self) -> bool {
+        matches!(self, Zone::Named(..))
+    }
+
+    /// When a unit begins that begins at `local` on the clock and that `utc` lies in: the last such time that is not after
+    /// `utc`; where the clock leaves `local` out, the change of the clock.
+    pub fn begin(&self, local: i64, utc: i64) -> i64 {
+        let of = |offset: i64| {
+            let t = local.saturating_sub(offset);
+            (t, self.offset_at(t))
+        };
+        let now = self.offset_at(utc);
+        let (t, there) = of(now);
+        if there == now {
+            return t;
+        }
+        let (before, same) = of(there);
+        if same == there {
+            return before;
+        }
+        self.next_transition(t.min(before)).unwrap_or(t).min(utc)
     }
 
     /// The abbreviation in effect at an instant (`EST`); `None` for an offset, or where a zone has only numbers.
@@ -239,7 +279,9 @@ impl Zone {
             return "Z".into();
         }
         let (sign, abs) = if ms < 0 { ('-', -ms) } else { ('+', ms) };
-        format!("{sign}{:02}:{:02}", abs / HOUR, abs % HOUR / MINUTE)
+        let s = abs % MINUTE / 1000;
+        let s = if s == 0 { String::new() } else { format!(":{s:02}") };
+        format!("{sign}{:02}:{:02}{s}", abs / HOUR, abs % HOUR / MINUTE)
     }
 }
 
@@ -250,6 +292,19 @@ mod tests {
     /// Milliseconds of a UTC date-time.
     fn ms(y: i64, mo: i64, d: i64, h: i64, mi: i64) -> i64 {
         crate::datemath::civil_ms(y, mo, d) + h * HOUR + mi * MINUTE
+    }
+
+    /// The years after 9999 have the rules of the last ones known.
+    #[test]
+    fn zones_go_on_after_the_year_9999() {
+        let z = Zone::parse("Europe/Berlin").unwrap();
+        for y in [9998, 9999, 10_000, 12_024, 290_000] {
+            assert_eq!(z.offset_at(ms(y, 7, 1, 0, 0)), 2 * HOUR, "{y}");
+            assert_eq!(z.offset_at(ms(y, 12, 31, 23, 0)), HOUR, "{y}");
+            assert_eq!(z.to_utc(ms(y, 7, 1, 2, 0)), ms(y, 7, 1, 0, 0), "{y}");
+            let next = z.next_transition(ms(y, 7, 1, 0, 0)).unwrap();
+            assert!(next > ms(y, 10, 1, 0, 0) && next < ms(y, 11, 1, 0, 0), "{y}");
+        }
     }
 
     #[test]

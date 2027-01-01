@@ -19,6 +19,39 @@ fn invalid(why: &str) -> EsError {
     )
 }
 
+/// What the script of the field `name` emits for the document `source`, as JSON; a point is `{lat, lon}`.
+pub fn emitted(program: &Program, doc: Record, params: &J, source: &J, name: &str) -> EsResult<Vec<J>> {
+    let params = V::params(params);
+    if program.source().contains("_source") {
+        if let V::Map(m) = &params {
+            m.inside()?.insert("_source", V::from_json(source));
+        }
+    }
+    let out = V::list(Vec::new());
+    host::of_field(name, None);
+    program.run(vec![("doc", V::doc(doc)), ("params", params), (EMITTED, out.clone())])?;
+    let all = out.items()?.unwrap_or_default();
+    let one = |v: &V| match v {
+        V::Map(m) => {
+            let (lat, lon) = point(&m.borrow()).unwrap_or_default();
+            if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+                let (what, x, most) = match (-90.0..=90.0).contains(&lat) {
+                    true => ("longitude", lon, "180.0"),
+                    false => ("latitude", lat, "90.0"),
+                };
+                let x = crate::util_fmt::java_double_string(x);
+                return Err(EsError::illegal(format!(
+                    "invalid {what} {x}; must be between -{most} and {most}"
+                )));
+            }
+            Ok(json!({"lat": lat, "lon": lon}))
+        }
+        V::Num(x) if !x.is_finite() => Err(EsError::unsupported("a value of a field that is no finite number")),
+        v => Ok(v.json()),
+    };
+    all.iter().map(one).collect()
+}
+
 pub fn run(srv: &crate::api::Server, body: &J) -> EsResult<crate::http::Response> {
     let of = "painless_execute_request";
     for k in body.as_object().into_iter().flat_map(|o| o.keys()) {
@@ -85,13 +118,16 @@ pub fn run(srv: &crate::api::Server, body: &J) -> EsResult<crate::http::Response
     let score = match setup.get("query").filter(|q| !q.is_null()) {
         None => 0.0,
         Some(q) => match q.get("match_all") {
-            Some(m) => m["boost"].as_f64().unwrap_or(1.0),
+            Some(m) => m["boost"].as_f64().unwrap_or(1.0) as f32 as f64,
             None => return Err(EsError::unsupported("[_execute] with another query than [match_all]")),
         },
     };
     host::of_field(name, None);
     let v = program.run(vec![
-        ("doc", V::doc(Record::read(&names, document, &mapping, &index.name))),
+        (
+            "doc",
+            V::doc(Record::read(&names, document, &mapping, &index.name, false)),
+        ),
         ("params", params),
         ("_score", V::Num(score)),
         (EMITTED, emitted.clone()),

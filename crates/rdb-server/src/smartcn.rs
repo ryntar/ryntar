@@ -425,7 +425,7 @@ pub fn tokenize(text: &str, out: &mut Vec<Token>) {
     let mut chunk_start = 0;
     while chunk_start < all.len() {
         let mut chunk_end = (chunk_start + BUFFER).min(all.len());
-        if chunk_end < all.len() {
+        if chunk_end - chunk_start == BUFFER {
             if let Some(k) = (chunk_start..chunk_end)
                 .rev()
                 .find(|k| matches!(all[*k], 0x0D | 0x0A | 0x85 | 0x2028 | 0x2029))

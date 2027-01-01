@@ -28,6 +28,8 @@ struct Pit {
     owner: Option<Arc<str>>,
     /// the alias filters of the opening expression, applied to every search through this PIT
     alias_filter: Option<J>,
+    /// how long it stays after each use
+    keep: std::time::Duration,
     expires: Instant,
 }
 
@@ -95,14 +97,26 @@ impl BulkItems {
     }
 }
 
+/// See [`Scroll::fills`].
+struct Fills {
+    slots: crate::percolate::Slots,
+    inner: Vec<crate::join::InnerSpec>,
+    /// where the inner hits are looked for
+    within: String,
+}
+
 struct Scroll {
     targets: Vec<Target>,
     owner: Option<Arc<str>>,
     req: Arc<SearchReq>,
     /// the last hit returned so far; `None` until a page has returned a hit
     cursor: Option<search::Cursor>,
+    /// what the hits of each page are given beside what the shards know of them
+    fills: Option<Arc<Fills>>,
     /// about what the request takes
     held: usize,
+    /// how long it stays after each use
+    keep: std::time::Duration,
     expires: Instant,
 }
 
@@ -182,8 +196,19 @@ pub struct Server {
     /// the indices have journals: set before the first one is there, on a single node
     pub journaled: std::sync::atomic::AtomicBool,
     pub(crate) dashboard: crate::dashboard::State,
+    /// the transforms this node works on
+    pub(crate) transforms: crate::transform::Runs,
     /// this server, for work that goes on when the request is answered
     pub(crate) me: rdb_common::sync::OnceLock<rdb_common::sync::Weak<Server>>,
+}
+
+/// However a server ends, by [`Server::close_data`] or by an error after its data was opened: what the catalog has stays on
+/// the disk. (A dropped segment takes its files with it, as one that was merged away.)
+impl Drop for Server {
+    fn drop(&mut self) {
+        let cat = self.catalog.get_mut().unwrap_or_else(|p| p.into_inner());
+        cat.indices.values().for_each(|i| i.keep_files());
+    }
 }
 
 /// Consecutive parts of a bulk request of about `max` bytes of documents and `most` operations each (one at least): the documents of a
@@ -299,7 +324,13 @@ pub(crate) fn check_index_body(body: &J, own: &J) -> Result<(), (bool, Box<EsErr
     crate::mapcheck::check(&own["mappings"]).map_err(of_mapping)?;
     let mapping = Mapping::from_json(&body["mappings"]).map_err(of_mapping)?;
     crate::nested::check_fields_limit(&mapping, &settings).map_err(of_mapping)?;
+    mapping.clone().resolve(&settings).map_err(of_mapping)?;
     crate::index::check_analyzers(&mapping, &analyzers).map_err(of_mapping)?;
+    let given = own["mappings"]["dynamic_templates"].as_array();
+    let given = |name: &str| given.is_some_and(|g| g.iter().any(|t| t.get(name).is_some()));
+    let templates = mapping.dynamic_templates.iter().filter(|t| given(&t.0));
+    crate::index::check_templates(templates, &analyzers, &settings).map_err(of_mapping)?;
+    crate::index::check_similarities(&mapping, None, &settings).map_err(of_mapping)?;
     for (alias, def) in body["aliases"].as_object().into_iter().flatten() {
         if let Some(f) = def.get("filter") {
             check_alias_filter(alias, f).map_err(other)?;
@@ -329,9 +360,16 @@ pub(crate) fn source_filter(req: &Request) -> EsResult<search::SourceFilter> {
 pub(crate) fn found_source(
     req: &Request,
     index: &Index,
+    id: &str,
     src: &[u8],
     filter: &search::SourceFilter,
 ) -> EsResult<Response> {
+    let mapping = index.mapping();
+    if !mapping.source.is_there() {
+        let why = format!("Source not found [{}]/[{id}]", index.name);
+        return Err(EsError::new(404, "resource_not_found_exception", why));
+    }
+    let src: &[u8] = &mapping.source.of(src, None)?;
     if index.has_vectors.load(std::sync::atomic::Ordering::Relaxed) {
         let exclude = req.param("_source_exclude_vectors").map(|x| x == "true");
         if let Some(s) = crate::vectors::hit_source(index, src, filter, exclude)? {
@@ -365,8 +403,8 @@ pub(crate) fn found_doc(
             .parse()
             .map_err(|_| EsError::illegal(format!("Failed to parse long parameter [version] with value [{v}]")))?;
         let other = match req.param("version_type") {
-            Some("external" | "external_gt" | "external_gte") => ver > v,
-            _ => ver != v,
+            None | Some("internal" | "external" | "external_gt" | "external_gte") => ver != v,
+            Some(other) => return Err(EsError::illegal(format!("No version type match [{other}]"))),
         };
         if other {
             let why =
@@ -374,6 +412,10 @@ pub(crate) fn found_doc(
             return Err(EsError::new(409, "version_conflict_engine_exception", why));
         }
     }
+    let kept = index.mapping();
+    // (what `store: true` keeps does not depend on what the mapping leaves out of the source)
+    let whole: J = util::read_back(src, "the source of a document")?;
+    let src: &[u8] = &kept.source.of(src, None)?;
     let source: J = util::read_back(src, "the source of a document")?;
     let list = |s: &str| s.split(',').map(String::from).collect::<Vec<_>>();
     // the fields the mapping stores (`store: true`); `_source` then goes out only when it is asked for
@@ -383,13 +425,13 @@ pub(crate) fn found_doc(
             mapping: &mapping,
             analyzers: &index.analyzers,
             index: &index.name,
+            whole: None,
         };
         let mut out = serde_json::Map::new();
-        for name in list(names) {
-            let field = mapping
-                .get(&name)
-                .filter(|f| f.extra.get("store") == Some(&J::Bool(true)));
-            let vals = field.map(|f| crate::present::values(&reader, f, &source, None, false));
+        // (a name that is there many times is read once)
+        for name in list(names).into_iter().collect::<indexmap::IndexSet<_>>() {
+            let field = mapping.get(&name).filter(|f| f.is_stored());
+            let vals = field.map(|f| crate::present::values(&reader, f, &whole, None, false));
             if let Some(vals) = vals.filter(|v| !v.is_empty()) {
                 out.insert(name, J::Array(vals));
             }
@@ -405,7 +447,11 @@ pub(crate) fn found_doc(
             .is_some_and(|s| s.split(',').any(|n| n == "_source"));
     let filter = match unasked {
         true => search::SourceFilter::None,
-        false => asked_source(req)?,
+        // (what is asked is read, and its errors told, also where there is none)
+        false => match (asked_source(req)?, kept.source.is_there()) {
+            (_, false) => search::SourceFilter::None,
+            (f, true) => f,
+        },
     };
     let mut b = json!({"_index": index.name, "_id": id, "_version": ver, "_seq_no": seq, "_primary_term": 1});
     // (without `_source` Elasticsearch loads no stored metadata fields)
@@ -752,7 +798,7 @@ fn ends_with_its_client(req: &Request) -> bool {
     let segments = req.segments();
     let parts: Vec<&str> = segments.iter().map(String::as_str).collect();
     let parts = match &parts[..] {
-        [first, rest @ ..] if !first.starts_with('_') => rest,
+        [first, rest @ ..] if crate::util::names_indices(first) => rest,
         all => all,
     };
     match parts {
@@ -761,6 +807,9 @@ fn ends_with_its_client(req: &Request) -> bool {
             req.method != "DELETE"
         }
         ["_count" | "_query" | "_sql" | "_knn_search" | "_terms_enum" | "_field_caps"] => true,
+        // (these change nothing either, and may take long)
+        ["_mget"] => true,
+        [name, ..] if matches!(*name, "_termvectors" | "_explain" | "_validate") => true,
         [.., "_eql", "search"] => true,
         // (a part of a search of another node)
         ["_internal", "shard", "query" | "fetch" | "rows" | "dfs" | "suggest"] => true,
@@ -947,6 +996,17 @@ fn source_of_url(req: &Request) -> Option<J> {
     })
 }
 
+/// What a scroll cannot be made of.
+pub(crate) fn check_scroll(req: &SearchReq) -> EsResult<()> {
+    if req.collapse.is_some() {
+        return Err(EsError::illegal("cannot use `collapse` in a scroll context"));
+    }
+    if !req.rescore.is_empty() {
+        return Err(EsError::illegal("cannot use `rescore` in a scroll context"));
+    }
+    Ok(())
+}
+
 /// The window rule: `from + size` for a plain or `search_after` request, the batch size for a scroll
 /// (a scroll does not page with `from`).
 pub(crate) fn enforce_result_window(max: usize, req: &SearchReq, scroll: bool) -> EsResult<()> {
@@ -971,6 +1031,16 @@ pub(crate) fn enforce_result_window(max: usize, req: &SearchReq, scroll: bool) -
 
 /// Shards a single node may hold (ES `cluster.max_shards_per_node`).
 pub(crate) const MAX_SHARDS: u64 = 1000;
+
+/// The indices whose aliases a request changes: by their own names, and those of data streams. Through an alias it would
+/// reach what the filter of that alias hides.
+fn own_indices(cat: &Catalog, expr: &str) -> EsResult<Vec<Arc<Index>>> {
+    let list = cat.resolve_own(expr, false)?;
+    match list.is_empty() {
+        true => Err(EsError::index_not_found(expr)),
+        false => Ok(list),
+    }
+}
 
 pub(crate) fn alias_name_taken(name: &str) -> EsError {
     EsError::new(
@@ -1040,6 +1110,7 @@ fn msearch_params(req: &Request, header: &J) -> EsResult<Vec<(String, String)>> 
         "expand_wildcards",
         "routing",
         "typed_keys",
+        "rest_total_hits_as_int",
     ] {
         if let (Some(v), false) = (req.param(k), out.iter().any(|(n, _)| n == k)) {
             out.push((k.to_string(), v.to_string()));
@@ -1092,11 +1163,135 @@ pub(crate) fn no_blocks(on: bool) -> EsResult<Response> {
     }
 }
 
+/// The index template in the body of a request, if it has one.
+fn template_of(req: &Request) -> EsResult<Option<J>> {
+    if req.body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(None);
+    }
+    let mut b = crate::templates::read(crate::templates::Kind::Index, body_json(req)?)?;
+    if let Some(s) = b.get_mut("template").and_then(|t| t.get_mut("settings")) {
+        crate::ixsettings::new(s)?;
+    }
+    Ok(Some(b))
+}
+
+/// The health of the indices that `_cat/indices` is asked for.
+pub(crate) fn health_asked(req: &Request) -> EsResult<Option<&'static str>> {
+    let Some(h) = req.param("health") else { return Ok(None) };
+    let known = ["green", "yellow", "red"]
+        .into_iter()
+        .find(|k| k.eq_ignore_ascii_case(h));
+    known
+        .map(Some)
+        .ok_or_else(|| EsError::illegal(format!("unknown cluster health status [{h}]")))
+}
+
 /// How long `_cluster/health` waits for what it was asked to wait for.
 pub(crate) fn health_timeout(req: &Request) -> EsResult<std::time::Duration> {
     let given = req.param("timeout").and_then(util::parse_duration);
     let hour = std::time::Duration::from_secs(3600);
     Ok(given.unwrap_or(std::time::Duration::from_secs(30)).min(hour))
+}
+
+/// Refuses keys and values of an action of `_aliases` that would do nothing.
+fn check_action(action: &J) -> EsResult<()> {
+    let names = ["index", "indices", "alias", "aliases"];
+    for (kind, p) in action.as_object().into_iter().flatten() {
+        let more: &[&str] = match kind.as_str() {
+            "add" => &[
+                "filter",
+                "routing",
+                "index_routing",
+                "search_routing",
+                "is_write_index",
+                "is_hidden",
+                "must_exist",
+            ],
+            "remove" | "remove_index" => &["must_exist"],
+            _ => continue,
+        };
+        for (k, v) in p.as_object().into_iter().flatten() {
+            let plain = v.is_string() || v.is_number();
+            let fits = match k.as_str() {
+                "index" | "alias" => plain || v.as_array().is_some_and(|l| l.iter().all(J::is_string)),
+                "indices" | "aliases" => v.is_string() || v.as_array().is_some_and(|l| l.iter().all(J::is_string)),
+                k if !more.contains(&k) => {
+                    let all: Vec<&str> = names.iter().chain(more).copied().collect();
+                    let hint = crate::query::did_you_mean(k, &all);
+                    return Err(EsError::x_content(format!("[{kind}] unknown field [{k}]{hint}")));
+                }
+                "is_write_index" | "is_hidden" | "must_exist" => v.is_null() || crate::sparse::boolean(v).is_some(),
+                "filter" => v.is_null() || v.is_object(),
+                _ => v.is_null() || plain,
+            };
+            if !fits {
+                return Err(EsError::x_content(format!("[{kind}] failed to parse field [{k}]")));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// What else than a status `_cluster/health` waits for. (No shard ever moves here, and no task is pending.)
+pub(crate) struct HealthWaits {
+    nodes: Option<(&'static str, u64)>,
+    /// `u64::MAX`: all of them
+    active: u64,
+    no_initializing: bool,
+}
+
+impl HealthWaits {
+    pub(crate) fn of(req: &Request) -> EsResult<HealthWaits> {
+        let number = |s: &str| {
+            let n = s.trim().parse::<u64>().ok().filter(|n| *n <= i32::MAX as u64);
+            n.ok_or_else(|| EsError::new(400, "number_format_exception", format!("For input string: \"{s}\"")))
+        };
+        let nodes = match req.param("wait_for_nodes") {
+            None | Some("") => None,
+            Some(s) => {
+                let named = [("ge(", ">="), ("le(", "<="), ("gt(", ">"), ("lt(", "<")];
+                let named = named
+                    .iter()
+                    .find_map(|(w, op)| Some((*op, s.strip_prefix(w)?.strip_suffix(')')?)));
+                let signs = [">=", "<=", ">", "<"];
+                let signs = || signs.iter().find_map(|op| Some((*op, s.strip_prefix(op)?)));
+                let (op, n) = named.or_else(signs).unwrap_or(("=", s));
+                Some((op, number(n)?))
+            }
+        };
+        let active = match req.param("wait_for_active_shards") {
+            None | Some("") => 0,
+            Some("all") => u64::MAX,
+            Some(s) => number(s)?,
+        };
+        crate::snapshot::param_bool(req, "wait_for_no_relocating_shards", false)?;
+        if let Some(e) = req.param("wait_for_events") {
+            let known = ["immediate", "urgent", "high", "normal", "low", "languid"];
+            if !known.contains(&e.to_ascii_lowercase().as_str()) {
+                return Err(EsError::illegal(format!(
+                    "No enum constant org.elasticsearch.common.Priority.{}",
+                    e.to_uppercase()
+                )));
+            }
+        }
+        Ok(HealthWaits {
+            nodes,
+            active,
+            no_initializing: crate::snapshot::param_bool(req, "wait_for_no_initializing_shards", false)?,
+        })
+    }
+
+    /// Whether there is all of it: `total` shards, of which `active` are started and `initializing` are not yet.
+    pub(crate) fn met(&self, nodes: u64, active: u64, total: u64, initializing: u64) -> bool {
+        let enough = self.nodes.is_none_or(|(op, n)| match op {
+            ">=" => nodes >= n,
+            "<=" => nodes <= n,
+            ">" => nodes > n,
+            "<" => nodes < n,
+            _ => nodes == n,
+        });
+        enough && active >= self.active.min(total) && !(self.no_initializing && initializing > 0)
+    }
 }
 
 /// The shards of a point in time were chosen when it was opened.
@@ -1148,6 +1343,13 @@ pub(crate) fn check_own_aliases<'a>(name: &str, mut aliases: impl Iterator<Item 
     Ok(())
 }
 
+/// `index.max_shingle_diff` of settings by their names.
+fn shingle_diff(flat: &crate::btree::BTreeMap<String, J>) -> Option<usize> {
+    let v = flat.get("index.max_shingle_diff")?;
+    let n = v.as_u64().or_else(|| v.as_str()?.trim().parse().ok())?;
+    Some(n as usize)
+}
+
 /// Refuses settings that ask for the read block, which this server does not have: an index that seems to be blocked would
 /// be read.
 pub(crate) fn check_read_block(settings: &J) -> EsResult<()> {
@@ -1159,7 +1361,9 @@ pub(crate) fn check_read_block(settings: &J) -> EsResult<()> {
     {
         return Err(EsError::unsupported("the index read block (index.blocks.read)"));
     }
-    flat.get("index.analysis").map_or(Ok(()), crate::analysis::check_new)
+    let shingles = shingle_diff(&flat);
+    flat.get("index.analysis")
+        .map_or(Ok(()), |a| crate::analysis::check_new(a, shingles))
 }
 
 pub fn valid_index_name(n: &str) -> EsResult<()> {
@@ -1204,6 +1408,7 @@ impl Server {
             dashboard: Default::default(),
             me: Default::default(),
             journaled: Default::default(),
+            transforms: Default::default(),
         }
         .started()
     }
@@ -1271,6 +1476,8 @@ impl Server {
                 // (the answer as a tree, with the text it is read from beside it)
                 crate::memgov::made(resp.body.len().saturating_mul(2), "<http_response>");
                 Ok(match util::read_deep::<J>(&resp.body) {
+                    // (a text of _cat may read as a number)
+                    _ if !resp.content_type.starts_with("application/json") => None,
                     Ok(v) => Some(util::to_json_bytes(&filter_path(v, fp))),
                     Err(_) => None,
                 })
@@ -1372,25 +1579,49 @@ impl Server {
             vec![],
             p.rejected.load(std::sync::atomic::Ordering::Relaxed) as f64,
         ));
-        let cat = self.cat();
+        // (whoever changes the catalog does not wait for what a write holds)
+        let cat = Arc::clone(&self.cat());
+        let state = self.node.get().map(|n| (n.sm.get(), &n.conf.id));
         for (name, i) in &cat.indices {
             if name.starts_with('.') {
                 continue;
             }
-            let (mut segs, mut docs, mut pending) = (0usize, 0u64, 0u64);
+            // (the copies apart: a sum over the nodes would count each document as often as it is kept)
+            let routing = state
+                .as_ref()
+                .and_then(|(s, me)| Some((&s.indices.get(name)?.routing, *me)));
+            let mut of = [(0usize, 0u64, 0u64); 2];
+            let mut held = [false; 2];
             for sh in 0..i.shards.len() {
+                let role = match (&state, routing) {
+                    (None, _) => 0,
+                    (_, Some((r, me))) => match r.get(sh) {
+                        Some(r) if r.primary.as_ref() == Some(me) => 0,
+                        Some(r) if r.replicas.contains(me) => 1,
+                        _ => continue,
+                    },
+                    _ => continue,
+                };
+                held[role] = true;
+                let (segs, docs, pending) = &mut of[role];
                 let snap = i.shards[sh].snapshot();
-                segs += snap.segs.len();
-                docs += snap
+                *segs += snap.segs.len();
+                *docs += snap
                     .segs
                     .iter()
                     .map(|s| s.seg.idt.len() as u64 - s.deletes.as_ref().map_or(0, |d| d.len()))
                     .sum::<u64>();
-                pending += i.pending_docs(sh as u32) as u64;
+                *pending += i.pending_docs(sh as u32) as u64;
             }
-            g.push(("index_segments", vec![("index", name.clone())], segs as f64));
-            g.push(("index_docs", vec![("index", name.clone())], docs as f64));
-            g.push(("index_pending_docs", vec![("index", name.clone())], pending as f64));
+            for (role, (segs, docs, pending)) in of.into_iter().enumerate().filter(|(r, _)| held[*r]) {
+                let labels = || {
+                    let role = ["primary", "replica"][role];
+                    vec![("index", name.clone()), ("role", role.to_string())]
+                };
+                g.push(("index_segments", labels(), segs as f64));
+                g.push(("index_docs", labels(), docs as f64));
+                g.push(("index_pending_docs", labels(), pending as f64));
+            }
         }
         drop(cat);
         if let Some(b) = crate::obs::disk_used() {
@@ -1426,10 +1657,14 @@ impl Server {
     /// The answer to a request of the server to itself.
     pub(crate) fn answer_of(&self, resp: Response) -> EsResult<J> {
         let v = guarded_reading(|| resp.tree())?;
-        if resp.status >= 400 {
+        Self::unless_error(resp.status, v)
+    }
+
+    fn unless_error(status: u16, v: J) -> EsResult<J> {
+        if status >= 400 {
             let e = &v["error"];
             return Err(EsError::new(
-                resp.status,
+                status,
                 e["type"].as_str().unwrap_or("exception"),
                 e["reason"].as_str().unwrap_or("internal request failed").to_string(),
             ));
@@ -1437,14 +1672,42 @@ impl Server {
         Ok(v)
     }
 
+    /// Whether a mapped file could not be read since there were `before` such pages, or since anybody looked: threads of
+    /// the server's own read too, and whoever comes after them finds zeros. The indices of the files are closed.
+    pub(crate) fn has_unread(&self, before: u64) -> bool {
+        use std::sync::atomic::{
+            AtomicU64,
+            Ordering::{AcqRel, Acquire},
+        };
+        static SEEN: AtomicU64 = AtomicU64::new(0);
+        let now = rdb_format::faults::count();
+        if now == before && now == SEEN.load(Acquire) {
+            return false;
+        }
+        let list: Vec<Arc<Index>> = self.cat().indices.values().cloned().collect();
+        for f in &rdb_format::faults::files() {
+            let of = |i: &&Arc<Index>| f.components().any(|c| c.as_os_str() == i.uuid.as_str());
+            if let Some(i) = list.iter().find(of) {
+                i.damaged(&f.to_string_lossy());
+            }
+        }
+        SEEN.fetch_max(now, AcqRel);
+        true
+    }
+
     /// A request of the server to itself: one that only reads may end alone, whatever the request it belongs to has
     /// changed already.
     pub(crate) fn route_own(&self, req: &Request) -> EsResult<Response> {
         let segments = req.segments();
         let parts: Vec<&str> = segments.iter().map(String::as_str).collect();
-        match crate::auth::required_role(&req.method, &parts) {
+        let unread = rdb_format::faults::count();
+        let r = match crate::auth::required_role(&req.method, &parts) {
             crate::auth::Role::Read => guarded_reading(|| self.route(req)),
             _ => crate::memgov::guarded(|| self.route(req)),
+        };
+        match self.has_unread(unread) {
+            true => Err(crate::index::unreadable()),
+            false => r,
         }
     }
 
@@ -1488,7 +1751,10 @@ impl Server {
             if crate::auth::required_role(&req.method, &parts) >= crate::auth::Role::Admin
                 || (self.node.get().is_none() && self.cat().changes != saved)
             {
-                self.keep_catalog();
+                self.keep_catalog().map_err(|e| {
+                    let why = format!("the change is made but not kept, a restart may undo it: {}", e.reason);
+                    EsError::new(500, "exception", why)
+                })?;
             }
         }
         Ok(r)
@@ -1502,9 +1768,10 @@ impl Server {
         }
         let segments = req.segments();
         let parts: Vec<&str> = segments.iter().map(String::as_str).collect();
-        if parts.first() != Some(&"_internal")
-            && crate::auth::required_role(&req.method, &parts) >= crate::auth::Role::Admin
-        {
+        // (the keys of a user are kept there too, whoever makes them)
+        let kept = crate::auth::required_role(&req.method, &parts) >= crate::auth::Role::Admin
+            || crate::apikeys::is_path(&parts);
+        if parts.first() != Some(&"_internal") && kept {
             if util::deeper_than(&req.body, util::MAX_KEPT_DEPTH) {
                 return Err(EsError::x_content(format!(
                     "[1:1] the request body is nested deeper than [{}] levels",
@@ -1728,7 +1995,9 @@ impl Server {
         }
         read.map_err(bad)?;
         let n = cat.indices.len();
+        let all: Vec<_> = cat.indices.values().cloned().collect();
         cat.put();
+        all.iter().for_each(|i| i.opened());
         Ok(n)
     }
 
@@ -1758,7 +2027,9 @@ impl Server {
             .map_err(|e| EsError::new(500, "corrupt_state_exception", e.to_string()))?;
         let known = (generation, mapping);
         let (generation, mapping) = Index::later_mapping(&*self.storage, &settings.uuid, known)?;
-        let idx = Index::new(&n, settings, mapping, self.storage.clone(), self.cache.clone())?
+        // (an older version let it have what it refuses now)
+        let open = || Index::new(&n, settings, mapping, self.storage.clone(), self.cache.clone());
+        let idx = crate::memgov::acknowledged(open)?
             .with_generation(generation)
             .into_shared();
         // (an index that cannot be opened answers so itself, and the others are there)
@@ -1819,7 +2090,9 @@ impl Server {
             ("GET", ["_license"]) => crate::admin::license(self),
             ("GET", ["_xpack"]) => crate::admin::xpack(self),
             ("GET", ["_resolve", "index", expr]) => crate::admin::resolve_index(self, expr, req),
+            (_, ["_inference", rest @ ..]) => crate::inference::route(self, req, rest),
             (_, ["_enrich", rest @ ..]) => crate::enrich::route(self, req, rest),
+            (_, ["_transform", rest @ ..]) => crate::transform::route(self, req, rest),
             ("GET", ["_stats"]) => crate::admin::stats(self, req, None, None),
             ("GET", ["_stats", metric]) => crate::admin::stats(self, req, None, Some(metric)),
             ("GET", ["_data_stream", "_stats"]) => ok(crate::datastream::stats(self, None, req)?),
@@ -1829,8 +2102,8 @@ impl Server {
             ("GET", [idx, "_segments"]) => crate::admin::segments(self, Some(idx)),
             ("GET", ["_recovery"]) => crate::layout::recovery(self, req, None),
             ("GET", [idx, "_recovery"]) => crate::layout::recovery(self, req, Some(idx)),
-            ("GET" | "POST", ["_search_shards"]) => crate::layout::search_shards(self, None),
-            ("GET" | "POST", [idx, "_search_shards"]) => crate::layout::search_shards(self, Some(idx)),
+            ("GET" | "POST", ["_search_shards"]) => crate::layout::search_shards(self, req, None),
+            ("GET" | "POST", [idx, "_search_shards"]) => crate::layout::search_shards(self, req, Some(idx)),
             (_, ["_snapshot" | "_slm", ..]) => crate::snapshot::route(self, req, &parts)
                 .unwrap_or_else(|| Err(EsError::unsupported(format!("[{m} {}]", req.path)))),
             ("GET" | "POST", ["_flush"]) => {
@@ -1929,7 +2202,11 @@ impl Server {
             ("POST", ["_reindex"]) if req.param("wait_for_completion") == Some("false") => {
                 let b = body_json(req)?;
                 let name = |v: &J| v["index"].as_str().map_or_else(|| v["index"].to_string(), String::from);
-                let what = format!("reindex from [{}] to [{}]", name(&b["source"]), name(&b["dest"]));
+                let from = match crate::remote::of(&b["source"])? {
+                    Some(r) => format!("[{}]", r.shown()),
+                    None => String::new(),
+                };
+                let what = format!("reindex from {from}[{}] to [{}]", name(&b["source"]), name(&b["dest"]));
                 self.as_task(req, "indices:data/write/reindex", what)
             }
             ("POST", [idx, "_delete_by_query"]) => crate::byquery::delete_by_query(self, req, idx),
@@ -1942,7 +2219,9 @@ impl Server {
             (_, ["_scripts", id, context]) => self.stored_script(req, id, Some(context)),
             (_, ["_ingest", "pipeline", rest @ ..]) => crate::ingest::route(self, req, rest),
             (_, ["_ingest", kind @ ("geoip" | "ip_location"), rest @ ..]) => crate::iploc::route(req, kind, rest),
-            ("POST", ["_index_template", "_simulate_index", name]) => ok(self.templates().simulate_index(name)?),
+            ("POST", ["_index_template", "_simulate_index", name]) => {
+                ok(self.templates().simulate_index(name, template_of(req)?)?)
+            }
             ("POST", ["_index_template", "_simulate"]) => self.simulate_template(req, None),
             ("POST", ["_index_template", "_simulate", name]) => self.simulate_template(req, Some(name)),
             ("POST" | "GET", [target, "_eql", "search"]) => {
@@ -2069,7 +2348,15 @@ impl Server {
     }
 
     fn health(&self, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
+        // (as in Elasticsearch; and there may be many that wait here, each with what it sent)
+        if !req.body.is_empty() {
+            return Err(EsError::illegal(format!(
+                "request [{} {}] does not support having a body",
+                req.method, req.path
+            )));
+        }
         let wait = req.param("wait_for_status");
+        let waits = HealthWaits::of(req)?;
         let end = Instant::now() + health_timeout(req)?;
         let rank = |s: &str| match s {
             "green" => 0,
@@ -2084,17 +2371,19 @@ impl Server {
                 (cat.resolve(expr, true)?, cat.missing_in(expr).is_some())
             };
             let status = if missing { "red" } else { Index::health_of_all(&list) };
-            let timed_out = missing || wait.is_some_and(|w| rank(w) < rank(status));
-            if timed_out && Instant::now() < end && !rdb_common::holders::is_over() {
-                drop(list);
-                std::thread::sleep(std::time::Duration::from_millis(50));
-                continue;
-            }
             let primaries: u64 = list.iter().map(|i| i.shard_count() as u64).sum();
             let unassigned: u64 = list
                 .iter()
                 .map(|i| i.shard_count() as u64 * i.settings.read().map(|s| s.replicas as u64).unwrap_or(0))
                 .sum();
+            let timed_out = missing
+                || wait.is_some_and(|w| rank(w) < rank(status))
+                || !waits.met(1, primaries, primaries + unassigned, 0);
+            if timed_out && Instant::now() < end && !rdb_common::holders::is_over() {
+                drop(list);
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                continue;
+            }
             let mut body = json!({
                 "cluster_name": self.conf.cluster_name, "status": status, "timed_out": timed_out,
                 "number_of_nodes": 1, "number_of_data_nodes": 1,
@@ -2125,13 +2414,14 @@ impl Server {
     }
 
     fn cat_indices(&self, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
-        let cat = self.cat();
+        let cat = Arc::clone(&self.cat());
         let list = match idx {
             Some(i) => cat.resolve(i, true)?,
             None => cat.resolve("_all", true)?,
         };
+        let only = health_asked(req)?;
         let mut rows = Vec::new();
-        for i in list {
+        for i in list.into_iter().filter(|i| only.is_none_or(|h| h == i.health())) {
             let reps = i.settings.read().map(|s| s.replicas).unwrap_or(0);
             let numbers = crate::admin::shard_numbers(&i);
             let bytes: u64 = numbers.iter().map(|n| n.bytes).sum();
@@ -2241,23 +2531,7 @@ impl Server {
                     continue;
                 }
                 if let Some(meta) = members.get(i) {
-                    let mut o = Map::new();
-                    if let Some(w) = meta.is_write {
-                        o.insert("is_write_index".into(), J::Bool(w));
-                    }
-                    if let Some(f) = &meta.filter {
-                        o.insert("filter".into(), (**f).clone());
-                    }
-                    if let Some(r) = &meta.index_routing {
-                        o.insert("index_routing".into(), J::String(r.to_string()));
-                    }
-                    if let Some(r) = &meta.search_routing {
-                        o.insert("search_routing".into(), J::String(r.to_string()));
-                    }
-                    if let Some(h) = meta.is_hidden {
-                        o.insert("is_hidden".into(), J::Bool(h));
-                    }
-                    am.insert(a.clone(), J::Object(o));
+                    am.insert(a.clone(), meta.shown());
                     found.insert(a.as_str());
                 }
             }
@@ -2597,6 +2871,7 @@ impl Server {
         if actions.is_empty() {
             return Err(EsError::illegal("No action specified"));
         }
+        actions.iter().try_for_each(check_action)?;
         // (made and checked before the catalog is locked; the indices and aliases of an action share it)
         let mut added = Vec::with_capacity(actions.len());
         for a in actions {
@@ -2680,7 +2955,7 @@ impl Server {
             for e in &idx_exprs {
                 let list = match kind.as_str() {
                     "remove_index" => cat.resolve_own(e, false)?,
-                    _ => cat.resolve(e, false)?,
+                    _ => own_indices(cat, e)?,
                 };
                 util::try_name_steps(8 + list.len())?;
                 for i in list {
@@ -2728,7 +3003,7 @@ impl Server {
                         } else if let Some(m) = aliases.get_mut(n) {
                             take(m)?;
                         }
-                        if !any && !p.get("must_exist").is_some_and(|x| x == &J::Bool(false)) {
+                        if !any && !(p.get("must_exist").and_then(crate::sparse::boolean) == Some(false)) {
                             return Err(EsError::new(
                                 404,
                                 "aliases_not_found_exception",
@@ -2780,11 +3055,9 @@ impl Server {
                 crate::datastream::forget(&mut cat.meta, &i.name);
             }
             cat.put();
-            // (first the catalog, then the files, which go with the last user of `gone`)
             if !gone.is_empty() {
-                self.keep_catalog();
+                self.without(gone);
             }
-            drop(gone);
             return Ok(());
         };
         let (before, after, gone) = {
@@ -2806,7 +3079,7 @@ impl Server {
         }
         self.change_aliases(|cat| {
             let mut aliases = cat.aliases.clone();
-            let members = cat.resolve(idx, false)?;
+            let members = own_indices(cat, idx)?;
             check_alias_name(cat, name)?;
             for i in members {
                 aliases
@@ -2821,7 +3094,7 @@ impl Server {
 
     fn delete_alias(&self, idx: &str, name: &str) -> EsResult<Response> {
         self.change_aliases(|cat| {
-            let targets = cat.resolve(idx, false)?;
+            let targets = own_indices(cat, idx)?;
             let mut aliases = cat.aliases.clone();
             let mut any = false;
             for (a, m) in aliases.iter_mut() {
@@ -2853,17 +3126,50 @@ impl Server {
     pub(crate) fn keep_index(&self, name: &str, body: &J, composed: bool) -> EsResult<Arc<Index>> {
         let i = self.create_index_like(name, body, None, composed)?;
         // (before the first segment of it: the files of an index the catalog does not know are lost)
-        self.keep_catalog();
+        if let Err(e) = self.keep_catalog() {
+            let mut cat = self.cat_mut();
+            Self::take_out(&mut cat, std::slice::from_ref(&i));
+            cat.put();
+            i.give_up();
+            return Err(e);
+        }
         Ok(i)
+    }
+
+    /// Takes indices out of a catalog, with what names them.
+    fn take_out(cat: &mut Catalog, list: &[Arc<Index>]) {
+        for i in list {
+            cat.indices.remove(&i.name);
+            for m in cat.aliases.values_mut() {
+                m.remove(&i.name);
+            }
+            crate::datastream::forget(&mut cat.meta, &i.name);
+        }
+        cat.aliases.retain(|_, m| !m.is_empty());
     }
 
     /// Writes the catalog now, not at the next look for changes: what is acknowledged outlives a crash. (A server
     /// that cannot write it goes on with what it has in memory, and tries again.)
-    fn keep_catalog(&self) {
+    fn keep_catalog(&self) -> EsResult<()> {
         if self.node.get().is_none() {
             if let Err(e) = self.save_catalog() {
                 rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Warn, "catalog save failed"; error = e.reason.as_str());
+                return Err(e);
             }
+        }
+        Ok(())
+    }
+
+    /// Writes the catalog without the indices `gone`, then lets their files go, with the last user of them. A disk that is
+    /// too full for that has the room once they are gone: it is written again then, or a start would find the names of
+    /// indices with nothing in them.
+    fn without(&self, gone: Vec<Arc<Index>>) {
+        let kept = self.keep_catalog().is_ok();
+        gone.iter().for_each(|i| i.give_up());
+        drop(gone);
+        if !kept {
+            // (who asked for it looks at it once more, and tells)
+            let _ = self.keep_catalog();
         }
     }
 
@@ -2930,6 +3236,8 @@ impl Server {
         };
         free(&self.cat())?;
         // (made without the lock of the catalog: it may take long, and much memory)
+        // (a copy of an index has what that one has)
+        let of_another = analysis_of.is_some();
         let (idx, metas) = guarded_reading(|| {
             let mut settings = Settings::parse(body.get("settings").unwrap_or(&J::Null), util::uuid(), util::now_ms())?;
             settings.replicas = crate::expandrep::wanted(&settings, self.data_nodes()).unwrap_or(settings.replicas);
@@ -2937,15 +3245,25 @@ impl Server {
                 Some(other) => (settings.analysis_version, settings.analysis_files) = other,
                 None => settings.analysis_files = crate::analysis_files::collect(&settings.analysis)?,
             }
-            let mapping = match body.get("mappings") {
+            let mut mapping = match body.get("mappings") {
                 Some(m) => Mapping::from_json(m)?,
                 None => Mapping::new(),
             };
+            mapping.source.off = crate::keptsource::is_off(&settings);
             mapping.check_index_sort(&settings)?;
             crate::nested::check_fields_limit(&mapping, &settings)?;
+            if !of_another {
+                crate::index::check_similarities(&mapping, None, &settings)?;
+            }
             let idx = Index::new(name, settings, mapping, self.storage.clone(), self.cache.clone())?.into_shared();
             crate::index::check_analyzers(&idx.mapping(), &idx.analyzers)?;
+            if !of_another {
+                let settings = idx.settings.read().map_err(|_| EsError::illegal("settings"))?.clone();
+                crate::index::check_templates(idx.mapping().dynamic_templates.iter(), &idx.analyzers, &settings)?;
+            }
             self.open_index(&idx)?;
+            // (there was nothing of it before)
+            idx.opened();
             for (an, f) in aliases
                 .into_iter()
                 .flatten()
@@ -2981,15 +3299,21 @@ impl Server {
         Ok(idx)
     }
 
-    fn create_index(&self, req: &Request, name: &str) -> EsResult<Response> {
-        let body = body_json(req)?;
-        check_create_body(&body)?;
-        let body = crate::ixsettings::of_index(body)?;
+    /// Refuses an index of a name that a template keeps for data streams.
+    pub(crate) fn check_no_stream(&self, name: &str) -> EsResult<()> {
         if let Some(t) = self.with_templates(|t| t.data_stream_template(name)) {
             return Err(EsError::illegal(format!(
                 "cannot create index with name [{name}], because it matches with template [{t}] that creates data streams only, use create data stream api instead"
             )));
         }
+        Ok(())
+    }
+
+    fn create_index(&self, req: &Request, name: &str) -> EsResult<Response> {
+        let body = body_json(req)?;
+        check_create_body(&body)?;
+        let body = crate::ixsettings::of_index(body)?;
+        self.check_no_stream(name)?;
         self.create_index_inner(name, &body)?;
         ok(json!({"acknowledged": true, "shards_acknowledged": true, "index": name}))
     }
@@ -2998,22 +3322,18 @@ impl Server {
     fn rollover(&self, req: &Request, target: &str, new: Option<&str>) -> EsResult<Response> {
         let body = crate::ixsettings::of_index(body_json(req)?)?;
         let conditions = crate::datastream::parse_conditions(&body)?;
+        let dry_run = crate::snapshot::param_bool(req, "dry_run", false)?;
         if crate::datastream::get(self, target).is_some() {
             if new.is_some() {
                 return Err(EsError::illegal(
                     "new index name is not supported for data stream rollover",
                 ));
             }
+            crate::datastream::check_rollover(&body)?;
             if crate::datastream::lazy(req, true, &conditions)? {
-                let dry_run = req.param("dry_run") == Some("true");
                 return ok(crate::datastream::rollover_later(self, target, dry_run)?);
             }
-            return ok(crate::datastream::rollover(
-                self,
-                target,
-                req.param("dry_run") == Some("true"),
-                &conditions,
-            )?);
+            return ok(crate::datastream::rollover(self, target, dry_run, &conditions)?);
         }
         let cat = self.cat();
         if cat.aliases.contains_key(target) {
@@ -3024,7 +3344,7 @@ impl Server {
                 target,
                 new,
                 &body,
-                req.param("dry_run") == Some("true"),
+                dry_run,
                 &conditions,
             )?);
         }
@@ -3095,7 +3415,15 @@ impl Server {
         };
         let mut own = req.clone();
         own.query.retain(|(k, _)| k != "wait_for_completion");
-        let work = move || me.dispatch_raw(&own);
+        let work = move || {
+            let r = me.route_own(&own)?;
+            let v = guarded_reading(|| r.tree())?;
+            // (what was done, and what failed of it, is no error of the whole)
+            match v["error"].is_null() && v.is_object() {
+                true => Ok(v),
+                false => Self::unless_error(r.status, v),
+            }
+        };
         ok(json!({ "task": crate::tasks::spawn(self, action, description, work)? }))
     }
 
@@ -3127,17 +3455,10 @@ impl Server {
     }
 
     fn simulate_template(&self, req: &Request, name: Option<&str>) -> EsResult<Response> {
-        let body = match req.body.iter().all(u8::is_ascii_whitespace) {
-            true if name.is_none() => return Err(EsError::new(400, "parse_exception", "request body is required")),
-            true => None,
-            false => {
-                let mut b = crate::templates::read(crate::templates::Kind::Index, body_json(req)?)?;
-                if let Some(s) = b.get_mut("template").and_then(|t| t.get_mut("settings")) {
-                    crate::ixsettings::new(s)?;
-                }
-                Some(b)
-            }
-        };
+        let body = template_of(req)?;
+        if body.is_none() && name.is_none() {
+            return Err(EsError::new(400, "parse_exception", "request body is required"));
+        }
         ok(self.templates().simulate(name, body)?)
     }
 
@@ -3185,18 +3506,9 @@ impl Server {
             i.check_delete_block()?;
         }
         crate::snapshot::check_not_in_snapshot(self, &list)?;
-        for i in &list {
-            cat.indices.remove(&i.name);
-            for m in cat.aliases.values_mut() {
-                m.remove(&i.name);
-            }
-            crate::datastream::forget(&mut cat.meta, &i.name);
-        }
-        cat.aliases.retain(|_, m| !m.is_empty());
+        Self::take_out(&mut cat, &list);
         cat.put();
-        // (first the catalog, then the files, which go with the last user of `list`)
-        self.keep_catalog();
-        drop(list);
+        self.without(list);
         ok(json!({"acknowledged": true}))
     }
 
@@ -3211,10 +3523,11 @@ impl Server {
         let cat = self.cat();
         let mut out = Map::new();
         for i in cat.resolve(expr, false)? {
+            i.check_metadata_read_block()?;
             let mut am = Map::new();
             for (a, m) in &cat.aliases {
-                if m.contains_key(&i.name) && crate::scope::visible(&cat, a) {
-                    am.insert(a.clone(), json!({}));
+                if let Some(meta) = m.get(&i.name).filter(|_| crate::scope::visible(&cat, a)) {
+                    am.insert(a.clone(), meta.shown());
                 }
             }
             let settings = i.settings.read().map(|s| s.shown(&i.name, flat)).unwrap_or(J::Null);
@@ -3242,6 +3555,8 @@ impl Server {
             i.check_metadata_block()?;
         }
         check_copies(&body, list.len())?;
+        list.iter()
+            .try_for_each(|i| crate::semantic::check_change(self, i, &body))?;
         Index::put_mappings(&list, &body)?;
         ok(json!({"acknowledged": true}))
     }
@@ -3412,7 +3727,13 @@ impl Server {
         let Some(members) = cat.aliases.get(name) else {
             return Ok(given.map(String::from));
         };
-        let Some(r) = members.values().find_map(|m| m.index_routing.as_deref()) else {
+        // (that of the index which is written to; an alias of several without one is refused where it is written)
+        let to = members.values().find(|m| m.is_write == Some(true));
+        let r = match to {
+            Some(m) => m.index_routing.as_deref(),
+            None => members.values().find_map(|m| m.index_routing.as_deref()),
+        };
+        let Some(r) = r else {
             return Ok(given.map(String::from));
         };
         if r.contains(',') {
@@ -3685,6 +4006,11 @@ impl Server {
         if_seq: Option<(u64, u64)>,
         routing: Option<&str>,
     ) -> EsResult<(String, crate::index::OpOutcome)> {
+        let id = match id {
+            None if index.mapping().routing_required => Some(util::new_id()),
+            id => id,
+        };
+        index.check_routing(id.as_deref().unwrap_or(""), routing)?;
         // (up to the change of the index the document may turn out to be too much)
         let (id, src, doc) = guarded_reading(|| {
             let parsed: J = crate::jsonin::from_slice(src)
@@ -3754,7 +4080,7 @@ impl Server {
             out.extra.push(("caused_by".into(), J::Object(e.cause())));
             out
         };
-        let current = index.get_doc(id, routing, true)?;
+        let current = index.doc_to_update(id, routing)?;
         let shard = index.shard_of(id, routing);
         let (source, based_on, op, version) = match &current {
             Some((src, seq, ver)) => (
@@ -3769,6 +4095,11 @@ impl Server {
                     (up.clone(), None, "create", 0)
                 }
                 Some(up) => {
+                    let mut up = std::borrow::Cow::Borrowed(up);
+                    if !index.mapping().semantic.is_empty() {
+                        crate::semantic::update(self, index, up.to_mut(), None, None)?;
+                    }
+                    let up = &*up;
                     let bytes = serde_json::to_vec(up).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
                     let mut parsed = index.parse_doc(up).map_err(|mut e| {
                         e.fill_doc(Some(&bytes), id);
@@ -3779,7 +4110,6 @@ impl Server {
                         source: bytes.into(),
                         doc: parsed,
                         based_on: None,
-                        first: true,
                     });
                 }
                 None => {
@@ -3793,7 +4123,14 @@ impl Server {
                 }
             },
         };
-        let known = version > 0;
+        // (a script sees no vectors)
+        let mut source = source;
+        let semantic = !index.mapping().semantic.is_empty();
+        let old = (semantic && current.is_some()).then(|| source.clone());
+        if semantic {
+            crate::semantic::show(&mut source, false);
+        }
+        let known = current.is_some();
         let kept = if known { index.get_routing(id, routing) } else { None };
         let mut meta = vec![
             ("_index", J::String(index.name.clone())),
@@ -3816,7 +4153,10 @@ impl Server {
                 },
             )?;
         match outcome {
-            crate::painless::Outcome::Index(src) => {
+            crate::painless::Outcome::Index(mut src) => {
+                if semantic {
+                    crate::semantic::update(self, index, &mut src, old.as_ref(), None)?;
+                }
                 let bytes = serde_json::to_vec(&src).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
                 let mut parsed = index.parse_doc(&src).map_err(|mut e| {
                     e.fill_doc(Some(&bytes), id);
@@ -3831,7 +4171,6 @@ impl Server {
                     source: bytes.into(),
                     doc: parsed,
                     based_on,
-                    first: false,
                 })
             }
             crate::painless::Outcome::Delete => Ok(match based_on {
@@ -3858,7 +4197,8 @@ impl Server {
                 let script = body.get("script").filter(|s| s.is_object()).ok_or_else(|| {
                     EsError::parsing("[script] is required: {\"script\": {\"lang\": ..., \"source\": ...}}")
                 })?;
-                let lang = script.get("lang").and_then(|x| x.as_str()).unwrap_or("painless");
+                let lang = script.get("lang").and_then(|x| x.as_str());
+                let lang = lang.ok_or_else(|| EsError::illegal("must specify lang for stored script"))?;
                 if let Some(o) = script.get("options").filter(|_| lang != "mustache") {
                     let mut of = json!({"source": ""});
                     of["options"] = o.clone();
@@ -3960,6 +4300,7 @@ impl Server {
         retry_on_conflict: u32,
         cas: Option<(u64, u64)>,
     ) -> EsResult<(crate::index::OpOutcome, Option<J>)> {
+        index.check_routing(id, routing)?;
         let filter = match body.get("_source") {
             None | Some(J::Bool(false)) => None,
             Some(s) => Some(search::parse_source_of_update(s)?),
@@ -4000,10 +4341,15 @@ impl Server {
                     let read = |b: &[u8]| util::read_back::<J>(b, "the source of a document");
                     let new = match &planned {
                         Update::Write { source, .. } => Some(read(source)?),
-                        Update::Done(_) => index.get_doc(id, routing, true)?.map(|d| read(&d.0)).transpose()?,
+                        Update::Done(_) => index.doc_to_update(id, routing)?.map(|d| read(&d.0)).transpose()?,
                         Update::Delete(_) => None,
                     };
-                    Ok(new.map(|new| search::filter_source(&new, filter)))
+                    Ok(new.map(|mut new| {
+                        if !index.mapping().semantic.is_empty() {
+                            crate::semantic::show(&mut new, false);
+                        }
+                        search::filter_source(&new, filter)
+                    }))
                 })?,
             };
             let o = match planned.run(index, id, routing) {
@@ -4037,14 +4383,17 @@ impl Server {
         let Some(script) = body.get("script") else {
             return Ok(None);
         };
-        let (source, op, version) = match index.get_doc(id, routing, true)? {
+        let (source, op, version) = match index.doc_to_update(id, routing)? {
             Some((src, _, ver)) => {
                 let v = crate::jsonin::from_slice(&src).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
                 (v, "index", ver)
             }
+            None if body.get("scripted_upsert").and_then(J::as_bool) != Some(true) => {
+                return Ok(body.get("upsert").cloned())
+            }
             None => (body.get("upsert").cloned().unwrap_or_else(|| json!({})), "create", 0),
         };
-        let known = version > 0;
+        let known = op == "index";
         let kept = if known { index.get_routing(id, routing) } else { None };
         let mut meta = vec![
             ("_index", J::String(index.name.clone())),
@@ -4077,13 +4426,26 @@ impl Server {
         let doc = body.get("doc");
         let upsert = body.get("upsert");
         let doc_as_upsert = body.get("doc_as_upsert").and_then(|x| x.as_bool()).unwrap_or(false);
-        let current = index.get_doc(id, routing, true)?;
+        let current = index.doc_to_update(id, routing)?;
         // what the write must still find in the index: the version that was merged, or no document at all
         let based_on = current.as_ref().map(|(_, seq, _)| (*seq, crate::index::PRIMARY_TERM));
-        let merged = match (current, doc) {
+        // (the vectors are no part of what is compared and merged)
+        let semantic = !index.mapping().semantic.is_empty();
+        let (mut old, mut given, bare) = (None, None, doc.filter(|_| semantic).cloned());
+        let doc = match bare {
+            Some(mut d) => {
+                given = d.as_object_mut().and_then(|d| d.shift_remove(crate::semantic::KEY));
+                Some(std::borrow::Cow::Owned(d))
+            }
+            None => doc.map(std::borrow::Cow::Borrowed),
+        };
+        let mut merged = match (current, doc.as_deref()) {
             (Some((src, seq, ver)), Some(d)) => {
                 let mut cur: J =
                     crate::jsonin::from_slice(&src).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
+                if semantic {
+                    old = Some(cur.clone());
+                }
                 let changed = merge_json(&mut cur, d);
                 if !changed && body.get("detect_noop").and_then(|x| x.as_bool()).unwrap_or(true) {
                     return Ok(Update::Done(crate::index::OpOutcome {
@@ -4095,7 +4457,11 @@ impl Server {
                 cur
             }
             (None, Some(d)) if doc_as_upsert => d.clone(),
-            (None, _) if upsert.is_some() => upsert.cloned().unwrap_or(J::Null),
+            (None, _) if upsert.is_some() => {
+                // (the vectors that came with `doc` are not those of this document)
+                given = None;
+                upsert.cloned().unwrap_or(J::Null)
+            }
             (None, _) => {
                 let mut e = EsError::new(404, "document_missing_exception", format!("[{id}]: document missing"));
                 let sh = index.shard_of(id, routing);
@@ -4114,6 +4480,9 @@ impl Server {
                 ))
             }
         };
+        if semantic {
+            crate::semantic::update(self, index, &mut merged, old.as_ref(), given)?;
+        }
         let bytes = serde_json::to_vec(&merged).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
         let mut parsed = index.parse_doc(&merged).map_err(|mut e| {
             e.fill_doc(Some(&bytes), id);
@@ -4128,7 +4497,6 @@ impl Server {
             source: bytes.into(),
             doc: parsed,
             based_on,
-            first: false,
         })
     }
 
@@ -4167,6 +4535,8 @@ impl Server {
         let mut ops: Vec<Op> = Vec::new();
         let mut last_alias: Option<(String, bool)> = None;
         let mut routings: Vec<Option<String>> = Vec::new();
+        // (position of an action on an alias, the routing it gives itself)
+        let mut own_routings: Vec<(usize, String)> = Vec::new();
         // (position of the action, its `pipeline`)
         let mut op_pipelines: Vec<(usize, String)> = Vec::new();
         // (position of an update, the `_source` it answers with)
@@ -4232,6 +4602,10 @@ impl Server {
             if id.as_deref() == Some("") {
                 early.get_or_insert_with(|| EsError::illegal("if _id is specified it must not be empty"));
             }
+            // (before anything is told of the alias or index)
+            if early.is_none() {
+                early = crate::scope::check_write(self, &idx).err();
+            }
             if early.is_none() {
                 early = self.check_required(&idx, Self::required(req, m)).err();
             }
@@ -4242,9 +4616,9 @@ impl Server {
             if action == "update" {
                 op_sources.extend(source_of_line(req, m, ops.len() + 1)?.map(|s| (ops.len(), s)));
             }
-            let given = m
-                .get("routing")
-                .or(m.get("_routing"))
+            let given = ["routing", "_routing"]
+                .iter()
+                .find_map(|k| m.get(*k).filter(|r| !r.is_null()))
                 .map(|r| r.as_str().map(String::from).unwrap_or_else(|| r.to_string()))
                 .or_else(|| req.param("routing").map(String::from));
             // (the routing of an alias comes from the catalog; other targets take the given one)
@@ -4252,6 +4626,9 @@ impl Server {
                 routings.push(given);
             } else {
                 let alias = self.cat().aliases.contains_key(&idx);
+                if let Some(r) = given.as_ref().filter(|_| alias) {
+                    own_routings.push((ops.len(), r.clone()));
+                }
                 routings.push(self.write_routing(&idx, given.as_deref()).unwrap_or_else(|e| {
                     early.get_or_insert(e);
                     None
@@ -4288,6 +4665,8 @@ impl Server {
                 let at = op_pipelines.binary_search_by_key(&i, |(at, _)| *at).ok();
                 at.map(|at| op_pipelines[at].1.as_str()).or(req.param("pipeline"))
             };
+            // (documents whose pipelines took too long)
+            let mut slow = 0;
             for (i, (action, idx, id, src, _, _)) in ops.iter().enumerate() {
                 if i % crate::enrich::AHEAD == 0 {
                     let next = ops.iter().enumerate().skip(i).take(crate::enrich::AHEAD);
@@ -4304,7 +4683,7 @@ impl Server {
                     continue;
                 }
                 let requested = named(i);
-                let done = crate::ingest::apply(self, requested, idx, id.as_deref(), source);
+                let done = crate::ingest::apply_within(&mut slow, self, requested, idx, id.as_deref(), source);
                 ran |= !matches!(done, Ok(crate::ingest::Ingested::Unchanged));
                 let error = match done {
                     Ok(crate::ingest::Ingested::Unchanged) => None,
@@ -4312,8 +4691,21 @@ impl Server {
                         index,
                         id: new,
                         source: s,
-                    }) => match press.longer(source.len(), s.len()) {
-                        Ok(()) => {
+                    }) => match press.longer(source.len(), s.len()).and_then(|()| {
+                        // (the routing is that of the index or alias it goes to in the end)
+                        if &index != idx {
+                            let given = match self.cat().aliases.contains_key(idx) {
+                                true => own_routings
+                                    .binary_search_by_key(&i, |(at, _)| *at)
+                                    .ok()
+                                    .map(|at| own_routings[at].1.clone()),
+                                false => routings[i].take(),
+                            };
+                            routings[i] = self.write_routing(&index, given.as_deref())?;
+                        }
+                        Ok(index)
+                    }) {
+                        Ok(index) => {
                             replaced[i] = Some((index, new, s));
                             None
                         }
@@ -4336,6 +4728,43 @@ impl Server {
                 }
             }
             ingest_took = ran.then(|| ingest_t0.elapsed().as_millis() as u64);
+        }
+        if crate::inference::any(self) {
+            replaced.resize_with(ops.len(), || None);
+            ingest_errors.resize_with(ops.len(), || None);
+            dropped.resize(ops.len(), false);
+            let mut targets = crate::semantic::Targets::default();
+            let mut found = Vec::new();
+            for (i, (action, idx, _, src, ..)) in ops.iter().enumerate() {
+                let new = replaced[i].as_ref();
+                let (idx, src) = new.map_or((idx, *src), |(idx, _, s)| (idx, Some(s.as_slice())));
+                let Some(text) = src.filter(|_| action != "delete" && !dropped[i] && ingest_errors[i].is_none()) else {
+                    continue;
+                };
+                let index = targets.of(idx, || {
+                    crate::scope::check_write(self, idx)?;
+                    self.write_target_op(idx, action == "create", Some(text))
+                });
+                if let Some(index) = index {
+                    found.push((i, crate::semantic::Op { index, action, text }));
+                }
+            }
+            let (places, found): (Vec<usize>, Vec<_>) = found.into_iter().unzip();
+            let made = crate::semantic::prepare(self, &found, false, &mut |from, to| press.longer(from, to));
+            drop(found);
+            for (i, made) in places.into_iter().zip(made) {
+                match made {
+                    Ok(None) => {}
+                    Ok(Some(text)) => {
+                        let (idx, id) = match replaced[i].take() {
+                            Some((idx, id, _)) => (idx, id),
+                            None => (ops[i].1.clone(), ops[i].2.clone()),
+                        };
+                        replaced[i] = Some((idx, id, text));
+                    }
+                    Err(e) => ingest_errors[i] = Some(kept.keep(e)),
+                }
+            }
         }
         if crate::scope::is_limited() {
             ingest_errors.resize_with(ops.len(), || None);
@@ -4377,6 +4806,8 @@ impl Server {
             .map(|i| dropped.get(i) == Some(&true) || ingest_errors.get(i).is_some_and(|e| e.is_some()))
             .collect();
         let skipped = |i: usize| skip[i];
+        // the operations of each name, once a stream may have to be made
+        let mut by_name = None;
         // a delete makes no index, unless its version has to be kept
         let is_plain_delete = |action: &str, idx: &str, cas: &Option<(u64, u64)>| {
             action == "delete"
@@ -4413,7 +4844,15 @@ impl Server {
             };
             // (streams are created here: it may have to wait, which the threads below must not)
             if target.is_none() {
-                let docs = ops.iter().filter(|op| op.1 == *idx);
+                crate::util::in_time();
+                let of = by_name.get_or_insert_with(|| {
+                    let mut all: HashMap<&str, Vec<usize>> = HashMap::new();
+                    for (i, op) in ops.iter().enumerate() {
+                        all.entry(op.1.as_str()).or_default().push(i);
+                    }
+                    all
+                });
+                let docs = of.get(idx.as_str()).into_iter().flatten().map(|i| &ops[*i]);
                 failed.create(self, idx, docs.map(|op| (op.0 == "create", op.3)));
             }
             targets.insert(idx.as_str(), target);
@@ -4491,6 +4930,14 @@ impl Server {
             // (the operations of one window; those of the windows before are in the buffers, which have a limit)
             crate::memgov::next_part();
             let end = refused.as_ref().map_or(window.end, |r| r.0.min(window.end));
+            // (the ids made for documents that fail: their errors name them)
+            let made_ids = std::sync::Mutex::new(crate::btree::BTreeMap::<usize, String>::new());
+            let id_of_failed = |i: usize| -> String {
+                ops[i].2.clone().unwrap_or_else(|| {
+                    let mut made = made_ids.lock().unwrap_or_else(|p| p.into_inner());
+                    made.entry(i).or_insert_with(util::new_id).clone()
+                })
+            };
             let prepare = || -> Vec<Prepared> {
                 use rayon::prelude::*;
                 // (a thread that waits for the parts of a search does some of these meanwhile: the end of that search is
@@ -4529,17 +4976,21 @@ impl Server {
                                                 "[1:1] failed to parse: root must be an object",
                                             ));
                                         }
-                                        // (only a join field asks for a routing)
+                                        if index.mapping().routing_required
+                                            && routings[i].as_deref().is_none_or(str::is_empty)
+                                        {
+                                            index.check_routing(&id_of_failed(i), None)?;
+                                        }
                                         if join {
                                             crate::join::routing_check(&index, &v, routings[i].is_some()).map_err(
                                                 |mut e| {
-                                                    e.fill_doc(Some(s), ops[i].2.as_deref().unwrap_or(""));
+                                                    e.fill_doc(Some(s), &id_of_failed(i));
                                                     e
                                                 },
                                             )?;
                                         }
                                         let mut d = index.parse_doc(&v).map_err(|mut e| {
-                                            e.fill_doc(Some(s), ops[i].2.as_deref().unwrap_or(""));
+                                            e.fill_doc(Some(s), &id_of_failed(i));
                                             e
                                         })?;
                                         d.set_routing(routings[i].clone())?;
@@ -4720,13 +5171,19 @@ impl Server {
                             refused = Some((i + 1, e.clone()));
                         }
                         let e = kept.keep(e);
-                        let it = Self::item_err(idx, id.as_deref().unwrap_or(""), &e);
+                        let auto = made_ids.lock().unwrap_or_else(|p| p.into_inner()).remove(&i);
+                        let it = Self::item_err(idx, id.as_deref().or(auto.as_deref()).unwrap_or(""), &e);
                         items.push(&json!({ action.as_str(): it }), place(op));
                     }
                 }
             }
         }
-        self.after_write(req, &touched)?;
+        // (the operations are done, and their answer tells of each: a refresh that fails takes none of them back)
+        for i in &touched {
+            if let Err(e) = self.after_write(req, std::slice::from_ref(i)) {
+                rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Warn, "a refresh after a bulk failed"; index = i.name.as_str(), error = e.reason.as_str());
+            }
+        }
         let mut items = items.buf;
         items.push(b']');
         if let Some(t) = ingest_took {
@@ -4748,7 +5205,6 @@ impl Server {
         Self::check_id(id)?;
         let cas = Self::cas_param(req, if create || id.is_none() { "create" } else { "index" }, id)?;
         self.check_required(idx, Self::required(req, &J::Null))?;
-        let routing = self.write_routing(idx, req.param("routing"))?;
         // an ingest pipeline may rewrite the document, send it elsewhere or drop it
         let mut target = (idx.to_string(), id.map(String::from));
         let mut rewritten: Option<Vec<u8>> = None;
@@ -4778,11 +5234,17 @@ impl Server {
                 &mut None,
             )?;
         }
+        // (of the index or alias it goes to in the end)
+        let routing = self.write_routing(&target.0, req.param("routing"))?;
         let index = self.write_target_op(
             &target.0,
             create || target.1.is_none() && req.param("op_type") != Some("index"),
             Some(rewritten.as_deref().unwrap_or(&req.body)),
         )?;
+        let text = rewritten.as_deref().unwrap_or(&req.body);
+        if let Some(text) = crate::semantic::prepare_one(self, &index, "index", text)? {
+            rewritten = Some(text);
+        }
         let (id, o) = self.do_index(
             &index,
             target.1,
@@ -4843,9 +5305,12 @@ impl Server {
         let cas = Self::cas_param(req, "update", Some(id))?;
         let retry = util::retries(req.param("retry_on_conflict").map(J::from).as_ref())?;
         let text = update_text(req, cas, retry)?;
-        let body = guarded_reading(|| crate::updates::read(&text))?;
+        let mut body = guarded_reading(|| crate::updates::read(&text))?;
         self.check_required(idx, Self::required(req, &J::Null))?;
         let index = self.write_target(idx).map_err(EsError::closed_is_a_block)?;
+        if let Some(text) = crate::semantic::prepare_one(self, &index, "update", &text)? {
+            body = guarded_reading(|| crate::updates::read(&text))?;
+        }
         let routing = self.write_routing(idx, req.param("routing"))?;
         let (o, got) = self.do_update(&index, id, routing.as_deref(), &body, retry, cas)?;
         self.after_write(req, std::slice::from_ref(&index))?;
@@ -4867,9 +5332,11 @@ impl Server {
     fn get_doc(&self, req: &Request, idx: &str, id: &str) -> EsResult<Response> {
         let list = self.cat().resolve(idx, false)?;
         let realtime = req.param("realtime") != Some("false");
+        let given = self.write_routing(idx, req.param("routing"))?;
         for index in &list {
-            if let Some((src, seq, ver)) = index.get_doc(id, req.param("routing"), realtime)? {
-                let routing = index.get_routing(id, req.param("routing"));
+            index.check_routing(id, given.as_deref())?;
+            if let Some((src, seq, ver)) = index.get_doc(id, given.as_deref(), realtime)? {
+                let routing = index.get_routing(id, given.as_deref());
                 return found_doc(req, index, id, (&src, seq, ver, routing.as_deref()));
             }
         }
@@ -4883,9 +5350,11 @@ impl Server {
     fn get_source(&self, req: &Request, idx: &str, id: &str) -> EsResult<Response> {
         let filter = source_filter(req)?;
         let realtime = req.param("realtime") != Some("false");
+        let given = self.write_routing(idx, req.param("routing"))?;
         for index in self.cat().resolve(idx, false)? {
-            if let Some((src, _, _)) = index.get_doc(id, req.param("routing"), realtime)? {
-                return found_source(req, &index, &src, &filter);
+            index.check_routing(id, given.as_deref())?;
+            if let Some((src, _, _)) = index.get_doc(id, given.as_deref(), realtime)? {
+                return found_source(req, &index, id, &src, &filter);
             }
         }
         Err(no_source(idx, id))
@@ -4924,6 +5393,12 @@ impl Server {
             }
         }
         Ok(out)
+    }
+
+    /// Whether the caller may still read what a context was opened over: the rights may have been taken since.
+    fn still_read(&self, targets: &[Target]) -> EsResult<()> {
+        let names: crate::btree::BTreeSet<&str> = targets.iter().map(|t| t.index.name.as_str()).collect();
+        crate::scope::still_read(self, names)
     }
 
     pub(crate) fn search_body(&self, req: &Request) -> EsResult<J> {
@@ -4996,6 +5471,7 @@ impl Server {
         let c = crate::obs::clock(&trace);
         // (where the searches inside this one look)
         let within = crate::join::target_of(idx.copied(), &body);
+        let _runtime = crate::join::runtime_of(&body);
         let typed = Typed::of(&req.query, &body);
         let (rewritten, inner) =
             crate::join::with_inner(|| crate::rewrite::rewrite(self, &mut body, Some(within.as_str())));
@@ -5030,6 +5506,7 @@ impl Server {
             if let Some(sg) = &suggest {
                 crate::scope::check_suggest(self, i, sg, false)?;
             }
+            crate::scope::check_aggs(self, i, &body, false)?;
             self.cat().apply_alias_filters(i, &mut body);
         } else if let Some(pid) = body.get("pit").and_then(|p| p.get("id")).and_then(|x| x.as_str()) {
             let filter = self
@@ -5040,6 +5517,7 @@ impl Server {
             if let Some(sg) = &suggest {
                 crate::scope::check_suggest(self, crate::join::PIT, sg, filter.is_some())?;
             }
+            crate::scope::check_aggs(self, crate::join::PIT, &body, filter.is_some())?;
             if let Some(f) = filter {
                 crate::index::filter_search(&mut body, &f);
             }
@@ -5084,9 +5562,13 @@ impl Server {
                     )
                 })?;
                 if let Some(ka) = p.get("keep_alive").and_then(|x| x.as_str()) {
-                    entry.expires = Instant::now() + parse_keep_alive(ka)?;
+                    entry.keep = entry.keep.max(parse_keep_alive(ka)?);
                 }
-                entry.targets.clone()
+                entry.expires = entry.expires.max(Instant::now() + entry.keep);
+                let targets = entry.targets.clone();
+                drop(pits);
+                self.still_read(&targets)?;
+                targets
             }
             None => self.targets(idx.copied().unwrap_or("_all"), req)?,
         };
@@ -5106,11 +5588,8 @@ impl Server {
             Some(other) => return Err(EsError::illegal(format!("No search type for [{other}]"))),
         }
         let scroll = req.param("scroll").map(parse_keep_alive).transpose()?;
-        if scroll.is_some() && sreq.collapse.is_some() {
-            return Err(EsError::illegal("cannot use `collapse` in a scroll context"));
-        }
-        if scroll.is_some() && !sreq.rescore.is_empty() {
-            return Err(EsError::illegal("cannot use `rescore` in a scroll context"));
+        if scroll.is_some() {
+            check_scroll(&sreq)?;
         }
         check_result_window(&targets, &sreq, scroll.is_some())
             .map_err(|e| window_error(e, targets.first().map_or("", |t| t.index.name.as_str())))?;
@@ -5129,6 +5608,8 @@ impl Server {
             // (a `knn` section runs two shard phases under one request text)
             && sreq.knn.is_none()
             && sreq.rank.is_none()
+            // (the scores of a shard depend on the documents of the others)
+            && sreq.dfs.is_none()
             // (`children` and `parent` left the request: `joins` has what they ask)
             && joins.is_empty();
         let cache_key = cache_on.then(|| {
@@ -5259,7 +5740,7 @@ impl Server {
                 return Err(util::too_many_contexts("scroll", util::MAX_OPEN_SCROLLS));
             }
             // (they are kept for up to a day: long requests would leave no memory for any other)
-            let held = 8 * req.body.len();
+            let held = (8 * req.body.len()).max(2 * util::json_heap(&body)) + rewritten.slots.held();
             let most = match crate::memgov::GOV.ceiling() {
                 0 => usize::MAX,
                 c => c / 10,
@@ -5283,7 +5764,15 @@ impl Server {
                         ..sreq
                     }),
                     cursor: page.last().map(search::Cursor::of),
+                    fills: fills_hits.then(|| {
+                        Arc::new(Fills {
+                            slots: rewritten.slots,
+                            inner,
+                            within: within.to_string(),
+                        })
+                    }),
                     held,
+                    keep: ka,
                     expires: Instant::now() + ka,
                 },
             );
@@ -5342,7 +5831,7 @@ impl Server {
         }
         let id = scroll_id_decode(&raw_id);
         let ka = body_keep.or(req.param("scroll").map(String::from));
-        let (targets, sreq, cursor) = {
+        let (targets, sreq, cursor, fills) = {
             let mut sc = self
                 .scrolls
                 .lock()
@@ -5357,9 +5846,10 @@ impl Server {
                 )
             })?;
             if let Some(k) = &ka {
-                s.expires = Instant::now() + parse_keep_alive(k)?;
+                s.keep = s.keep.max(parse_keep_alive(k)?);
             }
-            (s.targets.clone(), s.req.clone(), s.cursor.clone())
+            s.expires = s.expires.max(Instant::now() + s.keep);
+            (s.targets.clone(), s.req.clone(), s.cursor.clone(), s.fills.clone())
         };
         let mut sreq = SearchReq::clone(&sreq);
         sreq.names = Default::default();
@@ -5367,7 +5857,15 @@ impl Server {
         sreq.aggs = None;
         sreq.track_total = sreq.track_total.or(Some(10_000));
         crate::obs::stage(&trace, 0, "plan", c, || json!({"part": "scroll context"}));
-        let (mut out, page) = search::with_serialized_hits(|| search::search(&targets, &sreq, &self.pool))?;
+        let run = || search::search(&targets, &sreq, &self.pool);
+        let (mut out, page) = match &fills {
+            Some(_) => run()?,
+            None => search::with_serialized_hits(run)?,
+        };
+        if let Some(f) = &fills {
+            crate::percolate::fill_hits(&mut out, &f.slots);
+            crate::join::fill_inner_hits(self, &f.within, &mut out, &f.inner)?;
+        }
         out["_scroll_id"] = J::String(raw_id);
         let answer = ok(with_took_first(out, t0))?;
         // (last: the hits of an answer that was not made come again)
@@ -5441,6 +5939,7 @@ impl Server {
                 targets,
                 owner: crate::scope::owner(),
                 alias_filter,
+                keep: keep_alive,
                 expires: Instant::now() + keep_alive,
             },
         );
@@ -5549,10 +6048,21 @@ impl Server {
             let body = lines
                 .next()
                 .ok_or_else(|| EsError::illegal("msearch: missing body line"))?;
-            let index = header.get("index").map(|x| match x {
-                J::Array(a) => a.iter().filter_map(|s| s.as_str()).collect::<Vec<_>>().join(","),
-                other => other.as_str().unwrap_or("").to_string(),
-            });
+            let word = |x: &J| match x {
+                J::String(_) | J::Number(_) | J::Bool(_) => Ok(crate::mapping::json_word(x)),
+                _ => Err(EsError::illegal(
+                    "the [index] of a search of _msearch is a name or a list of names",
+                )),
+            };
+            let index = ["index", "indices"]
+                .iter()
+                .find_map(|k| header.get(*k).filter(|x| !x.is_null()));
+            let index = index
+                .map(|x| match x {
+                    J::Array(a) => Ok(a.iter().map(word).collect::<EsResult<Vec<_>>>()?.join(",")),
+                    one => word(one),
+                })
+                .transpose()?;
             let sub = Request {
                 method: "POST".into(),
                 path: String::new(),
@@ -5564,6 +6074,8 @@ impl Server {
             let pit = crate::scope::is_limited()
                 && crate::jsonin::from_slice::<J>(body).is_ok_and(|b| b.get("pit").is_some_and(|p| p.is_object()));
             // (a point in time goes without an index: its owner is checked)
+            // (the names are looked up with the options of this search)
+            let _options = crate::ixopts::enter_search(&sub)?;
             let target = if pit && target.is_none() {
                 Ok(None)
             } else {
@@ -5578,7 +6090,6 @@ impl Server {
                 })
             };
             // (each search is as much as a request)
-            let _options = crate::ixopts::enter_search(&sub)?;
             let r = crate::util::names_anew(r);
             match r {
                 // (the response goes in as it is: a whole `_source` is the stored text)
@@ -5607,6 +6118,10 @@ impl Server {
     fn term_stats(&self, req: &Request, idx: &str) -> EsResult<Response> {
         let field = req.param("field").unwrap_or("");
         let term = req.param("term").unwrap_or("");
+        let is_text = |i: &Arc<Index>| i.mapping().get(field).is_none_or(|f| f.ty.is_text());
+        if !self.cat().resolve(idx, false)?.iter().all(is_text) {
+            return Err(EsError::illegal(format!("field [{field}] is not a field of text")));
+        }
         let mut out = Vec::new();
         // (the numbers are those of whole segments)
         if self.cat().alias_filters(idx).values().any(Option::is_some) {
@@ -5647,7 +6162,9 @@ impl Server {
             (None, None, None) => return Ok(None),
             // the filters of a normalizer: the text is one token
             (None, filter, _) => {
-                for f in filter.and_then(|f| f.as_array()).into_iter().flatten() {
+                // (one filter needs no list)
+                let filters = filter.map(|f| f.as_array().map_or(std::slice::from_ref(f), |a| &a[..]));
+                for f in filters.into_iter().flatten() {
                     let name = f.as_str().or_else(|| f["type"].as_str()).unwrap_or("");
                     // (a filter of the index: its type)
                     let of_index = match (f.as_str(), idx) {
@@ -5678,6 +6195,7 @@ impl Server {
             "filter": list(part("filter")),
             "char_filter": list(part("char_filter")),
         });
+        let mut shingles = None;
         let mut files = crate::analysis_files::collect(&own)?;
         let mut def = json!({});
         let unknown = |e: EsError| crate::analysis::unknown_global(&e).unwrap_or(e);
@@ -5689,7 +6207,14 @@ impl Server {
                     def[kind] = s.analysis.get(kind).cloned().unwrap_or(json!({}));
                 }
                 files = s.analysis_files.updated(&files);
+                let mut flat = crate::btree::BTreeMap::new();
+                crate::mapping::flatten_settings("", &s.raw, &mut flat);
+                shingles = shingle_diff(&flat);
             }
+        }
+        let inline = own["filter"].as_array().into_iter().flatten();
+        for d in inline.filter(|d| d.get("type").is_some_and(|t| t == "shingle")) {
+            crate::analysis::check_shingles(d, shingles.unwrap_or(crate::analysis::MAX_SHINGLE_DIFF))?;
         }
         def["analyzer"] = json!({"_adhoc": own});
         let registry = crate::analysis::Registry::new(&def, crate::analysis::VERSION, &files);
@@ -5726,7 +6251,7 @@ impl Server {
                 let mut one = crate::mapping::Mapping::from_json(
                     &json!({"properties": {"k": {"type": "keyword", "normalizer": name}}}),
                 )?;
-                one.resolve(&settings.analysis, settings.analysis_version)?;
+                one.resolve(&settings)?;
                 one.get("k").cloned()
             }
             (None, Some(f)) => index.mapping().get(f).filter(|d| !d.norm_ops.is_empty()).cloned(),
@@ -6139,8 +6664,6 @@ enum Update {
         doc: crate::index::ParsedDoc,
         /// the version it was made from
         based_on: Option<(u64, u64)>,
-        /// the `upsert` document as it is
-        first: bool,
     },
     Delete((u64, u64)),
     Done(crate::index::OpOutcome),
@@ -6149,17 +6672,8 @@ enum Update {
 impl Update {
     fn run(self, index: &Index, id: &str, routing: Option<&str>) -> EsResult<crate::index::OpOutcome> {
         match self {
-            Update::Write {
-                source,
-                doc,
-                based_on,
-                first,
-            } => {
-                let mut o = index.index_doc(id.to_string(), source, doc, based_on.is_none(), based_on)?;
-                if o.version > 1 && !first {
-                    o.result = OpResult::Updated;
-                }
-                Ok(o)
+            Update::Write { source, doc, based_on } => {
+                index.index_doc(id.to_string(), source, doc, based_on.is_none(), based_on)
             }
             Update::Delete(cas) => index.delete_doc_cas(id, routing, Some(cas)),
             Update::Done(o) => Ok(o),
@@ -6174,7 +6688,9 @@ pub(crate) use crate::cat::shown_bytes as format_bytes;
 pub fn filter_path(v: J, spec: &str) -> J {
     let (mut inc, mut exc): (Vec<Vec<String>>, Vec<Vec<String>>) = (Vec::new(), Vec::new());
     let split = |p: &str| {
-        let mut parts: Vec<String> = p.split('.').map(String::from).collect();
+        // (`\.` is a dot of a name)
+        let p = p.replace("\\.", "\0");
+        let mut parts: Vec<String> = p.split('.').map(|s| s.replace('\0', ".")).collect();
         // (`**.**` takes what `**` does)
         parts.dedup_by(|a, b| a == "**" && b == "**");
         parts
@@ -6207,6 +6723,7 @@ fn fp_start(paths: &[Vec<String>]) -> Vec<FpAt> {
 fn fp_step(paths: &[Vec<String>], at: &[FpAt], key: &str) -> (bool, Vec<FpAt>) {
     let mut full = false;
     let mut rest = Vec::new();
+    crate::util::paced(1 + at.len());
     for &(p, i) in at {
         let path = &paths[p];
         let mut i = i;
@@ -6667,6 +7184,7 @@ mod server_tests {
             assert_eq!(call(&s, "PUT", "/w/_settings", &body).0, 200);
             assert_eq!(replicas(), json!(n));
         }
+        let _ = std::fs::remove_dir_all(_dir);
     }
 
     /// Words of files are taken when an index is made; afterwards only `_reload_search_analyzers` reads them.
@@ -7828,7 +8346,7 @@ mod server_tests {
             200
         );
         let (st, r) = call(&s, "POST", "/_bulk", &bulk_body("a", 50));
-        assert_eq!((st, r["errors"].clone()), (200, J::Bool(false)));
+        assert_eq!((st, r["errors"].clone()), (200, J::Bool(false)), "{r}");
         assert_eq!(
             call(&s, "POST", "/a/_count", "").1["count"],
             json!(0),
@@ -8045,6 +8563,7 @@ mod server_tests {
         assert!(st == 201 || st == 200, "{r}");
         // a removed copy restarts numbering from zero (it used to continue at u64::MAX and wrap)
         assert_eq!(r["_seq_no"], json!(0), "{r}");
+        let _ = std::fs::remove_dir_all(_dir);
     }
 
     #[test]
@@ -9462,8 +9981,8 @@ mod server_tests {
         };
         let (status, v) = fail(json!({"terms": {"field": "k", "order": {"nope": "asc"}}}));
         assert_eq!(
-            (status, &v["error"]["root_cause"][0]["type"]),
-            (400, &json!("invalid_path"))
+            (status, &v["error"]["caused_by"]["type"]),
+            (400, &json!("illegal_argument_exception"))
         );
         let (status, v) = fail(json!({"geo_line": {"point": {"field": "k"}, "sort": {"field": "k"}}}));
         assert_eq!((status, &v["error"]["type"]), (403, &json!("security_exception")));
@@ -9954,6 +10473,23 @@ mod server_tests {
         );
         assert_eq!(r["timed_out"], json!(false));
         assert_eq!(search(json!({"timeout": "soon"})).0, 400);
+        // (a zero needs no unit)
+        assert_eq!(search(json!({"timeout": 0})).0, 200);
+        // small things that were taken for something else
+        assert_eq!(search(json!({"sort": [{"n": {"mode": "MAX"}}]})).0, 200);
+        assert_eq!(search(json!({"query": {"regexp": {"k": "k0|"}}})).0, 400);
+        assert_eq!(
+            search(json!({"query": {"span_not": {"include": {"span_term": {"t": "fox"}},
+            "exclude": {"span_term": {"t": "dog"}}, "dist": 1, "pre": 1}}}))
+            .0,
+            400
+        );
+        let bang = |q: &str| {
+            search(json!({"query": {"query_string": {"query": q, "default_field": "t"}}})).1["hits"]["total"].clone()
+        };
+        assert_eq!(bang("fox!quick"), bang("fox NOT quick"));
+        assert_eq!(call(&s, "POST", "/q/_field_caps", r#"{"fields":[]}"#).0, 400);
+        assert_eq!(call(&s, "PUT", "/_scripts/x", r#"{"script":{"source":"1"}}"#).0, 400);
         // unknown options are still refused
         assert_eq!(search(json!({"no_such_option": 1})).0, 400);
         let _ = std::fs::remove_dir_all(dir);
@@ -11230,7 +11766,7 @@ mod server_tests {
         let m = &r["m"]["mappings"];
         assert_eq!((&m["_meta"], &m["dynamic"]), (&json!({"v": 1}), &json!("strict")));
         let p = &m["properties"];
-        assert_eq!(p["sf"], json!({"type": "scaled_float", "scaling_factor": 100}));
+        assert_eq!(p["sf"], json!({"type": "scaled_float", "scaling_factor": 100.0}));
         for (field, ty) in [
             ("dn", "date_nanos"),
             ("w", "wildcard"),

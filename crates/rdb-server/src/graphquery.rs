@@ -532,9 +532,100 @@ fn or(mut ways: Vec<SpanQ>) -> SpanQ {
 }
 
 impl ShardCtx<'_> {
+    /// `split_queries_on_whitespace` of a keyword: a `match` with several words is one of each of them.
+    fn words_of_keyword(&self, f: &FieldDef, q: &Q) -> EsResult<Option<Q>> {
+        let root = f
+            .hidden
+            .then(|| self.mapping.get(&f.source_path))
+            .flatten()
+            .unwrap_or(f);
+        let split = root.extra.get("split_queries_on_whitespace") == Some(&serde_json::Value::Bool(true));
+        let (query, and, msm, boost) = match q {
+            Q::Match {
+                query,
+                and,
+                msm,
+                boost,
+                analyzer: None,
+                ..
+            } => (query, and, msm, boost),
+            Q::BoolPrefix { query, boost, more, .. } if more.analyzer.is_none() => (query, &more.and, &more.msm, boost),
+            _ => return Ok(None),
+        };
+        // (Elasticsearch splits no text for a field with a normalizer)
+        let split = split && root.normalizer.is_none();
+        if !split || !query.contains(crate::folding::is_space) {
+            return Ok(None);
+        }
+        let list: Vec<&str> = query
+            .split(crate::folding::is_space)
+            .filter(|w| !w.is_empty())
+            .take(crate::query::limits::MAX_CLAUSE_COUNT + 1)
+            .collect();
+        crate::query::limits::check_clauses(list.len())?;
+        // (without the text: it is as long as all words together)
+        let mut form = match q {
+            Q::Match { .. } | Q::BoolPrefix { .. } => q.clone(),
+            _ => return Ok(None),
+        };
+        match &mut form {
+            Q::Match { query, msm, boost, .. } => (*query, *msm, *boost) = (String::new(), None, 1.0),
+            Q::BoolPrefix { query, boost, .. } => (*query, *boost) = (String::new(), 1.0),
+            _ => {}
+        }
+        let one = |word: &str| {
+            let mut one = form.clone();
+            if let Q::Match { query, .. } | Q::BoolPrefix { query, .. } = &mut one {
+                *query = word.to_string();
+            }
+            one
+        };
+        let words: Vec<Q> = match (q, list.split_last()) {
+            (Q::BoolPrefix { field, .. }, Some((last, before))) => {
+                let whole = |w: &&str| match q {
+                    Q::BoolPrefix { more, .. } if more.is_fuzzy() => Q::Fuzzy {
+                        field: field.clone(),
+                        value: w.to_string(),
+                        fuzz: more.fuzz.clone(),
+                        prefix_length: more.prefix_length,
+                        max_expansions: more.max_expansions,
+                        transpositions: more.transpositions,
+                        boost: 1.0,
+                    },
+                    _ => Q::Term {
+                        field: field.clone(),
+                        value: serde_json::Value::String(w.to_string()),
+                        boost: 1.0,
+                    },
+                };
+                let ended = query.ends_with(crate::folding::is_space);
+                let last = if ended { whole(last) } else { one(last) };
+                before.iter().map(whole).chain(std::iter::once(last)).collect()
+            }
+            _ => list.iter().map(|w| one(w)).collect(),
+        };
+        if words.is_empty() {
+            return Ok(Some(Q::MatchNone));
+        }
+        // (a query of one word is that word)
+        let msm = msm.clone().filter(|_| words.len() > 1);
+        let (must, should) = if *and { (words, vec![]) } else { (vec![], words) };
+        Ok(Some(Q::Bool {
+            must,
+            filter: vec![],
+            should,
+            must_not: vec![],
+            msm,
+            boost: *boost,
+        }))
+    }
+
     /// What a query on a `sparse_vector` field stands for, and a full-text query when its text gives a token graph; `None` when it does not, and the
     /// query is one of a plain row of words.
     pub(crate) fn graph_query(&self, q: &Q) -> EsResult<Option<Q>> {
+        if let Some(s) = crate::semantic::form(self, q)? {
+            return Ok(Some(s));
+        }
         if let Some(s) = crate::sparse::form(self, q) {
             return Ok(Some(s));
         }
@@ -568,10 +659,16 @@ impl ShardCtx<'_> {
             } => (field, query, more.analyzer.as_deref(), *boost),
             _ => return Ok(None),
         };
-        let Some(f) = self.mapping.get(field).filter(|f| f.ty.is_text()) else {
+        let Some(f) = self.mapping.get(field) else {
             return Ok(None);
         };
-        let an = self.search_analyzer(f, analyzer)?;
+        if !f.ty.is_text() {
+            return self.words_of_keyword(f, q);
+        }
+        let an = match q {
+            Q::MatchPhrase { .. } | Q::MatchPhrasePrefix { .. } => self.phrase_analyzer(f, analyzer)?,
+            _ => self.search_analyzer(f, analyzer)?,
+        };
         if let Q::BoolPrefix { more, .. } = q {
             // a word with something after it (a space, a stop word) is a whole word, not the start of one; only a
             // text that is a graph takes its last part for a prefix in any case
@@ -582,10 +679,10 @@ impl ShardCtx<'_> {
                     field: field.clone(),
                     query: text.clone(),
                     and: more.and,
-                    fuzz: Fuzz::None,
-                    prefix_length: 0,
-                    max_expansions: 50,
-                    transpositions: true,
+                    fuzz: more.fuzz.clone(),
+                    prefix_length: more.prefix_length,
+                    max_expansions: more.max_expansions.max(1),
+                    transpositions: more.transpositions,
                     msm: more.msm.clone(),
                     boost,
                     analyzer: more.analyzer.clone(),
@@ -593,12 +690,15 @@ impl ShardCtx<'_> {
                 }));
             }
         }
+        let fuzzy = matches!(q, Q::BoolPrefix { more, .. } if more.is_fuzzy());
         // (the shingle fields of `search_as_you_type` count words their own way)
-        if f.shingle != 0 {
-            return Ok(None);
-        }
-        let Some(toks) = stacked(&an, text) else {
-            return Ok(None);
+        let toks = match stacked(&an, text).filter(|_| f.shingle == 0) {
+            Some(toks) => toks,
+            None if fuzzy => {
+                let size = if f.shingle == 255 { 0 } else { f.shingle };
+                toks_of(crate::text::shingle_for(size, an.analyze(text)), true)
+            }
+            None => return Ok(None),
         };
         let mut b = Builder {
             ctx: self,
@@ -635,7 +735,13 @@ impl ShardCtx<'_> {
                 b.max_expansions = *max_expansions;
                 b.build(toks, Kind::PhrasePrefix(*slop), false, None)?
             }
-            Q::BoolPrefix { more, .. } => b.build(toks, Kind::BooleanPrefix, more.and, more.msm.clone())?,
+            Q::BoolPrefix { more, .. } => {
+                b.fuzz = more.fuzz.clone();
+                b.prefix_length = more.prefix_length;
+                b.max_expansions = more.max_expansions;
+                b.transpositions = more.transpositions;
+                b.build(toks, Kind::BooleanPrefix, more.and, more.msm.clone())?
+            }
             _ => None,
         }
         .unwrap_or(Q::MatchNone);
@@ -675,12 +781,9 @@ mod tests {
     #[test]
     fn an_empty_graph_has_no_parts() {
         // (the way of the second token ends nowhere)
-        for g in [Graph::new(Vec::new()), Graph::new(toks("a:1:3"))] {
-            let _ = g.has_side_path(0);
-            if g.is_empty() {
-                assert!(g.parts().unwrap().is_empty());
-            }
-        }
+        let g = Graph::new(toks("a:1:2 b:1:3"));
+        assert!(g.is_empty() && !g.has_side_path(0));
+        assert!(g.parts().unwrap().is_empty());
     }
 
     #[test]

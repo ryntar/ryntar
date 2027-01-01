@@ -83,6 +83,18 @@ fn roots(pem: &[u8], what: &str, path: &Path) -> Result<RootCertStore, String> {
     Ok(store)
 }
 
+/// For connections to servers whose certificates one of the authorities in the PEM file `ca` has signed.
+pub(crate) fn trusting(ca: &Path) -> Result<Arc<ClientConfig>, String> {
+    let pem = std::fs::read(ca).map_err(|e| format!("TLS: cannot read the CA file [{}]: {e}", ca.display()))?;
+    let builder = ClientConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("TLS: {e}"))?;
+    let conf = builder
+        .with_root_certificates(roots(&pem, "CA", ca)?)
+        .with_no_client_auth();
+    Ok(Arc::new(conf))
+}
+
 /// One DER element: its tag, its contents and what follows it.
 fn der(b: &[u8]) -> Option<(u8, &[u8], &[u8])> {
     let (&tag, b) = b.split_first()?;
@@ -161,7 +173,8 @@ fn now() -> i64 {
 fn build(conf: &TlsConfig, f: &Files) -> Result<Active, Unusable> {
     let chain = certificates(&f.cert, "certificate", &conf.cert)?;
     let key = PrivateKeyDer::from_pem_slice(&f.key).map_err(|e| {
-        let encrypted = f.key.windows(21).any(|w| w == b"ENCRYPTED PRIVATE KEY");
+        // (`BEGIN ENCRYPTED PRIVATE KEY`, or `Proc-Type: 4,ENCRYPTED` of OpenSSL)
+        let encrypted = f.key.windows(9).any(|w| w == b"ENCRYPTED");
         let why = match e {
             _ if encrypted => "the key is encrypted: store it without a passphrase".to_string(),
             rustls::pki_types::pem::Error::NoItemsFound => "it holds no private key in PEM format".into(),
@@ -203,7 +216,13 @@ fn build(conf: &TlsConfig, f: &Files) -> Result<Active, Unusable> {
     let mut server = builder.with_single_cert(chain.clone(), key.clone_key()).map_err(fail)?;
     server.alpn_protocols = vec![b"http/1.1".to_vec(), b"http/1.0".to_vec()];
     // sessions are resumed by tickets: clients that connect for every request skip most of the handshake
-    server.ticketer = rustls::crypto::ring::Ticketer::new().map_err(fail)?;
+    if f.client_ca.is_none() {
+        server.ticketer = rustls::crypto::ring::Ticketer::new().map_err(fail)?;
+    } else {
+        // (but the certificate of a client is looked at in a whole handshake only: it may have expired since)
+        server.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+        server.send_tls13_tickets = 0;
+    }
     let client = match (&f.ca, &conf.ca) {
         (Some(pem), Some(path)) => Some(Arc::new(
             ClientConfig::builder_with_provider(provider())

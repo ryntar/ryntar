@@ -201,7 +201,7 @@ impl Digest {
             let q = q.clamp(1e-15, 1.0 - 1e-15);
             delta / z * (q / (1.0 - q)).ln()
         };
-        let mut out: Vec<(f64, f64)> = Vec::with_capacity(delta as usize * 2);
+        let mut out: Vec<(f64, f64)> = Vec::with_capacity((delta as usize * 2).min(all.len()));
         let mut done = 0.0;
         let (mut mean, mut weight) = all[0];
         let mut k_start = k(0.0);
@@ -219,6 +219,7 @@ impl Digest {
             }
         }
         out.push((mean, weight));
+        out.shrink_to_fit();
         self.centroids = out;
     }
 
@@ -241,14 +242,18 @@ impl Digest {
         dev.quantile(0.5)
     }
 
-    /// The outermost values inside the fences `[lo, hi]` (the whiskers of a box plot). An approximate
-    /// sketch answers with the means of its outermost centroids inside the fences.
+    /// The whiskers of a box plot as Elasticsearch finds them: the least value above the fence `lo` (whatever `hi` is),
+    /// and the largest up to `hi`; NaN and negative infinity where there is none. An approximate sketch answers with the
+    /// means of its centroids.
     pub fn whiskers(&self, lo: f64, hi: f64) -> (f64, f64) {
-        let mut out = (f64::INFINITY, f64::NEG_INFINITY);
+        let mut out = (f64::NAN, f64::NEG_INFINITY);
         let points = self.vals.iter().copied().chain(self.centroids.iter().map(|c| c.0));
         for v in points.chain([self.min, self.max]) {
-            if v >= lo && v <= hi {
-                out = (lower(out.0, v), higher(out.1, v));
+            if v > lo && !(out.0 <= v) {
+                out.0 = v;
+            }
+            if v <= hi {
+                out.1 = higher(out.1, v);
             }
         }
         out
@@ -256,20 +261,32 @@ impl Digest {
 
     /// The value at quantile `q` (0..=1); `None` for an empty sketch.
     pub fn quantile(&mut self, q: f64) -> Option<f64> {
+        self.settle();
+        self.quantile_of(q)
+    }
+
+    /// Puts what it holds in order, once for all the points that are asked of it then.
+    pub fn settle(&mut self) {
+        if self.centroids.is_empty() {
+            self.vals.sort_unstable_by(|a, b| a.total_cmp(b));
+        } else if self.is_loose() {
+            self.compress();
+        }
+    }
+
+    /// [`Digest::quantile`] of a sketch that is in order ([`Digest::settle`]).
+    pub fn quantile_of(&self, q: f64) -> Option<f64> {
+        crate::util::paced(1 + self.centroids.len());
         let q = q.clamp(0.0, 1.0);
         if self.centroids.is_empty() {
             if self.vals.is_empty() {
                 return None;
             }
-            self.vals.sort_unstable_by(|a, b| a.total_cmp(b));
             let index = q * (self.vals.len() - 1) as f64;
             let low = index.floor() as usize;
             let high = index.ceil() as usize;
             let w = index - low as f64;
             return Some(self.vals[low] + (self.vals[high] - self.vals[low]) * w);
-        }
-        if self.is_loose() {
-            self.compress();
         }
         let c = &self.centroids;
         let n = c.len();
@@ -326,11 +343,17 @@ impl Digest {
     /// The fraction of values below `x`, interpolated between the values as Elasticsearch does (those equal to the
     /// smallest or the largest count half); `None` for an empty sketch.
     pub fn cdf(&mut self, x: f64) -> Option<f64> {
+        self.settle();
+        self.cdf_of(x)
+    }
+
+    /// [`Digest::cdf`] of a sketch that is in order ([`Digest::settle`]).
+    pub fn cdf_of(&self, x: f64) -> Option<f64> {
+        crate::util::paced(1 + self.centroids.len());
         if self.centroids.is_empty() {
             if self.vals.is_empty() {
                 return None;
             }
-            self.vals.sort_unstable_by(|a, b| a.total_cmp(b));
             let v = &self.vals;
             let below = v.partition_point(|v| *v < x);
             let not_above = v.partition_point(|v| *v <= x);
@@ -348,18 +371,25 @@ impl Digest {
             let part = (x - (v[i] - left)) / (v[i] + right - (v[i] - left));
             return Some(((i as f64 + part) / v.len() as f64).max(0.0));
         }
-        if self.is_loose() {
-            self.compress();
-        }
         if x < self.min {
             return Some(0.0);
         }
-        if x >= self.max {
+        if x > self.max {
             return Some(1.0);
         }
         // cumulative weight at the centre of each centroid, interpolated linearly between centres
         let c = &self.centroids;
         let total: f64 = c.iter().map(|w| w.1).sum();
+        if x == self.min || x == self.max {
+            // (those equal to it count half; one there is at least)
+            let of = |there: &dyn Fn(f64) -> bool| c.iter().filter(|w| there(w.0)).map(|w| w.1).sum::<f64>();
+            let equal = of(&|mean| mean == x).max(1.0);
+            let part = match x == self.min {
+                true => equal / 2.0,
+                false => total - equal / 2.0,
+            };
+            return Some(part / total);
+        }
         let (mut prev_x, mut prev_w) = (self.min, 0.0);
         let mut so_far = 0.0;
         for &(mean, w) in c {

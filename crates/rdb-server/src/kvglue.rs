@@ -43,7 +43,7 @@ pub fn carve_memory(cfg: &mut Config) -> Result<(), Error> {
         return Ok(());
     };
     SHARED.store(0, Ordering::Relaxed);
-    if kv + (64 << 20) > full {
+    if kv.saturating_add(64 << 20) > full {
         return Err(Error::Config(format!(
             "kv maxmemory ({kv} bytes) leaves less than 64MB of memory_limit ({full} bytes)"
         )));
@@ -135,6 +135,39 @@ fn change(node: &crate::cluster::Node, s: &crate::cluster::CState, key: &str, to
         .unwrap_or(false)
 }
 
+/// In `always` a write is acknowledged once a replica has it. A primary without one goes on alone, but the state says so
+/// first (`alone`): a replica that comes back, or was still taking the keys, is behind then, and does not take its place
+/// before it was waited for ([`COME_BACK`]). Else what was acknowledged meanwhile would be gone.
+fn tell_alone(kv: &rdb_kv::Kv, node: &crate::cluster::Node, s: &crate::cluster::CState, key: &str) {
+    if kv.cfg.min_replicas == 0 || kv.is_leaving() {
+        return;
+    }
+    let Some(entry) = s.meta.get("kv").and_then(|m| m.get(key)) else {
+        return;
+    };
+    let mut e = (**entry).clone();
+    let said = e["alone"] == json!(true);
+    if kv.repl.ready() == 0 {
+        // (said or not: the state of this node may be an old one, the masters have the word)
+        if !kv.alone.load(Ordering::SeqCst) {
+            e["alone"] = json!(true);
+            if change(node, s, key, Some(e)) {
+                kv.alone.store(true, Ordering::SeqCst);
+                rdb_common::log!(Module::Core, Level::Warn, "kv: this primary has no replica: no other node takes its place before it was waited for"; seconds = COME_BACK.as_secs());
+            }
+        }
+    } else if said {
+        // (from here on a write waits for a replica. Those acknowledged before this are all up to the end)
+        kv.alone.store(false, Ordering::SeqCst);
+        if kv.repl.wait(kv.repl.end(), 1, Some(Duration::from_secs(1))) > 0 {
+            if let Some(o) = e.as_object_mut() {
+                o.remove("alone");
+            }
+            change(node, s, key, Some(e));
+        }
+    }
+}
+
 /// Before this node leaves the cluster: it takes no more writes, and waits until a replica has the last of them. The
 /// state then says that its shard may go to another node at once. A node that just left could still take writes for
 /// the rest of its lease, while the next primary took others. A replica that is still taking the keys is waited for until
@@ -186,6 +219,10 @@ pub(crate) fn leave(kv: &rdb_kv::Kv, node: &crate::cluster::Node, end: Instant) 
     if let Some(mut e) = entry.filter(|e| e["node"] == json!(node.conf.id)) {
         // (a node behind this takes the shard only when this one does not come back)
         e["off"] = json!(end);
+        if let Some(o) = e.as_object_mut() {
+            // (the offset says it better)
+            o.remove("alone");
+        }
         if followed {
             e["left"] = json!(true);
         }
@@ -577,9 +614,13 @@ fn index_hashes(core: &Core, kv: &rdb_kv::Kv, changes: Vec<HashChange>) -> NotIn
         }
     }
     let (again, refused) = (&mut out.again, &mut out.refused);
+    // documents of hashes that their index takes no more
+    let mut old: Vec<HashChange> = Vec::new();
     let mut parts = vec![mine];
     // (so many requests are made smaller: a server that has no memory at all is not asked for each hash)
     let mut halves = 16;
+    // large hashes there was no memory for: the others go on without them, and before them the next time
+    let mut held: Vec<HashChange> = Vec::new();
     while let Some(mut part) = parts.pop() {
         if part.is_empty() {
             continue;
@@ -626,6 +667,10 @@ fn index_hashes(core: &Core, kv: &rdb_kv::Kv, changes: Vec<HashChange>) -> NotIn
             }
             Err((_, e)) => {
                 rdb_common::log!(Module::Ingest, Level::Warn, "kv: indexing hashes failed, it is tried again"; error = e.as_str());
+                if part.len() == 1 && held.len() < 2 && !parts.is_empty() {
+                    held.append(&mut part);
+                    continue;
+                }
                 again.append(&mut part);
                 // (memory is short whatever is asked for, and that took half a minute to find out: the rest waits, too)
                 again.extend(parts.drain(..).flatten());
@@ -642,8 +687,32 @@ fn index_hashes(core: &Core, kv: &rdb_kv::Kv, changes: Vec<HashChange>) -> NotIn
                 0..=299 | 404 if item["error"].is_null() => {}
                 429 | 500.. => again.push(c),
                 _ if is_shut(&item["error"]) => again.push(c),
-                _ => refused.push(&c, || item["error"].to_string()),
+                _ => {
+                    refused.push(&c, || item["error"].to_string());
+                    // (what the hash was before is not what it is)
+                    if !c.gone {
+                        old.push(c);
+                    }
+                }
             }
+        }
+    }
+    again.append(&mut held);
+    for part in old.chunks(1000) {
+        let mut lines = Vec::new();
+        for c in part {
+            let delete = json!({"delete": {"_index": *c.index, "_id": text(&c.key)}});
+            lines.extend(delete.to_string().into_bytes());
+            lines.push(b'\n');
+        }
+        // (404: there was none)
+        let stays = |i: &J| !i["delete"]["error"].is_null();
+        let done = bulk(core, lines).map_err(|(_, e)| e).and_then(|r| {
+            let failed = r["items"].as_array().into_iter().flatten().find(|i| stays(i));
+            failed.map_or(Ok(()), |i| Err(i["delete"]["error"].to_string()))
+        });
+        if let Err(e) = done {
+            rdb_common::log!(Module::Ingest, Level::Warn, "kv: the documents of hashes that an index refused stay as they were"; error = e.as_str());
         }
     }
     out
@@ -666,12 +735,14 @@ fn stale_docs(core: &Core, kv: &rdb_kv::Kv, over: &dyn Fn() -> bool, each: &mut 
             &[("scroll", "5m")],
             serde_json::to_vec(&first).unwrap_or_default(),
         );
+        let mut last = J::Null;
         loop {
             if st >= 300 {
                 // (no such index: nothing was indexed yet)
-                whole &= st == 404;
+                whole &= v["error"]["type"] == "index_not_found_exception";
                 break;
             }
+            last = v["_scroll_id"].clone();
             whole &= v["_shards"]["failed"].as_u64().unwrap_or(0) == 0;
             let hits = v["hits"]["hits"].as_array().cloned().unwrap_or_default();
             if hits.is_empty() || over() {
@@ -701,7 +772,7 @@ fn stale_docs(core: &Core, kv: &rdb_kv::Kv, over: &dyn Fn() -> bool, each: &mut 
                 serde_json::to_vec(&next).unwrap_or_default(),
             );
         }
-        if let Some(id) = v["_scroll_id"].as_str() {
+        if let Some(id) = last.as_str() {
             let b = serde_json::to_vec(&json!({ "scroll_id": id })).unwrap_or_default();
             ask(core, "DELETE", "/_search/scroll", &[], b);
         }
@@ -787,7 +858,8 @@ fn indexer(core: Weak<Core>, kv: Arc<rdb_kv::Kv>, p: Arc<Pending>, stop: Arc<Ato
                 index_hashes(&core, &kv, gone).keep(&kv, &p);
             };
             let whole = || Ok(stale_docs(&core, &kv, &over, &mut each));
-            if !crate::api::guarded_reading(whole).unwrap_or(false) && !over() {
+            // (one that was broken off has not seen all, and must not pass for done at the end)
+            if !crate::api::guarded_reading(whole).unwrap_or(false) || over() {
                 look.push(std::time::Instant::now() + Duration::from_secs(10));
             }
         }
@@ -1314,8 +1386,7 @@ impl Records {
 /// None when the module at `addr` does not answer.
 fn records_of(addr: &str, auth: Option<&(String, String)>) -> Option<Records> {
     use std::io::{BufRead, BufReader, Write};
-    let sa = std::net::ToSocketAddrs::to_socket_addrs(addr).ok()?.next()?;
-    let s = std::net::TcpStream::connect_timeout(&sa, Duration::from_secs(1)).ok()?;
+    let s = rdb_kv::proxy::dial(addr, Duration::from_secs(1)).ok()?;
     s.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
     let mut w = s.try_clone().ok()?;
     let mut b = Vec::new();
@@ -1685,8 +1756,7 @@ fn kv_call(
     there: &dyn Fn() -> bool,
 ) -> Option<String> {
     use std::io::{BufRead, BufReader, Write};
-    let sa = std::net::ToSocketAddrs::to_socket_addrs(addr).ok()?.next()?;
-    let s = std::net::TcpStream::connect_timeout(&sa, Duration::from_secs(2)).ok()?;
+    let s = rdb_kv::proxy::dial(addr, Duration::from_secs(2)).ok()?;
     s.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
     let mut w = s.try_clone().ok()?;
     let mut b = Vec::new();
@@ -1917,8 +1987,27 @@ pub(crate) fn restore_shards(node: &crate::cluster::Node, st: &Store, blobs: &[(
         way.1.push(name.clone());
         crate::snapshot::copy_all(&|| st.open(b)?.ok_or_else(missing), &node.store, &name)?;
     }
-    for addr in &nodes {
-        node.post_long(addr, "/_internal/kv/restore", &json!({ "names": way.1, "crc32": crcs }))?;
+    // (all are asked first whether they can: each throws away the keys it has. A node of an earlier version does not know
+    // the question, and loads them twice)
+    for (at, addr) in nodes.iter().enumerate() {
+        let b = json!({ "names": way.1, "crc32": crcs, "only_look": true });
+        node.post_long(addr, "/_internal/kv/restore", &b).map_err(|mut e| {
+            e.reason = format!("the keys of kv shard [{at}] cannot be restored: {}", e.reason);
+            e
+        })?;
+    }
+    for (at, addr) in nodes.iter().enumerate() {
+        let b = json!({ "names": way.1, "crc32": crcs });
+        node.post_long(addr, "/_internal/kv/restore", &b).map_err(|mut e| {
+            if at > 0 {
+                e.reason = format!(
+                    "kv shards [0] to [{}] have the keys of the snapshot, [{at}] does not: {}",
+                    at - 1,
+                    e.reason
+                );
+            }
+            e
+        })?;
     }
     Ok(())
 }
@@ -1969,7 +2058,7 @@ pub(crate) fn shard_snapshot(node: &crate::cluster::Node, what: &str, b: &J) -> 
         .enumerate()
         .filter_map(|(i, n)| Some((n.as_str()?, crc(i))))
         .collect();
-    crate::snaprestore::load_kv(&node.store, kv, &names)?;
+    crate::snaprestore::load_kv(&node.store, kv, &names, b["only_look"] == true)?;
     Ok(json!({"acknowledged": true}))
 }
 
@@ -2066,13 +2155,15 @@ fn lease(kv: Arc<rdb_kv::Kv>, core: Weak<Core>, stop: Arc<AtomicBool>) {
 
 /// Whether nothing listens at `addr` on a host that answers.
 fn refuses(addr: &str) -> bool {
-    let sa = std::net::ToSocketAddrs::to_socket_addrs(addr)
-        .ok()
-        .and_then(|mut a| a.next());
-    sa.is_some_and(|sa| {
-        std::net::TcpStream::connect_timeout(&sa, Duration::from_secs(1))
-            .is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused)
-    })
+    let Ok(all) = std::net::ToSocketAddrs::to_socket_addrs(addr) else {
+        return false;
+    };
+    let mut all = all.peekable();
+    all.peek().is_some()
+        && all.all(|sa| {
+            std::net::TcpStream::connect_timeout(&sa, Duration::from_secs(1))
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused)
+        })
 }
 
 /// The slots of shard `i` of `count`, evenly.
@@ -2228,7 +2319,11 @@ pub(crate) fn elect(node: Arc<crate::cluster::Node>) {
                             && r.before.as_ref().is_some_and(|b| *b != history)
                             && others_off(&s, Some(shard), p, &history, auth.as_ref()).is_some();
                         if !lost {
-                            change(&node, &s, &key, Some(json!({"node": p, "history": r.id})));
+                            let mut e = json!({"node": p, "history": r.id});
+                            if stored.is_some_and(|v| v["alone"] == json!(true)) {
+                                e["alone"] = json!(true);
+                            }
+                            change(&node, &s, &key, Some(e));
                         }
                     }
                 }
@@ -2281,7 +2376,11 @@ pub(crate) fn elect(node: Arc<crate::cluster::Node>) {
                     || count == 1 && !s.nodes.get(p).is_some_and(|n| n.alive && !n.kv.is_empty())
             });
             // (the primary said how far its records went when it left: one that has fewer lacks acknowledged writes)
-            let end = stored.and_then(|e| e["off"].as_u64()).unwrap_or(0);
+            // (or that it goes on alone: no other has them all, see `tell_alone`)
+            let end = match stored {
+                Some(e) if e["alone"] == json!(true) => u64::MAX,
+                e => e.and_then(|e| e["off"].as_u64()).unwrap_or(0),
+            };
             let whole = best.as_ref().is_some_and(|b| b.0 && (b.1 >= end || back));
             if !whole && !history.is_empty() && (may_return || lost) {
                 let first = !away_since.contains_key(&shard);
@@ -2450,7 +2549,6 @@ fn cluster(
             .addr
             .rsplit_once(':')
             .map_or(node.conf.addr.as_str(), |(h, _)| h);
-        let _ = node.kv_addr.set(format!("{host}:{port}"));
         let me = node.conf.id.clone();
         // (a node that has not heard of the cluster yet knows nothing of its shards)
         if node.sm.version() == 0 {
@@ -2458,13 +2556,21 @@ fn cluster(
         }
         let s = node.sm.get();
         let (count, members) = layout(&s);
-        if want_shards > 1 && s.meta.get("kv").and_then(|m| m.get("shards")).is_none() {
+        // (a cluster of one shard never wrote a number: that it has a primary tells)
+        let kv_of = |k: &str| s.meta.get("kv").is_some_and(|m| m.contains_key(k));
+        if want_shards > 1 && !kv_of("shards") && !kv_of("primary") {
+            // (what this node has read of its disk may be of a time before the cluster had either)
+            if !node.has_joined() {
+                continue;
+            }
             // (the first kv node with shards in its settings writes their number; never over what is there: the
             // state of this node may be an old one)
             let new = json!({"count": want_shards, "members": {}});
             let _ = node.server.meta_replace("kv", "shards", None, Some(new));
             continue;
         }
+        // (only now can it be chosen as a primary: a cluster that has one keeps the number of shards it has)
+        let _ = node.kv_addr.set(format!("{host}:{port}"));
         if count != want_shards && !warned {
             warned = true;
             rdb_common::log!(Module::Core, Level::Warn, "kv shards of the cluster differ from this node's settings; the cluster's count is used"; cluster = count as u64, settings = want_shards as u64);
@@ -2519,6 +2625,7 @@ fn cluster(
                 let entry = s.meta.get("kv").and_then(|m| m.get(&key));
                 if entry.is_some_and(|e| leads_again(e, kv.repl.replica.load(Ordering::Relaxed), &kv.repl.id())) {
                     kv.grant(std::time::Instant::now(), crate::util::now_ms() as u64, Duration::ZERO);
+                    kv.alone.store(false, Ordering::SeqCst);
                     kv.promote();
                     rdb_common::log!(Module::Core, Level::Info, "kv primary on this node again"; offset = kv.repl.end());
                 }
@@ -2566,9 +2673,11 @@ fn cluster(
                     end(&mut follow);
                     // (what was left of an earlier lease is not for the history that begins)
                     kv.grant(std::time::Instant::now(), crate::util::now_ms() as u64, Duration::ZERO);
+                    kv.alone.store(false, Ordering::SeqCst);
                     kv.promote();
                     rdb_common::log!(Module::Core, Level::Info, "kv primary on this node"; offset = kv.repl.end());
                 }
+                tell_alone(&kv, &node, &s, &key);
             }
             Some(p) => {
                 (behind, told) = (None, false);
@@ -2605,6 +2714,7 @@ pub fn start(k: &KvConfig, cfg: &Config, core: &Arc<Core>) -> Result<Running, Er
         maxmemory: k.maxmemory.unwrap_or(0),
         policy,
         dir: k.persist.then(|| cfg.data_dir.join("kv")),
+        temp: (!k.persist).then(|| cfg.data_dir.join("kv-transfers")),
         fsync,
         auth: auth_fn(auth::cluster_secret()),
         maxclients: k.maxclients,
@@ -2645,6 +2755,16 @@ pub fn start(k: &KvConfig, cfg: &Config, core: &Arc<Core>) -> Result<Running, Er
         kv.has_caught_up.store(true, Ordering::Relaxed);
     }
     let stop = Arc::new(AtomicBool::new(false));
+    /// Ends the threads when the module does not start after all: nobody else would.
+    struct Unless(Option<Arc<AtomicBool>>);
+    impl Drop for Unless {
+        fn drop(&mut self) {
+            if let Some(stop) = &self.0 {
+                stop.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+    let mut unless = Unless(Some(stop.clone()));
     let pending = Arc::new(Pending::default());
     let told = pending.clone();
     kv.set_hooks(Arc::new(Indexer(pending.clone(), Arc::downgrade(&kv))));
@@ -2702,6 +2822,7 @@ pub fn start(k: &KvConfig, cfg: &Config, core: &Arc<Core>) -> Result<Running, Er
     }
     let _ = core.set_kv(kv);
     rdb_common::log!(Module::Core, Level::Info, "kv listening (Redis protocol)"; addr = server.addr.to_string().as_str(), maxmemory = k.maxmemory.unwrap_or(0) as u64, persist = k.persist);
+    unless.0 = None;
     Ok(Running {
         server: Some(server),
         stop,
@@ -2755,7 +2876,15 @@ fn err(status: u16, typ: &str, reason: impl Into<String>) -> Response {
 
 fn kv_reply(r: Reply) -> Response {
     match r {
-        Reply::Err(e) => err(400, "kv_exception", e),
+        Reply::Err(e) => {
+            // (what passes is not the fault of the request)
+            let status = match e.split(' ').next().unwrap_or_default() {
+                "READONLY" | "LOADING" | "CLUSTERDOWN" | "TRYAGAIN" | "MASTERDOWN" | "NOREPLICAS" | "MISCONF" => 503,
+                "OOM" => 429,
+                _ => 400,
+            };
+            err(status, "kv_exception", e)
+        }
         r => {
             // (the text may be six times the reply, for which there was room)
             let done = crate::api::guarded_reading(|| {
@@ -2858,10 +2987,10 @@ fn shared_api(
 
 /// The role that a request below `/_kv` or `/_queue` needs.
 pub(crate) fn required_role(m: &str, parts: &[&str]) -> Role {
-    match (m, parts.get(1)) {
-        (_, Some(&("_index" | "_sink" | "_shards"))) if m != "GET" => Role::Admin,
+    match (m, parts) {
+        (_, ["_kv", "_index" | "_sink" | "_shards", ..]) if !matches!(m, "GET" | "HEAD") => Role::Admin,
         // (a writing command needs Write: checked with the command)
-        ("POST", Some(&"_command")) => Role::Read,
+        ("POST", ["_kv", "_command"]) => Role::Read,
         ("GET" | "HEAD", _) => Role::Read,
         _ => Role::Write,
     }
@@ -2893,6 +3022,8 @@ pub fn http(core: &Arc<Core>, req: &Request, role: Role) -> Option<Response> {
     }
     // (with shards the cluster keeps the declarations, whatever node is asked)
     let node = core.api().node.get().filter(|n| layout(&n.sm.get()).0 > 1);
+    // (a longer path is none of these: 405)
+    let node = node.filter(|_| parts.len() <= 3);
     if let (Some(node), ["_kv", what @ ("_index" | "_sink"), ..]) = (node, parts.as_slice()) {
         return Some(
             shared_api(node, m, what, parts.get(2).copied(), req).unwrap_or_else(|e| err(e.status, &e.typ, e.reason)),
@@ -3135,9 +3266,9 @@ pub fn http(core: &Arc<Core>, req: &Request, role: Role) -> Option<Response> {
     })
 }
 
-/// `GET /_kv/_shards`: the shards of kv, their nodes and slots; `PUT /_kv/_shards {"count": N}`: more shards.
+/// `GET /_kv/_shards`: the shards of kv, their nodes and slots; `PUT /_kv/_shards {"count": N}`: another number.
 /// New shards take nodes that join (or are without a shard) and then slots, a range at a time, until the
-/// slots are split evenly; fewer shards than now are refused.
+/// slots are split evenly; with fewer shards than now the slots move to those that stay, and the others go.
 fn shards_api(core: &Arc<Core>, body: Option<&[u8]>) -> Response {
     let Some(node) = core.api().node.get().cloned() else {
         return err(
@@ -3164,7 +3295,7 @@ fn shards_api(core: &Arc<Core>, body: Option<&[u8]>) -> Response {
             return err(
                 400,
                 "illegal_argument_exception",
-                "one kv shard keeps all keys on every node: start the cluster with --kv-shards 2 or more to reshard",
+                "one kv shard keeps all keys on every node, and cannot be divided: only a new cluster takes its number of shards from --kv-shards",
             );
         }
         if let Err(e) = node.server.meta_put("kv", "want_shards", json!({"count": want})) {

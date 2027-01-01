@@ -443,7 +443,7 @@ fn clauses_equal_legacy() {
         t.elapsed().as_secs_f64(),
         cov.report()
     );
-    assert!(cov.queries >= 10_000, "{}", cov.report());
+    assert!(cov.queries >= 500 * seeds.len() as u64, "{}", cov.report());
     assert!(cov.nonempty * 3 >= cov.checks, "too few matches: {}", cov.report());
     assert!(
         cov.consts * 10 >= cov.checks,

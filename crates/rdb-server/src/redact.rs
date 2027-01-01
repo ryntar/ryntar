@@ -24,6 +24,7 @@ pub fn redact(
 ) -> EsResult<Option<String>> {
     let mut parts: Vec<Part> = Vec::new();
     for (of, g) in patterns.iter().enumerate() {
+        on_time()?;
         g.each(text, |start, end| {
             on_time()?;
             // (an empty match may be found twice)
@@ -42,12 +43,13 @@ pub fn redact(
     }
     // (stable: of two that begin together the one of the earlier pattern is first)
     parts.sort_by_key(|p| p.start);
+    let found: std::collections::HashSet<usize> = parts.iter().map(|p| p.of).collect();
     let names: Vec<String> = patterns
         .iter()
         .enumerate()
         .map(|(i, g)| match g.first_name() {
+            _ if !found.contains(&i) => Ok(String::new()),
             Some(n) => Ok(format!("{prefix}{n}{suffix}")),
-            None if parts.iter().all(|p| p.of != i) => Ok(String::new()),
             None => Err(EsError::illegal(
                 "a pattern to redact needs a name for what it finds, as in %{IP:CLIENT}",
             )),
@@ -113,6 +115,19 @@ mod tests {
                 "<client> GET /index.html 15824 0.043",
             ),
             ("a@b.com and c.d@e.org, 10.0.0.1", "<EMAIL> and <EMAIL>, <client>"),
+            (
+                "from fe80::1ff:fe23:4567:890a, 2001:db8::1:2",
+                "from <client>, <client>",
+            ),
+            ("2001:db8:85a3::8a2e:370:7334 ::1 a::", "<client> <client> <client>"),
+            (
+                "64:ff9b::1.2.3.4 ::ffff:1.2.3.4 1:2:3:4:5:6:7:8",
+                "<client> <client> <client>",
+            ),
+            (
+                "1:2:3:4:5:6:7::, 1:2:3:4:5:6::8, 1:2:3:4:5:6:1.2.3.4",
+                "<client>, <client>, <client>",
+            ),
             ("nothing", "nothing"),
             ("", ""),
             ("Ж 10.0.0.1 Ж", "Ж <client> Ж"),

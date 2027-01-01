@@ -371,6 +371,39 @@ pub fn parse_value(kind: &RangeKind, coerce: bool, v: &J) -> Result<(Pt, Pt), St
     Ok((lo, hi))
 }
 
+/// A range as `stored_fields` print it: its bounds as they were given, `[1 : 5)`.
+pub(crate) fn stored(kind: &RangeKind, coerce: bool, v: &J) -> Option<String> {
+    let (lo, hi) = parse_value(kind, coerce, v).ok()?;
+    let (mut lo, mut hi, mut open) = (lo, hi, (false, false));
+    if let J::Object(o) = v {
+        let opts = kind.date_opts(0);
+        let all = kind.limits();
+        (lo, hi) = all;
+        for (key, x) in o {
+            let (lower, inclusive) = (key.starts_with('g'), key.ends_with('e'));
+            let p = match x.is_null() {
+                true => None,
+                false => Some(doc_point(kind, coerce, x, lower != inclusive, &opts).ok()?),
+            };
+            match lower {
+                true => (lo, open.0) = (p.unwrap_or(lo), !inclusive),
+                false => (hi, open.1) = (p.unwrap_or(hi), !inclusive),
+            }
+        }
+    }
+    let text = |p: Pt| match (kind, p) {
+        (RangeKind::Float, Pt::N(k)) => {
+            let x = crate::util_fmt::float_digits(key_float(k) as f32);
+            crate::util_fmt::java_double_string(x)
+        }
+        (RangeKind::Double, Pt::N(k)) => crate::util_fmt::java_double_string(key_float(k)),
+        (_, Pt::N(x)) => x.to_string(),
+        (_, Pt::A(a)) => crate::ip::format(&a.to_be_bytes()),
+    };
+    let ends = (if open.0 { '(' } else { '[' }, if open.1 { ')' } else { ']' });
+    Some(format!("{}{} : {}{}", ends.0, text(lo), text(hi), ends.1))
+}
+
 fn column_val(p: Pt) -> Val {
     match p {
         Pt::N(x) => Val::I(x),
@@ -396,12 +429,7 @@ pub fn index_value(f: &FieldDef, kind: &RangeKind, v: &J, has_subfields: bool, o
         return Ok(());
     }
     if !f.copy_to.is_empty() {
-        return Err(EsError::document_parsing(format!(
-            "[1:1] Cannot copy field [{}] to fields [{}]. Copy-to currently only works for value-type fields, not \
-             objects.",
-            f.path,
-            f.copy_to.join(", ")
-        )));
+        return Err(crate::index::no_copy(f, v));
     }
     if has_subfields {
         // a multi-field would have to read the range as a value of its own type, as in Elasticsearch
@@ -412,7 +440,10 @@ pub fn index_value(f: &FieldDef, kind: &RangeKind, v: &J, has_subfields: bool, o
             kind.name()
         )));
     }
-    let coerce = f.extra.get("coerce") != Some(&J::Bool(false));
+    let coerce = !f.strict;
+    // (the caller has counted the elements of the outer list)
+    let more = values.len().saturating_sub(v.as_array().map_or(0, Vec::len));
+    out.hold(more * 4 * std::mem::size_of::<Val>())?;
     let mut ranges = Vec::with_capacity(values.len());
     for x in values {
         let r = parse_value(kind, coerce, x).map_err(|reason| {
@@ -486,7 +517,7 @@ pub fn mapping_options(
     let is_date = matches!(kind, RangeKind::Date { .. });
     for (k, x) in given {
         let default = match k.as_str() {
-            "type" | "fields" | "meta" => continue,
+            "type" | "fields" | "meta" | "synthetic_source_keep" => continue,
             "copy_to" => {
                 // printed as a list
                 if let J::String(target) = x {
@@ -744,6 +775,7 @@ impl RangeCols {
         let mut out = RoaringBitmap::new();
         let Some((ml, mh)) = &self.multi else { return out };
         for (row, range) in ml.iter() {
+            crate::util::paced(range.len().max(1));
             let hit =
                 range.into_iter().any(
                     |i| match (Self::further(ml, &self.lo, i), Self::further(mh, &self.hi, i)) {
@@ -959,15 +991,16 @@ pub fn fetch_value(f: &FieldDef, kind: &RangeKind, v: &J, format: Option<&str>) 
     let o = match v {
         J::Object(o) => o,
         J::String(s) if matches!(kind, RangeKind::Ip) => {
-            let (address, prefix) = s.split_once('/')?;
+            let (address, prefix) = s.trim_end_matches('/').split_once('/')?;
             if crate::ip::cidr(s).is_err() {
                 return None;
             }
+            let prefix: i64 = prefix.parse().ok()?;
             return crate::ip::parse(address).map(|a| J::String(format!("{}/{prefix}", crate::ip::format(&a))));
         }
         _ => return None,
     };
-    let coerce = !disabled(f, "coerce");
+    let coerce = !f.strict;
     let opts = kind.date_opts(0);
     // keys in the order Elasticsearch prints them (that of a Java hash map)
     let mut out = Map::new();

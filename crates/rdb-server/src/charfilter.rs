@@ -26,6 +26,14 @@ pub struct Filtered {
 }
 
 impl CharFilter {
+    /// How many rules it has.
+    pub fn rules(&self) -> usize {
+        match self {
+            CharFilter::Mapping(m) => m.rules.len(),
+            CharFilter::IterationMark { .. } => 0,
+        }
+    }
+
     /// The most units a rule puts in the place of one.
     pub fn growth(&self) -> usize {
         match self {
@@ -95,10 +103,11 @@ impl Mapping {
         for rule in rules {
             let (left, right) = crate::tokengraph::split_rule(rule)
                 .ok_or_else(|| (RUNTIME, format!("Invalid Mapping Rule : [{rule}]")))?;
+            let [left, right] = [left, right].map(|x| x.trim_matches(|c: char| c <= ' '));
             // (the rule, a node of the tree for each unit of it)
             crate::analysis::charge(160 + 4 * rule.len() + 40 * left.len());
-            let left = crate::tokengraph::unescape_units(left.trim()).map_err(|e| (RUNTIME, e))?;
-            let right = crate::tokengraph::unescape_units(right.trim()).map_err(|e| (RUNTIME, e))?;
+            let left = crate::tokengraph::unescape_units(left).map_err(|e| (RUNTIME, e))?;
+            let right = crate::tokengraph::unescape_units(right).map_err(|e| (RUNTIME, e))?;
             if left.is_empty() {
                 return Err((ILLEGAL, "cannot match the empty string".into()));
             }

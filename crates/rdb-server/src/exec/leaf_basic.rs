@@ -113,6 +113,7 @@ impl IdsLeaf {
     pub(crate) fn new(st: &SegState, ids: impl Iterator<Item = String>, score: Option<f32>) -> IdsLeaf {
         let mut rows = RoaringBitmap::new();
         for id in ids {
+            crate::util::paced(16);
             if let Some(r) = st.seg.idt.row_of(id.as_str()) {
                 rows.insert(r);
             }
@@ -166,6 +167,12 @@ impl Clause for ConstScore {
     }
     fn as_key_range(&self) -> Option<KeyRange> {
         self.inner.as_key_range()
+    }
+    fn keys(&self, col: u32) -> Option<&[(i64, i64)]> {
+        self.inner.keys(col)
+    }
+    fn key_tests<'a>(&'a self, col: u32, out: &mut Vec<super::clause::KeyTest<'a>>) {
+        self.inner.key_tests(col, out)
     }
     fn geo_total(&self, st: &SegState, col: u32) -> EsResult<Option<crate::geototals::Total>> {
         self.inner.geo_total(st, col)

@@ -462,14 +462,18 @@ pub(super) fn run(mut p: Planned, d: &AggDef, s: &mut St, docs: &RoaringBitmap) 
                             }
                             return;
                         }
-                        crate::util::paced(def.ranges.len() * ds.len());
-                        let far = ds.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                        // (the nearest point that is not too near tells whether a range has any)
+                        crate::util::paced(def.ranges.len() + ds.len());
+                        ds.retain(|d| !d.is_nan());
+                        ds.sort_unstable_by(f64::total_cmp);
+                        let far = ds.last().copied().unwrap_or(f64::NEG_INFINITY);
                         for (i, (_, from, to)) in def.ranges.iter().enumerate() {
                             // (in the order of `from`)
                             if *from > far {
                                 break;
                             }
-                            if ds.iter().any(|d| *d >= *from && to.is_none_or(|to| *d < to)) {
+                            let first = ds.get(ds.partition_point(|d| *d < *from));
+                            if first.is_some_and(|d| to.is_none_or(|to| *d < to)) {
                                 counts[i] += 1;
                             }
                         }
@@ -748,7 +752,7 @@ impl Near {
         else {
             return off;
         };
-        if def.plane || !max.is_finite() || !def.lat.is_finite() || !def.lon.is_finite() {
+        if def.plane || !max.is_finite() || !def.lat.is_finite() || !def.lon.is_finite() || def.lon.abs() > 180.0 {
             return off;
         }
         let meters = max / def.per_meter;

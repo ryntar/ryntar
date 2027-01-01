@@ -89,69 +89,26 @@ impl J {
         (slots * 7).div_ceil(8) * (std::mem::size_of::<J>() + 32) + slots * 9 + 32
     }
 
-    /// About the memory the value takes beside its own place: what a write recomputes, so a write into a large document
-    /// does not walk all of it. One of a few thousand values is counted whole, a larger one from a part of them.
-    pub fn mem_estimate(&self) -> usize {
-        const MOST: usize = 4096;
-        let mut left = MOST;
-        self.counted(&mut left).unwrap_or_else(|| self.sampled(MOST))
-    }
-
     /// What an item of an array or an object takes there, whatever it is, and the name of one of an object.
-    const PLACE: usize = std::mem::size_of::<J>();
-    const NAME: usize = 40;
+    pub const PLACE: usize = std::mem::size_of::<J>();
+    pub const NAME: usize = 40;
 
-    /// The memory of every value; None when they are more than `left`.
-    fn counted(&self, left: &mut usize) -> Option<usize> {
-        *left = left.checked_sub(1)?;
-        Some(match self {
-            J::Arr(a) if a.len() > *left => return None,
-            J::Obj(o) if o.len() > *left => return None,
-            J::Arr(a) => {
-                let mut n = 24;
-                for v in a {
-                    n += Self::PLACE + v.counted(left)?;
-                }
-                n
-            }
-            J::Obj(o) => {
-                let mut n = 48;
-                for (k, v) in o {
-                    n += Self::PLACE + Self::NAME + k.len() + v.counted(left)?;
-                }
-                n
-            }
-            J::Str(s) => s.len(),
-            _ => 0,
-        })
-    }
-
-    /// The memory of the value from about `looks` values in it. The looks are shared among the items of an array or an
-    /// object, and where they do not suffice for all of them a few stand for the rest, down to one: however wide
-    /// a document is at the top, what is at the bottom of it is counted.
-    fn sampled(&self, looks: usize) -> usize {
-        // (with fewer than this for each, fewer are looked into)
-        const EACH: usize = 32;
-        const FEW: usize = 16;
-        let spread = |n: usize, at: &dyn Fn(usize, usize) -> usize| -> usize {
-            if n == 0 {
-                return 0;
-            }
-            let of = n.min(FEW).min((looks / EACH).max(1));
-            let s: usize = (0..of).map(|i| at(i * n / of, looks / of)).sum();
-            (s as u128 * n as u128 / of as u128) as usize
-        };
+    /// The memory the value takes beside its own place.
+    pub fn below(&self) -> usize {
         match self {
-            J::Arr(a) => 24 + spread(a.len(), &|i, looks| Self::PLACE + a[i].sampled(looks)),
+            J::Arr(a) => 24 + a.iter().map(|v| Self::PLACE + v.below()).sum::<usize>(),
             J::Obj(o) => {
-                48 + spread(o.len(), &|i, looks| {
-                    o.get_index(i)
-                        .map_or(0, |(k, v)| Self::PLACE + Self::NAME + k.len() + v.sampled(looks))
-                })
+                let one = |(k, v): (&String, &J)| Self::PLACE + Self::NAME + k.len() + v.below();
+                48 + o.iter().map(one).sum::<usize>()
             }
             J::Str(s) => s.len(),
             _ => 0,
         }
+    }
+
+    /// [`J::below`] of a value that holds no others.
+    pub fn alone(&self) -> Option<usize> {
+        (!matches!(self, J::Arr(_) | J::Obj(_))).then(|| self.below())
     }
 
     pub fn to_text(&self) -> String {
@@ -601,6 +558,8 @@ impl P<'_> {
                 c => o.push(c),
             }
         }
+        // (it stays as long as the document, and counts by its length: without the room to grow, as much again)
+        o.shrink_to_fit();
         String::from_utf8(o).map_err(|_| self.err("invalid unicode"))
     }
 
@@ -859,7 +818,11 @@ fn same(a: &J, b: &J) -> bool {
     }
     match (a, b) {
         (J::Arr(x), J::Arr(y)) => x.len() == y.len() && x.iter().zip(y).all(|(p, q)| same(p, q)),
-        (J::Obj(x), J::Obj(y)) => x.len() == y.len() && x.iter().all(|(k, p)| y.get(k).is_some_and(|q| same(p, q))),
+        (J::Obj(x), J::Obj(y)) => {
+            x.len() == y.len()
+                && x.iter()
+                    .all(|(k, p)| work(k.len() / 16) && y.get(k).is_some_and(|q| same(p, q)))
+        }
         _ => a == b,
     }
 }
@@ -902,18 +865,33 @@ fn walk(root: &J, v: &J, segs: &[Seg], cur: &mut Vec<Step>, out: &mut Vec<Vec<St
         // (the value itself and every value under it, in pre-order)
         Seg::Desc(sel) => {
             children(root, v, sel, rest, cur, out, max);
-            let mut under = |st: Step, c: &J| {
-                if out.len() < max && LEFT.get() > 0 && matches!(c, J::Arr(_) | J::Obj(_)) {
+            // (each value under it is looked at, also those that have nothing under them)
+            let below = match v {
+                J::Arr(a) => a.len(),
+                J::Obj(m) => m.len(),
+                _ => 0,
+            };
+            if !work(below) {
+                return;
+            }
+            // (`false`: enough)
+            let mut under = |st: &dyn Fn() -> Step, c: &J| {
+                if matches!(c, J::Arr(_) | J::Obj(_)) {
+                    let st = st();
+                    if !work(key_len(&st) / 4) {
+                        return false;
+                    }
                     cur.push(st);
                     walk(root, c, segs, cur, out, max);
                     cur.pop();
                 }
+                out.len() < max && LEFT.get() > 0
             };
             match v {
-                J::Arr(a) => a.iter().enumerate().for_each(|(i, c)| under(Step::Idx(i), c)),
-                J::Obj(m) => m.iter().for_each(|(k, c)| under(Step::Key(k.clone()), c)),
-                _ => {}
-            }
+                J::Arr(a) => a.iter().enumerate().all(|(i, c)| under(&|| Step::Idx(i), c)),
+                J::Obj(m) => m.iter().all(|(k, c)| under(&|| Step::Key(k.clone()), c)),
+                _ => true,
+            };
         }
     }
 }
@@ -1139,7 +1117,10 @@ impl Q<'_> {
     }
 
     fn quoted(&mut self) -> Result<String, String> {
-        let q = self.peek().ok_or_else(|| self.bad())?;
+        let q = self
+            .peek()
+            .filter(|q| crate::num::of_record() || matches!(q, b'\'' | b'"'));
+        let q = q.ok_or_else(|| self.bad())?;
         self.i += 1;
         let mut o = Vec::new();
         loop {
@@ -1203,7 +1184,11 @@ impl Q<'_> {
                     self.ws();
                     let step = if self.eat(":") {
                         self.ws();
-                        self.int().unwrap_or(1)
+                        let step = self.int().unwrap_or(1);
+                        // (RedisJSON has steps forward only)
+                        (step > 0 || crate::num::of_record())
+                            .then_some(step)
+                            .ok_or_else(|| self.bad())?
                     } else {
                         1
                     };
@@ -1308,30 +1293,82 @@ impl Q<'_> {
                 {
                     self.i += 1;
                 }
+                // (`parse` ignores what follows a value; what follows one in a list is an error)
+                let whole = parse(&[&b"["[..], &self.s[st..self.i], b"]"].concat());
+                if whole.is_err() && !crate::num::of_record() {
+                    return Err(self.bad());
+                }
                 parse(&self.s[st..self.i]).map(Operand::Lit).map_err(|_| self.bad())
             }
         }
     }
 }
 
-/// RFC 7396 merge patch (`JSON.MERGE`).
-pub fn merge(target: &mut J, patch: &J) {
+/// RFC 7396 merge patch (`JSON.MERGE`); by how much [`J::below`] of the target changed.
+pub fn merge(target: &mut J, patch: &J) -> isize {
     match patch {
         J::Obj(p) => {
+            let mut by = 0;
             if !matches!(target, J::Obj(_)) {
+                by = 48 - target.below() as isize;
                 *target = J::Obj(IndexMap::new());
             }
             if let J::Obj(t) = target {
                 for (k, v) in p {
+                    let place = (J::PLACE + J::NAME + k.len()) as isize;
                     if *v == J::Null {
-                        t.swap_remove(k);
+                        if let Some(old) = t.swap_remove(k) {
+                            by -= place + old.below() as isize;
+                        }
                     } else {
-                        merge(t.entry(k.clone()).or_insert(J::Null), v);
+                        let e = t.entry(k.clone());
+                        if matches!(e, indexmap::map::Entry::Vacant(_)) {
+                            by += place;
+                        }
+                        by += merge(e.or_insert(J::Null), v);
                     }
                 }
             }
+            by
         }
-        _ => *target = patch.clone(),
+        _ => {
+            let old = target.below() as isize;
+            *target = patch.clone();
+            target.below() as isize - old
+        }
+    }
+}
+
+/// A document and what it takes ([`J::below`]): whoever changes it says by how much, so that a write into a large one does
+/// not walk all of it.
+#[derive(Clone, Debug)]
+pub struct Doc {
+    root: J,
+    bytes: usize,
+}
+
+impl std::ops::Deref for Doc {
+    type Target = J;
+    fn deref(&self) -> &J {
+        &self.root
+    }
+}
+
+impl Doc {
+    pub fn new(root: J) -> Doc {
+        let bytes = root.below();
+        Doc { root, bytes }
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// Runs a change of the document, which tells by how much [`J::below`] of it changed.
+    pub fn change<T>(&mut self, f: impl FnOnce(&mut J) -> (T, isize)) -> T {
+        let (r, by) = f(&mut self.root);
+        self.bytes = self.bytes.saturating_add_signed(by);
+        r
     }
 }
 
@@ -1339,31 +1376,37 @@ pub fn merge(target: &mut J, patch: &J) {
 mod tests {
     use super::*;
 
-    /// Two parts of a document, the first one with many small arrays: what is deep in the second is counted all the same.
+    /// What a merge says of the size is what it is then.
     #[test]
-    fn the_memory_of_a_deep_part_is_counted_behind_a_wide_one() {
-        let nums = |n: usize| J::Arr((0..n as i64).map(J::Int).collect());
-        let cube = J::Arr((0..16).map(|_| J::Arr((0..16).map(|_| nums(16)).collect())).collect());
-        let mut o = IndexMap::default();
-        o.insert("a".into(), cube);
-        o.insert("b".into(), J::Arr(vec![J::Arr(vec![nums(200_000)])]));
-        let doc = J::Obj(o);
-        let real = 200_000 * std::mem::size_of::<J>();
-        let told = doc.mem_estimate();
-        assert!(told > real && told < real * 2, "{told} of {real}");
-        // (a small document is counted exactly)
-        assert_eq!(nums(100).mem_estimate(), 24 + 100 * std::mem::size_of::<J>());
-        assert_eq!(J::Str("abc".into()).mem_estimate(), 3);
-        // (as deep as they come, and wide on every level)
-        let mut v = nums(3);
-        for _ in 0..100 {
-            v = J::Arr(vec![v]);
+    fn a_merge_tells_what_it_changed() {
+        let mut d = Doc::new(p(r#"{"a":{"b":"text","c":[1,2,{"d":"e"}]},"n":1}"#));
+        for patch in [
+            r#"{"a":{"c":null,"x":{"y":[1,"22"]}}}"#,
+            r#"{"n":{"deep":{"er":"v"}}}"#,
+            r#"{"none":null,"n":"text"}"#,
+            r#"[1,2,"three"]"#,
+            r#"{"k":{"l":null}}"#,
+        ] {
+            let patch = p(patch);
+            d.change(|v| ((), merge(v, &patch)));
+            assert_eq!(d.bytes(), d.below(), "{}", d.to_text());
         }
-        assert!(J::Arr((0..5000).map(|_| v.clone()).collect()).mem_estimate() > 5000 * 100 * std::mem::size_of::<J>());
     }
 
     fn p(s: &str) -> J {
         parse(s.as_bytes()).unwrap()
+    }
+
+    /// What an earlier version took for a path is refused now, but a record of its journal is still read.
+    #[test]
+    fn paths_of_old_records_are_read() {
+        for path in ["$.a[0:2:0]", "$.a[0:2:-1]", "$.a[?(@.x==1x)]", "$['a',xbx]"] {
+            assert!(Path::parse(path.as_bytes()).is_err(), "{path}");
+            crate::num::reads_records(true);
+            let read = Path::parse(path.as_bytes()).is_ok();
+            crate::num::reads_records(false);
+            assert!(read, "{path}");
+        }
     }
 
     #[test]

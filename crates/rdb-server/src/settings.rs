@@ -2,6 +2,7 @@
 //! environment for `ryntar-server`.
 use crate::auth::{self, Credential, Role};
 use crate::http::Limits;
+use crate::inference::OPENAI;
 use rdb_common::config::{parse_cli, parse_size};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -72,6 +73,10 @@ pub struct Config {
     /// mimalloc, `malloc_trim(0)` of glibc). Called from a thread of the server, up to 100 times a second, while the
     /// process is close to the memory of the machine or the container. Default: none.
     pub release_memory: Option<fn()>,
+    /// The program that reads the files of the ingest processor `attachment`: `ryntar-server`, or one that calls
+    /// [`crate::read_file`] when its first argument is [`crate::READ_FILE`]. Each file is then read by a process of its
+    /// own, with a limit of memory and time. Default: none, files are read in this process.
+    pub read_files_with: Option<PathBuf>,
     /// Block cache in bytes; at most 15% of the memory limit is used. Default: 40% of the memory limit.
     pub block_cache_size: Option<usize>,
     /// Memory for what running searches hold, in bytes. Default: 40% of the memory limit.
@@ -95,6 +100,15 @@ pub struct Config {
     /// Endpoints of S3-compatible services that snapshot repositories of the type `s3` may name, besides those of
     /// Amazon. Default: none. (Credentials come from the environment: `RYNTAR_S3_CLIENT_*`.)
     pub s3_endpoints: Vec<String>,
+    /// The clusters a `_reindex` may read from (`source.remote`), each as `host:port`; `*` stands for any characters.
+    /// Default: none.
+    pub reindex_remote_whitelist: Vec<String>,
+    /// PEM file with the authorities that sign the certificates of those clusters. Default: the built-in list of public
+    /// ones.
+    pub reindex_ssl_ca: Option<PathBuf>,
+    /// The services inference endpoints may call, each as `host:port`; `*` stands for any characters. Default:
+    /// `api.openai.com:443`; empty: none.
+    pub inference_hosts: Vec<String>,
     /// Directory of the word lists, synonyms and user dictionaries analysis settings name (`config/` of
     /// Elasticsearch): a path in the settings cannot lead out of it. Default: none, such settings are refused.
     pub path_conf: Option<PathBuf>,
@@ -206,6 +220,7 @@ impl Default for Config {
             data_dir: "./data".into(),
             memory_limit: None,
             release_memory: None,
+            read_files_with: None,
             block_cache_size: None,
             query_memory: None,
             ingest_memory: None,
@@ -218,6 +233,9 @@ impl Default for Config {
             path_repo: Vec::new(),
             gcs_endpoints: Vec::new(),
             s3_endpoints: Vec::new(),
+            reindex_remote_whitelist: Vec::new(),
+            inference_hosts: vec![OPENAI.into()],
+            reindex_ssl_ca: None,
             path_conf: None,
             geoip_dir: None,
             slowlog_ms: None,
@@ -311,6 +329,18 @@ const FLAGS: &[(&str, &str)] = &[
     ("geoip-dir", "directory of the .mmdb files for the geoip processor"),
     ("gcs-endpoints", "endpoints a gcs repository may name"),
     ("s3-endpoints", "endpoints an s3 repository may name"),
+    (
+        "reindex-remote-whitelist",
+        "clusters _reindex may read from, host:port, comma-separated",
+    ),
+    (
+        "reindex-ssl-ca",
+        "authorities of the certificates of those clusters (PEM)",
+    ),
+    (
+        "inference-hosts",
+        "services inference endpoints may call, host:port, comma-separated; none: no service",
+    ),
     ("slowlog-ms", "requests slower than this are logged"),
     ("otlp-endpoint", "where traces go (OTLP over HTTP)"),
     ("trace-sample", "share of the requests traced, 0 to 1"),
@@ -340,7 +370,7 @@ pub fn help() -> String {
     );
     let mut line = |name: &str, what: &str| out.push_str(&format!("  --{name:<26}{what}\n"));
     line("config", "configuration file (TOML)");
-    for (name, default, what) in rdb_common::config::OPTIONS {
+    for (name, default, what) in rdb_common::config::OPTIONS.iter().filter(|o| is_common(o.0)) {
         let default = if default.is_empty() {
             String::new()
         } else {
@@ -354,6 +384,22 @@ pub fn help() -> String {
     out
 }
 
+/// The options of `rdb_common::config` that this program follows (the others are for the engine alone).
+fn is_common(name: &str) -> bool {
+    const OF_SERVER: [&str; 9] = [
+        "data_dir",
+        "memory_limit",
+        "threads",
+        "block_cache_size",
+        "query_memory",
+        "ingest_memory",
+        "log_level",
+        "log_format",
+        "log_modules",
+    ];
+    OF_SERVER.contains(&name)
+}
+
 /// Refuses what is no option: the server would start without the limit or the users it was meant to have.
 fn check_names(args: &[String]) -> Result<(), String> {
     let mut i = 0;
@@ -363,9 +409,12 @@ fn check_names(args: &[String]) -> Result<(), String> {
         };
         let (name, value) = a.split_once('=').map_or((a, None), |(n, v)| (n, Some(v)));
         let common = name.replace('-', "_");
-        let known = common == "config"
-            || FLAGS.iter().any(|f| f.0 == name)
-            || rdb_common::config::OPTIONS.iter().any(|o| o.0 == common);
+        let known = common == "config" || FLAGS.iter().any(|f| f.0 == name) || is_common(&common);
+        if common == "slow_query_ms" {
+            return Err(format!(
+                "unknown option --{name}: the log of slow searches is --slowlog-ms"
+            ));
+        }
         if !known {
             return Err(format!("unknown option --{name} (see --help)"));
         }
@@ -384,8 +433,9 @@ fn check_names(args: &[String]) -> Result<(), String> {
 
 fn flag(rest: &[String], name: &str, env: &str, default: &str) -> String {
     debug_assert!(FLAGS.iter().any(|f| f.0 == name), "{name} is not in FLAGS");
-    let mut i = 0;
-    while i < rest.len() {
+    let mut i = rest.len();
+    while i > 0 {
+        i -= 1;
         if let Some(v) = rest[i].strip_prefix(&format!("--{name}=")) {
             return v.to_string();
         }
@@ -394,7 +444,6 @@ fn flag(rest: &[String], name: &str, env: &str, default: &str) -> String {
                 return v.clone();
             }
         }
-        i += 1;
     }
     std::env::var(env).unwrap_or_else(|_| default.to_string())
 }
@@ -552,7 +601,7 @@ fn is_unknown_variable(name: &str) -> bool {
     let known = VARIABLES.contains(&name)
         || name.starts_with("S3_CLIENT_")
         || FLAGS.iter().any(|f| f.0 == option.replace('_', "-"))
-        || rdb_common::config::OPTIONS.iter().any(|o| o.0 == option);
+        || is_common(&option);
     let of_kubernetes = name.ends_with("SERVICE_HOST")
         || name.contains("SERVICE_PORT")
         || name == "PORT"
@@ -669,6 +718,7 @@ impl Config {
             data_dir: core.data_dir,
             memory_limit: Some(core.memory_limit),
             release_memory: None,
+            read_files_with: None,
             block_cache_size: Some(core.block_cache_size),
             query_memory: Some(core.query_memory),
             ingest_memory: Some(core.ingest_memory),
@@ -681,6 +731,15 @@ impl Config {
             path_repo: list("path-repo", "RYNTAR_PATH_REPO"),
             gcs_endpoints: list("gcs-endpoints", "RYNTAR_GCS_ENDPOINTS"),
             s3_endpoints: list("s3-endpoints", "RYNTAR_S3_ENDPOINTS"),
+            reindex_remote_whitelist: list("reindex-remote-whitelist", "RYNTAR_REINDEX_REMOTE_WHITELIST"),
+            reindex_ssl_ca: Some(get("reindex-ssl-ca", "RYNTAR_REINDEX_SSL_CA", "").trim())
+                .filter(|p| !p.is_empty())
+                .map(PathBuf::from),
+            inference_hosts: match list("inference-hosts", "RYNTAR_INFERENCE_HOSTS") {
+                l if l.is_empty() => d.inference_hosts.clone(),
+                l if l == ["none"] => Vec::new(),
+                l => l,
+            },
             path_conf: Some(get("path-conf", "RYNTAR_PATH_CONF", "").trim())
                 .filter(|p| !p.is_empty())
                 .map(PathBuf::from),
@@ -873,6 +932,9 @@ mod tests {
             "--slowlog-ms=0",
             "--path-repo=/a, /b,",
             "--s3-endpoints=http://minio:9000",
+            "--reindex-remote-whitelist=es:9200, *.example.org:9200",
+            "--reindex-ssl-ca=/etc/ca.pem",
+            "--inference-hosts=ollama:11434",
             "--path-conf=/etc/ryntar",
             "--geoip-dir=/var/geoip",
         ]))
@@ -884,6 +946,12 @@ mod tests {
         assert_eq!(c.slowlog_ms, Some(0));
         assert_eq!(c.path_repo, ["/a", "/b"]);
         assert_eq!(c.s3_endpoints, ["http://minio:9000"]);
+        assert_eq!(c.reindex_remote_whitelist, ["es:9200", "*.example.org:9200"]);
+        assert_eq!(c.inference_hosts, ["ollama:11434"]);
+        let hosts = |a: &[&str]| Config::from_args(&args(a)).unwrap().inference_hosts;
+        assert_eq!(hosts(&[]), [OPENAI]);
+        assert!(hosts(&["--inference-hosts=none"]).is_empty());
+        assert_eq!(c.reindex_ssl_ca.as_deref(), Some(std::path::Path::new("/etc/ca.pem")));
         assert_eq!(c.path_conf.as_deref(), Some(std::path::Path::new("/etc/ryntar")));
         assert_eq!(c.geoip_dir.as_deref(), Some(std::path::Path::new("/var/geoip")));
         assert!(matches!(

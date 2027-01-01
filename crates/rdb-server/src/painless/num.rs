@@ -512,6 +512,7 @@ impl Whole {
     }
 
     pub fn add(&self, o: &Whole) -> EsResult<Whole> {
+        work_checked(1 + self.d.len().max(o.d.len()))?;
         if self.minus == o.minus {
             return Whole::of(self.minus, Whole::sum(&self.d, &o.d)).sized();
         }
@@ -566,7 +567,7 @@ impl Whole {
         if Whole::sizes(&self.d, &o.d).is_lt() {
             return Ok((Whole::default(), self.clone()));
         }
-        work_checked(self.d.len().saturating_mul(o.d.len()))?;
+        work_checked((self.d.len() - o.d.len() + 1).saturating_mul(o.d.len()))?;
         if let [by] = o.d[..] {
             let mut q = self.d.clone();
             let r = Whole::small(&mut q, by);
@@ -778,7 +779,8 @@ impl Whole {
             chunk *= radix;
             n += 1;
         }
-        super::wrote(self.d.len() * 10);
+        // (a digit of base 2 is a character for each bit)
+        super::wrote(self.d.len() * (32 / radix.max(2).ilog2() as usize + 1));
         let mut d = self.d.clone();
         let mut out: Vec<u8> = Vec::new();
         while !d.is_empty() {

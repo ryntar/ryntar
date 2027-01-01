@@ -39,6 +39,17 @@ pub struct Func {
     pub kind: FuncKind,
 }
 
+impl FuncKind {
+    /// The field whose values the function reads.
+    pub fn field(&self) -> Option<&str> {
+        match self {
+            FuncKind::FieldValue { field, .. } | FuncKind::Decay { field, .. } => Some(field),
+            FuncKind::Random { field, .. } => field.as_deref(),
+            FuncKind::Weight | FuncKind::Script(_) => None,
+        }
+    }
+}
+
 // (one a query has, not one a document)
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
@@ -54,6 +65,7 @@ pub enum FuncKind {
     Script(Arc<RowScript>),
     Random {
         seed: u32,
+        field: Option<String>,
     },
     Decay {
         shape: Shape,
@@ -140,7 +152,7 @@ fn bad(reason: impl Into<String>) -> EsError {
 }
 
 fn parse_mode(v: Option<&J>, name: &str, default: Mode, boost_mode: bool) -> EsResult<Mode> {
-    Ok(match v.and_then(|x| x.as_str()) {
+    Ok(match v.and_then(J::as_str).map(str::to_lowercase).as_deref() {
         None => default,
         Some("multiply") => Mode::Multiply,
         Some("sum") => Mode::Sum,
@@ -177,7 +189,8 @@ fn parse_func(o: &serde_json::Map<String, J>, top_level: bool) -> EsResult<Optio
                     .and_then(|x| x.as_str())
                     .ok_or_else(|| bad("[field_value_factor] required field 'field' missing"))?
                     .to_string();
-                let modifier = match v.get("modifier").and_then(|x| x.as_str()) {
+                let modifier = v.get("modifier").and_then(J::as_str).map(str::to_lowercase);
+                let modifier = match modifier.as_deref() {
                     None | Some("none") => Modifier::None,
                     Some("log") => Modifier::Log,
                     Some("log1p") => Modifier::Log1p,
@@ -194,7 +207,7 @@ fn parse_func(o: &serde_json::Map<String, J>, top_level: bool) -> EsResult<Optio
                 set(
                     FuncKind::FieldValue {
                         field,
-                        factor: double("factor")?.unwrap_or(1.0),
+                        factor: double("factor")?.unwrap_or(1.0) as f32 as f64,
                         modifier,
                         missing: double("missing")?,
                     },
@@ -212,7 +225,8 @@ fn parse_func(o: &serde_json::Map<String, J>, top_level: bool) -> EsResult<Optio
                     // no seed: a different order on every request
                     _ => crate::util::now_ms() as u32,
                 };
-                set(FuncKind::Random { seed }, k)?;
+                let field = v.get("field").and_then(|f| f.as_str()).map(String::from);
+                set(FuncKind::Random { seed, field }, k)?;
             }
             "gauss" | "exp" | "linear" => {
                 let shape = match k.as_str() {
@@ -453,6 +467,9 @@ fn offset_ok(offset: f64) -> EsResult<f64> {
 }
 
 fn duration_ms(v: &J, what: &str) -> EsResult<f64> {
+    if v.as_i64() == Some(0) || v.as_str().is_some_and(|s| s.parse() == Ok(0u64)) {
+        return Ok(0.0);
+    }
     v.as_str()
         .and_then(crate::util::parse_duration)
         .map(|d| d.as_millis() as f64)
@@ -508,7 +525,7 @@ fn bind<'a>(f: &'a Func, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Bound<'a
             },
         },
         FuncKind::Script(s) => Bound::Script(s.bind(ctx, st)?),
-        FuncKind::Random { seed } => Bound::Random(*seed),
+        FuncKind::Random { seed, .. } => Bound::Random(*seed),
         FuncKind::Decay {
             shape,
             field,
@@ -747,6 +764,12 @@ fn combine(mode: Mode, a: f64, b: f64) -> f64 {
 
 pub fn eval_function_score(ctx: &ShardCtx<'_>, fs: &FunctionScore, st: &SegState, need: bool) -> EsResult<Res> {
     let mut base = ctx.eval(&fs.query, st, true)?;
+    // (the boost is that of the query: what the functions give is not multiplied by it)
+    if fs.boost != 1.0 && (need || fs.min_score.is_some()) {
+        let mut scores = base.scores.take().unwrap_or_else(|| vec![1.0; st.seg.rows as usize]);
+        scores.iter_mut().for_each(|s| *s *= fs.boost);
+        base.scores = Some(scores);
+    }
     // (a function may read, or refuse, what only the rows have that count)
     base.docs = only_among(st, base.docs);
     if !need && fs.min_score.is_none() {
@@ -757,7 +780,9 @@ pub fn eval_function_score(ctx: &ShardCtx<'_>, fs: &FunctionScore, st: &SegState
     }
     let rows = st.seg.rows as usize;
     let mut bound = Vec::with_capacity(fs.functions.len());
+    crate::memgov::check_search("<function_score>")?;
     for f in fs.functions.iter() {
+        crate::util::in_time();
         let filter = match &f.filter {
             Some(q) => Some(among(st, &base.docs, || ctx.eval(q, st, false))?.docs),
             None => None,
@@ -808,6 +833,7 @@ pub fn eval_function_score(ctx: &ShardCtx<'_>, fs: &FunctionScore, st: &SegState
             })
             .collect();
         for &row in chunk {
+            crate::util::paced(bound.len());
             let qs = base.scores.as_ref().map_or(1.0, |s| s[row as usize]);
             // values of the functions whose filter admits the row, combined by score_mode
             let (mut acc, mut weights, mut n) = (None::<f64>, 0f64, 0usize);
@@ -838,7 +864,9 @@ pub fn eval_function_score(ctx: &ShardCtx<'_>, fs: &FunctionScore, st: &SegState
                 (Some(a), _) => a,
             };
             let factor = combine(Mode::Min, factor, fs.max_boost as f64);
-            let score = (combine(fs.boost_mode, qs as f64, factor) * fs.boost as f64) as f32;
+            // (without functions the score of the query stays)
+            let own = bound.is_empty().then_some(qs);
+            let score = own.unwrap_or_else(|| combine(fs.boost_mode, qs as f64, factor) as f32);
             if score < 0.0 || score.is_nan() {
                 return Err(EsError::illegal(format!(
                     "function score query returned an invalid score: {} for doc: {row}; score must be a non-negative real number",
@@ -942,7 +970,7 @@ fn arithmetic_only(
                 if v < 0.0 || factor.is_nan() {
                     return None;
                 }
-                let s = (combine(fs.boost_mode, qs, factor.min(fs.max_boost as f64)) * fs.boost as f64) as f32;
+                let s = combine(fs.boost_mode, qs, factor.min(fs.max_boost as f64)) as f32;
                 (s >= 0.0).then_some(s)
             };
             if whole {
@@ -1013,26 +1041,30 @@ fn geo_decay_only(
             _ => v * w,
         }
         .min(fs.max_boost as f64);
-        (combine(fs.boost_mode, qs as f64, factor) * fs.boost as f64) as f32
+        combine(fs.boost_mode, qs as f64, factor) as f32
     };
     let mut scores = vec![0f32; rows];
     const PART: usize = 1 << 14;
     let (mode, whole) = (crate::exec::Mode::current(), docs.len() == rows as u64);
-    scores.par_chunks_mut(PART).enumerate().for_each(|(p, out)| {
+    // (a score may not be below zero; asked of each part while it is at hand, without a branch for each score)
+    let sound = |out: &[f32]| out.iter().fold(true, |ok, s| ok & (*s >= 0.0));
+    let all = scores.par_chunks_mut(PART).enumerate().map(|(p, out)| {
         mode.run(|| {
             let from = p * PART;
             if whole {
                 for (i, s) in out.iter_mut().enumerate() {
                     *s = one(from + i);
                 }
-                return;
+                return sound(out);
             }
             for row in docs.range(from as u32..(from + out.len()) as u32) {
                 out[row as usize - from] = one(row as usize);
             }
+            sound(out)
         })
     });
-    Some(scores)
+    let all = all.reduce(|| true, |a, b| a & b);
+    all.then_some(scores)
 }
 
 /// `script_score`: the score is what the script returns for the document (`_score` is the query's score).
@@ -1092,10 +1124,12 @@ pub fn eval_script_score(
 }
 
 thread_local! {
-    /// The rows of a segment (told by its address) outside which nobody asks what a script says, for each call of
-    /// [`among`] this thread is in. (Not a copy of the rows: they are megabytes, and most requests have no script.)
-    static AMONG: std::cell::RefCell<Vec<(usize, *const RoaringBitmap)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The rows of a segment outside which nobody asks what a script says, for each call of [`among`] this thread is
+    /// in. (Not a copy of the rows: they are megabytes, and most requests have no script.)
+    static AMONG: std::cell::RefCell<Vec<Counted>> = const { std::cell::RefCell::new(Vec::new()) };
 }
+
+type Counted = (Arc<crate::index::Seg>, *const RoaringBitmap);
 
 /// Runs `f`, of whose results only the rows `docs` of `st` count: a script need not run on the others, and must not: it
 /// may read what only the documents have that the other conditions leave.
@@ -1106,7 +1140,7 @@ pub fn among<T>(st: &SegState, docs: &RoaringBitmap, f: impl FnOnce() -> T) -> T
             AMONG.with_borrow_mut(|a| a.pop());
         }
     }
-    AMONG.with_borrow_mut(|a| a.push((st as *const SegState as usize, docs)));
+    AMONG.with_borrow_mut(|a| a.push((st.seg.clone(), docs)));
     let _back = Back;
     f()
 }
@@ -1114,7 +1148,7 @@ pub fn among<T>(st: &SegState, docs: &RoaringBitmap, f: impl FnOnce() -> T) -> T
 /// Runs `f`, a part of some work, knowing no rows of [`among`]: a thread that waits for its own parts may be given one of
 /// another request, for the same segment and with other rows.
 pub fn apart<T>(f: impl FnOnce() -> T) -> T {
-    struct Back(Vec<(usize, *const RoaringBitmap)>);
+    struct Back(Vec<Counted>);
     impl Drop for Back {
         fn drop(&mut self) {
             AMONG.with_borrow_mut(|a| *a = std::mem::take(&mut self.0));
@@ -1124,15 +1158,21 @@ pub fn apart<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
-/// Those of the rows `all` of a segment whose results count ([`among`]).
+/// Those of the rows `all` of a segment whose results count ([`among`]). Of a table of nested objects: those that belong
+/// to a document that counts.
 pub fn only_among(st: &SegState, mut all: RoaringBitmap) -> RoaringBitmap {
     AMONG.with_borrow(|a| {
-        // (what counts within what counts: up to the last call for another segment)
-        let of = st as *const SegState as usize;
-        for (_, docs) in a.iter().rev().take_while(|a| a.0 == of) {
+        // (what counts within what counts)
+        for (seg, docs) in a.iter().rev() {
             // SAFETY: the call of `among` that put the pointer here has not returned (its guard takes it away, also when
             // it unwinds), and it borrows the rows until then; the list belongs to this thread alone.
-            all &= unsafe { &**docs };
+            let docs = unsafe { &**docs };
+            if Arc::ptr_eq(seg, &st.seg) {
+                all &= docs;
+            } else if let Some(t) = seg.nested.iter().find(|t| Arc::ptr_eq(&t.seg, &st.seg)) {
+                let of = |o: &u32| t.dir.root.get(*o as usize).is_some_and(|row| docs.contains(*row));
+                all = RoaringBitmap::from_sorted_iter(all.iter().filter(of)).unwrap_or_default();
+            }
         }
     });
     all
@@ -1254,7 +1294,7 @@ pub fn eval_boosting(
 ) -> EsResult<Res> {
     let mut res = ctx.eval(positive, st, need)?;
     if let Some(s) = res.scores.as_mut() {
-        let neg = ctx.eval(negative, st, false)?.docs;
+        let neg = among(st, &res.docs, || ctx.eval(negative, st, false))?.docs;
         for row in &res.docs {
             let f = if neg.contains(row) { negative_boost } else { 1.0 };
             s[row as usize] *= f * boost;
@@ -1264,7 +1304,7 @@ pub fn eval_boosting(
 }
 
 /// The largest score an organic result of a `pinned` query may have; pinned documents score above it.
-const MAX_ORGANIC_SCORE: f32 = f32::from_bits((0xfe << 23) - 1);
+const MAX_ORGANIC_SCORE: f32 = f32::from_bits(0xfe << 23);
 
 /// `pinned`: the listed documents first, in the given order, then the organic results.
 pub fn eval_pinned(
@@ -1281,18 +1321,19 @@ pub fn eval_pinned(
             s[row as usize] = s[row as usize].min(MAX_ORGANIC_SCORE) * boost;
         }
     }
-    let mut score = f32::MAX;
-    for (id, index) in ids {
+    // (right above the organic ones, the first of them highest)
+    // (from the last: one that is there twice keeps its first place)
+    for (i, (id, index)) in ids.iter().enumerate().rev() {
+        let score = f32::from_bits(MAX_ORGANIC_SCORE.to_bits() + (ids.len() - i) as u32);
         let here = index.as_ref().is_none_or(|i| ctx.index.goes_by(i));
         if let Some(row) = here.then(|| st.seg.idt.row_of(id.as_str())).flatten() {
             if st.live(row) {
                 res.docs.insert(row);
                 if let Some(s) = res.scores.as_mut() {
-                    s[row as usize] = score * boost;
+                    s[row as usize] = s[row as usize].max(score * boost);
                 }
             }
         }
-        score = score.next_down();
     }
     Ok(res)
 }
@@ -1359,7 +1400,7 @@ pub fn eval_terms_set(
 ) -> EsResult<Res> {
     let rows = st.seg.rows as usize;
     let mut counts = vec![0u32; rows];
-    let mut scores = need.then(|| vec![0f32; rows]);
+    let mut scores = need.then(|| vec![0f64; rows]);
     let mut any = RoaringBitmap::new();
     for t in terms {
         let q = Q::Term {
@@ -1371,7 +1412,7 @@ pub fn eval_terms_set(
         for row in &r.docs {
             counts[row as usize] += 1;
             if let (Some(s), Some(rs)) = (scores.as_mut(), r.scores.as_ref()) {
-                s[row as usize] += rs[row as usize];
+                s[row as usize] += f64::from(rs[row as usize]);
             }
         }
         any |= r.docs;
@@ -1422,6 +1463,7 @@ pub fn eval_terms_set(
             s[row as usize] = 0.0;
         }
     }
+    let scores = scores.map(|s| s.iter().map(|x| *x as f32).collect());
     Ok(Res { docs, scores })
 }
 

@@ -295,6 +295,14 @@ impl Rename {
         let (Some(p), Some(repl)) = (text("rename_pattern")?, text("rename_replacement")?) else {
             return Ok(None);
         };
+        // (it is gone through for each match in each name)
+        const MOST: usize = 4096;
+        if repl.len() > MOST {
+            return Err(EsError::illegal(format!(
+                "rename_replacement of [{}] characters is longer than the limit of [{MOST}]",
+                repl.len()
+            )));
+        }
         Ok(Some(Rename { re: compile(&p)?, repl }))
     }
 
@@ -562,6 +570,8 @@ struct RestoreIndex {
     failed: usize,
     /// the closed index it takes the place of
     instead: Option<String>,
+    /// it has the aliases of that index, whatever they are by then
+    keeps: bool,
 }
 
 /// Parses and validates one index of a snapshot payload. The payload is repository content — external,
@@ -594,6 +604,9 @@ fn plan_index(target: &str, text: &[u8]) -> EsResult<RestoreIndex> {
             "number of shards [{}] must be in 1..={MAX_SHARDS}",
             meta.shards
         )));
+    }
+    if stored.iter().any(|s| s.seq >= 1 << 62) {
+        return Err(bad("the number of an operation is too large".into()));
     }
     // (a request may ask for fewer: what it makes of them is looked at in the plan)
     if meta.replicas as u64 > crate::api::MAX_SHARDS {
@@ -661,6 +674,7 @@ fn plan_index(target: &str, text: &[u8]) -> EsResult<RestoreIndex> {
         sources,
         failed,
         instead: None,
+        keeps: false,
     })
 }
 
@@ -735,6 +749,11 @@ fn make_plan(srv: &Server, rname: &str, snap: &str, doc: &repo::Doc, b: &J) -> E
     let mut picked = select(&have, pats.as_deref(), ignore)?;
     let rename = Rename::parse(b)?;
     let renamed = |n: &str| rename.as_ref().map_or_else(|| Ok(n.to_string()), |r| r.apply(n));
+    // (an index of a data stream stays one by its name)
+    let renamed_index = |n: &str| match n.strip_prefix(".ds-").filter(|_| in_streams.contains(n)) {
+        Some(rest) => renamed(rest).map(|n| format!(".ds-{n}")),
+        None => renamed(n),
+    };
     let mut streams = Vec::new();
     for s in &stream_names {
         if !picked.remove(*s) {
@@ -745,11 +764,14 @@ fn make_plan(srv: &Server, rname: &str, snap: &str, doc: &repo::Doc, b: &J) -> E
         picked.extend(backing.iter().filter(|i| payload.contains_key(i.as_str())).cloned());
         let name = renamed(s)?;
         crate::api::valid_index_name(&name)?;
+        if !def.is_object() {
+            return Err(err(format!("the data stream [{s}] is not readable")));
+        }
         let mut new = def.clone();
         new["indices"] = json!(backing
             .iter()
             .filter(|i| payload.contains_key(i.as_str()))
-            .map(|i| renamed(i))
+            .map(|i| renamed_index(i))
             .collect::<EsResult<Vec<_>>>()?);
         if crate::datastream::all(srv).contains_key(&name) {
             return Err(err(format!(
@@ -772,7 +794,7 @@ fn make_plan(srv: &Server, rname: &str, snap: &str, doc: &repo::Doc, b: &J) -> E
     let mut failed_shards = 0;
     let mut order = crate::jmap::JavaMap::default();
     for name in doc.indices().map(|x| x.0).filter(|n| picked.contains(*n)) {
-        let target = renamed(name)?;
+        let target = renamed_index(name)?;
         order.put(&target);
         if let Some(prev) = from.insert(target.clone(), name) {
             return Err(restore_err(format!(
@@ -815,6 +837,7 @@ fn make_plan(srv: &Server, rname: &str, snap: &str, doc: &repo::Doc, b: &J) -> E
                     )));
                 }
                 p.instead = Some(old.uuid.clone());
+                p.keeps = !include_aliases;
                 if !include_aliases {
                     let of = cat
                         .aliases
@@ -905,11 +928,26 @@ fn check_conflicts(srv: &Server, plan: &Plan, cat: &crate::index::Catalog) -> Es
         if crate::esql::view::is_in(&cat.meta, a) {
             return Err(crate::api::alias_name_taken(a));
         }
-        if is_stream(cat, a) {
+        if is_stream(cat, a) || plan.streams.iter().any(|(n, _)| n == a) {
             return err(format!(
                 "cannot restore alias [{a}] because a data stream with the same name exists"
             ));
         }
+    }
+    // (an alias writes to one index: of those that are there and those that come)
+    let mut writers: crate::btree::BTreeMap<&str, Vec<&str>> = Default::default();
+    for p in &plan.indices {
+        for (a, _) in p.aliases.iter().filter(|(_, m)| m.is_write == Some(true)) {
+            let of = writers.entry(a.as_str()).or_insert_with(|| {
+                let mut now = cat.aliases.get(a).map(crate::index::writers).unwrap_or_default();
+                now.retain(|i| !targets.contains(i));
+                now
+            });
+            of.push(p.target.as_str());
+        }
+    }
+    if let Some((a, of)) = writers.iter().find(|(_, of)| of.len() > 1) {
+        return Err(crate::index::two_writers(a, of));
     }
     for (n, _) in &plan.streams {
         if crate::esql::view::is_in(&cat.meta, n) {
@@ -1107,10 +1145,9 @@ fn copy_files(
 
 /// Removes every file of an index that never became visible.
 fn remove_local(srv: &Server, uuid: &str) {
-    for f in srv.storage.list(uuid).unwrap_or_default() {
-        let _ = srv.storage.delete(&f);
-    }
-    let _ = srv.storage.delete(&format!("{NOTES}/{uuid}"));
+    let files = srv.storage.list(uuid);
+    let gone = files.and_then(|l| l.iter().try_for_each(|f| srv.storage.delete(f)));
+    let _ = gone.and_then(|()| srv.storage.delete(&format!("{NOTES}/{uuid}")));
 }
 
 /// At the start, with the catalog loaded: removes the files of restores that had not finished.
@@ -1173,14 +1210,9 @@ fn run_local(srv: &Server, st: &Store, def: &J, plan: &mut Plan, jobs: &[Job]) -
             };
             crate::index::write_json(&**storage, &format!("{}/{sh}/manifest.json", p.meta.uuid), &manifest)?;
         }
-        let index = Index::new(
-            &p.target,
-            settings_for(&p.meta)?,
-            std::mem::take(&mut p.meta.mapping),
-            storage.clone(),
-            srv.cache.clone(),
-        )?
-        .into_shared();
+        let (settings, mapping) = (settings_for(&p.meta)?, std::mem::take(&mut p.meta.mapping));
+        let made = || Index::new(&p.target, settings, mapping, storage.clone(), srv.cache.clone());
+        let index = crate::memgov::acknowledged(made)?.into_shared();
         srv.open_index(&index).map_err(|e| {
             restore_err(format!(
                 "{} index [{}] cannot be opened: {}",
@@ -1203,6 +1235,7 @@ fn register_local(
 ) -> EsResult<()> {
     // (the closed indices these take the place of: their files go when nobody holds them any more)
     let (mut before, mut aliases_before) = (Vec::new(), Vec::new());
+    let restored = open.clone();
     {
         let mut cat = srv.cat_mut();
         check_conflicts(srv, plan, &cat)?;
@@ -1230,7 +1263,14 @@ fn register_local(
         }
         cat.aliases.retain(|_, m| !m.is_empty());
         for (p, i) in plan.indices.iter().zip(open) {
-            for (a, m) in &p.aliases {
+            // (they may have changed while the files were copied)
+            for (a, _, m) in aliases_before.iter().filter(|x| p.keeps && x.1 == p.target) {
+                cat.aliases
+                    .entry(a.clone())
+                    .or_default()
+                    .insert(p.target.clone(), m.clone());
+            }
+            for (a, m) in p.aliases.iter().filter(|_| !p.keeps) {
                 cat.aliases
                     .entry(a.clone())
                     .or_default()
@@ -1269,6 +1309,12 @@ fn register_local(
         cat.put();
         staged.done = false;
         return Err(e);
+    }
+    for i in &restored {
+        i.opened();
+    }
+    for old in &before {
+        old.give_up();
     }
     for u in &staged.uuids {
         let _ = srv.storage.delete(&format!("{NOTES}/{u}"));
@@ -1324,10 +1370,17 @@ fn run_cluster(
         /// (the closed index whose place it takes)
         #[serde(skip_serializing_if = "Option::is_none")]
         instead: Option<&'a str>,
+        /// (it is closed still, or nothing happens)
+        #[serde(skip_serializing_if = "Option::is_none")]
+        closed: Option<bool>,
+        /// (with the aliases it has then)
+        #[serde(skip_serializing_if = "Option::is_none")]
+        keeps: Option<bool>,
     }
     let whole = n.masters_know(1);
     let unique = n.masters_know(3).then_some(true);
     let views = n.masters_know(4).then_some(true);
+    let fifth = n.masters_know(5).then_some(true);
     let uuids: Vec<&String> = plan.indices.iter().map(|p| &p.meta.uuid).collect();
     let mut created: Vec<&RestoreIndex> = Vec::new();
     let res = crate::memgov::guarded(|| {
@@ -1365,15 +1418,22 @@ fn run_cluster(
                 name: &p.target,
                 meta: &p.meta,
                 aliases: match whole {
+                    true if p.keeps && fifth.is_some() => json!({}),
                     true => json!({"set": p.aliases.iter().map(|(a, m)| json!([a, p.target, m])).collect::<Vec<_>>()}),
                     false => J::Null,
                 },
                 unique,
                 views,
                 instead: p.instead.as_deref(),
+                closed: fifth,
+                keeps: fifth.filter(|_| p.keeps),
             };
             let r = crate::memgov::apart(|| n.propose_sync(create))?;
             if crate::cluster::is_own(&r, &p.meta.uuid) {
+                // (nothing names the files of the index it took the place of)
+                if let Some(old) = &p.instead {
+                    crate::cluster::drop_objects(n, old);
+                }
                 continue;
             }
             if let Some(why) = r["error"].as_str() {
@@ -1541,14 +1601,19 @@ fn restore_kv(srv: &Server, st: &Store, g: &J, keys: &[crate::snapshot::TempFile
 }
 
 /// Loads the keys of these objects into a kv module, in the place of its own.
-/// The CRC-32 of each, where it is known, is that of what was read here.
+/// The CRC-32 of each, where it is known, is that of what was read here. `only_look`: nothing is loaded, only whether all
+/// could be.
 pub(crate) fn load_kv(
     st: &Store,
     kv: &rdb_common::sync::Arc<rdb_kv::Kv>,
     names: &[(&str, Option<u32>)],
+    only_look: bool,
 ) -> EsResult<()> {
     let names: Vec<(&str, Option<u64>, Option<u32>)> = names.iter().map(|(n, crc)| (*n, None, *crc)).collect();
     let files = fetch_kv(st, kv, &names)?;
+    if only_look {
+        return crate::memgov::apart(|| kv.may_restore(&paths_of(&files))).map_err(keys_unread);
+    }
     crate::memgov::apart(|| kv.restore(&paths_of(&files))).map_err(keys_unread)?;
     Ok(())
 }

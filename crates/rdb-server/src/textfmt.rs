@@ -63,8 +63,6 @@ pub fn put_vint(out: &mut Vec<u8>, mut v: u64) {
     out.push(v as u8);
 }
 
-/// Reads a vint at `*i` (advanced past it); `None` past the end of `b` or on an overlong encoding.
-#[inline]
 /// Moves `i` past `n` varints of `b` without decoding them (eight bytes at a time: a varint ends at each byte
 /// below 0x80); `None` if `b` ends first.
 pub fn skip_vints(b: &[u8], i: &mut usize, mut n: u64) -> Option<()> {
@@ -98,6 +96,8 @@ pub fn skip_vints(b: &[u8], i: &mut usize, mut n: u64) -> Option<()> {
     Some(())
 }
 
+/// Reads a vint at `*i` (advanced past it); `None` past the end of `b` or on an overlong encoding.
+#[inline]
 pub fn get_vint(b: &[u8], i: &mut usize) -> Option<u64> {
     let mut v = 0u64;
     let mut shift = 0u32;

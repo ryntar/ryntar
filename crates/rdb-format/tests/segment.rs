@@ -548,7 +548,8 @@ fn fuzz_corrupted_files_never_panic() {
     );
 }
 
-/// Golden file of format v1 is kept in the repository: future versions of the code must be able to read it.
+/// The golden file of format v2 is kept in the repository: future versions of the code must be able to read it.
+/// (v1 was never released and is not supported.)
 #[test]
 fn reads_golden_v2_file() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/golden_v2.seg");

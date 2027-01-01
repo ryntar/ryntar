@@ -318,6 +318,7 @@ fn source(
     };
     out.scores |= script.source_text().contains("_score");
     // (the same script twice is one field)
+    crate::util::paced(1 + out.scripts.len());
     let at = out.scripts.iter().position(|s| *s == script).unwrap_or_else(|| {
         out.scripts.push(script);
         out.scripts.len() - 1
@@ -330,7 +331,8 @@ fn source(
 
 impl Script {
     fn source_text(&self) -> &str {
-        self.def["source"].as_str().unwrap_or_default()
+        let text = self.def["source"].as_str().or(self.def["inline"].as_str());
+        text.unwrap_or_default()
     }
 
     fn lang(&self) -> &str {
@@ -435,6 +437,8 @@ impl Computed {
         }
         let mut out = Mapping::clone(mapping);
         for (i, s) in self.scripts.iter().enumerate() {
+            // (a long one is read anew for each shard)
+            crate::util::in_time();
             s.program().map_err(|e| s.explain(e))?;
             if let Some(f) = s.field(i, mapping)? {
                 out.fields.insert(format!("{MARK}{i}"), f);
@@ -540,7 +544,7 @@ impl<'s> Run<'s> {
             Some(name) => {
                 let one = Names {
                     fields: vec![name.clone()],
-                    others: false,
+                    ..Names::default()
                 };
                 Some(SegDoc::bind(&one, ctx, st, bound.cursor(), false)?)
             }
@@ -552,6 +556,11 @@ impl<'s> Run<'s> {
         if bound.wants_score() && scores.is_none() && ctx.agg_kept.filters.lock().is_ok_and(|f| f.is_some()) {
             return Err(EsError::unsupported(
                 "[_score] in the script of an aggregation that collects its documents after the others",
+            ));
+        }
+        if bound.wants_score() && st.seg.child.is_some() {
+            return Err(EsError::unsupported(
+                "[_score] in the script of an aggregation of nested objects",
             ));
         }
         Ok(Run {
@@ -608,6 +617,10 @@ fn return_number(v: &V) -> EsResult<()> {
     Err(EsError::new(500, "class_cast_exception", format!("class {java} cannot be cast to class java.lang.Number ({java} and java.lang.Number are in module java.base of loader 'bootstrap')")))
 }
 
+/// The places of texts in a dictionary. (They are chosen by who sends the script or the documents: where they lie in the
+/// table is not to be foreseen.)
+type Known = std::collections::HashMap<Arc<str>, u32, foldhash::fast::RandomState>;
+
 /// The columns of the values as they come.
 enum Values {
     I(Vec<i64>, Vec<(u32, i64)>),
@@ -616,7 +629,7 @@ enum Values {
         codes: Vec<u32>,
         more: Vec<(u32, u32)>,
         dict: Vec<Arc<str>>,
-        known: rustc_hash::FxHashMap<Arc<str>, u32>,
+        known: Known,
     },
 }
 
@@ -820,7 +833,7 @@ fn spread(v: V, text: bool, out: &mut Vec<V>) -> EsResult<()> {
 }
 
 /// The code of a text, which may be a new one.
-fn coded(text: &str, dict: &mut Vec<Arc<str>>, known: &mut rustc_hash::FxHashMap<Arc<str>, u32>) -> EsResult<u32> {
+fn coded(text: &str, dict: &mut Vec<Arc<str>>, known: &mut Known) -> EsResult<u32> {
     if let Some(c) = known.get(text) {
         return Ok(*c);
     }

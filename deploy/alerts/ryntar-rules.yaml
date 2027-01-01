@@ -1,4 +1,5 @@
 # Prometheus alert rules for ryntar (rule_files format; for prometheus-operator, wrap in a PrometheusRule).
+# A cluster is told from others by its namespace (the chart allows one release in each).
 # Each pod serves metrics at /_prometheus/metrics (prometheus.io/* annotations in the Helm chart).
 groups:
   - name: ryntar.cluster
@@ -9,147 +10,148 @@ groups:
         for: 5m
         labels: {severity: critical}
         annotations:
-          summary: "ryntar: no metrics are collected"
+          summary: "ryntar{{ if $labels.namespace }} [{{ $labels.namespace }}]{{ end }}: no metrics are collected"
           description: "No pod is scraped: all are down, or Prometheus gets 401 (docs/security.md, Open endpoints)."
       - alert: RyntarClusterRed
-        expr: max(ryntar_cluster_status) >= 2
+        expr: max by (namespace) (ryntar_cluster_status) >= 2
         for: 1m
         labels: {severity: critical}
         annotations:
-          summary: "ryntar: cluster is red: a shard has no active primary copy"
+          summary: "ryntar{{ if $labels.namespace }} [{{ $labels.namespace }}]{{ end }}: cluster is red: a shard has no active primary copy"
           description: "Some data is unavailable for search and writes. Check _cluster/health, _cat/shards, and the 'shard recovery failed' logs."
       - alert: RyntarClusterYellow
-        expr: max(ryntar_cluster_status) == 1
+        expr: max by (namespace) (ryntar_cluster_status) == 1
         for: 10m
         labels: {severity: warning}
         annotations:
-          summary: "ryntar: cluster has been yellow for over 10 minutes: replicas are missing"
+          summary: "ryntar{{ if $labels.namespace }} [{{ $labels.namespace }}]{{ end }}: cluster has been yellow for over 10 minutes: replicas are missing"
           description: "Replicas are unassigned or not started (too few data nodes, allocation constraints, storage)."
       - alert: RyntarNoRaftLeader
         # (only masters have the metric: without any of them it is absent)
-        expr: max(ryntar_raft_has_leader) == 0 or (absent(ryntar_raft_has_leader) and on() ryntar_cluster_nodes)
+        expr: max by (namespace) (ryntar_raft_has_leader) == 0 or (max by (namespace) (ryntar_cluster_nodes) unless on (namespace) ryntar_raft_has_leader)
         for: 1m
         labels: {severity: critical}
         annotations:
-          summary: "ryntar: masters have no Raft leader (no quorum)"
+          summary: "ryntar{{ if $labels.namespace }} [{{ $labels.namespace }}]{{ end }}: masters have no Raft leader (no quorum)"
       - alert: RyntarDataNodeDown
-        expr: max(ryntar_cluster_nodes{state="dead"}) > 0
+        expr: max by (namespace) (ryntar_cluster_nodes{state="dead"}) > 0
         for: 5m
         labels: {severity: warning}
         annotations:
-          summary: "ryntar: {{ $value }} nodes have been considered dead for over 5 minutes"
+          summary: "ryntar{{ if $labels.namespace }} [{{ $labels.namespace }}]{{ end }}: {{ $value }} nodes have been considered dead for over 5 minutes"
       - alert: RyntarShardsInitializingLong
-        expr: max(ryntar_cluster_shards{state="initializing"}) > 0
+        expr: max by (namespace) (ryntar_cluster_shards{state="initializing"}) > 0
         for: 15m
         labels: {severity: warning}
         annotations:
-          summary: "ryntar: shards have been recovering for over 15 minutes"
+          summary: "ryntar{{ if $labels.namespace }} [{{ $labels.namespace }}]{{ end }}: shards have been recovering for over 15 minutes"
 
   - name: ryntar.resources
     rules:
       - alert: RyntarMemoryHigh
-        expr: max by (namespace, pod, instance) (ryntar_process_resident_bytes / ryntar_memory_limit_bytes) > 0.9
+        expr: max by (namespace, pod, instance) (ryntar_memory_process_bytes / (ryntar_memory_ceiling_bytes > 0)) > 0.9
         for: 5m
         labels: {severity: warning}
         annotations:
-          summary: "ryntar {{ $labels.pod }}: resident memory > 90% of the server limit"
+          summary: "ryntar{{ if $labels.namespace }} [{{ $labels.namespace }}]{{ end }} {{ or $labels.pod $labels.instance }}: the process holds over 90% of the memory it may have (caches are given back from 76% on, requests wait from 82%)"
       - alert: RyntarContainerMemoryNearLimit
-        expr: max by (pod) (container_memory_working_set_bytes{container="ryntar"} / container_spec_memory_limit_bytes{container="ryntar"}) > 0.9
+        expr: max by (namespace, pod) (container_memory_working_set_bytes{container="ryntar"} / (container_spec_memory_limit_bytes{container="ryntar"} > 0)) > 0.9
         for: 5m
         labels: {severity: critical}
         annotations:
-          summary: "ryntar {{ $labels.pod }}: container memory > 90% of limit (OOMKill risk)"
+          summary: "ryntar{{ if $labels.namespace }} [{{ $labels.namespace }}]{{ end }} {{ $labels.pod }}: container memory > 90% of limit (OOMKill risk)"
       - alert: RyntarDiskLow
         expr: min by (namespace, persistentvolumeclaim) (kubelet_volume_stats_available_bytes{persistentvolumeclaim=~"data-.+-(data|master)-[0-9]+"} / kubelet_volume_stats_capacity_bytes) < 0.15
         for: 5m
         labels: {severity: warning}
         annotations:
-          summary: "ryntar {{ $labels.persistentvolumeclaim }}: < 15% disk free"
+          summary: "ryntar{{ if $labels.namespace }} [{{ $labels.namespace }}]{{ end }} {{ $labels.persistentvolumeclaim }}: < 15% disk free"
       - alert: RyntarIndexingRejections
         expr: increase(ryntar_indexing_pressure_rejections[5m]) > 0
         labels: {severity: warning}
         annotations:
-          summary: "ryntar {{ $labels.pod }}: writes rejected due to indexing pressure (429)"
+          summary: "ryntar{{ if $labels.namespace }} [{{ $labels.namespace }}]{{ end }} {{ or $labels.pod $labels.instance }}: writes rejected due to indexing pressure (429)"
       - alert: RyntarStorageUnavailable
-        expr: min(ryntar_storage_healthy) == 0
+        expr: min by (namespace) (ryntar_storage_healthy) == 0
         for: 2m
         labels: {severity: critical}
         annotations:
-          summary: "ryntar: object storage is unavailable: segment publishing and replica recovery are stalled"
+          summary: "ryntar{{ if $labels.namespace }} [{{ $labels.namespace }}]{{ end }}: object storage is unavailable: segment publishing and replica recovery are stalled"
 
   - name: ryntar.requests
     rules:
       - alert: RyntarErrorRateHigh
         expr: |
-          sum(rate(ryntar_http_requests_total{endpoint!~"internal.*",status=~"5.."}[5m]))
-            / clamp_min(sum(rate(ryntar_http_requests_total{endpoint!~"internal.*"}[5m])), 1e-9) > 0.01
+          sum by (namespace) (rate(ryntar_http_requests_total{endpoint!~"internal.*",status=~"5.."}[5m]))
+            / clamp_min(sum by (namespace) (rate(ryntar_http_requests_total{endpoint!~"internal.*"}[5m])), 1e-9) > 0.01
         for: 5m
         labels: {severity: critical}
         annotations:
-          summary: "ryntar: 5xx response ratio > 1% over 5 minutes"
+          summary: "ryntar{{ if $labels.namespace }} [{{ $labels.namespace }}]{{ end }}: 5xx response ratio > 1% over 5 minutes"
       - alert: RyntarErrorRateGrowing
         expr: |
-          sum(rate(ryntar_errors_total{status=~"5.."}[10m])) > 2 * sum(rate(ryntar_errors_total{status=~"5.."}[1h] offset 10m)) + 0.1
+          sum by (namespace) (rate(ryntar_errors_total{status=~"5.."}[10m])) > 2 * (sum by (namespace) (rate(ryntar_errors_total{status=~"5.."}[1h] offset 10m)) or 0 * sum by (namespace) (rate(ryntar_errors_total{status=~"5.."}[10m]))) + 0.1
         for: 10m
         labels: {severity: warning}
         annotations:
-          summary: "ryntar: 5xx errors increased compared to the previous hour"
+          summary: "ryntar{{ if $labels.namespace }} [{{ $labels.namespace }}]{{ end }}: 5xx errors increased compared to the previous hour"
       - alert: RyntarSearchLatencyHigh
+        # (the thresholds are bounds of buckets, powers of two of a microsecond: between two of them a quantile is a guess)
         expr: |
-          histogram_quantile(0.99, sum by (le) (rate(ryntar_http_request_seconds_bucket{endpoint="search"}[5m]))) > 1
+          histogram_quantile(0.99, sum by (namespace, le) (rate(ryntar_http_request_seconds_bucket{endpoint="search"}[5m]))) > 1.048576
         for: 10m
         labels: {severity: warning}
         annotations:
-          summary: "ryntar: search p99 > 1 s"
+          summary: "ryntar{{ if $labels.namespace }} [{{ $labels.namespace }}]{{ end }}: search p99 > 1.05 s"
       - alert: RyntarSearchLatencyGrowing
         expr: |
-          histogram_quantile(0.95, sum by (le) (rate(ryntar_http_request_seconds_bucket{endpoint="search"}[10m])))
-            > 2 * histogram_quantile(0.95, sum by (le) (rate(ryntar_http_request_seconds_bucket{endpoint="search"}[1h] offset 1h)))
+          histogram_quantile(0.95, sum by (namespace, le) (rate(ryntar_http_request_seconds_bucket{endpoint="search"}[10m])))
+            > 4 * histogram_quantile(0.95, sum by (namespace, le) (rate(ryntar_http_request_seconds_bucket{endpoint="search"}[1h] offset 1h)))
         for: 15m
         labels: {severity: warning}
         annotations:
-          summary: "ryntar: search p95 more than doubled compared to the previous hour"
+          summary: "ryntar{{ if $labels.namespace }} [{{ $labels.namespace }}]{{ end }}: search p95 is more than four times that of the previous hour"
 
   - name: ryntar.kv
     rules:
       - alert: RyntarKvShardWithoutPrimary
         # (every node tells what it knows of the cluster: one that is cut off knows less)
-        expr: max by (shard) (ryntar_kv_shard_has_primary) == 0
+        expr: max by (namespace, shard) (ryntar_kv_shard_has_primary) == 0
         for: 1m
         labels: {severity: critical}
         annotations:
-          summary: "ryntar: the kv shard {{ $labels.shard }} has no primary, its keys take no writes"
+          summary: "ryntar{{ if $labels.namespace }} [{{ $labels.namespace }}]{{ end }}: the kv shard {{ $labels.shard }} has no primary, its keys take no writes"
       - alert: RyntarKvJournalFailed
-        expr: max by (instance) (ryntar_kv_journal_failed) > 0
+        expr: max by (namespace, instance) (ryntar_kv_journal_failed) > 0
         labels: {severity: critical}
         annotations:
-          summary: "ryntar {{ $labels.instance }}: the kv journal cannot be written, writes are refused"
+          summary: "ryntar{{ if $labels.namespace }} [{{ $labels.namespace }}]{{ end }} {{ $labels.instance }}: the kv journal cannot be written, writes are refused"
       - alert: RyntarKvReplicaBehind
-        expr: max by (instance, replica) (ryntar_kv_replica_lag_bytes) > 64 * 1024 * 1024
+        expr: max by (namespace, instance, replica) (ryntar_kv_replica_lag_bytes) > 64 * 1024 * 1024
         for: 5m
         labels: {severity: warning}
         annotations:
-          summary: "ryntar {{ $labels.instance }}: the kv replica {{ $labels.replica }} is more than 64 MB behind"
+          summary: "ryntar{{ if $labels.namespace }} [{{ $labels.namespace }}]{{ end }} {{ $labels.instance }}: the kv replica {{ $labels.replica }} is more than 64 MB behind"
 
   - name: ryntar.replication
     rules:
       - alert: RyntarReplicaLag
         expr: |
-          histogram_quantile(0.95, sum by (le, index) (rate(ryntar_replication_lag_seconds_bucket[5m]))) > 30
+          histogram_quantile(0.95, sum by (namespace, le, index) (rate(ryntar_replication_lag_seconds_bucket[5m]))) > 67.108864
         for: 10m
         labels: {severity: warning}
         annotations:
-          summary: "ryntar {{ $labels.index }}: replicas apply manifests with a delay > 30 s (p95)"
+          summary: "ryntar{{ if $labels.namespace }} [{{ $labels.namespace }}]{{ end }} {{ $labels.index }}: replicas apply manifests with a delay > 67 s (p95)"
       - alert: RyntarReplicationFailures
         # (a counter is there from the first failure on, which `increase` does not see)
         expr: |
-          sum by (index) (increase(ryntar_replication_failures_total[10m])) > 0
-          or sum by (index) (ryntar_replication_failures_total unless ryntar_replication_failures_total offset 10m) > 0
+          sum by (namespace, index) (increase(ryntar_replication_failures_total[10m])) > 0
+          or sum by (namespace, index) (ryntar_replication_failures_total unless ryntar_replication_failures_total offset 10m) > 0
         labels: {severity: warning}
         annotations:
-          summary: "ryntar {{ $labels.index }}: replicas were dropped due to replication errors"
+          summary: "ryntar{{ if $labels.namespace }} [{{ $labels.namespace }}]{{ end }} {{ $labels.index }}: replicas were dropped due to replication errors"
       - alert: RyntarChecksumFailures
-        expr: sum(increase(ryntar_checksum_failures_total[1h])) > 0
+        expr: sum by (namespace) (increase(ryntar_checksum_failures_total[1h])) > 0
         labels: {severity: critical}
         annotations:
-          summary: "ryntar: checksum mismatch when loading segments"
+          summary: "ryntar{{ if $labels.namespace }} [{{ $labels.namespace }}]{{ end }}: a checksum of stored data does not match"

@@ -6,7 +6,7 @@ use super::call::Fun;
 use super::fault::{thrown, NO_REASON};
 use super::misc::{java_max, java_min, Obj};
 use super::run::Run;
-use super::types::{table, Member, Prim};
+use super::types::{table, Class, Member, Prim};
 use super::*;
 
 pub fn class_of(m: &Member) -> &'static str {
@@ -175,10 +175,8 @@ fn on_doc(d: &Rc<Doc>, name: &str, a: &[V]) -> EsResult<Option<V>> {
     Ok(Some(match (name, a) {
         ("get", [k]) => call::doc_field(d, &field(k)?)?,
         ("containsKey", [k]) => V::Bool(d.0.has(&field(k)?)?),
-        ("getOrDefault", [k, or]) => match d.0.has(&field(k)?)? {
-            true => call::doc_field(d, &field(k)?)?,
-            false => or.clone(),
-        },
+        // (Java asks `get` first, which refuses a field that is not mapped)
+        ("getOrDefault", [k, _]) => call::doc_field(d, &field(k)?)?,
         ("toString" | "hashCode" | "equals", _) => return Ok(None),
         _ => return Err(thrown("unsupported_operation_exception", NO_REASON)),
     }))
@@ -259,8 +257,10 @@ fn on_fun(run: &mut Run, v: &V, f: &Shared<Fun>, m: &Member, a: &[V]) -> EsResul
         return Err(coll::null());
     }
     match (m.name, a) {
-        ("andThen", [g]) => match f.borrow().face().and_then(|c| c.fun) {
-            Some("accept") => some(Fun::Both(this(), g.clone())),
+        ("andThen", [g]) => match f.borrow().face() {
+            face @ Some(Class {
+                fun: Some("accept"), ..
+            }) => some(Fun::Both(this(), g.clone(), face)),
             _ => some(Fun::Chain(this(), g.clone())),
         },
         ("compose", [g]) => some(Fun::Chain(g.clone(), this())),
@@ -472,7 +472,7 @@ fn ieee_remainder(x: f64, y: f64) -> f64 {
         return x;
     }
     let y = y.abs();
-    let mut r = x % (2.0 * y).min(f64::MAX);
+    let mut r = if (2.0 * y).is_finite() { x % (2.0 * y) } else { x };
     let sign = x;
     // (to the nearest multiple, an even one of two)
     if r.abs() * 2.0 > y {
@@ -521,8 +521,9 @@ fn whole(class: &str, name: &str, a: &[V]) -> EsResult<Option<V>> {
         "decode" => of(text::decoded(&a[0], lo, hi)?),
         "parseUnsignedInt" | "parseUnsignedLong" => {
             let s = a[0].text()?;
-            let digits = s.strip_prefix('+').unwrap_or(&s);
-            let n = u64::from_str_radix(digits, radix(1).clamp(2, 36) as u32).ok();
+            let digits = s.strip_prefix('+').filter(|d| !d.starts_with('+')).unwrap_or(&s);
+            let base = Some(radix(1)).filter(|r| (2..=36).contains(r));
+            let n = base.and_then(|r| u64::from_str_radix(digits, r as u32).ok());
             match n.filter(|n| bits == 64 || *n >> bits == 0) {
                 Some(n) => of(n as i64),
                 None => return Err(thrown("number_format_exception", format!("For input string: \"{s}\""))),
@@ -687,6 +688,29 @@ fn comparator(name: &str, a: &[V]) -> Option<V> {
     }))
 }
 
+/// `j` with the levels set in. (Those may take many times what the values do.)
+fn pretty(j: &J) -> EsResult<String> {
+    struct Out(Vec<u8>);
+    impl std::io::Write for Out {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            if self.0.len() + b.len() > MAX_STRING_LEN || work_checked(b.len() / PIECE).is_err() {
+                return Err(std::io::ErrorKind::OutOfMemory.into());
+            }
+            self.0.extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut out = Out(Vec::new());
+    if serde_json::to_writer_pretty(&mut out, j).is_err() {
+        work_checked(0)?;
+        check_len(MAX_STRING_LEN + 1)?;
+    }
+    Ok(String::from_utf8(out.0).unwrap_or_default())
+}
+
 fn json(name: &str, a: &[V]) -> EsResult<Option<V>> {
     Ok(Some(match name {
         "load" => {
@@ -694,12 +718,12 @@ fn json(name: &str, a: &[V]) -> EsResult<Option<V>> {
             work_checked(s.len() / PIECE)?;
             let j: J = crate::jsonin::from_str(&s)
                 .map_err(|e| thrown("illegal_argument_exception", format!("Unable to parse JSON: {e}")))?;
-            V::from_json(&j)
+            V::read_json(&j)?
         }
         _ => {
             let j = a[0].checked_json()?;
             let s = match a.get(1) {
-                Some(V::Bool(true)) => serde_json::to_string_pretty(&j).unwrap_or_default(),
+                Some(V::Bool(true)) => pretty(&j)?,
                 _ => j.to_string(),
             };
             check_len(s.len())?;

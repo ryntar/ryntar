@@ -216,7 +216,7 @@ impl RuntimeField {
     /// A value of a document as a mapped field of the type takes it.
     fn read(&self, v: &J) -> Option<J> {
         // (a fraction is cut off)
-        let whole = |x: f64| (x > -9.3e18 && x < 9.223_372_036_854_775e18).then(|| json!(x as i64));
+        let whole = |x: f64| (x >= i64::MIN as f64 && x < 9.223_372_036_854_775e18).then(|| json!(x as i64));
         match (self.typ.as_str(), v) {
             ("date", v) => self.instant(v, false, None, None).ok(),
             ("keyword", J::Number(n)) if n.is_f64() => {
@@ -268,6 +268,8 @@ impl RuntimeField {
     ) -> EsResult<Column> {
         use crate::index::{Dv, MultiCol, MvData};
         let rows = st.seg.rows as usize;
+        // (a list and a number for each row, kept while the request runs)
+        crate::memgov::made(rows * (std::mem::size_of::<Vec<J>>() + 8), "runtime field");
         let mut per: Vec<Vec<J>> = vec![Vec::new(); rows];
         let mut run = self.rows(ctx, st)?;
         for (n, row) in asked.iter().enumerate() {
@@ -349,6 +351,25 @@ impl RuntimeField {
         };
         offs.push(data.len() as u32);
         Ok((Arc::new(dv), Arc::new(MultiCol::from_parts(&mrows, &offs, &data))))
+    }
+
+    /// The bound of a range; `up`: one between two whole numbers stands for the greater of them.
+    fn bound(&self, v: &J, up: bool) -> EsResult<J> {
+        let bad = || {
+            let text = v.as_str().map_or_else(|| v.to_string(), String::from);
+            let why = format!("failed to create query: For input string: \"{text}\"");
+            EsError::new(400, "query_shard_exception", why)
+        };
+        if self.typ == "long" {
+            let text = v.as_str().map(str::trim);
+            if let Some(n) = v.as_i64().or_else(|| text.and_then(|t| t.parse().ok())) {
+                return Ok(json!(n));
+            }
+            let n: Option<f64> = v.as_f64().or_else(|| text.and_then(|t| t.parse().ok()));
+            let n = n.filter(|n| !n.is_nan()).ok_or_else(bad)?;
+            return Ok(json!(if up { n.ceil() } else { n.floor() } as i64));
+        }
+        self.convert(v).map_err(|_| bad())
     }
 
     fn convert(&self, v: &J) -> EsResult<J> {
@@ -452,7 +473,7 @@ impl Rows<'_> {
         let field = self.field;
         let mut out: Vec<J> = match &mut self.run {
             None => {
-                let src: J = crate::util::read_back(&self.seg.source(row)?, "the source of a document")?;
+                let src: J = crate::util::read_back(&self.seg.seen(row)?, "the source of a document")?;
                 let mut raw = Vec::new();
                 collect(&src, &field.name, &mut raw);
                 // (what a document has there need not be of the type: such a value is passed over)
@@ -614,6 +635,9 @@ impl Pred {
     pub fn parse(kind: &str, body: &J, rf: &RuntimeField) -> EsResult<(Pred, f32)> {
         let field = rf.name.as_str();
         let p = body.get(field).cloned().unwrap_or(J::Null);
+        if let Some(b) = body.as_object() {
+            crate::query::only(kind, b, &[field, "field", "boost", "_name"])?;
+        }
         let boost = |b: &J| crate::query::boost_of(kind, b);
         let value = |key: &str| match &p {
             J::Object(o) => o.get(key).cloned().unwrap_or(J::Null),
@@ -659,7 +683,8 @@ impl Pred {
                     Some(v) if date => rf
                         .instant(v, matches!(k, "gt" | "lte"), text("format"), text("time_zone"))
                         .map(Some),
-                    v => Ok(v.cloned()),
+                    Some(v) => rf.bound(v, matches!(k, "gte" | "lt")).map(Some),
+                    None => Ok(None),
                 };
                 (
                     Pred::Range(Box::new([get("gt")?, get("gte")?, get("lt")?, get("lte")?])),
@@ -749,6 +774,17 @@ pub fn rewrite(body: &mut J) -> EsResult<bool> {
             queries_of(a, &mut query)?;
         }
     }
+    let clauses = match o.get_mut("knn") {
+        Some(J::Array(l)) => l.as_mut_slice(),
+        Some(one) => std::slice::from_mut(one),
+        None => &mut [],
+    };
+    for f in clauses.iter_mut().filter_map(|c| c.get_mut("filter")) {
+        query(f)?;
+    }
+    if let Some(r) = o.get_mut("retriever") {
+        of_retriever(r, &mut query)?;
+    }
     // aggregations and sorting read the fields as columns computed per segment (see `column`)
     let mut cols = Map::new();
     for key in ["aggs", "aggregations", "sort"] {
@@ -776,7 +812,7 @@ pub fn rewrite(body: &mut J) -> EsResult<bool> {
                 .as_str()
                 .or_else(|| f.get("field").and_then(|x| x.as_str()))
                 .unwrap_or("");
-            let hits: Vec<&String> = parsed.iter().filter(|n| crate::util::wildcard(pat, n)).collect();
+            let hits: Vec<&String> = parsed.iter().filter(|n| crate::util::named(pat, n)).collect();
             for n in &hits {
                 let format = f.get("format").cloned().unwrap_or(J::Null);
                 wanted
@@ -835,21 +871,19 @@ pub fn shown_fields(v: Option<&J>) -> EsResult<Shown> {
 /// Statements the runtime fields of the hits that are read together may take: some seconds of them.
 const MAX_STATEMENTS: u64 = 100_000_000;
 
-/// Gives `out` the runtime fields of a hit; `spent`: the statements their scripts took so far.
+/// Gives `out` the runtime fields of a hit, one of the rows `hits` of its segment; `spent`: the statements their scripts took so far.
 pub fn show(
     fields: &Shown,
     ctx: &ShardCtx<'_>,
     st: &crate::index::SegState,
-    row: u32,
+    (row, hits): (u32, &roaring::RoaringBitmap),
     out: &mut crate::hitfields::HitFields,
     spent: &std::sync::atomic::AtomicU64,
 ) -> EsResult<()> {
     crate::util::in_time();
     for (rf, format) in fields {
         let before = crate::painless::statements();
-        // (another runtime field that the script reads is computed for this row alone)
-        let one = [row].into_iter().collect();
-        let vals = crate::scorefn::among(st, &one, || rf.rows(ctx, st)?.shown(row, format.as_deref()))?;
+        let vals = crate::scorefn::among(st, hits, || rf.rows(ctx, st)?.shown(row, format.as_deref()))?;
         let took = crate::painless::statements() - before;
         if spent.fetch_add(took, std::sync::atomic::Ordering::Relaxed) + took > MAX_STATEMENTS {
             return Err(EsError::illegal(format!(
@@ -894,6 +928,20 @@ fn queries_of(aggs: &mut J, f: &mut dyn FnMut(&mut J) -> EsResult<()>) -> EsResu
     Ok(())
 }
 
+/// Gives `query` the queries inside a retriever.
+fn of_retriever(r: &mut J, query: &mut dyn FnMut(&mut J) -> EsResult<()>) -> EsResult<()> {
+    match r {
+        J::Array(l) => l.iter_mut().try_for_each(|r| of_retriever(r, query)),
+        J::Object(o) => o.iter_mut().try_for_each(|(k, v)| match k.as_str() {
+            // (the text a `text_similarity_reranker` or `rrf` looks for is no query)
+            "query" | "filter" if v.is_object() || v.is_array() => query(v),
+            _ if v.is_object() || k == "retrievers" => of_retriever(v, query),
+            _ => Ok(()),
+        }),
+        _ => Ok(()),
+    }
+}
+
 /// Replaces the leaf queries on runtime fields by `__runtime` queries.
 fn replace(q: &mut J, defs: &Map<String, J>) -> EsResult<()> {
     match q {
@@ -927,6 +975,38 @@ fn replace(q: &mut J, defs: &Map<String, J>) -> EsResult<()> {
         _ => {}
     }
     Ok(())
+}
+
+/// The text of a `query_string` without what stands in quotes and between slashes: a colon in there follows no field.
+fn unquoted(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        let (one, more) = rest.split_at(c.len_utf8());
+        rest = more;
+        out.push_str(one);
+        match c {
+            '\\' => {
+                let n = more.chars().next().map_or(0, char::len_utf8);
+                out.push_str(&more[..n]);
+                rest = &more[n..];
+            }
+            '"' | '/' => {
+                let mut escaped = false;
+                let end = more.char_indices().find(|&(_, x)| {
+                    let ends = x == c && !escaped;
+                    escaped = x == '\\' && !escaped;
+                    ends
+                });
+                if let Some((i, _)) = end {
+                    out.push(c);
+                    rest = &more[i + 1..];
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Gives `found` the runtime fields used in `v` outside the `__runtime` queries: the names stand as keys, and as texts
@@ -970,6 +1050,29 @@ fn named<'n>(v: &J, names: &HashSet<&'n str>, place: bool, queries: bool, found:
                 match x {
                     // (what a script is given)
                     _ if k == "params" => {}
+                    // (the names of fields inside its text)
+                    J::Object(q) if queries && matches!(k.as_str(), "query_string" | "simple_query_string") => {
+                        let text = unquoted(q.get("query").and_then(|t| t.as_str()).unwrap_or(""));
+                        for (at, _) in text.match_indices(':').filter(|_| k == "query_string") {
+                            let part = |c: char| c.is_whitespace() || matches!(c, '(' | ')' | '+' | '-' | '!' | '"');
+                            let name = text[..at].rsplit(part).next().unwrap_or("");
+                            if let Some(n) = names.get(name) {
+                                found(n);
+                            }
+                        }
+                        let of = q.get("fields").or_else(|| q.get("default_field"));
+                        let of = match of {
+                            Some(J::Array(a)) => &a[..],
+                            Some(one) => std::slice::from_ref(one),
+                            None => &[],
+                        };
+                        for f in of.iter().filter_map(|f| f.as_str()) {
+                            let f = f.split('^').next().unwrap_or(f);
+                            for n in names.iter().filter(|n| f != "*" && crate::util::wildcard(f, n)) {
+                                found(n);
+                            }
+                        }
+                    }
                     J::Object(by_field) if queries && OF_ONE_FIELD.contains(&k.as_str()) => {
                         for (f, options) in by_field {
                             if let Some(n) = names.get(f.as_str()) {

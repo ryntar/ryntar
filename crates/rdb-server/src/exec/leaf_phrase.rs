@@ -114,8 +114,10 @@ pub(crate) struct PhraseScorer<'a> {
     confirmed: bool,
     pos: Vec<Vec<u32>>,
     err: Option<EsError>,
-    /// every word at its place (slop 0, no prefix): a row has the phrase at most as often as any word of it
+    /// every word at its place (slop 0, no prefix)
     exact: bool,
+    /// and none twice at one place: a row has the phrase at most as often as any word of it
+    bounded: bool,
     looks: Vec<Look>,
     /// scores at or below this are not wanted; the rows up to `end` may have others
     thr: Option<f32>,
@@ -186,6 +188,7 @@ impl<'a> PhraseScorer<'a> {
         Ok(PhraseScorer {
             pos: vec![Vec::new(); n],
             exact: slop == 0 && any.is_none(),
+            bounded: slop == 0 && any.is_none(),
             looks: cs.iter().map(|_| Look::default()).collect(),
             thr: None,
             end: None,
@@ -207,6 +210,13 @@ impl<'a> PhraseScorer<'a> {
             freq: 0.0,
             err: None,
         })
+    }
+
+    /// `twice`: the analyzer of the field may put a word twice at one place. A phrase that begins there counts twice, and
+    /// more often than its other words are in the row, so these are no bounds of its score.
+    pub(crate) fn with_words(mut self, twice: bool) -> PhraseScorer<'a> {
+        self.bounded &= !twice;
+        self
     }
 
     /// Moves to the first match from row `from` on.
@@ -335,7 +345,7 @@ impl<'a> PhraseScorer<'a> {
 
     /// An upper bound of the scores in `target..=end`: of the word that allows least.
     fn range_bound(&mut self, target: u32, end: u32) -> f32 {
-        if !self.exact {
+        if !self.bounded {
             return self.sim.max();
         }
         let mut least = f32::INFINITY;
@@ -449,7 +459,7 @@ impl DocScorer for PhraseScorer<'_> {
     }
 
     fn set_min_competitive(&mut self, thr: f32) {
-        if self.exact && self.thr.is_none_or(|t| t < thr) {
+        if self.bounded && self.thr.is_none_or(|t| t < thr) {
             self.thr = Some(thr);
             self.sim.least_freqs(thr, &mut self.least);
         }
@@ -482,7 +492,7 @@ impl DocScorer for PhraseScorer<'_> {
 
     fn bound_here(&mut self) -> f32 {
         match self.cs.iter().map(|c| c.freq()).min() {
-            Some(f) if self.exact && self.doc != NO_MORE => self.sim.score(f as f32, self.norms[self.doc as usize]),
+            Some(f) if self.bounded && self.doc != NO_MORE => self.sim.score(f as f32, self.norms[self.doc as usize]),
             _ => self.sim.max(),
         }
     }

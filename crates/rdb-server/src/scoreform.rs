@@ -35,6 +35,7 @@ fn boost_mut(q: &mut Q) -> Option<&mut f32> {
         | Q::BoolPrefix { boost, .. }
         | Q::GeoGrid { boost, .. }
         | Q::GeoDistance { boost, .. } => Some(boost),
+        Q::FunctionScore(fs) => Some(&mut std::sync::Arc::make_mut(fs).boost),
         Q::Named { query, .. }
         | Q::Tolerant {
             query,
@@ -92,12 +93,22 @@ fn only(q: &Q) -> Q {
 
 /// Whether two lists hold the same clauses with the same boosts, in any order.
 fn same_set(a: &[Q], b: &[Q]) -> bool {
-    let mut left: Vec<&Q> = b.iter().collect();
-    a.len() == b.len()
-        && a.iter().all(|x| {
-            let at = left.iter().position(|y| same(x, y).is_some_and(|(i, j)| i == j));
-            at.map(|i| left.swap_remove(i)).is_some()
-        })
+    if a.len() != b.len() {
+        return false;
+    }
+    // (only those with the same print can be the same)
+    let mut left: HashMap<u64, Vec<&Q>> = HashMap::new();
+    for y in b {
+        left.entry(print_of(y)).or_default().push(y);
+    }
+    a.iter().all(|x| {
+        let Some(l) = left.get_mut(&print_of(x)) else {
+            return false;
+        };
+        crate::util::paced(1 + l.len());
+        let at = l.iter().position(|y| same(x, y).is_some_and(|(i, j)| i == j));
+        at.map(|i| l.swap_remove(i)).is_some()
+    })
 }
 
 /// The clauses with their boosts multiplied by `by`; `None` when one of them has none.
@@ -837,6 +848,11 @@ impl ShardCtx<'_> {
                         msm,
                         boost,
                     } if !boosted(q) && *boost == 1.0 => {
+                        // (more clauses than there are: nothing is found, which is no part)
+                        let required = !must.is_empty() || !filter.is_empty();
+                        if least(msm.as_ref(), should.len(), required)? > should.len() as i64 {
+                            return Ok(None);
+                        }
                         let bare = filter.is_empty() && must_not.is_empty();
                         if must.is_empty() && bare && !should.is_empty() {
                             match should.as_slice() {
@@ -858,8 +874,10 @@ impl ShardCtx<'_> {
             }
             Q::Match { boost, .. } => match self.match_clauses(q)?.map(checked).transpose()? {
                 Some((terms, _)) if terms.len() > 1 && *boost != 1.0 => None,
+                // (more words than there are: nothing is found, which is no part)
+                Some((terms, min)) if min > terms.len() as i64 => None,
                 Some((terms, min)) if min <= 1 || terms.len() == 1 => Some(Parts::Any(terms)),
-                Some((terms, min)) if min >= terms.len() as i64 => Some(Parts::All(terms, vec![], vec![])),
+                Some((terms, min)) if min == terms.len() as i64 => Some(Parts::All(terms, vec![], vec![])),
                 _ => None,
             },
             Q::BoolPrefix {
@@ -923,7 +941,7 @@ impl ShardCtx<'_> {
             return Ok(None);
         };
         let an = self.search_analyzer(f, analyzer.as_deref())?;
-        let graph = self.query_graph(&an, query);
+        let graph = self.query_graph(f.shingle, &an, query);
         let n = graph.len();
         if n == 0 || graph.iter().any(|a| a.len() != 1 || a[0].len() != 1) {
             return Ok(None);
@@ -1008,9 +1026,18 @@ pub struct PrefixMore {
     pub analyzer: Option<String>,
     pub and: bool,
     pub msm: Option<J>,
+    /// how far the words before the last may be from what is written, and the other options of that
+    pub fuzz: crate::query::Fuzz,
+    pub prefix_length: usize,
+    pub max_expansions: usize,
+    pub transpositions: bool,
 }
 
 impl PrefixMore {
+    pub(crate) fn is_fuzzy(&self) -> bool {
+        !matches!(self.fuzz, crate::query::Fuzz::None | crate::query::Fuzz::Fixed(0))
+    }
+
     /// How many of `n` words must match.
     pub fn min(&self, n: usize) -> EsResult<i64> {
         crate::query::words_least(self.msm.as_ref(), self.and, n)

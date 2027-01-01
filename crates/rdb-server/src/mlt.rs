@@ -247,14 +247,15 @@ impl Mlt {
             return Ok(Vec::new());
         };
         let mut out = Vec::new();
-        for name in names {
+        let mut seen = std::collections::HashSet::new();
+        for name in names.iter().filter(|n| seen.insert(n.as_str())) {
             crate::util::in_time();
             let f = ctx.mapping.fields.get(name);
             match f {
                 Some(f) if f.declared.is_some() || !matches!(f.ty, FType::Text { .. } | FType::Keyword { .. }) => {
                     if self.strict {
-                        return Err(refused(format!(
-                            "failed to create query: more_like_this only supports text/keyword fields: [{name}]"
+                        return Err(crate::query::unmade(format!(
+                            "more_like_this only supports text/keyword fields: [{name}]"
                         )));
                     }
                 }
@@ -329,7 +330,9 @@ impl Mlt {
             let names = fields.as_ref().or(self.names.as_ref().filter(|_| id.is_some()));
             for f in &every {
                 crate::util::in_time();
-                if names.is_some_and(|n| !n.iter().any(|n| crate::util::named(n, &f.path))) {
+                // (an alias has no words of its own: it counts only when it is named)
+                let other = |n: &Vec<String>| !n.iter().any(|n| crate::util::named(n, &f.path));
+                if names.map_or(f.alias_of.is_some(), other) {
                     continue;
                 }
                 let path = if f.source_path.is_empty() {
@@ -387,6 +390,7 @@ impl Mlt {
             };
             let mut top: Option<(u64, &FieldDef)> = None;
             for f in fields {
+                crate::util::paced(16);
                 let df = Self::doc_freq(ctx, f, term)?;
                 if df > top.map_or(0, |t| t.0) {
                     top = Some((df, f));

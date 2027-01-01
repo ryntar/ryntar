@@ -278,7 +278,7 @@ impl Table {
     /// The type a script writes as `name` (`Map.Entry`, `int[]`, `java.util.List`).
     pub fn named(&self, name: &str, ctx: u64) -> Option<Ty> {
         let base = name.trim_end_matches("[]");
-        let dims = ((name.len() - base.len()) / 2) as u8;
+        let dims = u8::try_from((name.len() - base.len()) / 2).ok()?;
         if base == "def" {
             return Some(Ty(Ty::DEF.0, dims));
         }

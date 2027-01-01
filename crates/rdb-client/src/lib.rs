@@ -38,6 +38,8 @@ use std::borrow::Cow;
 use std::fmt;
 use std::sync::Arc;
 
+/// The HTTP client in the signatures of [`Client::send`] and [`Client::with_http`], in the version they take.
+pub use reqwest;
 pub use serde_json::value::RawValue;
 
 #[derive(Debug)]
@@ -59,7 +61,9 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::Http(e) => write!(f, "request failed: {e}"),
+            // (reqwest says the cause, refused or timed out, only in the sources)
+            Error::Http(e) => std::iter::successors(std::error::Error::source(e), |c| c.source())
+                .fold(write!(f, "request failed: {e}"), |r, c| r.and(write!(f, ": {c}"))),
             Error::Server { status, kind, reason } => write!(f, "server error {status} [{kind}]: {reason}"),
             Error::Parse(e) => write!(f, "unexpected response: {e}"),
             Error::Usage(m) => f.write_str(m),
@@ -146,6 +150,8 @@ fn search_path(index: &str) -> Result<String> {
 impl Client {
     /// `base_url` like `http://127.0.0.1:9200`. Connections are kept open and reused. A connection has to be made
     /// within 10 seconds and a request answered within 2 minutes; [`Client::with_http`] for other limits.
+    /// The proxy that the environment names (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`) is used, except for the hosts in
+    /// `NO_PROXY`: it sees the requests and, without TLS, the password. For none: `with_http` and `no_proxy()`.
     pub fn new(base_url: &str) -> Result<Client> {
         let http = reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(10))
@@ -159,6 +165,8 @@ impl Client {
     /// [`Client::new`] with an HTTP client of your own (time limits, proxies, certificates). It must not follow redirects
     /// (`reqwest::redirect::Policy::none()`): a search that is sent on may lose its body, and the filters in it.
     pub fn with_http(base_url: &str, http: reqwest::Client) -> Result<Client> {
+        // (without a host the name of an index would become one, and get the password)
+        http.get(base_url).build()?;
         Ok(Client {
             http,
             base: base_url.trim_end_matches('/').into(),
@@ -218,6 +226,9 @@ impl Client {
             return Ok(serde_json::to_vec(body)?);
         }
         let mut value = serde_json::to_value(body)?;
+        if !value.is_object() && !value.is_null() {
+            return Err(Error::Usage("search: the body must be a JSON object"));
+        }
         self.run_before(index, &mut value)?;
         Ok(serde_json::to_vec(&value)?)
     }
@@ -290,6 +301,9 @@ impl Client {
         let obj = body.as_object_mut().ok_or(NOT_AN_OBJECT)?;
         if obj.get("terminate_after").is_some_and(|t| t.as_u64() != Some(0)) {
             return Err(Error::Usage("scan: [terminate_after] would leave documents out"));
+        }
+        if obj.get("from").is_some_and(|f| !f.is_null() && f.as_u64() != Some(0)) {
+            return Err(Error::Usage("scan: [from] would leave documents out of every page"));
         }
         if !obj.contains_key("sort") {
             return Err(Error::Usage(
@@ -503,6 +517,9 @@ impl Response {
 #[serde(bound(deserialize = "B: Deserialize<'de>"))]
 pub struct Buckets<B> {
     pub buckets: Vec<B>,
+    /// Documents of the terms that are not among `buckets`: more than 0, and a `terms` aggregation was cut.
+    #[serde(default)]
+    pub sum_other_doc_count: u64,
 }
 
 /// The result of a single-value metric aggregation (`sum`, `avg`, `min`, `max`, `value_count`).
@@ -573,9 +590,39 @@ impl Scan<'_> {
     }
 }
 
+/// The part of a search that a filter in its `query` does not reach, if it has one: `knn`, `retriever`, `suggest`, a
+/// `global` aggregation, and `runtime_mappings`, which may give the field of the filter other values. A function
+/// [`before`](Client::before) the search that adds such a filter as an access rule has to refuse these.
+pub fn beside_query(body: &serde_json::Value) -> Option<&'static str> {
+    const PARTS: [&str; 4] = ["knn", "retriever", "suggest", "runtime_mappings"];
+    let there = |k: &&str| body.get(k).is_some_and(|v| !v.is_null());
+    if let Some(part) = PARTS.into_iter().find(there) {
+        return Some(part);
+    }
+    // (it stands at the top only)
+    let mut aggs = ["aggs", "aggregations"]
+        .iter()
+        .filter_map(|k| body.get(k)?.as_object())
+        .flat_map(|a| a.values());
+    aggs.any(|a| a.get("global").is_some()).then_some("global")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parts_beside_the_query_are_told() {
+        let of = |b: serde_json::Value| beside_query(&b);
+        assert_eq!(of(serde_json::json!({"query": {"match_all": {}}, "size": 1})), None);
+        assert_eq!(of(serde_json::json!({"knn": {}})), Some("knn"));
+        assert_eq!(of(serde_json::json!({"suggest": {}})), Some("suggest"));
+        assert_eq!(of(serde_json::json!({"aggs": {"a": {"terms": {"field": "f"}}}})), None);
+        assert_eq!(
+            of(serde_json::json!({"aggregations": {"a": {"global": {}}}})),
+            Some("global")
+        );
+    }
 
     #[derive(Deserialize, Debug)]
     struct City<'a> {

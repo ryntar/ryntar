@@ -38,7 +38,7 @@ fn server_with(dir: &Path, ingest: usize) -> Arc<Server> {
     server_on(Arc::new(fs), ingest)
 }
 
-fn server_on(fs: Arc<dyn rdb_format::Storage>, ingest: usize) -> Arc<Server> {
+pub(crate) fn server_on(fs: Arc<dyn rdb_format::Storage>, ingest: usize) -> Arc<Server> {
     let budget = rdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, ingest);
     let cache = rdb_format::BlockCache::new(64 << 20, budget.clone());
     let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap());
@@ -84,7 +84,7 @@ fn call(s: &Server, method: &str, path_q: &str, body: J) -> (u16, J) {
 }
 
 #[track_caller]
-fn good(s: &Server, method: &str, path_q: &str, body: J) -> J {
+pub(crate) fn good(s: &Server, method: &str, path_q: &str, body: J) -> J {
     let (st, v) = call(s, method, path_q, body);
     assert!(st < 300, "{method} {path_q}: {st} {v}");
     v
@@ -101,7 +101,7 @@ fn bad(s: &Server, method: &str, path_q: &str, body: J) -> (u16, String, String)
     )
 }
 
-fn bulk(s: &Server, index: &str, ids: std::ops::Range<usize>, v: &str) {
+pub(crate) fn bulk(s: &Server, index: &str, ids: std::ops::Range<usize>, v: &str) {
     let mut b = String::new();
     for i in ids {
         b.push_str(&format!(
@@ -126,14 +126,14 @@ fn contents(s: &Server, index: &str) -> BTreeMap<String, J> {
 }
 
 /// A repository of type `test` over a store; unregistered on drop.
-struct Reg(String);
+pub(crate) struct Reg(String);
 impl Reg {
-    fn new(st: Arc<dyn ObjectStore>) -> Reg {
+    pub(crate) fn new(st: Arc<dyn ObjectStore>) -> Reg {
         let name = util::uuid();
         TEST_STORES.lock().unwrap().push((name.clone(), st));
         Reg(name)
     }
-    fn def(&self) -> J {
+    pub(crate) fn def(&self) -> J {
         json!({"type": "test", "settings": {"location": self.0, "max_snapshot_bytes_per_sec": "0"}})
     }
 }
@@ -143,7 +143,7 @@ impl Drop for Reg {
     }
 }
 
-fn fs(dir: &Path) -> Arc<dyn ObjectStore> {
+pub(crate) fn fs(dir: &Path) -> Arc<dyn ObjectStore> {
     Arc::new(FsStore::new(dir).unwrap())
 }
 
@@ -418,6 +418,55 @@ fn deleted_rows_in_a_description() {
     assert!(texts > 0);
     st.put("snap-s.json", v.to_string().as_bytes()).unwrap();
     assert_eq!(restored(&s, "r", "s", "a"), want);
+}
+
+/// A segment goes into a snapshot as the few files it is on the disk, however many columns it has, and comes back with all of
+/// its indexes: what is in its pack is not made again from the documents.
+#[test]
+fn a_segment_of_thousands_of_columns_is_few_files() {
+    let (d, rd) = (Dir::new("pack"), Dir::new("pack-repo"));
+    let local = rdb_format::LocalFs::with_options(&d.0, false, false).unwrap();
+    let s = server_on(Arc::new(rdb_format::pack::PackFs::new(local)), 256 << 20);
+    let st = fs(&rd.0);
+    let reg = Reg::new(st.clone());
+    good(&s, "PUT", "/_snapshot/r", reg.def());
+    let map = json!({"settings": {"number_of_shards": 1}, "mappings": {"properties": {"f": {"type": "flattened"},
+        "t": {"type": "text"}, "g": {"type": "geo_point"}}}});
+    good(&s, "PUT", "/a", map);
+    let keys: serde_json::Map<String, J> = (0..4500).map(|k| (format!("k{k}"), json!("v"))).collect();
+    let doc = json!({"f": keys, "t": "some words", "g": {"lat": 1, "lon": 2}, "n": 7});
+    good(&s, "PUT", "/a/_doc/1?refresh=true", doc);
+    good(
+        &s,
+        "PUT",
+        "/_snapshot/r/s?wait_for_completion=true",
+        json!({"indices": "a"}),
+    );
+    let of = |index: &str| {
+        let index = s.cat().indices[index].clone();
+        let (seg, _) = index.shard_segments(0).remove(0);
+        let (mut all, carried) = (seg.file_suffixes().unwrap(), seg.carried_suffixes().unwrap());
+        all.sort();
+        (all, carried)
+    };
+    let (all, carried) = of("a");
+    assert!(all.len() > 4096, "{}", all.len());
+    assert!(
+        carried.len() < 10 && carried.contains(&"pack".to_string()),
+        "{carried:?}"
+    );
+    let v: J = crate::jsonin::from_slice(&st.get("snap-s.json").unwrap().unwrap()).unwrap();
+    let files = v["payload"]["a"]["shards"][0]["segs"][0]["files"]
+        .as_array()
+        .unwrap()
+        .len();
+    assert_eq!(files, carried.len());
+    let body = json!({"indices": "a", "rename_pattern": "a", "rename_replacement": "b"});
+    good(&s, "POST", "/_snapshot/r/s/_restore?wait_for_completion=true", body);
+    assert_eq!(of("b"), (all, carried));
+    assert_eq!(contents(&s, "b"), contents(&s, "a"));
+    let q = json!({"query": {"bool": {"filter": [{"term": {"f.k4499": "v"}}, {"match": {"t": "words"}}, {"term": {"n": 7}}]}}});
+    assert_eq!(good(&s, "GET", "/b/_count", q)["count"], 1);
 }
 
 // ------------------------------------------------------------------ the API
@@ -1321,6 +1370,28 @@ fn a_shard_that_cannot_be_read_makes_the_snapshot_partial() {
     );
     assert_eq!(r["snapshot"]["shards"]["failed"], 1);
     assert!(contents(&s, "ra").is_empty());
+}
+
+#[test]
+fn an_index_that_cannot_be_opened_is_not_a_good_snapshot() {
+    let (d, rd) = (Dir::new("shut"), Dir::new("repo"));
+    let reg = Reg::new(fs(&rd.0));
+    let uuid = {
+        let s = server(&d.0);
+        good(&s, "PUT", "/_snapshot/r", reg.def());
+        bulk(&s, "a", 0..50, "one");
+        good(&s, "POST", "/_flush", J::Null);
+        let uuid = s.cat().indices["a"].uuid.clone();
+        uuid
+    };
+    std::fs::write(d.0.join(format!("{uuid}/0/manifest.json")), "{").unwrap();
+    let s = server(&d.0);
+    let whole = call(&s, "PUT", "/_snapshot/r/s?wait_for_completion=true", J::Null);
+    assert_eq!(whole.0, 500, "{}", whole.1);
+    let part = json!({"partial": true});
+    let r = good(&s, "PUT", "/_snapshot/r/s2?wait_for_completion=true", part)["snapshot"].clone();
+    assert_ne!(r["state"], "SUCCESS", "{r}");
+    assert_eq!(r["shards"]["successful"], 0, "{r}");
 }
 
 // ------------------------------------------------------------------ several servers, versions, memory
@@ -2464,6 +2535,7 @@ fn a_restore_waits_for_a_deletion_and_looks_again() {
         let body = json!({"indices": "a", "rename_pattern": "a", "rename_replacement": "b"});
         let h = sc.spawn(|| bad(&s, "POST", "/_snapshot/r/s/_restore?wait_for_completion=true", body));
         while s.snaps.restores.lock().unwrap().is_empty() {
+            assert!(!h.is_finished(), "the restore ended at once");
             std::thread::sleep(Duration::from_millis(1));
         }
         std::thread::sleep(Duration::from_millis(50));

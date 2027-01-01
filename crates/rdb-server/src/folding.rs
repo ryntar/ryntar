@@ -150,6 +150,7 @@ pub struct Classes {
     /// the general categories, a bit for each
     categories: u32,
     space: bool,
+    /// in order, each once
     custom: Vec<char>,
 }
 
@@ -195,6 +196,7 @@ impl Classes {
     pub fn new(names: &[String], custom: Option<&str>) -> Result<Classes, String> {
         let mut of = Classes::default();
         let bits = |r: std::ops::Range<u32>| (1u32 << r.end) - (1u32 << r.start);
+        let mut read = false;
         for name in names {
             let lower = name.trim().to_lowercase();
             of.categories |= match lower.as_str() {
@@ -211,7 +213,11 @@ impl Classes {
                         .filter(|c| !c.is_empty())
                         .ok_or("Token type: 'custom' requires setting `custom_token_chars`")?;
                     // (a character of Java has 16 bits)
-                    of.custom = chars.chars().filter(|c| c.len_utf16() == 1).collect();
+                    if !std::mem::replace(&mut read, true) {
+                        of.custom = chars.chars().filter(|c| c.len_utf16() == 1).collect();
+                        of.custom.sort_unstable();
+                        of.custom.dedup();
+                    }
                     0
                 }
                 other => match CATEGORIES.iter().position(|c| c.0 == other) {
@@ -241,7 +247,9 @@ impl Classes {
         }
         let category = unicode_general_category::get_general_category(c);
         let at = CATEGORIES.iter().position(|k| k.1 == category);
-        at.is_some_and(|i| self.categories >> i & 1 == 1) || (self.space && is_space(c)) || self.custom.contains(&c)
+        at.is_some_and(|i| self.categories >> i & 1 == 1)
+            || (self.space && is_space(c))
+            || self.custom.binary_search(&c).is_ok()
     }
 }
 

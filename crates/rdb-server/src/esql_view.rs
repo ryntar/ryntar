@@ -163,7 +163,10 @@ fn named(srv: &Server, names: &[String]) -> EsResult<Option<(Vec<String>, Vec<St
     let mut others: Vec<String> = Vec::new();
     // (whether any name is that of a view or of nothing at all)
     let mut any = false;
+    let mut known = std::collections::HashSet::new();
+    let views = srv.with_meta(SECTION, |m| m.map_or(0, |m| m.len()));
     for name in names.iter().flat_map(|n| n.split(',')).map(str::trim) {
+        crate::util::paced(1 + if name.contains('*') { views } else { 0 });
         let pattern = name.strip_prefix('-').unwrap_or(name);
         let all: Vec<String> = srv.with_meta(SECTION, |m| match pattern.contains('*') {
             true => (m.into_iter().flat_map(|m| m.keys()))
@@ -177,7 +180,9 @@ fn named(srv: &Server, names: &[String]) -> EsResult<Option<(Vec<String>, Vec<St
                 .collect(),
         });
         if name.starts_with('-') {
-            found.retain(|v| !all.contains(v));
+            let all_of: std::collections::HashSet<&String> = all.iter().collect();
+            found.retain(|v| !all_of.contains(v));
+            known.retain(|v| !all_of.contains(v));
             if all.is_empty() || pattern.contains('*') {
                 others.push(name.into());
             }
@@ -190,7 +195,7 @@ fn named(srv: &Server, names: &[String]) -> EsResult<Option<(Vec<String>, Vec<St
             others.push(name.into());
         }
         for v in all {
-            if !found.contains(&v) {
+            if known.insert(v.clone()) {
                 found.push(v);
             }
         }
@@ -198,10 +203,25 @@ fn named(srv: &Server, names: &[String]) -> EsResult<Option<(Vec<String>, Vec<St
     // (a pattern that no index matches is not in the way)
     let there = |n: &String| !n.starts_with('-') && !n.contains('*');
     let patterns = !others.iter().any(there);
-    if patterns && (others.iter().all(|n| n.starts_with('-')) || srv.cat().resolve(&others.join(","), true)?.is_empty())
-    {
-        // (one that matches closed indices only is told of as without views)
-        return Ok((any || !srv.cat().any_like(&others.join(","))).then_some((found, vec![])));
+    if patterns {
+        let joined = others.join(",");
+        // (what the caller may not read is not there)
+        let seen = match others.iter().all(|n| n.starts_with('-')) {
+            true => None,
+            false => crate::scope::narrow(srv, "POST", "_query", Some(&joined))
+                .ok()
+                .flatten(),
+        };
+        let seen = seen.filter(|e| !crate::scope::is_nothing(e));
+        let none = match &seen {
+            Some(e) => srv.cat().resolve(e, true)?.is_empty(),
+            None => true,
+        };
+        if none {
+            // (one that matches closed indices only is told of as without views)
+            let closed = !crate::scope::is_limited() && srv.cat().any_like(&joined);
+            return Ok((any || !closed).then_some((found, vec![])));
+        }
     }
     let given = names.iter().flat_map(|n| n.split(',')).count();
     if found.is_empty() && others.len() == given {

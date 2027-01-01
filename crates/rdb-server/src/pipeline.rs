@@ -354,6 +354,7 @@ pub fn apply_parent(p: &Pipe, name: &str, buckets: &mut Vec<Map<String, J>>) -> 
     if let Op::CumulativeCardinality = p.op {
         let mut union: Option<crate::aggs::CardUnion> = None;
         for b in buckets.iter_mut() {
+            crate::util::in_time();
             let card = crate::aggs::kept_card(b, &p.path)?;
             let u = union.get_or_insert_with(|| crate::aggs::CardUnion::new(&card));
             u.add(card);
@@ -367,7 +368,11 @@ pub fn apply_parent(p: &Pipe, name: &str, buckets: &mut Vec<Map<String, J>>) -> 
         Op::Normalize(_) => Gap::Skip,
         _ => p.gap,
     };
-    let values: Vec<Option<f64>> = buckets.iter().map(|b| gap.value(b, &p.path)).collect();
+    let value = |b: &Map<String, J>| {
+        crate::util::paced(4);
+        gap.value(b, &p.path)
+    };
+    let values: Vec<Option<f64>> = buckets.iter().map(value).collect();
     let keys: Vec<Option<f64>> = buckets.iter().map(|b| b.get("key").and_then(|k| k.as_f64())).collect();
     let mut set = |i: usize, v: J| {
         put(&mut buckets[i], name, v);
@@ -453,15 +458,32 @@ pub fn apply_parent(p: &Pipe, name: &str, buckets: &mut Vec<Map<String, J>>) -> 
     Ok(())
 }
 
+/// The aggregation of one bucket in `b` that an element of a path names, or the bucket that `agg['key']` does.
+fn below<'a>(b: &'a Map<String, J>, element: &str) -> Option<&'a Map<String, J>> {
+    let key = element.strip_suffix("']").and_then(|e| e.rsplit_once("['"));
+    let Some((name, key)) = key.filter(|_| !b.contains_key(element)) else {
+        return b.get(element)?.as_object().filter(|o| o.contains_key("doc_count"));
+    };
+    let is = |b: &&J| match (b.get("key_as_string"), b.get("key")) {
+        (Some(J::String(s)), _) | (None, Some(J::String(s))) => s == key,
+        (_, Some(k)) => {
+            let k = k.to_string();
+            k == key
+        }
+        _ => false,
+    };
+    match b.get(name)?.get("buckets")? {
+        J::Array(l) => l.iter().find(is)?.as_object(),
+        J::Object(o) => o.get(key)?.as_object(),
+        _ => None,
+    }
+}
+
 /// The value at `metric[.sub]`, `_count` or `_key` of a rendered bucket, also below single-bucket aggregations
 /// in it (`agg>metric`). NaN: the metric has no value (it prints `null`); `None`: there is no such metric.
 pub(crate) fn bucket_value(b: &Map<String, J>, path: &str) -> Option<f64> {
     if let Some((first, rest)) = path.split_once('>') {
-        let single = b
-            .get(first.trim())?
-            .as_object()
-            .filter(|o| o.contains_key("doc_count"))?;
-        return bucket_value(single, rest.trim());
+        return bucket_value(below(b, first.trim())?, rest.trim());
     }
     if path == "_count" {
         return b.get("doc_count").and_then(|x| x.as_f64());
@@ -469,10 +491,18 @@ pub(crate) fn bucket_value(b: &Map<String, J>, path: &str) -> Option<f64> {
     if path == "_key" {
         return b.get("key").and_then(|x| x.as_f64());
     }
-    // `agg.metric` or `agg[metric]`
-    let (name, sub) = match path.find(['.', '[']) {
-        Some(i) => (&path[..i], Some(path[i + 1..].trim_end_matches(']'))),
-        None => (path, None),
+    // `agg.metric` or `agg[metric]`: the metric is what stands last, a name may have points. (Without such an aggregation,
+    // after the first: a percentile may have one, too.)
+    let last = match path.strip_suffix(']') {
+        Some(p) => p.rsplit_once('['),
+        None => path.rsplit_once('.'),
+    };
+    let first = path.find(['.', '[']);
+    let (name, sub) = match (last, first) {
+        _ if b.contains_key(path) => (path, None),
+        (Some((name, sub)), _) if b.contains_key(name) => (name, Some(sub)),
+        (_, Some(i)) => (&path[..i], Some(path[i + 1..].trim_end_matches(']'))),
+        (_, None) => (path, None),
     };
     let number = |x: &J| if x.is_null() { Some(f64::NAN) } else { x.as_f64() };
     let v = b.get(name)?;
@@ -507,20 +537,27 @@ fn sibling_values(siblings: &Map<String, J>, path: &str, gap: Gap) -> EsResult<V
             "buckets_path must reference a multi-bucket aggregation and a metric in it (agg>metric), got [{path}]"
         ))
     })?;
+    let (first, rest) = (first.trim(), rest.trim());
     let (mut agg, mut rest) = (siblings.get(first).ok_or_else(invalid)?, rest);
     // single-bucket aggregations on the way to the buckets
     while agg.get("buckets").is_none() && agg.get("doc_count").is_some() {
-        let Some((next, more)) = rest.split_once('>') else {
+        // (`f>by._count`)
+        let short = || {
+            rest.rsplit_once('.')
+                .filter(|(a, _)| agg.get(a).is_some_and(|a| a.get("buckets").is_some()))
+        };
+        let Some((next, more)) = rest.split_once('>').or_else(short) else {
             break;
         };
-        agg = agg.get(next).ok_or_else(invalid)?;
-        rest = more;
+        agg = agg.get(next.trim()).ok_or_else(invalid)?;
+        rest = more.trim();
     }
     let buckets: Vec<(String, &Map<String, J>)> = match agg.get("buckets") {
         Some(J::Array(a)) => a
             .iter()
             .filter_map(|b| b.as_object())
             .inspect(|b| {
+                crate::util::paced(4);
                 let len = |k: &str| b.get(k).and_then(|k| k.as_str()).map_or(0, str::len);
                 crate::memgov::made(len("key") + len("key_as_string") + 64, "<reduce_aggs>");
             })
@@ -536,7 +573,10 @@ fn sibling_values(siblings: &Map<String, J>, path: &str, gap: Gap) -> EsResult<V
             .collect(),
         Some(J::Object(m)) => m
             .iter()
-            .inspect(|(k, _)| crate::memgov::made(k.len() + 64, "<reduce_aggs>"))
+            .inspect(|(k, _)| {
+                crate::util::paced(4);
+                crate::memgov::made(k.len() + 64, "<reduce_aggs>")
+            })
             .filter_map(|(k, b)| b.as_object().map(|b| (k.clone(), b)))
             .collect(),
         _ => {

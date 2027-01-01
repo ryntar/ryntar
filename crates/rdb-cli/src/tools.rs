@@ -145,7 +145,8 @@ pub fn gen(cfg: &Config, f: &Flags) -> Result<()> {
         longs: 2,
     };
     let opts = TableOptions {
-        shards: f.num("shards", cfg.default_shards as u64)? as u32,
+        shards: u32::try_from(f.num("shards", cfg.default_shards as u64)?)
+            .map_err(|_| Error::invalid("--shards: the number is too large"))?,
         block_rows: cfg.block_rows,
         compression: cfg.compression.as_str().into(),
         max_segments_per_shard: f.num("max-segments", 64)? as usize,
@@ -263,7 +264,9 @@ impl Lat {
         if self.0.is_empty() {
             return 0.0;
         }
-        self.0[((self.0.len() as f64 * p) as usize).min(self.0.len() - 1)]
+        // (the nearest rank: p99 of 100 is the 99th)
+        let rank = (self.0.len() as f64 * p).ceil() as usize;
+        self.0[rank.clamp(1, self.0.len()) - 1]
     }
 }
 
@@ -582,7 +585,7 @@ pub fn bench(cfg: &Config, f: &Flags) -> Result<()> {
         cfg.block_cache_size >> 20,
         cfg.io_mode
     );
-    println!("Cold = freshly opened table with an empty block cache (open time included). Warm = {iters} queries in a loop over {params} parameter sets after warm-up. Concurrent = {} clients for {conc_secs} s.\n", cfg.threads);
+    println!("Cold = freshly opened table with an empty block cache (open time included). Warm = {iters} queries (fewer for a heavy scenario: divided by its weight, at least 20) in a loop over up to {params} parameter sets after warm-up. Concurrent = {} clients for {conc_secs} s.\n", cfg.threads);
     drop(snap);
     let all_cols: Vec<u32> = table.schema().columns.iter().map(|c| c.id).collect();
     let scs = scenarios(&spec, rows, ncols, &all_cols);
@@ -618,6 +621,7 @@ pub fn bench(cfg: &Config, f: &Flags) -> Result<()> {
         // parallel clients
         let clients = cfg.threads.max(1);
         let stop = std::sync::atomic::AtomicBool::new(false);
+        let t_conc = Instant::now();
         let conc: Vec<Result<Vec<f64>>> = rdb_common::thread::scope(|s| {
             let hs: Vec<_> = (0..clients)
                 .map(|c| {
@@ -646,7 +650,7 @@ pub fn bench(cfg: &Config, f: &Flags) -> Result<()> {
         for c in conc {
             all.0.extend(c?);
         }
-        let qps_n = all.0.len() as f64 / conc_secs as f64;
+        let qps_n = all.0.len() as f64 / t_conc.elapsed().as_secs_f64();
         let r = ScenarioResult {
             name: label.clone(),
             cold_p50: cold.q(0.5),
@@ -663,6 +667,9 @@ pub fn bench(cfg: &Config, f: &Flags) -> Result<()> {
             r.name, r.cold_p50, r.cold_p99, r.warm_p50, r.warm_p99, r.warm_p999, r.qps_1, r.qps_n, r.conc_p99
         );
         results.push(r);
+    }
+    if results.is_empty() {
+        return Err(Error::invalid("--only: no scenario has this text in its name"));
     }
     println!(
         "\nMemory: tracker accounts for {} MB of the {} MB limit (block cache {} MB); peak process RSS {:.0} MB.",

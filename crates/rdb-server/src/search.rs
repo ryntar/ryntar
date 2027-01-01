@@ -10,6 +10,7 @@ use crate::mapping::{FType, FieldDef};
 use crate::masks::{Look, Masks, Reading};
 use crate::painless::V;
 use crate::query::{self, ShardCtx, Q};
+use crate::sortform;
 use rdb_common::sync::Arc;
 use roaring::RoaringBitmap;
 use serde_json::{json, Map, Value as J};
@@ -86,6 +87,8 @@ pub struct SortSpec {
     pub unmapped: Option<String>,
     /// `format`: how the values of the sort are written
     pub format: Option<String>,
+    /// `numeric_type`: what the values of a numeric field are taken as
+    pub numeric: Option<sortform::NumericType>,
 }
 
 impl SortSpec {
@@ -98,6 +101,7 @@ impl SortSpec {
             mode: None,
             unmapped: None,
             format: None,
+            numeric: None,
         }
     }
 }
@@ -196,6 +200,8 @@ pub struct SearchReq {
     pub explain: bool,
     /// `stored_fields`
     pub stored: Stored,
+    /// the names and patterns of `stored_fields`
+    pub stored_fields: Vec<String>,
     /// `fields`: values read from `_source` and presented by the mapped type
     pub fields: Vec<crate::hitfields::FieldReq>,
     pub docvalue_fields: Vec<crate::hitfields::FieldReq>,
@@ -257,8 +263,8 @@ impl std::fmt::Debug for AllSegments {
     }
 }
 
-/// `stored_fields`: no field of this server is stored apart from `_source`, so the option only decides
-/// whether `_source` and the metadata are returned.
+/// `stored_fields`: whether `_source` and the metadata are returned. The values of the fields it names, of those with
+/// `store: true`, are read from the document as it was written ([`SearchReq::stored_fields`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Stored {
     /// option absent: `_source` by its own rules
@@ -342,6 +348,7 @@ impl Collapse {
                 return Err(refused(e).at_end(&["collapse", "inner_hits"]));
             };
             // (the last one of a name counts)
+            crate::util::paced(1 + inner_hits.len());
             inner_hits.retain(|(n, _)| n != name);
             inner_hits.push((name.to_string(), d.clone()));
         }
@@ -373,7 +380,8 @@ pub enum RescoreMode {
 }
 
 fn parse_sort_mode(m: &Map<String, J>) -> EsResult<Option<SortMode>> {
-    Ok(match m.get("mode").and_then(|x| x.as_str()) {
+    let mode = m.get("mode").and_then(J::as_str).map(str::to_lowercase);
+    Ok(match mode.as_deref() {
         None => None,
         Some("min") => Some(SortMode::Min),
         Some("max") => Some(SortMode::Max),
@@ -464,6 +472,7 @@ fn parse_geo_sort(m: &Map<String, J>) -> EsResult<SortSpec> {
         mode,
         unmapped: None,
         format: None,
+        numeric: None,
     })
 }
 
@@ -494,6 +503,7 @@ fn parse_script_sort(m: &Map<String, J>) -> EsResult<SortSpec> {
         mode: None,
         unmapped: None,
         format: None,
+        numeric: None,
     })
 }
 
@@ -546,6 +556,7 @@ fn parse_sort_item(v: &J) -> EsResult<SortSpec> {
         };
         let default_desc = matches!(field, SortField::Score);
         let (mut desc, mut missing_first, mut missing_value, mut mode) = (default_desc, false, None, None);
+        let mut numeric = None;
         let unmapped = opts
             .and_then(|o| o.get("unmapped_type"))
             .and_then(|t| t.as_str())
@@ -581,6 +592,9 @@ fn parse_sort_item(v: &J) -> EsResult<SortSpec> {
                     Some(x) => missing_value = Some(x.clone()),
                 }
                 mode = parse_sort_mode(m)?;
+                if let Some(n) = m.get("numeric_type") {
+                    numeric = sortform::NumericType::parse(n)?;
+                }
                 if let Some(n) = m.get("nested") {
                     let nested = crate::nested::parse_sort(name, n)?;
                     return Ok(SortSpec {
@@ -591,6 +605,7 @@ fn parse_sort_item(v: &J) -> EsResult<SortSpec> {
                         mode,
                         unmapped,
                         format,
+                        numeric,
                     });
                 }
                 if let Some(k) = m.keys().find(|k| matches!(k.as_str(), "nested_path" | "nested_filter")) {
@@ -618,6 +633,7 @@ fn parse_sort_item(v: &J) -> EsResult<SortSpec> {
             mode,
             unmapped,
             format,
+            numeric,
         })
     };
     match v {
@@ -925,6 +941,13 @@ impl SearchReq {
             },
             Some(_) => return Err(EsError::parsing("[stored_fields] malformed")),
         };
+        let mut stored_fields: Vec<String> = match (o.get("stored_fields"), param("stored_fields")) {
+            (Some(J::String(x)), _) => vec![x.clone()],
+            (Some(J::Array(a)), _) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
+            (None, Some(list)) => list.split(',').map(String::from).collect(),
+            _ => Vec::new(),
+        };
+        stored_fields.retain(|f| f != "_source" && f != "_none_");
         if stored == Stored::Nothing && o.get("_source").is_some_and(|x| x != &J::Bool(false)) {
             return Err(EsError::illegal(
                 "[stored_fields] cannot be disabled if [_source] is requested",
@@ -939,6 +962,7 @@ impl SearchReq {
                     .map(|f| crate::hitfields::FieldReq {
                         pattern: f.to_string(),
                         format: None,
+                        unmapped: false,
                     })
                     .collect()),
                 (None, None) => Ok(vec![]),
@@ -976,7 +1000,7 @@ impl SearchReq {
         let collapse = match o.get("collapse") {
             None | Some(J::Null) => None,
             Some(c) => Some(Collapse {
-                scored: query_def.is_some() || knn_def.is_some(),
+                scored: query_def.is_some() || knn_def.is_some() || o.contains_key("retriever"),
                 ..Collapse::parse(c)?
             }),
         };
@@ -1029,7 +1053,8 @@ impl SearchReq {
         if collapse.is_some() && !rescore.is_empty() {
             return Err(EsError::illegal("cannot use `collapse` in conjunction with `rescore`"));
         }
-        if collapse.is_some() && o.contains_key("search_after") && sort.len() != 1 {
+        let same = |c: &Collapse| matches!(&sort[..], [s] if matches!(&s.field, SortField::Field(f) if *f == c.field));
+        if o.contains_key("search_after") && collapse.as_ref().is_some_and(|c| !same(c)) {
             return Err(EsError::illegal(
                 "Cannot use [collapse] in conjunction with [search_after] unless the search is sorted on the same field. Multiple sort fields are not allowed.",
             ));
@@ -1065,12 +1090,10 @@ impl SearchReq {
             }
             Some(_) => return Err(EsError::parsing("[indices_boost] malformed")),
         }
-        let deadline = match (
-            o.get("timeout").and_then(|x| x.as_str()).map(String::from),
-            param("timeout"),
-        ) {
+        let deadline = match (o.get("timeout").map(crate::query::json_text), param("timeout")) {
             (Some(t), _) | (None, Some(t)) => {
-                if t == "-1" {
+                // (a zero needs no unit)
+                if t == "-1" || t == "0" {
                     None
                 } else {
                     let d = crate::util::parse_duration(&t).ok_or_else(|| {
@@ -1165,6 +1188,7 @@ impl SearchReq {
             terminate_after,
             explain: flag("explain")?,
             stored,
+            stored_fields,
             fields: field_list("fields")?,
             docvalue_fields: field_list("docvalue_fields")?,
             script_fields,
@@ -1231,12 +1255,12 @@ impl SearchReq {
     fn needs_scores(&self) -> bool {
         // without hits (size 0) the score is needed only by aggregations that read it (top_hits, the
         // samplers, a top_metrics sorted by it)
-        let hits = self.size > 0
-            || self.scripts.as_ref().is_some_and(|s| s.scores)
-            || self.aggs.as_ref().is_some_and(aggs_need_scores);
+        // (they read it whatever the hits are sorted by)
+        let aggs = self.scripts.as_ref().is_some_and(|s| s.scores) || self.aggs.as_ref().is_some_and(aggs_need_scores);
         self.min_score.is_some()
             || self.query.forces_scores()
-            || (hits
+            || aggs
+            || (self.size > 0
                 && (!self.explicit_sort
                     || self.track_scores
                     || !self.rescore.is_empty()
@@ -1384,8 +1408,24 @@ fn unmapped_field_type(name: &str) -> EsResult<FType> {
 
 /// [`missing_num`] of an integer, boolean or date field: a field of a 32-bit type sorts as one, the keys of
 /// documents without a value are the bounds of that type.
-pub(crate) fn missing_int(s: &SortSpec, ty: &FType) -> EsResult<SK> {
-    let narrow = matches!(ty, FType::Integer | FType::Short | FType::Byte) && s.missing_value.is_none();
+pub(crate) fn missing_int(s: &SortSpec, f: &FieldDef) -> EsResult<SK> {
+    Ok(match int_missing(s, &f.ty)? {
+        SK::I(i64::MIN) if s.missing_value.is_none() && sortform::is_from_zero(f) => SK::I(0),
+        other => other,
+    })
+}
+
+/// [`missing_num`] of a floating-point field: that of a `float` is of single precision.
+pub(crate) fn missing_float(s: &SortSpec, ty: &FType) -> EsResult<SK> {
+    Ok(match missing_num(s, false)? {
+        SK::F(x) if sortform::is_single(s, ty) => SK::F(x as f32 as f64),
+        other => other,
+    })
+}
+
+fn int_missing(s: &SortSpec, ty: &FType) -> EsResult<SK> {
+    let narrow =
+        matches!(ty, FType::Integer | FType::Short | FType::Byte) && s.missing_value.is_none() && s.numeric.is_none();
     Ok(match missing_num(s, true)? {
         SK::I(i64::MAX) if narrow => SK::I(i32::MAX as i64),
         SK::I(i64::MIN) if narrow => SK::I(i32::MIN as i64),
@@ -1403,7 +1443,7 @@ pub(crate) fn unmapped_key(s: &SortSpec) -> EsResult<SK> {
     if ty.is_float() {
         missing_num(s, false)
     } else if ty.is_numeric() || matches!(ty, FType::Boolean | FType::Date { .. }) {
-        missing_int(s, &ty)
+        int_missing(s, &ty)
     } else {
         let text = |v: &J| Arc::from(v.as_str().map_or_else(|| v.to_string(), String::from));
         Ok(SK::S(s.missing_value.as_ref().map(text)))
@@ -1426,6 +1466,12 @@ pub(crate) fn check_sorts(ctx: &ShardCtx<'_>, specs: &[SortSpec]) -> EsResult<()
             SortField::Geo(g) if !g.ignore_unmapped && ctx.mapping.get(&g.field).is_none() => {
                 return Err(no_geo_sort_field(&g.field))
             }
+            SortField::Geo(g) => {
+                if let Some(f) = ctx.mapping.get(&g.field) {
+                    crate::fielddata::check_doc_values(ctx.mapping, f)?;
+                }
+                continue;
+            }
             _ => continue,
         };
         // (asked of an empty shard, and for a page of no hits, as well)
@@ -1434,11 +1480,30 @@ pub(crate) fn check_sorts(ctx: &ShardCtx<'_>, specs: &[SortSpec]) -> EsResult<()
                 _ if f.ty.is_text() && !crate::fielddata::enabled(f) => return Err(crate::fielddata::disabled(f, ctx)),
                 FType::Range(_) => return Err(crate::ranges::no_sort(name)),
                 FType::DenseVector(_) => return Err(crate::vectors::no_sort(name)),
-                _ => {}
+                FType::GeoShape | FType::GeoPoint => {
+                    crate::fielddata::check_doc_values(ctx.mapping, f)?;
+                    let what = match f.ty {
+                        FType::GeoPoint => "geo_point or point",
+                        _ => "geo_shape",
+                    };
+                    return Err(EsError::illegal(format!(
+                        "can't sort on {what} field without using specific sorting feature, like geo_distance"
+                    )));
+                }
+                _ => crate::fielddata::check_doc_values(ctx.mapping, f)?,
             }
         }
         if let Some(f) = &s.format {
             check_sort_format(ctx, name, s, f)?;
+        }
+        if let (Some(n), Some(f)) = (s.numeric, ctx.mapping.get(name)) {
+            n.check(f)?;
+            let apart = matches!(s.field, SortField::Nested(_)) || ctx.runtime_field(name).is_some();
+            if apart && n.cast(&f.ty).is_some() {
+                return Err(EsError::unsupported(format!(
+                    "[numeric_type] of another kind than field [{name}] of nested objects or of a runtime field"
+                )));
+            }
         }
         // (a key of a `flattened` field is mapped whether a document has it or not)
         let known = ctx.mapping.get(name).is_some()
@@ -1540,6 +1605,9 @@ pub(crate) enum KeySrc {
         ScriptKey,
         rdb_common::sync::Mutex<Option<EsError>>,
     ),
+    /// The keys of another source as doubles (`true`) or whole numbers (`numeric_type`), or those of single
+    /// precision (`None`), and the key of a row without a value: the source has `null` there.
+    Cast(Box<KeySrc>, Option<bool>, SK),
     Missing(SK),
     /// A field of nested objects: the key of every row, computed from its objects when the segment is
     /// prepared, then a key of the kind of the keys and the key of a row without a value.
@@ -1788,6 +1856,22 @@ impl<'a> Rank<'a> {
     }
 }
 
+/// As [`key_sources`] before the rows that match are known: a sort by nested objects may choose them by a script, which
+/// is to run for the objects of those rows only.
+fn key_sources_of(
+    specs: &[SortSpec],
+    ctx: &ShardCtx<'_>,
+    st: &SegState,
+    c: &dyn exec::Clause,
+    pf: Option<&dyn exec::Clause>,
+) -> EsResult<Vec<KeySrc>> {
+    if !specs.iter().any(|s| matches!(s.field, SortField::Nested(_))) {
+        return key_sources(specs, ctx, st);
+    }
+    let docs = exec::window::Matches::new(std::iter::once(c).chain(pf).collect(), st)?.all()?;
+    crate::scorefn::among(st, &docs, || key_sources(specs, ctx, st))
+}
+
 pub(crate) fn key_sources(specs: &[SortSpec], ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Vec<KeySrc>> {
     let mut out = Vec::new();
     for s in specs {
@@ -1951,6 +2035,7 @@ pub(crate) fn key_plan(s: &SortSpec, ctx: &ShardCtx<'_>, st: &SegState) -> EsRes
             Some(f) if matches!(f.ty, FType::DenseVector(_)) => return Err(crate::vectors::no_sort(name)),
             Some(f) => {
                 let multi = st.seg.multi.get(&f.col);
+                let cast = s.numeric.and_then(|n| n.cast(&f.ty));
                 if let (Some(mode @ (SortMode::Sum | SortMode::Avg | SortMode::Median)), true) =
                     (s.mode, f.ty.is_keyword_column())
                 {
@@ -1963,17 +2048,23 @@ pub(crate) fn key_plan(s: &SortSpec, ctx: &ShardCtx<'_>, st: &SegState) -> EsRes
                 if let (Some(mode @ (SortMode::Sum | SortMode::Avg | SortMode::Median)), Some(mv)) = (s.mode, multi) {
                     let int = !f.ty.is_float();
                     let dv = st.seg.dv(f.col)?;
-                    return Ok(KeyPlan::Src(KeySrc::Agg(
-                        dv,
-                        mv.clone(),
-                        mode,
-                        int,
-                        if int {
-                            missing_int(s, &f.ty)?
-                        } else {
-                            missing_num(s, false)?
-                        },
-                    )));
+                    let missing = if int {
+                        missing_int(s, f)?
+                    } else {
+                        missing_float(s, &f.ty)?
+                    };
+                    return Ok(KeyPlan::Src(match (sortform::is_single(s, &f.ty), cast) {
+                        (false, None) => KeySrc::Agg(dv, mv.clone(), mode, int, missing),
+                        (single, to) => {
+                            let of = KeySrc::Agg(dv, mv.clone(), mode, false, SK::S(None));
+                            let missing = match to {
+                                Some(double) => missing_num(s, !double)?,
+                                None => missing,
+                            };
+                            debug_assert!(single || to.is_some());
+                            KeySrc::Cast(Box::new(of), to, missing)
+                        }
+                    }));
                 }
                 // the column holds the smallest value; the largest one needs the further values
                 let largest = match s.mode {
@@ -1982,10 +2073,22 @@ pub(crate) fn key_plan(s: &SortSpec, ctx: &ShardCtx<'_>, st: &SegState) -> EsRes
                     None => s.desc,
                 };
                 let mv = if largest { multi.cloned() } else { None };
-                if let Some(t @ ("rank_feature" | "rank_features" | "histogram" | crate::sparse::TYPE)) =
-                    f.declared.as_deref()
+                if let Some(
+                    t @ ("rank_feature" | "rank_features" | "histogram" | crate::sparse::TYPE | crate::semantic::TYPE),
+                ) = f.declared.as_deref()
                 {
                     return Err(rank_feature_no_values(t));
+                }
+                if let Some(double) = cast {
+                    let (dv, none) = (st.seg.dv(f.col)?, SK::S(None));
+                    let of = match (double, mv) {
+                        (true, None) => KeySrc::I(dv, none),
+                        (true, Some(mv)) => KeySrc::IMax(dv, mv, none),
+                        (false, None) => KeySrc::F(dv, none),
+                        (false, Some(mv)) => KeySrc::FMax(dv, mv, none),
+                    };
+                    let missing = missing_num(s, !double)?;
+                    return Ok(KeyPlan::Src(KeySrc::Cast(Box::new(of), cast, missing)));
                 }
                 let plan = match (&f.ty, mv) {
                     (FType::Ip | FType::Version, _) if s.missing_value.is_some() => {
@@ -1996,9 +2099,6 @@ pub(crate) fn key_plan(s: &SortSpec, ctx: &ShardCtx<'_>, st: &SegState) -> EsRes
                         )))
                     }
                     (FType::Keyword { .. } | FType::Ip | FType::Version, mv) => {
-                        if matches!(f.ty, FType::Ip) {
-                            crate::ip::check_doc_values(f)?;
-                        }
                         let m = s
                             .missing_value
                             .as_ref()
@@ -2015,13 +2115,13 @@ pub(crate) fn key_plan(s: &SortSpec, ctx: &ShardCtx<'_>, st: &SegState) -> EsRes
                         col: f.col,
                         kind: ColKind::F,
                         largest: mv,
-                        missing: missing_num(s, false)?,
+                        missing: missing_float(s, &f.ty)?,
                     },
-                    (ty, mv) => ColPlan {
+                    (_, mv) => ColPlan {
                         col: f.col,
                         kind: ColKind::I,
                         largest: mv,
-                        missing: missing_int(s, ty)?,
+                        missing: missing_int(s, f)?,
                     },
                 };
                 return Ok(KeyPlan::Col(plan));
@@ -2054,7 +2154,9 @@ pub(crate) fn make_key(k: &KeySrc, row: u32, score: f32, doc: i64, shard_doc: i6
             _ => SK::S(dv.str_arc(row as usize).or_else(|| m.clone())),
         },
         KeySrc::Missing(m) => m.clone(),
-        KeySrc::Agg(..) | KeySrc::Geo(..) | KeySrc::Script(..) | KeySrc::Nested(..) => make_key_rare(k, row, score),
+        KeySrc::Agg(..) | KeySrc::Geo(..) | KeySrc::Script(..) | KeySrc::Nested(..) | KeySrc::Cast(..) => {
+            make_key_rare(k, row, score)
+        }
     }
 }
 
@@ -2065,6 +2167,13 @@ pub(crate) fn make_key(k: &KeySrc, row: u32, score: f32, doc: i64, shard_doc: i6
 fn make_key_rare(k: &KeySrc, row: u32, score: f32) -> SK {
     match k {
         KeySrc::Nested(keys, _, missing) => keys.get(row as usize).unwrap_or(missing).clone(),
+        KeySrc::Cast(of, to, missing) => match (make_key(of, row, score, 0, 0), to) {
+            (SK::S(_), _) => missing.clone(),
+            (SK::I(x), Some(true)) => SK::F(x as f64),
+            (SK::F(x), Some(false)) => SK::I(x as i64),
+            (SK::F(x), None) => SK::F(x as f32 as f64),
+            (k, _) => k,
+        },
         KeySrc::Agg(dv, mv, mode, int, m) => {
             let Some(first) = dv.f64(row as usize) else {
                 return m.clone();
@@ -2233,14 +2342,14 @@ pub fn after_keys(specs: &[SortSpec], vals: &[J]) -> EsResult<Vec<SK>> {
                         .parse()
                         .map_err(|_| EsError::illegal("Failed to parse search_after value for field [_score]."))?,
                 ),
-                (SortField::Score, v) => SK::Score(v.as_f64().unwrap_or(0.0) as f32),
+                (SortField::Score, J::Number(n)) => SK::Score(n.as_f64().unwrap_or(0.0) as f32),
                 (_, J::Null) => SK::S(None),
                 (_, J::String(x)) if x == "Infinity" => SK::F(f64::INFINITY),
                 (_, J::String(x)) if x == "-Infinity" => SK::F(f64::NEG_INFINITY),
                 (_, J::String(x)) => SK::S(Some(Arc::from(x.as_str()))),
                 (_, J::Number(n)) if n.is_i64() || n.is_u64() => SK::I(n.as_i64().unwrap_or(i64::MAX)),
                 (_, J::Number(n)) => SK::F(n.as_f64().unwrap_or(0.0)),
-                (_, J::Bool(b)) => SK::I(*b as i64),
+                (_, J::Bool(b)) if !matches!(s.field, SortField::Score) => SK::I(*b as i64),
                 _ => return Err(EsError::illegal("search_after values must be scalars")),
             })
         })
@@ -2268,6 +2377,8 @@ pub(crate) fn src_like(src: &KeySrc) -> (SK, Option<SK>) {
         KeySrc::Script(_, ScriptKey::Number, _) => (SK::F(0.0), None),
         KeySrc::Script(..) => (SK::S(None), None),
         KeySrc::Missing(m) => (m.clone(), Some(m.clone())),
+        KeySrc::Cast(_, Some(false), m) => (SK::I(0), Some(m.clone())),
+        KeySrc::Cast(_, _, m) => (SK::F(0.0), Some(m.clone())),
         KeySrc::Nested(_, like, m) => (like.clone(), Some(m.clone())),
     }
 }
@@ -2379,12 +2490,19 @@ fn collapse_field<'m>(c: &Collapse, mapping: &'m crate::mapping::Mapping) -> EsR
     let f = mapping
         .get(&c.field)
         .ok_or_else(|| EsError::illegal(format!("no mapping found for `{}` in order to collapse on", c.field)))?;
-    let fits = matches!(f.ty, FType::Keyword { .. }) || f.ty.is_float() || f.ty.is_integer();
+    let number = (f.ty.is_float() || f.ty.is_integer()) && !matches!(f.ty, FType::Date { .. } | FType::Boolean);
+    let fits = matches!(f.ty, FType::Keyword { .. }) || (number && f.scaling.is_none());
     if !fits || mapping.flattened.contains(&c.field) {
         return Err(EsError::illegal(format!(
             "collapse is not supported for the field [{}] of the type [{}]",
             c.field,
-            if fits { "flattened" } else { f.ty.name() }
+            if fits { "flattened" } else { f.type_name() }
+        )));
+    }
+    if crate::ip::disabled(f, "doc_values") {
+        return Err(EsError::illegal(format!(
+            "cannot collapse on field `{}` without `doc_values`",
+            c.field
         )));
     }
     Ok(f)
@@ -2410,6 +2528,7 @@ fn apply_rescore(ctx: &ShardCtx<'_>, t: &Target, req: &SearchReq, cands: &mut [C
         segs.sort_unstable();
         segs.dedup();
         for si in segs {
+            crate::util::in_time();
             let st = &t.snap.segs[si];
             let rows = window.iter().filter(|c| c.seg == si).map(|c| c.row).collect();
             let res = crate::scorefn::among(st, &rows, || ctx.eval(&r.query, st, true))?;
@@ -2430,7 +2549,12 @@ fn apply_rescore(ctx: &ShardCtx<'_>, t: &Target, req: &SearchReq, cands: &mut [C
                 c.keys[0] = SK::Score(c.score);
             }
         }
-        window.sort_by(|a, b| {
+        // (the first query has the same weight in those that the second one does not see)
+        for c in &mut cands[n..] {
+            c.score *= r.query_weight;
+            c.keys[0] = SK::Score(c.score);
+        }
+        cands.sort_by(|a, b| {
             b.score
                 .partial_cmp(&a.score)
                 .unwrap_or(Ordering::Equal)
@@ -2629,13 +2753,12 @@ fn search_shard(
     }
     ctx.dfs_stats = req.dfs_stats.clone();
     ctx.dfs_collect = req.dfs_collect.clone();
-    // `search_after` gives the values of `ip` sorts as addresses and those with a format as texts; the keys are
-    // compared in their stored form
-    let ip_after = match after {
-        Some(a) => ip_after_keys(specs, a, &mapping)?,
+    // `search_after` gives the values as the hits show them; the keys are compared in their stored form
+    let after_keys = match after {
+        Some(a) => sortform::after(specs, a, &mapping)?,
         None => None,
     };
-    let after = ip_after.as_ref().or(after);
+    let after = after_keys.as_ref().or(after);
     let mut total = 0u64;
     let mut cands: Vec<Cand> = Vec::new();
     // the candidates of the shard's top k are counted before they are collected
@@ -2715,6 +2838,7 @@ fn search_shard(
                 missing_first,
                 missing_value: None,
                 mode: None,
+                numeric: None,
                 ..
             }),
             Some(key),
@@ -2955,7 +3079,7 @@ fn search_shard(
                         None => None,
                     };
                     if k > 0 {
-                        key_errors(&key_sources(specs, &ctx, st)?)?;
+                        key_errors(&key_sources_of(specs, &ctx, st, &*c, pf.as_deref())?)?;
                     }
                     if count == Count::Skip {
                         return Ok(0);
@@ -3003,7 +3127,7 @@ fn search_shard(
                 None => None,
             };
             let srcs = if k > 0 {
-                Some(key_sources(specs, &ctx, st)?)
+                Some(key_sources_of(specs, &ctx, st, &*c, pf.as_deref())?)
             } else {
                 None
             };
@@ -3293,10 +3417,16 @@ fn search_shard(
         let kept = req.end().map(|_| cands.clone());
         let ranked = crate::util::cut_short(|| -> EsResult<()> {
             if let (Some(col), true) = (&req.collapse, k > 0) {
-                let srcs = key_sources(specs, &ctx, st)?;
+                let srcs = crate::scorefn::among(st, &docs, || key_sources(specs, &ctx, st))?;
                 let group_src = collapse_source(col, &ctx, st)?;
+                let multi = st.seg.multi.get(&collapse_field(col, ctx.mapping)?.col);
                 let after_seg = after.map(|a| after_for_segment(specs, a, &srcs)).transpose()?;
                 for row in &docs {
+                    if multi.is_some_and(|m| !m.range(row).is_empty()) {
+                        return Err(EsError::illegal(format!(
+                            "failed to extract doc:{row}, the grouping field must be single valued"
+                        )));
+                    }
                     let score = res.scores.as_ref().map_or(f32::NAN, |s| s[row as usize]);
                     if score > max_score {
                         max_score = score;
@@ -3450,7 +3580,7 @@ fn legacy_rank(
     max_score: &mut f32,
 ) -> EsResult<()> {
     let (req, specs, k, after, shard_idx) = (lr.req, lr.specs, lr.k, lr.after, lr.shard_idx);
-    let srcs = key_sources(specs, ctx, st)?;
+    let srcs = crate::scorefn::among(st, docs, || key_sources(specs, ctx, st))?;
     let after_seg = after.map(|a| after_for_segment(specs, a, &srcs)).transpose()?;
     let mut taken = 0usize;
     // segment order follows the column (the smallest value); a descending sort over a multi-valued
@@ -3635,7 +3765,10 @@ fn legacy_rank(
         };
         let mut sel: Vec<(u32, f32)> = Vec::new();
         let mut thr: Option<(u32, f32)> = None;
-        for row in docs {
+        for (i, row) in docs.iter().enumerate() {
+            if i % 1024 == 0 {
+                crate::util::paced(1024 * specs.len());
+            }
             let score = scores.map_or(f32::NAN, |s| s[row as usize]);
             if score > *max_score {
                 *max_score = score;
@@ -3681,8 +3814,9 @@ fn legacy_rank(
         if presorted && taken >= k {
             break;
         }
-        if any_costly {
-            crate::util::in_time();
+        match any_costly {
+            true => crate::util::in_time(),
+            false => crate::util::paced(srcs.len()),
         }
         let score = scores.map_or(f32::NAN, |s| s[row as usize]);
         if score > *max_score {
@@ -4126,95 +4260,6 @@ pub fn rank_feature_no_values(t: &str) -> EsError {
     EsError::illegal(format!("[{t}] fields do not support sorting, scripting or aggregating"))
 }
 
-/// The sort positions (as bits) whose keys are `ip` keys in this index, and (bits 64 and up) those whose
-/// keys are `version` keys.
-#[cold]
-#[inline(never)]
-fn ip_sort_mask(specs: &[SortSpec], mapping: &crate::mapping::Mapping) -> u128 {
-    let mut mask = 0;
-    for (i, s) in specs.iter().enumerate().take(64) {
-        if let SortField::Field(name) = &s.field {
-            match mapping.get(name).map(|f| &f.ty) {
-                Some(FType::Ip) => mask |= 1 << i,
-                Some(FType::Version) => mask |= 1 << (64 + i),
-                _ => {}
-            }
-        }
-        if matches!(&s.field, SortField::Script(s) if s.kind == ScriptKey::Version) {
-            mask |= 1 << (64 + i);
-        }
-    }
-    mask
-}
-
-/// The value of a sort with a `format`; a document without a value has none.
-fn formatted_key(k: &SK, format: &str) -> J {
-    match k {
-        SK::I(i64::MIN | i64::MAX) => J::Null,
-        SK::I(ms) => J::String(crate::datemath::format_date(Some(format), *ms, &crate::tz::Zone::UTC)),
-        k => sort_value_json(k),
-    }
-}
-
-/// Whether the keys are not printed as they are.
-fn special_keys(specs: &[SortSpec], mask: u128) -> bool {
-    mask != 0 || specs.iter().any(|s| s.format.is_some())
-}
-
-/// Sort values of a hit when some of them are `ip` keys, which are printed as addresses, or have a format.
-#[cold]
-#[inline(never)]
-fn special_sort_values(keys: &[SK], specs: &[SortSpec], mask: u128) -> J {
-    let n = specs.len();
-    let one = |(i, k): (usize, &SK)| match k {
-        k if specs[i].format.is_some() => formatted_key(k, specs[i].format.as_deref().unwrap_or_default()),
-        SK::S(Some(s)) if i < 64 && mask >> i & 1 == 1 => J::String(crate::ip::key_text(s)),
-        SK::S(Some(s)) if i < 64 && mask >> (64 + i) & 1 == 1 => J::String(crate::version::text(s)),
-        k => sort_value_json(k),
-    };
-    J::Array(keys.iter().take(n).enumerate().map(one).collect())
-}
-
-/// `search_after` values of sorts on `ip` fields, given as addresses, and of sorts with a `format`, as the keys the
-/// sort compares. `None` — no sort of the request is one of these.
-#[cold]
-#[inline(never)]
-fn ip_after_keys(specs: &[SortSpec], after: &[SK], mapping: &crate::mapping::Mapping) -> EsResult<Option<Vec<SK>>> {
-    let mask = ip_sort_mask(specs, mapping);
-    if !special_keys(specs, mask) {
-        return Ok(None);
-    }
-    let mut out = after.to_vec();
-    for (k, s) in out.iter_mut().zip(specs) {
-        if let (SK::S(Some(text)), Some(f)) = (&*k, &s.format) {
-            let opts = crate::datemath::DateOpts::new(Some(f), None).map_err(EsError::illegal)?;
-            let ms = crate::datemath::resolve(&J::String(text.to_string()), false, &opts)
-                .map_err(|e| EsError::new(400, "parse_exception", format!("{e}: [{e}]")))?;
-            *k = SK::I(ms);
-        }
-    }
-    for (i, k) in out.iter_mut().enumerate().take(64) {
-        let version = mask >> (64 + i) & 1 == 1;
-        if mask >> i & 1 == 0 && !version {
-            continue;
-        }
-        let text = match k {
-            SK::S(None) => continue,
-            SK::S(Some(s)) => s.to_string(),
-            SK::I(x) => x.to_string(),
-            SK::F(x) => x.to_string(),
-            SK::Score(x) => x.to_string(),
-        };
-        if version {
-            *k = SK::S(Some(Arc::from(crate::version::key(&text))));
-            continue;
-        }
-        let a = crate::ip::parse(&text).ok_or_else(|| EsError::illegal(crate::ip::not_literal(&text)))?;
-        *k = SK::S(Some(Arc::from(crate::ip::key(&a))));
-    }
-    Ok(Some(out))
-}
-
 fn sort_value_json(k: &SK) -> J {
     match k {
         SK::F(x) if x.is_infinite() => J::String(if *x > 0.0 {
@@ -4394,6 +4439,41 @@ impl std::io::Write for AtMost {
     }
 }
 
+/// [`run_shard`] through the cache of requests. `base`: what the result depends on besides the shard and its version.
+pub fn cached(
+    t: &Target,
+    i: usize,
+    base: &str,
+    (req, specs, k, after): (&SearchReq, &[SortSpec], usize, Option<&Vec<SK>>),
+) -> EsResult<ShardResult> {
+    // (what is cached is reused by later requests: the shard counts on its own, and leaves out nothing for what others found)
+    let run_shard = |t, i, req, specs, k, after| {
+        crate::exec::topk::with_bound(None, || {
+            crate::exec::window::with_total(None, || run_shard(t, i, req, specs, k, after))
+        })
+    };
+    let key = format!("{}/{}/{}/{i}/{k}/{base}", t.index.uuid, t.shard, t.snap.version);
+    let hit = REQ_CACHE.lock().ok().and_then(|mut c| c.get(&key));
+    if let Some(b) = hit {
+        if let Ok(mut r) = bincode::deserialize::<ShardResult>(&b) {
+            if let (Some(a), Some(spec)) = (r.aggs.as_mut(), req.aggs.as_ref()) {
+                a.attach_defs(spec)?;
+            }
+            return Ok(r);
+        }
+    }
+    let r = run_shard(t, i, req, specs, k, after)?;
+    // (a result too large for the cache is not serialized to its end)
+    let largest = REQ_CACHE.lock().map_or(0, |c| c.largest());
+    let mut b = AtMost(Vec::new(), largest);
+    if !r.timed_out && bincode::serialize_into(&mut b, &r).is_ok() {
+        if let Ok(mut c) = REQ_CACHE.lock() {
+            c.put(key, b.0);
+        }
+    }
+    Ok(r)
+}
+
 impl ShardExec for Local<'_> {
     fn shards(&self) -> usize {
         self.0.len()
@@ -4407,33 +4487,10 @@ impl ShardExec for Local<'_> {
         after: Option<&Vec<SK>>,
     ) -> EsResult<ShardResult> {
         let t = &self.0[i];
-        let Some(base) = &self.1 else {
-            return run_shard(t, i, req, specs, k, after);
-        };
-        // (a cached shard total is reused by later requests: the shard counts on its own)
-        let run_shard = |t, i, req, specs, k, after| {
-            crate::exec::window::with_total(None, || run_shard(t, i, req, specs, k, after))
-        };
-        let key = format!("{}/{}/{}/{i}/{k}/{base}", t.index.uuid, t.shard, t.snap.version);
-        let hit = REQ_CACHE.lock().ok().and_then(|mut c| c.get(&key));
-        if let Some(b) = hit {
-            if let Ok(mut r) = bincode::deserialize::<ShardResult>(&b) {
-                if let (Some(a), Some(spec)) = (r.aggs.as_mut(), req.aggs.as_ref()) {
-                    a.attach_defs(spec)?;
-                }
-                return Ok(r);
-            }
+        match &self.1 {
+            Some(base) => cached(t, i, base, (req, specs, k, after)),
+            None => run_shard(t, i, req, specs, k, after),
         }
-        let r = run_shard(t, i, req, specs, k, after)?;
-        // (a result too large for the cache is not serialized to its end)
-        let largest = REQ_CACHE.lock().map_or(0, |c| c.largest());
-        let mut b = AtMost(Vec::new(), largest);
-        if !r.timed_out && bincode::serialize_into(&mut b, &r).is_ok() {
-            if let Ok(mut c) = REQ_CACHE.lock() {
-                c.put(key, b.0);
-            }
-        }
-        Ok(r)
     }
     fn fetch(&self, page: &[Cand], req: &SearchReq, specs: &[SortSpec]) -> EsResult<Vec<J>> {
         fetch(self.0, page, req, specs)
@@ -4710,6 +4767,9 @@ pub fn search_with(
             t.load(std::sync::atomic::Ordering::Relaxed) >= limit && results.iter().map(whole).sum::<u64>() < limit
         });
         if pruned || counted {
+            if let Some(t) = &shared_total {
+                t.store(0, std::sync::atomic::Ordering::Relaxed);
+            }
             for (i, r) in results.iter_mut().enumerate().filter(|(_, r)| r.is_ok()) {
                 *r = pool.install(|| mode.run(|| timed_shard(i, &specs, after.as_ref())));
             }
@@ -5054,7 +5114,7 @@ fn query_type(q: &Q) -> &'static str {
         Q::DistanceFeature { .. } => "DistanceFeatureQuery",
         Q::Pinned { .. } => "DisjunctionMaxQuery",
         Q::Knn(_) | Q::KnnDocs(_) => "KnnScoreDocQuery",
-        Q::Nested(_) => "ESToParentBlockJoinQuery",
+        Q::Nested(_) | Q::Semantic(_) => "ESToParentBlockJoinQuery",
         Q::MoreLikeThis(_) => "BooleanQuery",
         Q::Positional(..) => "SpanNearQuery",
     }
@@ -5109,6 +5169,7 @@ fn collapse_inner_hits(
     body.shift_remove("ignore_unmapped");
     body.entry("size").or_insert(json!(3));
     crate::memgov::check_search("<inner_hits>")?;
+    crate::util::in_time();
     let body = J::Object(body);
     let mut inner = SearchReq::parse(&body, &[])?;
     let window = inner.from.saturating_add(inner.size);
@@ -5126,7 +5187,11 @@ fn collapse_inner_hits(
             true => vec![req.query.clone()],
             false => vec![],
         },
-        filter: vec![query::parse(&group)?],
+        // (without a query of its own the search may still have one: what the filter of an alias leaves)
+        filter: match col.scored {
+            true => vec![query::parse(&group)?],
+            false => vec![req.query.clone(), query::parse(&group)?],
+        },
         should: vec![],
         must_not: vec![],
         msm: None,
@@ -5137,6 +5202,8 @@ fn collapse_inner_hits(
     inner.has_nested = req.has_nested;
     inner.post_filter = req.post_filter.clone();
     inner.runtime = req.runtime.clone();
+    inner.dfs = req.dfs.clone();
+    inner.dfs_stats = req.dfs_stats.clone();
     inner.deadline = req.deadline;
     inner.until = req.until;
     inner.names = req.names.clone();
@@ -5344,7 +5411,7 @@ fn fetch_part(
         Stored::Nothing => false,
         Stored::Listed { source } => source && !matches!(req.source, SourceFilter::None),
     };
-    let extras = !req.fields.is_empty() || !req.docvalue_fields.is_empty();
+    let extras = !req.fields.is_empty() || !req.docvalue_fields.is_empty() || !req.stored_fields.is_empty();
     // named queries (`_name`) and, per segment, the rows each of them matches
     let named: Vec<(&str, &Q)> = req
         .query
@@ -5354,22 +5421,27 @@ fn fetch_part(
         .collect();
     // (each hit has a context of its own; what names mean is found once for an index, what queries stand for once for a
     // shard)
+    let maps: Vec<Arc<crate::mapping::Mapping>> = targets.iter().map(|t| t.index.mapping()).collect();
     let found: Vec<Arc<crate::query::Named>> = targets
         .iter()
-        .map(|t| req.names.of(t.index, &t.index.mapping()))
+        .zip(&maps)
+        .map(|(t, m)| req.names.of(t.index, m))
         .collect();
     let likes: Vec<crate::query::Expanded> = targets.iter().map(|_| Default::default()).collect();
     // the scripts of `script_fields` over the segments of the hits
     let mut bound: std::collections::HashMap<(usize, usize, &str), crate::rowscript::SegScript> = Default::default();
     let mut named_rows: std::collections::HashMap<(usize, usize, usize), RoaringBitmap> =
         std::collections::HashMap::new();
-    // per target: which sort positions hold `ip` keys (resolved on the first hit of the target; only sorts
-    // by a field can)
+    // per target: how the sort values are printed (resolved on the first hit of the target; only sorts by a field
+    // or a script differ)
     let field_sorts = req.explicit_sort
-        && specs
-            .iter()
-            .any(|s| matches!(s.field, SortField::Field(_) | SortField::Script(_)));
-    let mut ip_sorts: Vec<Option<u128>> = vec![None; if field_sorts { targets.len() } else { 0 }];
+        && specs.iter().any(|s| {
+            matches!(
+                s.field,
+                SortField::Field(_) | SortField::Script(_) | SortField::Nested(_)
+            )
+        });
+    let mut sort_forms: Vec<Option<Vec<sortform::KeyForm>>> = vec![None; if field_sorts { targets.len() } else { 0 }];
     // spans of level 1 (obs), summed over the hits of this part: the clock is read between the parts of a hit
     // only when the request is traced (and not for the hits of `inner_hits`, fetched per hit)
     let trace = if nest.is_none() { crate::obs::current() } else { None };
@@ -5378,8 +5450,15 @@ fn fetch_part(
     // how the source is filtered, by the target: `fields` that are read from a source make an object of it
     let filters: Vec<&SourceFilter> = targets
         .iter()
-        .map(|t| {
+        .enumerate()
+        .map(|(at, t)| {
             let mapping = t.index.mapping();
+            if source_wanted && page.iter().any(|c| c.shard_idx == at) {
+                mapping.source.check_filter(&req.source, &t.index.name)?;
+            }
+            if !mapping.source.is_there() {
+                return Ok(&SourceFilter::None);
+            }
             let read = || {
                 let mut found = req.fields.iter().flat_map(|r| mapping.matching(&r.pattern));
                 found.any(|f| f.shingle == 0) || req.runtime_fields.iter().any(|(f, _)| f.reads_source())
@@ -5405,7 +5484,7 @@ fn fetch_part(
                 let mut done = Default::default();
                 let mut ex = crate::hitfields::Explainer::new(ctx, &mut done);
                 let rows = hits.iter().map(|i| page[*i].row).collect();
-                crate::scorefn::among(st, &rows, || {
+                crate::nested::among(ctx, st, &rows, || {
                     for i in hits {
                         explained[*i] = ex.explain(&req.query, st, page[*i].row)?;
                     }
@@ -5414,16 +5493,26 @@ fn fetch_part(
             };
             match nest {
                 Some(level) => at(level.ctx)?,
-                None => at(&ShardCtx::new(t.index, t.snap, &mapping, true)
-                    .with_names(&found[c.shard_idx])
-                    .with_runtime(&req.runtime)
-                    .with_expanded(&likes[c.shard_idx]))?,
+                None => {
+                    let mut ctx = ShardCtx::new(t.index, t.snap, &mapping, true)
+                        .with_names(&found[c.shard_idx])
+                        .with_runtime(&req.runtime)
+                        .with_expanded(&likes[c.shard_idx]);
+                    // (the score is explained by the statistics it was made with)
+                    if let Some(dfs) = &req.dfs {
+                        ctx.stat_segs = dfs.0.get(&t.index.uuid).cloned();
+                    }
+                    ctx.dfs_stats = req.dfs_stats.clone();
+                    at(&ctx)?
+                }
             }
         }
     }
+    let mut shown_rows: std::collections::HashMap<(usize, usize), RoaringBitmap> = Default::default();
     for (hi, c) in page.iter().enumerate() {
         let t = &targets[c.shard_idx];
         let st = &t.snap.segs[c.seg];
+        let source_wanted = source_wanted && !matches!(filters[c.shard_idx], SourceFilter::None);
         let mut h = Map::new();
         if req.explain {
             h.insert("_shard".into(), J::String(format!("[{}][{}]", t.index.name, t.shard)));
@@ -5470,6 +5559,8 @@ fn fetch_part(
         acc[0].lap(&mut lap_at);
         // parsed `_source`, when something other than the verbatim copy needs it
         let mut parsed: Option<J> = None;
+        // (as it was written, for doc values, where the mapping leaves something out of the source)
+        let mut whole: Option<J> = None;
         if source_wanted || req.highlight.is_some() || extras {
             if legacy || src_memo.0 != (c.shard_idx, c.seg) {
                 src_memo = ((c.shard_idx, c.seg), None);
@@ -5496,6 +5587,14 @@ fn fetch_part(
                     None => v,
                 })
             };
+            let seen = st.seg.seen_by(&maps[c.shard_idx], raw)?;
+            if extras
+                && !(maps[c.shard_idx].source.is_whole()
+                    || req.docvalue_fields.is_empty() && req.stored_fields.is_empty() && !t.index.has_scripts())
+            {
+                whole = Some(parse(raw)?);
+            }
+            let raw: &[u8] = &seen;
             if extras {
                 parsed = Some(parse(raw)?);
             }
@@ -5568,7 +5667,19 @@ fn fetch_part(
             let mapping = t.index.mapping();
             let mut ctx = ShardCtx::new(t.index, t.snap, &mapping, true).with_names(&found[c.shard_idx]);
             ctx.runtime = req.runtime.clone();
-            crate::runtime::show(&req.runtime_fields, &ctx, st, c.row, &mut out, &req.runtime_spent)?;
+            // (another runtime field that one of these reads is computed for the hits only, and for all of them at once)
+            let hits = shown_rows.entry((c.shard_idx, c.seg)).or_insert_with(|| {
+                let here = page.iter().filter(|o| (o.shard_idx, o.seg) == (c.shard_idx, c.seg));
+                here.map(|o| o.row).collect()
+            });
+            crate::runtime::show(
+                &req.runtime_fields,
+                &ctx,
+                st,
+                (c.row, hits),
+                &mut out,
+                &req.runtime_spent,
+            )?;
         }
         if extras || !req.script_fields.is_empty() || req.collapse.is_some() || req.explain {
             let mapping = t.index.mapping();
@@ -5578,8 +5689,12 @@ fn fetch_part(
                     mapping: &mapping,
                     analyzers: &t.index.analyzers,
                     index: &t.index.name,
+                    whole: None,
                 };
-                out.read(&reader, src, &req.docvalue_fields, &req.fields, scope)?;
+                out.read(&reader, src, whole.as_ref(), &req.docvalue_fields, &req.fields, scope)?;
+                if nest.is_none() {
+                    out.read_stored(&reader, whole.as_ref().unwrap_or(src), &req.stored_fields);
+                }
                 if nest.is_none() {
                     if let Some(names) = st.seg.ignored.get(&c.row) {
                         out.read_ignored(&mapping, src, names, &req.fields);
@@ -5613,7 +5728,7 @@ fn fetch_part(
                         .collect(),
                 };
                 let mut at = |ctx: &ShardCtx<'_>| -> EsResult<()> {
-                    crate::scorefn::among(st, &hits, || {
+                    crate::nested::among(ctx, st, &hits, || {
                         for (name, sc) in &req.script_fields {
                             let key = (c.shard_idx, c.seg, name.as_str());
                             out.scripted(name, &sc.0, sc.1, |s| {
@@ -5654,7 +5769,7 @@ fn fetch_part(
                             // (asked of the hits only)
                             let hits = page.iter().filter(|o| (o.shard_idx, o.seg) == (c.shard_idx, c.seg));
                             let hits = hits.map(|o| o.row).collect();
-                            e.insert(crate::scorefn::among(st, &hits, || ctx.eval(q, st, false))?.docs)
+                            e.insert(crate::nested::among(ctx, st, &hits, || ctx.eval(q, st, false))?.docs)
                         }
                     };
                     if rows.contains(c.row) {
@@ -5680,7 +5795,9 @@ fn fetch_part(
             let mut hm = Map::new();
             let mut at = |ctx: &ShardCtx<'_>| -> EsResult<()> {
                 for (pat, opts) in &hl.fields {
-                    for f in mapping.matching(pat) {
+                    // (a semantic field is highlighted when it is named)
+                    let hidden = |f: &FieldDef| pat.contains('*') && crate::semantic::is_semantic(f);
+                    for f in mapping.matching(pat).into_iter().filter(|f| !hidden(f)) {
                         crate::util::in_time();
                         if let Some(frags) = crate::highlight::fragments(ctx, st, c.row, f, &req.query, opts)? {
                             hm.insert(f.path.clone(), J::Array(frags.into_iter().map(J::String).collect()));
@@ -5715,16 +5832,16 @@ fn fetch_part(
         acc[3].lap(&mut lap_at);
         if req.explicit_sort {
             // a collapsed candidate carries its group value after the sort keys
-            let ip_mask = match ip_sorts.get_mut(c.shard_idx) {
-                Some(m) => *m.get_or_insert_with(|| ip_sort_mask(specs, &t.index.mapping())),
-                None => 0,
+            let forms = match sort_forms.get_mut(c.shard_idx) {
+                Some(m) => &m.get_or_insert_with(|| sortform::forms(specs, &t.index.mapping()))[..],
+                None => &[],
             };
             h.insert(
                 "sort".into(),
-                if !special_keys(specs, ip_mask) {
+                if forms.is_empty() {
                     J::Array(c.keys.iter().take(specs.len()).map(sort_value_json).collect())
                 } else {
-                    special_sort_values(&c.keys, specs, ip_mask)
+                    sortform::values(&c.keys, specs, forms)
                 },
             );
         }
@@ -5808,6 +5925,7 @@ fn serialized_fetch_fits(targets: &[FetchTarget<'_>], page: &[Cand], req: &Searc
         && !req.explain
         && req.highlight.is_none()
         && req.fields.is_empty()
+        && req.stored_fields.is_empty()
         && req.docvalue_fields.is_empty()
         && req.script_fields.is_empty()
         && req.runtime_fields.is_empty()
@@ -5904,11 +6022,16 @@ fn serialized_part(
     let scored = !req.explicit_sort || req.track_scores || specs.iter().any(|s| matches!(s.field, SortField::Score));
     let source = matches!(req.source, SourceFilter::All);
     let field_sorts = req.explicit_sort
-        && specs
-            .iter()
-            .any(|s| matches!(s.field, SortField::Field(_) | SortField::Script(_)));
-    let mut ip_sorts: Vec<Option<u128>> = vec![None; if field_sorts { targets.len() } else { 0 }];
+        && specs.iter().any(|s| {
+            matches!(
+                s.field,
+                SortField::Field(_) | SortField::Script(_) | SortField::Nested(_)
+            )
+        });
+    let mut sort_forms: Vec<Option<Vec<sortform::KeyForm>>> = vec![None; if field_sorts { targets.len() } else { 0 }];
     let mut last_score: Option<(u32, String)> = None;
+    // (of each index once: the threads of a page would wait for one another)
+    let mut maps: Vec<Option<Arc<crate::mapping::Mapping>>> = vec![None; targets.len()];
     // (the level-1 spans of `fetch_part`, for the stages this hit has)
     let trace = crate::obs::current();
     let mut lap_at = crate::obs::clock(&trace);
@@ -5917,12 +6040,16 @@ fn serialized_part(
         let t = &targets[c.shard_idx];
         let st = &t.snap.segs[c.seg];
         // (`_source` is read first, to size the hit)
+        let map = maps[c.shard_idx].get_or_insert_with(|| t.index.mapping());
+        let source = source && map.source.is_there();
+        let seen;
         let text = if source {
             if src_memo.0 != (c.shard_idx, c.seg) {
                 src_memo = ((c.shard_idx, c.seg), None);
             }
             let raw = st.seg.source_in(c.row, &mut src_memo.1)?;
-            let text = std::str::from_utf8(raw).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
+            seen = st.seg.seen_by(map, raw)?;
+            let text = std::str::from_utf8(&seen).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
             text.trim()
         } else {
             ""
@@ -5981,12 +6108,12 @@ fn serialized_part(
         }
         acc[0].lap(&mut lap_at);
         if req.explicit_sort {
-            let ip_mask = match ip_sorts.get_mut(c.shard_idx) {
-                Some(m) => *m.get_or_insert_with(|| ip_sort_mask(specs, &t.index.mapping())),
-                None => 0,
+            let forms = match sort_forms.get_mut(c.shard_idx) {
+                Some(m) => &m.get_or_insert_with(|| sortform::forms(specs, &t.index.mapping()))[..],
+                None => &[],
             };
             h.push_str(",\"sort\":");
-            if !special_keys(specs, ip_mask) {
+            if forms.is_empty() {
                 h.push('[');
                 for (i, k) in c.keys.iter().take(specs.len()).enumerate() {
                     if i > 0 {
@@ -5996,7 +6123,7 @@ fn serialized_part(
                 }
                 h.push(']');
             } else {
-                put_json(&mut h, &special_sort_values(&c.keys, specs, ip_mask))?;
+                put_json(&mut h, &sortform::values(&c.keys, specs, forms))?;
             }
         }
         h.push('}');
@@ -6026,10 +6153,11 @@ pub(crate) fn nested_page(
     cache: &crate::nested::InnerCache,
 ) -> EsResult<J> {
     let specs = effective_specs(req);
-    let srcs = key_sources(&specs, &t.ctx, &t.st)?;
+    let srcs = crate::nested::among(&t.ctx, &t.st, rows, || key_sources(&specs, &t.ctx, &t.st))?;
     let mut max_score = f32::NEG_INFINITY;
     let mut cands: Vec<Cand> = Vec::with_capacity(rows.len() as usize);
     for row in rows {
+        crate::util::paced(1);
         let score = score_of(row);
         if score > max_score {
             max_score = score;
@@ -6114,6 +6242,7 @@ mod request_limit_tests {
             mode: None,
             unmapped: None,
             format: None,
+            numeric: None,
         }
     }
 
@@ -6281,7 +6410,7 @@ mod request_limit_tests {
         assert_eq!(ids(&q(json!({"match": {"_id": "d7"}})).1), vec!["d7"]);
         assert!(ids(&q(json!({"term": {"_id": "missing"}})).1).is_empty());
         // prefix: d1 and d10..d19
-        assert_eq!(ids(&q(json!({"prefix": {"_id": "d1"}})).1).len(), 11);
+        assert_eq!(q(json!({"prefix": {"_id": "d1"}})).0, 400);
         assert_eq!(
             q(json!({"exists": {"field": "_id"}})).1["hits"]["total"]["value"],
             json!(20)
@@ -6289,8 +6418,6 @@ mod request_limit_tests {
         // inside a bool filter, and negated
         let r = q(json!({"bool": {"filter": [{"term": {"k": "g1"}}, {"terms": {"_id": ["d1", "d2", "d6"]}}]}})).1;
         assert_eq!(ids(&r), vec!["d1", "d6"]);
-        let r = q(json!({"bool": {"must_not": [{"prefix": {"_id": "d1"}}]}})).1;
-        assert_eq!(r["hits"]["total"]["value"], json!(9));
         // a deleted document is not found by its id
         assert_eq!(call(&s, "DELETE", "/x/_doc/d3?refresh=true", "").0, 200);
         assert!(ids(&q(json!({"term": {"_id": "d3"}})).1).is_empty());

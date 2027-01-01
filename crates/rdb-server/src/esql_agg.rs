@@ -319,6 +319,7 @@ impl Agg {
         };
         st.n += 1;
         for v in v.each() {
+            crate::util::paced(outs.len());
             for o in outs {
                 // (from `most` on those before are in order: the last of them is what a value has to be better than)
                 if all.len() >= most {
@@ -471,8 +472,8 @@ impl Ctx<'_> {
         self.arity(n, canonical(name), args.len(), arity)?;
         let t = args[0].1;
         let spans = matches!(t, Ty::DatePeriod | Ty::TimeDuration);
-        let arg = args[0].2.clone();
-        let refuse = |which: &str, wanted: &str| Err(self.type_err(n, which, &arg, t, wanted));
+        let arg = args[0].2;
+        let refuse = |which: &str, wanted: &str| Err(self.type_err(n, which, arg, t, wanted));
         let numeric = t.numeric() || t == Ty::Null;
         let two = |args: &[Arg]| args.len() == 2;
         Ok(match name {
@@ -575,7 +576,7 @@ impl Ctx<'_> {
                 if two(&args) {
                     let (e, t, a) = args.swap_remove(1);
                     if !matches!(t, Ty::Integer | Ty::Long | Ty::UnsignedLong | Ty::Null) {
-                        return Err(self.type_err(n, "second ", &a, t, "integer"));
+                        return Err(self.type_err(n, "second ", a, t, "integer"));
                     }
                     threshold = match e {
                         E::Lit(V::Null) if args[0].1 == Ty::Null => 0,
@@ -585,8 +586,8 @@ impl Ctx<'_> {
                                 format!("second argument of [{}] cannot be null, received [null]", self.text(n)),
                             ))
                         }
-                        E::Lit(v) if fun::written_constant(&a) => int(&v).max(0) as u64,
-                        _ => return Err(self.not_constant(n, "second ", &a)),
+                        E::Lit(v) if fun::written_constant(a) => int(&v).max(0) as u64,
+                        _ => return Err(self.not_constant(n, "second ", a)),
                     };
                 }
                 let p = crate::hll::precision_from_threshold(threshold);
@@ -601,10 +602,10 @@ impl Ctx<'_> {
                 }
                 let (e, t1, a) = args.swap_remove(1);
                 if !(t1.numeric() || t1 == Ty::Null) {
-                    return Err(self.type_err(n, "second ", &a, t1, "numeric except unsigned_long"));
+                    return Err(self.type_err(n, "second ", a, t1, "numeric except unsigned_long"));
                 }
-                let (E::Lit(p), true) = (e, fun::written_constant(&a)) else {
-                    return Err(self.not_constant(n, "second ", &a));
+                let (E::Lit(p), true) = (e, fun::written_constant(a)) else {
+                    return Err(self.not_constant(n, "second ", a));
                 };
                 if p.is_null() {
                     return Err(self.no_null(n, "second "));
@@ -643,14 +644,14 @@ impl Ctx<'_> {
                         return Err(self.type_err(n, ordinal(i), a, *t, NUMBERS));
                     }
                 }
-                if let (E::Lit(v), true) = (&args[1].0, fun::written_constant(&args[1].2)) {
+                if let (E::Lit(v), true) = (&args[1].0, fun::written_constant(args[1].2)) {
                     if v.is_null() || v.f64() == Some(0.0) {
                         return Err(self.err(
                             n,
                             format!(
                                 "SECOND argument of [{}] cannot be null or 0, received [{}]",
                                 self.text(n),
-                                self.text(&args[1].2)
+                                self.text(args[1].2)
                             ),
                         ));
                     }

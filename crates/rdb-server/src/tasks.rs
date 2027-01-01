@@ -1,6 +1,6 @@
 //! The tasks API: `GET /_tasks`, `GET /_tasks/{id}`, for the operations this server runs in the background
 //! (`_forcemerge?wait_for_completion=false`). A task belongs to the node that started it; the results of
-//! finished tasks are kept in memory (the last [`KEPT`]) and do not survive a restart.
+//! finished tasks are kept in memory (the last [`KEPT`], and no more than fit into the room of kept answers) and do not survive a restart.
 use crate::api::{ok, Server};
 use crate::btree::BTreeMap;
 use crate::error::{EsError, EsResult};
@@ -14,7 +14,8 @@ use std::time::Instant;
 const KEPT: usize = 1000;
 
 enum State {
-    Running,
+    /// with what it has done so far, if it tells ([`progress`])
+    Running(Option<J>),
     /// the response or the error of the operation, and how long it ran
     Done(Result<J, J>, u64),
 }
@@ -22,9 +23,16 @@ enum State {
 struct Task {
     action: &'static str,
     description: String,
+    /// who asked for it
+    owner: Option<String>,
     start_ms: u64,
     started: Instant,
     state: State,
+}
+
+thread_local! {
+    /// the task this thread works for
+    static MINE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -50,6 +58,8 @@ pub fn spawn(
             format!("rejected execution of [{action}]: {MOST} tasks are running"),
         ));
     }
+    // (kept with the task, and names of indices come from the request)
+    let description = crate::util::shortened_to(&description, 4096).into_owned();
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     crate::memgov::commit();
     lock()?.insert(
@@ -57,15 +67,18 @@ pub fn spawn(
         Task {
             action,
             description,
+            owner: crate::scope::owner().map(|o| o.to_string()),
             start_ms: crate::util::now_ms() as u64,
             started: Instant::now(),
-            state: State::Running,
+            state: State::Running(None),
         },
     );
     // the task has the permissions of who started it
     let caller = crate::scope::current();
     let run = move || {
         let _scope = crate::scope::enter(caller);
+        MINE.set(Some(id));
+        let _one = crate::rewrite::OneRequest::new();
         // a panic of the operation must not leave the task running forever
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::memgov::job(work)))
             .unwrap_or_else(|_| Err(EsError::new(500, "exception", "the operation panicked")))
@@ -74,14 +87,7 @@ pub fn spawn(
             if let Some(t) = tasks.get_mut(&id) {
                 t.state = State::Done(result, t.started.elapsed().as_nanos() as u64);
             }
-            let finished: Vec<u64> = tasks
-                .iter()
-                .filter(|(_, t)| matches!(t.state, State::Done(..)))
-                .map(|(id, _)| *id)
-                .collect();
-            for old in finished.iter().take(finished.len().saturating_sub(KEPT)) {
-                tasks.remove(old);
-            }
+            forget_old(&mut tasks, KEPT, crate::asyncs::most_kept());
         }
     };
     if let Err(e) = rdb_common::thread::Builder::new().name(format!("task-{id}")).spawn(run) {
@@ -95,21 +101,53 @@ pub fn spawn(
     Ok(format!("{}:{id}", srv.node_name_of_ids()))
 }
 
+/// Keeps the newest finished tasks: `count` of them at most, with `bytes` of answers; the last one stays in any case.
+fn forget_old(tasks: &mut BTreeMap<u64, Task>, count: usize, bytes: usize) {
+    let (mut n, mut size, mut old) = (0, 0usize, Vec::new());
+    for (id, t) in tasks.iter().rev() {
+        if let State::Done(Ok(v) | Err(v), _) = &t.state {
+            n += 1;
+            size = size.saturating_add(t.description.len() + crate::util::json_heap(v));
+            if n > 1 && (n > count || size > bytes) {
+                old.push(*id);
+            }
+        }
+    }
+    for id in old {
+        tasks.remove(&id);
+    }
+}
+
+/// Tells who asks for the task of this thread how far it is; nothing where the client waits for the answer.
+pub(crate) fn progress(status: impl FnOnce() -> J) {
+    let Some(id) = MINE.get() else { return };
+    let status = status();
+    if let Some(Task {
+        state: State::Running(at),
+        ..
+    }) = TASKS.lock().ok().as_mut().and_then(|t| t.get_mut(&id))
+    {
+        *at = Some(status);
+    }
+}
+
 /// Tasks still running.
 pub fn running() -> usize {
-    lock().map_or(0, |t| t.values().filter(|t| matches!(t.state, State::Running)).count())
+    lock().map_or(0, |t| {
+        t.values().filter(|t| matches!(t.state, State::Running(_))).count()
+    })
 }
 
 /// Forgets the finished tasks (a server ends in a process that may start another).
 pub fn clear() {
     if let Ok(mut t) = lock() {
-        t.retain(|_, t| matches!(t.state, State::Running));
+        t.retain(|_, t| matches!(t.state, State::Running(_)));
     }
 }
 
 fn describe(name: &str, id: u64, t: &Task) -> J {
     let nanos = match &t.state {
-        State::Running => t.started.elapsed().as_nanos() as u64,
+        State::Running(_) => t.started.elapsed().as_nanos() as u64,
         State::Done(_, nanos) => *nanos,
     };
     json!({
@@ -122,7 +160,7 @@ fn describe(name: &str, id: u64, t: &Task) -> J {
 /// What runs now and for how many seconds (without the descriptions, which may name what a query looks for).
 pub(crate) fn running_now() -> Vec<J> {
     let Ok(tasks) = lock() else { return Vec::new() };
-    let of = tasks.values().filter(|t| matches!(t.state, State::Running));
+    let of = tasks.values().filter(|t| matches!(t.state, State::Running(_)));
     of.map(|t| json!({"action": t.action, "seconds": t.started.elapsed().as_secs()}))
         .collect()
 }
@@ -141,8 +179,24 @@ pub fn get(srv: &Server, id: &str, req: &Request) -> EsResult<Response> {
         None if node == srv.node_name_of_ids() => Some(get_here(id, wait)?),
         None => None,
     };
-    there.ok_or_else(|| missing(id))
+    let there = there.ok_or_else(|| missing(id))?;
+    let mut v = there.tree()?;
+    let of = v.as_object_mut().and_then(|o| o.remove(OWNER));
+    // (the documents that failed, and their values, are for whoever may read them)
+    let mine = of
+        .as_ref()
+        .is_none_or(|o| o.as_str() == crate::scope::owner().as_deref());
+    let list = v.pointer_mut("/response/failures").and_then(J::as_array_mut);
+    if let Some(list) = list.filter(|_| !mine) {
+        for f in list {
+            *f = json!({"index": f["index"], "status": f["status"], "cause": {"type": f["cause"]["type"]}});
+        }
+    }
+    ok(v)
 }
+
+/// In the answer of a node to another: who asked for the task.
+const OWNER: &str = "ryntar_owner";
 
 fn missing(id: &str) -> EsError {
     EsError::new(
@@ -163,9 +217,10 @@ pub(crate) fn get_here(id: &str, wait: std::time::Duration) -> EsResult<Response
             let task = tasks.get(&number).ok_or_else(|| missing(id))?;
             let done = matches!(task.state, State::Done(..));
             if done || wait.is_zero() {
-                let mut out = json!({"completed": done, "task": describe(id, number, task)});
+                let mut out = json!({"completed": done, "task": describe(id, number, task), OWNER: task.owner});
                 match &task.state {
-                    State::Running => {}
+                    State::Running(None) => {}
+                    State::Running(Some(status)) => out["task"]["status"] = status.clone(),
                     State::Done(Ok(response), _) => {
                         // (what it did, as far as Elasticsearch shows it beside the answer)
                         if response.get("batches").is_some() {
@@ -207,35 +262,92 @@ pub fn list(srv: &Server, req: &Request) -> EsResult<Response> {
             "[group_by] must be one of [nodes], [parents] or [none], got [{group_by}]"
         )));
     }
-    let node = srv.node_name_of_ids().to_string();
-    let this_node = req.param("nodes").is_none_or(|n| {
-        n.split(',')
-            .any(|x| ["_all", "_local", "*", node.as_str(), srv.conf.node_name.as_str()].contains(&x))
-    });
-    let mut running = Map::new();
-    if this_node {
-        for (id, t) in lock()?.iter() {
-            if matches!(t.state, State::Running) && req.param("actions").is_none_or(|a| action_matches(a, t.action)) {
-                let name = format!("{node}:{id}");
-                let shown = describe(&name, *id, t);
-                running.insert(name, shown);
+    let (actions, detailed) = (req.param("actions"), req.flag("detailed"));
+    // (its id, its name, its address, its tasks)
+    let nodes: Vec<(String, String, String, Map<String, J>)> = match srv.node.get() {
+        Some(n) => crate::cluster::tasks_of_nodes(n, req.param("nodes"), actions, detailed)?
+            .into_iter()
+            .map(|(id, addr, tasks)| (id.clone(), id, addr, tasks))
+            .collect(),
+        None => {
+            let (node, name) = (srv.node_name_of_ids().to_string(), srv.conf.node_name.clone());
+            let this_node = req.param("nodes").is_none_or(|n| {
+                n.split(',')
+                    .any(|x| ["_all", "_local", "*", node.as_str(), name.as_str()].contains(&x))
+            });
+            match this_node {
+                true => vec![(node, name, "127.0.0.1:9300".into(), here(srv, actions, detailed)?)],
+                false => vec![],
             }
         }
+    };
+    if group_by != "nodes" {
+        let all = nodes.into_iter().flat_map(|n| n.3);
+        return ok(match group_by {
+            "none" => json!({"tasks": all.map(|(_, t)| t).collect::<Vec<J>>()}),
+            _ => json!({"tasks": all.collect::<Map<String, J>>()}),
+        });
     }
-    ok(match group_by {
-        "none" => json!({"tasks": running.into_iter().map(|(_, t)| t).collect::<Vec<J>>()}),
-        "parents" => json!({"tasks": running}),
-        _ if running.is_empty() => json!({"nodes": {}}),
-        _ => json!({"nodes": {node: {
-            "name": srv.conf.node_name, "transport_address": "127.0.0.1:9300", "host": "127.0.0.1",
-            "ip": "127.0.0.1:9300", "roles": ["data", "ingest", "master"], "attributes": {}, "tasks": running
-        }}}),
-    })
+    let shown = nodes
+        .into_iter()
+        .filter(|n| !n.3.is_empty())
+        .map(|(id, name, addr, tasks)| {
+            let host = addr.rsplit_once(':').map_or(addr.as_str(), |a| a.0).to_string();
+            let node = json!({
+                "name": name, "transport_address": addr, "host": host, "ip": addr,
+                "roles": ["data", "ingest", "master", "transform"], "attributes": {}, "tasks": tasks
+            });
+            (id, node)
+        });
+    ok(json!({"nodes": shown.collect::<Map<String, J>>()}))
+}
+
+/// The tasks that run on this node.
+pub(crate) fn here(srv: &Server, actions: Option<&str>, detailed: bool) -> EsResult<Map<String, J>> {
+    let node = srv.node_name_of_ids();
+    let mut running = Map::new();
+    for (id, t) in lock()?.iter() {
+        if matches!(t.state, State::Running(_)) && actions.is_none_or(|a| action_matches(a, t.action)) {
+            let name = format!("{node}:{id}");
+            let mut shown = describe(&name, *id, t);
+            if let (State::Running(Some(status)), true) = (&t.state, detailed) {
+                shown["status"] = status.clone();
+            }
+            if let Some(o) = shown.as_object_mut().filter(|_| !detailed) {
+                o.shift_remove("description");
+            }
+            running.insert(name, shown);
+        }
+    }
+    Ok(running)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_answers_go_when_they_take_too_much_room() {
+        let task = |state| Task {
+            action: "a",
+            description: String::new(),
+            owner: None,
+            start_ms: 0,
+            started: Instant::now(),
+            state,
+        };
+        let done = || task(State::Done(Ok(json!("x".repeat(1000))), 1));
+        let mut t = BTreeMap::new();
+        t.insert(0, task(State::Running(None)));
+        (1..=5).for_each(|i| drop(t.insert(i, done())));
+        let left = |t: &BTreeMap<u64, Task>| t.keys().copied().collect::<Vec<_>>();
+        forget_old(&mut t, 4, usize::MAX);
+        assert_eq!(left(&t), [0, 2, 3, 4, 5]);
+        forget_old(&mut t, 4, 2500);
+        assert_eq!(left(&t), [0, 4, 5]);
+        forget_old(&mut t, 4, 10);
+        assert_eq!(left(&t), [0, 5]);
+    }
 
     #[test]
     fn a_task_runs_and_keeps_its_result() {

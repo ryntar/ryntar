@@ -66,6 +66,7 @@ pub struct TextField {
     pub norms: Norms,
     pub doc_count: u64,
     pub sum_ttf: u64,
+    sum_df: rdb_common::sync::OnceLock<u64>,
     /// rows where the field has a value (for exists)
     pub present: roaring::RoaringBitmap,
 }
@@ -165,7 +166,7 @@ struct Part {
     sum_ttf: u64,
 }
 
-fn analyzer_of(f: &FieldDef, reg: &Registry) -> EsResult<rdb_common::sync::Arc<crate::analysis::Analyzer>> {
+pub(crate) fn analyzer_of(f: &FieldDef, reg: &Registry) -> EsResult<rdb_common::sync::Arc<crate::analysis::Analyzer>> {
     match &f.ty {
         FType::Text { analyzer, .. } | FType::SearchAsYouType { analyzer } => reg.get(analyzer),
         _ => reg.get("keyword"),
@@ -288,7 +289,8 @@ impl Collected {
     }
 
     #[inline]
-    fn add(&mut self, row: u32, term: &str, pos: u32) {
+    /// Whether the term is new in the row.
+    fn add(&mut self, row: u32, term: &str, pos: u32) -> bool {
         let slot = match self.slots.get(term) {
             Some(&s) => s,
             None => {
@@ -300,7 +302,8 @@ impl Collected {
             }
         };
         let acc = &mut self.accs[slot as usize];
-        if acc.docs.last() != Some(&row) {
+        let new = acc.docs.last() != Some(&row);
+        if new {
             acc.docs.push(row);
             acc.freqs.push(0);
             self.made += 12;
@@ -311,6 +314,7 @@ impl Collected {
         if let Some(f) = acc.freqs.last_mut() {
             *f += 1;
         }
+        new
     }
 
     /// The row at hand is complete, or goes on in another run.
@@ -342,6 +346,7 @@ impl Collected {
 fn analyze_range(
     an: &crate::analysis::Analyzer,
     shingle: u8,
+    freqs: bool,
     gap: u32,
     a: u32,
     b: u32,
@@ -362,13 +367,16 @@ fn analyze_range(
             let mut last = 0u32;
             let mut prev_pos: Option<u32> = None;
             for_each_term(an, shingle, v, &mut |term: &str, pos: u32| {
-                // overlapping tokens (same position) do not count towards length (discountOverlaps)
-                if prev_pos != Some(pos) {
-                    len += 1;
+                if failed.is_some() {
+                    return;
                 }
+                // overlapping tokens (same position) do not count towards length (discountOverlaps)
+                let longer = prev_pos != Some(pos);
                 prev_pos = Some(pos);
                 last = last.max(pos);
-                held.add(row, term, base.saturating_add(pos));
+                let new = held.add(row, term, base.saturating_add(pos));
+                // (without frequencies a document is as long as it has distinct terms)
+                len += u32::from(if freqs { longer } else { new });
                 ttf += 1;
                 if held.made > room && failed.is_none() {
                     held.end_row();
@@ -555,6 +563,7 @@ impl TextField {
         use rayon::prelude::*;
         let an = analyzer_of(f, reg)?;
         let gap = reg.gap(f);
+        let freqs = Rule::of(f).freqs;
         let n = rows as usize;
         let mut st = Stats::new(n);
         let mut maps = new_maps();
@@ -579,7 +588,7 @@ impl TextField {
                     .par_iter()
                     .map(|&(x, y)| {
                         // (sorted on this thread: a wait for others here would start more ranges on top of this one)
-                        analyze_range(&an, f.shingle, gap, x, y, room, get, &|k, mut list| {
+                        analyze_range(&an, f.shingle, freqs, gap, x, y, room, get, &|k, mut list| {
                             list.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
                             write(format!("r{x}-{k}"), list)
                         })
@@ -749,6 +758,10 @@ pub(crate) struct TextPicker {
 
 impl TextPicker {
     pub(crate) fn new(child: Option<&crate::index::ChildOf>, fields: &[FieldDef]) -> Option<TextPicker> {
+        // (what is not the value itself is made by `text_values_in`)
+        if fields.iter().any(|f| f.given != crate::mapping::Given::Value) {
+            return None;
+        }
         let mut wanted: Vec<String> = Vec::new();
         let mut per_field = Vec::with_capacity(fields.len());
         for f in fields {
@@ -1013,23 +1026,31 @@ pub(crate) fn build_at_flush(cx: &crate::segparts::BuildCx<'_>) -> EsResult<()> 
         return Ok(());
     }
     let n = cx.rows as usize;
-    // values of a field by row, in chunks of `CHUNK` rows behind a lock each; the build takes each value once (no
-    // copy of the text), so it is released as the rows are analysed
+    // the values of a field with their rows, only of the rows that have some (small documents may be many, and so may
+    // the fields), in chunks of `CHUNK` behind a lock each; the build takes each value once (no copy of the text), so it
+    // is released as the rows are analysed
     const CHUNK: usize = 64;
-    type Chunk = rdb_common::sync::Mutex<Vec<Option<Vec<Arc<str>>>>>;
+    type Vals = Vec<Arc<str>>;
+    type Chunk = (u32, rdb_common::sync::Mutex<Vec<(u32, Vals)>>);
+    let there = |vals: Vec<Option<Vals>>| -> Vec<(u32, Vals)> {
+        let n = vals.iter().flatten().count();
+        let mut out = Vec::with_capacity(n);
+        out.extend(vals.into_iter().zip(0u32..).filter_map(|(v, k)| Some((k, v?))));
+        out
+    };
     let picker = TextPicker::new(cx.child, &fields);
-    let rows: Vec<Vec<Option<Vec<Arc<str>>>>> = (0..n)
+    let rows: Vec<Vec<(u32, Vals)>> = (0..n)
         .into_par_iter()
         .with_min_len(256)
-        .map(|r| -> EsResult<Vec<Option<Vec<Arc<str>>>>> {
+        .map(|r| -> EsResult<Vec<(u32, Vals)>> {
             let src = &cx.docs[cx.order[r]].source;
             if let Some(vals) = picker.as_ref().and_then(|p| p.pick(src)) {
-                return Ok(vals);
+                return Ok(there(vals));
             }
             let v: serde_json::Value = crate::jsonin::from_slice(src)
                 .map_err(|e| crate::error::EsError::new(500, "exception", e.to_string()))?;
             let mut one: HashMap<Arc<str>, ()> = HashMap::new();
-            Ok(fields
+            let vals = fields
                 .iter()
                 .map(|f| {
                     let mut values = crate::index::text_values_in(cx.child, f, &v);
@@ -1043,17 +1064,20 @@ pub(crate) fn build_at_flush(cx: &crate::segparts::BuildCx<'_>) -> EsResult<()> 
                     }
                     values
                 })
-                .collect())
+                .collect();
+            Ok(there(vals))
         })
         .collect::<EsResult<_>>()?;
-    let mut values: Vec<Vec<Chunk>> = fields.iter().map(|_| Vec::with_capacity(n.div_ceil(CHUNK))).collect();
-    for (i, row) in rows.into_iter().enumerate() {
-        for (k, v) in row.into_iter().enumerate() {
-            if i % CHUNK == 0 {
-                values[k].push(Chunk::new(Vec::with_capacity(CHUNK)));
+    let mut values: Vec<Vec<Chunk>> = fields.iter().map(|_| Vec::new()).collect();
+    for (row, r) in rows.into_iter().zip(0u32..) {
+        for (k, v) in row {
+            let of = &mut values[k as usize];
+            let full = |c: &mut Chunk| c.1.get_mut().unwrap_or_else(|p| p.into_inner()).len() == CHUNK;
+            if of.last_mut().is_none_or(full) {
+                of.push((r, Default::default()));
             }
-            if let Some(c) = values[k].last_mut() {
-                c.get_mut().unwrap_or_else(|p| p.into_inner()).push(v);
+            if let Some((_, c)) = of.last_mut() {
+                c.get_mut().unwrap_or_else(|p| p.into_inner()).push((r, v));
             }
         }
     }
@@ -1065,11 +1089,13 @@ pub(crate) fn build_at_flush(cx: &crate::segparts::BuildCx<'_>) -> EsResult<()> 
             let path = cx.file(&format!("tx{}c", f.col));
             // (`build_to` asks for every row once)
             let get = |r: u32| -> EsResult<Option<Vec<Arc<str>>>> {
-                let r = r as usize;
-                Ok(values[k][r / CHUNK]
-                    .lock()
-                    .map(|mut c| c[r % CHUNK].take())
-                    .unwrap_or_default())
+                let at = values[k].partition_point(|c| c.0 <= r);
+                let Some((_, chunk)) = at.checked_sub(1).map(|i| &values[k][i]) else {
+                    return Ok(None);
+                };
+                let mut c = chunk.lock().unwrap_or_else(|p| p.into_inner());
+                let i = c.binary_search_by_key(&r, |v| v.0).ok();
+                Ok(i.map(|i| std::mem::take(&mut c[i].1)))
             };
             TextField::build_to(f, &cx.index.analyzers, cx.rows, &get, cx.storage, &path)
         })
@@ -1356,6 +1382,7 @@ impl TextField {
         })?;
         let (map, off, len) = file.norms_view();
         Ok(TextField {
+            sum_df: Default::default(),
             norms: Norms { map, off, len },
             doc_count: file.doc_count,
             sum_ttf: file.sum_ttf,
@@ -1383,12 +1410,15 @@ impl TextField {
 
     /// The sum of the document frequencies of all terms, from the dictionary (no postings are read).
     pub fn sum_df(&self) -> EsResult<u64> {
+        if let Some(sum) = self.sum_df.get() {
+            return Ok(*sum);
+        }
         let mut sum = 0;
         let mut it = self.file.all_terms();
         while it.next()? {
             sum += u64::from(it.info().df);
         }
-        Ok(sum)
+        Ok(*self.sum_df.get_or_init(|| sum))
     }
 
     /// The number of a term, if the dictionary has it.
@@ -1485,6 +1515,37 @@ impl TextField {
 
     /// Postings of a term by number (decoded on first access and kept). A read or decode error is returned,
     /// not cached: a later call reads again.
+    /// The documents with any of these terms, of `rows` in the segment. (Nothing is kept: a pattern may find all terms.)
+    pub fn docs_of(&self, terms: impl Iterator<Item = usize>, rows: u32) -> EsResult<roaring::RoaringBitmap> {
+        let mut few: Vec<u32> = Vec::new();
+        let mut words: Vec<u64> = Vec::new();
+        for i in terms {
+            let (ti, _) = self.file.by_ord(i as u32)?;
+            crate::util::paced(1 + ti.df as usize / 64);
+            let mut c = self.file.postings(&ti)?;
+            // (few of them are put in order once, many are bits)
+            if words.is_empty() && (few.len() as u64 + u64::from(ti.df)) * 64 < u64::from(rows) {
+                c.add_all(&mut few);
+            } else {
+                if words.is_empty() {
+                    words = vec![0; (rows as usize).div_ceil(64)];
+                    for d in few.drain(..) {
+                        words[d as usize / 64] |= 1 << (d % 64);
+                    }
+                }
+                c.set_bits(0, rows, &mut words);
+            }
+            c.status()?;
+        }
+        if words.is_empty() {
+            few.sort_unstable();
+            few.dedup();
+            return Ok(roaring::RoaringBitmap::from_sorted_iter(few).unwrap_or_default());
+        }
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        Ok(roaring::RoaringBitmap::from_lsb0_bytes(0, &bytes))
+    }
+
     pub fn try_posting(&self, i: usize) -> EsResult<&Postings> {
         let stable = |p: &Postings| -> &Postings {
             // SAFETY: the box is never replaced nor removed while `self` lives (see `postings`), so its heap
@@ -1579,6 +1640,9 @@ fn shingles(shingle: u8, toks: &[crate::analysis::Token], mut f: impl FnMut(&str
     // (the prefix field has the prefixes of the shingles of three words, and there are always two empty ones after the
     // text for them)
     let (size, more) = if shingle == 255 { (3, 2) } else { (shingle as u32, 0) };
+    if toks.windows(2).any(|w| w[0].pos == w[1].pos) {
+        return stacked_shingles((shingle, size, more), toks, f);
+    }
     let mut term = String::new();
     for (i, first) in toks.iter().enumerate() {
         term.clear();
@@ -1604,13 +1668,60 @@ fn shingles(shingle: u8, toks: &[crate::analysis::Token], mut f: impl FnMut(&str
             }
             (words..size).for_each(|_| term.push(' '));
         }
-        match shingle {
-            255 => {
-                for (at, c) in term.char_indices().take(20) {
-                    f(&term[..at + c.len_utf8()], first, last.end);
+        whole_or_prefixes(shingle, &term, |t| f(t, first, last.end));
+    }
+}
+
+fn whole_or_prefixes(shingle: u8, term: &str, mut f: impl FnMut(&str)) {
+    match shingle {
+        255 => term
+            .char_indices()
+            .take(20)
+            .for_each(|(at, c)| f(&term[..at + c.len_utf8()])),
+        _ => f(term),
+    }
+}
+
+/// [`shingles`] where several words stand at one position: each of them begins and goes on shingles of its own.
+fn stacked_shingles(
+    (shingle, size, more): (u8, u32, u32),
+    toks: &[crate::analysis::Token],
+    mut f: impl FnMut(&str, &crate::analysis::Token, u32),
+) {
+    // (positions emptied after the last word)
+    let after = toks.last().map_or(0, |t| t.after as u32);
+    for (i, first) in toks.iter().enumerate() {
+        // (the last word of a shingle that is not whole yet, how many it has, and its text)
+        let mut open = vec![(i, 1, first.term.clone())];
+        let mut made = 0;
+        while let Some((at, mut words, mut term)) = open.pop() {
+            crate::util::paced(1);
+            let last = &toks[at];
+            if words < size {
+                let end = last.pos + (last.len as u32).max(1);
+                let Some(next) = (at + 1..toks.len()).find(|n| toks[*n].pos >= end) else {
+                    if after + more >= size - words {
+                        (words..size).for_each(|_| term.push(' '));
+                        whole_or_prefixes(shingle, &term, |t| f(t, first, last.end));
+                    }
+                    continue;
+                };
+                let empty = (toks[next].pos - end).min(size - words);
+                (0..empty).for_each(|_| term.push(' '));
+                words += empty;
+                if words < size {
+                    let same = toks[next..].iter().take_while(|t| t.pos == toks[next].pos).count();
+                    for n in (next..next + same).rev() {
+                        // (Lucene has no more than a thousand of them at a position either)
+                        if made < 1000 {
+                            made += 1;
+                            open.push((n, words + 1, format!("{term} {}", toks[n].term)));
+                        }
+                    }
+                    continue;
                 }
             }
-            _ => f(&term, first, last.end),
+            whole_or_prefixes(shingle, &term, |t| f(t, first, last.end));
         }
     }
 }
@@ -1661,11 +1772,54 @@ pub fn idf(doc_freq: u64, doc_count: u64) -> f32 {
     (1.0 + (doc_count as f64 - doc_freq as f64 + 0.5) / (doc_freq as f64 + 0.5)).ln() as f32
 }
 
+/// What the mapping of a field leaves of the score of a term.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Rule {
+    /// `similarity: boolean`, and the texts that are only matched: the boost is the score
+    pub flat: bool,
+    /// the length of the document counts
+    pub norms: bool,
+    /// how often the term is in the document counts
+    pub freqs: bool,
+    /// only matched: also how near a term is to the one asked for does not count
+    pub constant: bool,
+}
+
+impl Rule {
+    pub const FULL: Rule = Rule {
+        flat: false,
+        norms: true,
+        freqs: true,
+        constant: false,
+    };
+
+    pub fn of(f: &crate::mapping::FieldDef) -> Rule {
+        if f.extra.is_empty() && f.declared.is_none() {
+            return Self::FULL;
+        }
+        let word = |k: &str| f.extra.get(k).and_then(|v| v.as_str());
+        let constant = matches!(f.type_name(), "match_only_text" | "wildcard")
+            || !f.ty.is_text() && crate::ip::disabled(f, "index");
+        // (a flattened object keeps the option and scores as without it)
+        let boolean = word("similarity") == Some("boolean") && f.type_name() != "flattened";
+        Rule {
+            constant,
+            flat: boolean || constant,
+            norms: !crate::ip::disabled(f, "norms"),
+            freqs: !(f.ty.is_text() && word("index_options") == Some("docs")),
+        }
+    }
+}
+
 /// BM25 scorer for a single term (or phrase): weight and the table of inverse norms.
 pub struct Bm25 {
     weight: f32,
     avgdl: f32,
     cache: [f32; 256],
+    /// the frequency that counts at most
+    most: f32,
+    /// not of [`Rule::FULL`]: what blocks of postings tell of their best scores is of no use
+    loose: bool,
 }
 
 impl Bm25 {
@@ -1692,7 +1846,30 @@ impl Bm25 {
             weight: boost * idf,
             avgdl,
             cache,
+            most: f32::INFINITY,
+            loose: false,
         }
+    }
+
+    /// The scorer of a field whose mapping leaves something out.
+    pub fn ruled(mut self, rule: Rule, boost: f32) -> Bm25 {
+        if rule == Rule::FULL {
+            return self;
+        }
+        self.loose = true;
+        if rule.flat {
+            // (`score` then gives the weight itself)
+            self.weight = boost;
+            self.cache = [f32::INFINITY; 256];
+            return self;
+        }
+        if !rule.norms {
+            self.cache = [Self::inv_norm(self.avgdl, 1); 256];
+        }
+        if !rule.freqs {
+            self.most = 1.0;
+        }
+        self
     }
 
     #[inline]
@@ -1721,6 +1898,9 @@ impl Bm25 {
     /// their mean length were `mean`. What the length takes off changes by no more than the mean does.
     #[inline]
     pub fn bound(&self, freq: f32, norm: u8, mean: f32) -> f32 {
+        if self.loose {
+            return self.max();
+        }
         if mean == self.avgdl {
             return self.score(freq, norm);
         }
@@ -1731,6 +1911,9 @@ impl Bm25 {
 
     /// For every norm a frequency below which no score is above `thr`.
     pub fn least_freqs(&self, thr: f32, out: &mut [f32; 256]) {
+        if self.loose {
+            return out.fill(0.0);
+        }
         // (the score is reckoned with a few roundings of its weight)
         let (w, thr) = (self.weight as f64, thr as f64 - self.weight as f64 * 3e-7);
         let tf = if thr < w { w / (w - thr) - 1.0 } else { f64::INFINITY };
@@ -1747,7 +1930,7 @@ impl Bm25 {
     #[inline]
     pub fn score(&self, freq: f32, norm: u8) -> f32 {
         let ni = self.cache[norm as usize];
-        self.weight - self.weight / (1.0 + freq * ni)
+        self.weight - self.weight / (1.0 + freq.min(self.most) * ni)
     }
 }
 
@@ -1919,6 +2102,7 @@ mod tests {
                     analyze_range(
                         &an,
                         0,
+                        true,
                         POSITION_GAP,
                         0,
                         rows.len() as u32,

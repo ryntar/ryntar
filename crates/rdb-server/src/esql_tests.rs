@@ -332,8 +332,6 @@ fn full_text_as_recorded() {
             ));
             continue;
         }
-        // (the statistics of a key of a `flattened` field are of that key, not of all of them)
-        let scored = !q.contains("fl.");
         let mut warned: Vec<&str> = h
             .iter()
             .map(String::as_str)
@@ -348,7 +346,7 @@ fn full_text_as_recorded() {
         // (in no order between expressions)
         want.sort();
         warned.sort();
-        if l[1] != r["columns"] || !(near(&l[2], &r["values"]) || !scored) || want != warned {
+        if l[1] != r["columns"] || !near(&l[2], &r["values"]) || want != warned {
             let what = if l[1] == r["columns"] { "" } else { "columns " };
             wrong.push(format!(
                 "{q}\n  want {what}{} {want:?}\n  got  {} {warned:?}",

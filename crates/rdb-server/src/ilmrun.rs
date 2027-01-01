@@ -9,7 +9,7 @@
 //!
 //! The state of each index is kept as a cluster-wide document of the section `ilm_state`, by index name.
 
-use rdb_common::sync::Arc;
+use rdb_common::sync::{Arc, LazyLock, Mutex};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -178,6 +178,13 @@ fn setting_str(i: &Index, key: &str) -> Option<String> {
     })
 }
 
+/// The policy an index is under: none where the lifecycle of its data stream goes before it (`prefer_ilm: false`).
+/// Everything that acts by a policy or tells of it asks here.
+fn policy_of(srv: &Server, i: &Index) -> Option<String> {
+    let policy = setting_str(i, "index.lifecycle.name")?;
+    (!crate::dslife::manages(srv, i)).then_some(policy)
+}
+
 fn flag(i: &Index, key: &str) -> bool {
     setting_str(i, key).as_deref() == Some("true")
 }
@@ -199,7 +206,7 @@ pub fn human(ms: u64) -> String {
     let units = [("d", 86_400_000u64), ("h", 3_600_000), ("m", 60_000), ("s", 1000)];
     for (u, size) in units {
         if ms >= size {
-            let t = format!("{:.2}", ms as f64 / size as f64);
+            let t = format!("{}.{:02}", ms / size, ms % size * 100 / size);
             let t = t.trim_end_matches('0').trim_end_matches('.');
             return format!("{t}{u}");
         }
@@ -270,10 +277,13 @@ fn actions_of<'a>(phase: &str, def: &'a J) -> Vec<(&'static str, Cow<'a, J>)> {
 fn shown_phase(def: &J) -> J {
     let mut d = def.clone();
     if let Some(r) = d.pointer_mut("/actions/rollover").and_then(|r| r.as_object_mut()) {
-        if !r.keys().any(|k| k.starts_with("min_")) {
+        if !(r.contains_key("min_docs") || r.contains_key("min_primary_shard_docs")) {
             r.insert("min_docs".into(), json!(1));
         }
-        r.entry("max_primary_shard_docs").or_insert(json!(200_000_000));
+        let n = r
+            .get("max_primary_shard_docs")
+            .and_then(|v| v.as_u64().or_else(|| v.as_str()?.trim().parse().ok()));
+        r.insert("max_primary_shard_docs".into(), json!(n.unwrap_or(!0).min(200_000_000)));
     }
     d
 }
@@ -298,6 +308,76 @@ fn first_step(action: &str) -> &'static str {
     }
 }
 
+/// Merges that the loop does not wait for, by the index: `None` while one goes on.
+static MERGES: LazyLock<Mutex<HashMap<String, Option<EsResult<()>>>>> = LazyLock::new(Mutex::default);
+
+/// The indices whose merge found no place: they are looked at again as soon as there is one.
+static WAITING: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
+
+fn waiting() -> rdb_common::sync::MutexGuard<'static, HashSet<String>> {
+    WAITING.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Whether so many merges run as may.
+fn all_merge(all: &HashMap<String, Option<EsResult<()>>>) -> bool {
+    all.values().filter(|m| m.is_none()).count() >= MERGES_AT_ONCE
+}
+
+/// So many of them at once.
+const MERGES_AT_ONCE: usize = 2;
+
+fn merges() -> rdb_common::sync::MutexGuard<'static, HashMap<String, Option<EsResult<()>>>> {
+    MERGES.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Merges `i` into `n` segments; `false`: that goes on.
+fn merge(srv: &Server, i: &Arc<Index>, n: usize) -> EsResult<bool> {
+    let work = {
+        let i = i.clone();
+        move |srv: &Server| match srv.node.get() {
+            // (the primaries are on the nodes: the cluster's force merge reaches them)
+            Some(_) => srv
+                .dispatch(
+                    "POST",
+                    &format!("/{}/_forcemerge", i.name),
+                    vec![("max_num_segments".into(), n.to_string())],
+                    &J::Null,
+                )
+                .map(drop),
+            None => i.force_merge(n),
+        }
+    };
+    // (who calls it without the loop waits)
+    let Some(shared) = srv.shared().filter(|_| RUNNER.load(Ordering::Relaxed)) else {
+        return work(srv).map(|()| true);
+    };
+    {
+        let mut all = merges();
+        match all.get(&i.uuid) {
+            Some(None) => return Ok(false),
+            Some(Some(_)) => return all.remove(&i.uuid).flatten().unwrap_or(Ok(())).map(|()| true),
+            None if all_merge(&all) => {
+                waiting().insert(i.uuid.clone());
+                return Ok(false);
+            }
+            None => drop(all.insert(i.uuid.clone(), None)),
+        }
+    }
+    let uuid = i.uuid.clone();
+    let run = move || {
+        // (also if it panics: the step would wait for ever)
+        let r = crate::embed::unpanicked(|| work(&shared));
+        merges().insert(uuid, Some(r));
+        Ok(json!({}))
+    };
+    let started = crate::tasks::spawn(srv, "indices:admin/forcemerge", format!("ILM: [{}]", i.name), run);
+    if let Err(e) = started {
+        merges().remove(&i.uuid);
+        return Err(e);
+    }
+    Ok(false)
+}
+
 enum Outcome {
     Done,
     /// still waiting at this step, with what it waits for
@@ -315,6 +395,20 @@ fn run_action(
     p: &J,
     st: &mut Map<String, J>,
 ) -> EsResult<Outcome> {
+    if matches!(
+        action,
+        "readonly" | "forcemerge" | "shrink" | "downsample" | "searchable_snapshot"
+    ) {
+        // (its documents go on coming)
+        let writes = |ds: &J| crate::datastream::indices_of(ds).last() == Some(&i.name);
+        if let Some((name, _)) = crate::datastream::all(srv).into_iter().find(|(_, ds)| writes(ds)) {
+            let why = format!(
+                "index [{}] is the write index for data stream [{name}], pausing ILM execution until this index is no longer the write index for the data stream via manual or automated rollover",
+                i.name
+            );
+            return Ok(Outcome::Wait("check-not-write-index", Some(json!({ "message": why }))));
+        }
+    }
     match action {
         "set_priority" => {
             update(
@@ -331,20 +425,14 @@ fn run_action(
         }
         "forcemerge" => {
             update(srv, i, json!({"index.blocks.write": true}))?;
-            let n = p.get("max_num_segments").and_then(|n| n.as_u64()).unwrap_or(1) as usize;
-            match srv.node.get() {
-                // (the primaries are on the nodes: the cluster's force merge reaches them)
-                Some(_) => {
-                    srv.dispatch(
-                        "POST",
-                        &format!("/{}/_forcemerge", i.name),
-                        vec![("max_num_segments".into(), n.to_string())],
-                        &J::Null,
-                    )?;
-                }
-                None => i.force_merge(n)?,
+            let n = p.get("max_num_segments");
+            // (a policy may give it as a text)
+            let n = n.and_then(|n| n.as_u64().or_else(|| n.as_str()?.trim().parse().ok()));
+            let n = n.unwrap_or(1) as usize;
+            match merge(srv, i, n)? {
+                true => Ok(Outcome::Done),
+                false => Ok(Outcome::Wait("forcemerge", None)),
             }
-            Ok(Outcome::Done)
         }
         "allocate" => {
             // (one change, as in Elasticsearch: each is written by every master, and there may be thousands of attributes)
@@ -366,7 +454,7 @@ fn run_action(
             Ok(Outcome::Done)
         }
         "migrate" => {
-            if p.get("enabled") == Some(&json!(false)) {
+            if p.get("enabled").and_then(crate::sparse::boolean) == Some(false) {
                 return Ok(Outcome::Done);
             }
             let tiers = if phase == "warm" {
@@ -592,7 +680,7 @@ fn keep(srv: &Server, i: &Index, seen: Option<&J>, st: Map<String, J>) -> EsResu
 /// Moves one index on until a step has changed something: `true` then, and it goes on from the state kept. What a step
 /// takes for itself, such as the definition of the next phase, may be refused until then ([`crate::memgov::job`]).
 fn advance_some(srv: &Server, i: &Arc<Index>) -> EsResult<bool> {
-    let Some(policy) = setting_str(i, "index.lifecycle.name") else {
+    let Some(policy) = policy_of(srv, i) else {
         return Ok(false);
     };
     let seen = srv.meta_doc(STATE, &i.name);
@@ -643,7 +731,7 @@ fn advance_some(srv: &Server, i: &Arc<Index>) -> EsResult<bool> {
             let def = &phases[*next];
             // (an unparsable min_age never makes a phase due)
             let min_age = match def.get("min_age").and_then(|m| m.as_str()).map(str::trim) {
-                None | Some("0") => 0,
+                None | Some("0" | "-1") => 0,
                 Some(m) => match crate::util::parse_duration(m) {
                     Some(d) => d.as_millis() as u64,
                     None => break,
@@ -776,13 +864,13 @@ pub fn runner(srv: Arc<Server>, stop: Arc<AtomicBool>) {
         let names: HashSet<String> = list.iter().map(|i| i.name.clone()).collect();
         for i in list {
             // (the steps of those before may have taken long, and another may lead by now)
-            if !srv.runs_cluster_work() {
+            if !srv.runs_cluster_work() || mode(&srv) != "RUNNING" {
                 break;
             }
             if srv.cat().indices.get(&i.name).is_none_or(|now| now.uuid != i.uuid) {
                 continue;
             }
-            let Some(policy) = setting_str(&i, "index.lifecycle.name") else {
+            let Some(policy) = policy_of(&srv, &i) else {
                 continue;
             };
             let fresh = states.get(&i.name).is_none_or(|s| {
@@ -793,11 +881,14 @@ pub fn runner(srv: Arc<Server>, stop: Arc<AtomicBool>) {
             let due = checked
                 .get(&i.name)
                 .is_none_or(|(t, a)| t.elapsed() >= poll || (!asked.is_null() && *a != asked));
-            if fresh || due {
+            let merged = merges().get(&i.uuid).is_some_and(Option::is_some);
+            let placed = !all_merge(&merges()) && waiting().remove(&i.uuid);
+            if fresh || due || merged || placed {
                 checked.insert(i.name.clone(), (Instant::now(), asked));
                 let go = || crate::embed::unpanicked(|| advance_some(&srv, &i));
                 let mut more = go();
-                while !stop.load(Ordering::Relaxed) && srv.runs_cluster_work() && more.as_ref().is_ok_and(|m| *m) {
+                let goes_on = || !stop.load(Ordering::Relaxed) && srv.runs_cluster_work() && mode(&srv) == "RUNNING";
+                while more.as_ref().is_ok_and(|m| *m) && goes_on() {
                     more = go();
                 }
                 if let Err(e) = more {
@@ -810,6 +901,9 @@ pub fn runner(srv: Arc<Server>, stop: Arc<AtomicBool>) {
             let _ = srv.meta_delete(STATE, n);
         }
         checked.retain(|n, _| names.contains(n));
+        let uuids: HashSet<String> = srv.cat().indices.values().map(|i| i.uuid.clone()).collect();
+        merges().retain(|u, m| m.is_none() || uuids.contains(u));
+        waiting().retain(|u| uuids.contains(u));
         // definitions of phases that no index is in any more (one is kept a moment before the state that names it)
         let defs = srv.meta(DEFS);
         if !defs.is_empty() || !idle.is_empty() {
@@ -834,7 +928,7 @@ pub fn explain(srv: &Server, target: &str, only_managed: bool, only_errors: bool
     let states = srv.meta(STATE);
     let mut out = Map::new();
     for i in indices {
-        let Some(policy) = setting_str(&i, "index.lifecycle.name") else {
+        let Some(policy) = policy_of(srv, &i) else {
             if !only_managed && !only_errors {
                 out.insert(i.name.clone(), json!({"index": i.name, "managed": false}));
             }
@@ -925,7 +1019,8 @@ pub fn retry(srv: &Server, target: &str) -> EsResult<J> {
         }
     }
     for (n, s) in changes {
-        srv.meta_put(STATE, &n, J::Object(s))?;
+        // (a state that is another one by now stays)
+        keep_state(srv, &n, states.get(&n).map(|s| &**s), s)?;
     }
     Ok(json!({"acknowledged": true}))
 }
@@ -934,7 +1029,8 @@ pub fn retry(srv: &Server, target: &str) -> EsResult<J> {
 pub fn remove(srv: &Server, target: &str) -> EsResult<J> {
     let indices = srv.cat().resolve(target, false)?;
     // (at once: after the first of many changes the request could not be refused any more)
-    srv.update_all_settings_shared(&indices, &json!({"index.lifecycle.name": null}))?;
+    let own = ["name", "indexing_complete", "rollover_alias"].map(|k| (format!("index.lifecycle.{k}"), J::Null));
+    srv.update_all_settings_shared(&indices, &own.into_iter().collect())?;
     for i in &indices {
         srv.meta_delete(STATE, &i.name)?;
     }
@@ -1050,9 +1146,10 @@ pub fn template_users(srv: &Server, policy: &str) -> (Vec<String>, Vec<String>) 
         .templates()
         .index
         .iter()
-        .filter(|(_, body)| {
+        .filter(|(n, _)| {
             let mut flat = crate::btree::BTreeMap::new();
-            crate::mapping::flatten_settings("", body.pointer("/template/settings").unwrap_or(&J::Null), &mut flat);
+            let own = J::Object(srv.with_templates(|t| t.settings_and_meta(n).0));
+            crate::mapping::flatten_settings("", &own, &mut flat);
             flat.get("index.lifecycle.name").and_then(|v| v.as_str()) == Some(policy)
         })
         .map(|(n, _)| n.clone())
@@ -1067,4 +1164,23 @@ pub fn template_users(srv: &Server, policy: &str) -> (Vec<String>, Vec<String>) 
         .map(|(n, _)| n)
         .collect();
     (templates, streams)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The limit of a rollover keeps what the policy says, also as a text, up to that of Elasticsearch.
+    #[test]
+    fn a_rollover_keeps_its_own_limit() {
+        for (given, want) in [
+            (json!("1000"), 1000u64),
+            (json!(7), 7),
+            (json!(300_000_000), 200_000_000),
+            (J::Null, 200_000_000),
+        ] {
+            let v = shown_phase(&json!({"actions": {"rollover": {"max_primary_shard_docs": given}}}));
+            assert_eq!(v["actions"]["rollover"]["max_primary_shard_docs"], want);
+        }
+    }
 }

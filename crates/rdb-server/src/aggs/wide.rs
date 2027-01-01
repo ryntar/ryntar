@@ -95,6 +95,10 @@ fn is_wide(d: &AggDef, ctx: &ShardCtx<'_>) -> EsResult<bool> {
                         (lo, hi, n) = (lo.min(m.min as i64), hi.max(m.max as i64), n + values);
                     }
                 }
+                // (the second pass has no number for these two)
+                if n > 0 && (lo == i64::MIN || hi == i64::MAX) {
+                    return Ok(false);
+                }
                 match n {
                     0 => 0,
                     n => n.min(hi.abs_diff(lo).saturating_add(1)),

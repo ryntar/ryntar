@@ -299,6 +299,9 @@ impl Table {
         hosted: Option<Vec<u32>>,
         read_only: bool,
     ) -> Result<Arc<Table>> {
+        if manifest::read_current(&*storage, dir)?.is_none() {
+            return Err(Error::NotFound(format!("table '{dir}'")));
+        }
         // there is a single writing owner of the directory: a second process (or a second table object) gets a clear error,
         // and does not delete foreign prepared files during "recovery"
         let lock = if read_only {
@@ -623,6 +626,7 @@ impl Table {
             ));
         }
         let started = Instant::now();
+        let mut old_refs = self.referenced(cur);
         let new_version = cur.manifest.version + 1;
         let mut tm = cur.manifest.clone();
         tm.version = new_version;
@@ -634,6 +638,7 @@ impl Table {
                 let mut e = d.entry;
                 if let Some(bm) = d.new_deletes {
                     if bm.len() >= e.rows {
+                        old_refs.insert(e.file); // (it may be a new one, which no version names)
                         continue; // all rows deleted — the segment leaves the manifest
                     }
                     if bm.is_empty() {
@@ -697,7 +702,6 @@ impl Table {
             }
         }
         // ---- from here on nothing may fail: memory and CURRENT must switch together
-        let old_refs = self.referenced(cur);
         let new_refs = self.referenced(&new_state);
         // a poisoned lock only means some thread panicked while holding it; replacing the Arc is still sound
         *self.state.write().unwrap_or_else(|p| p.into_inner()) = new_state;
@@ -996,7 +1000,7 @@ impl Table {
         }
         let mut drafts: Vec<Draft> = Self::drafts_of(csh)
             .into_iter()
-            .filter(|d| !ids.contains(&d.entry.id))
+            .filter(|d| !inputs.iter().any(|(e, _)| e.id == d.entry.id))
             .collect();
         if summary.rows > 0 {
             let view = self.open_view(&merged)?;
@@ -1063,6 +1067,8 @@ impl Table {
                     if let Err(e) = t.maybe_compact() {
                         log!(Module::Merge, Level::Warn, "background merge failed"; error = &e.to_string());
                     }
+                    // (the segments merged before, when their last reader is gone: nobody may write again)
+                    t.gc();
                     drop(t);
                     let until = Instant::now() + interval;
                     while Instant::now() < until && !flag.load(Ordering::Relaxed) {
@@ -1070,6 +1076,9 @@ impl Table {
                     }
                 }
             });
+        if let Err(e) = &thread {
+            log!(Module::Merge, Level::Error, "the background merge has not started"; error = &e.to_string());
+        }
         MergerHandle {
             stop,
             thread: thread.ok(),

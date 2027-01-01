@@ -46,7 +46,7 @@ const LIBRARY: &[(&str, &str)] = &[
     ("COMMONMAC", r"(?:(?:[A-Fa-f0-9]{2}:){5}[A-Fa-f0-9]{2})"),
     (
         "IPV6",
-        r"(?:(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){6}%{IPV4}|::(?:[fF]{4}(?::0{1,4})?:)?%{IPV4}|(?:[0-9A-Fa-f]{1,4}:){1,6}:[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){1,5}(?::[0-9A-Fa-f]{1,4}){1,2}|(?:[0-9A-Fa-f]{1,4}:){1,4}(?::[0-9A-Fa-f]{1,4}){1,3}|(?:[0-9A-Fa-f]{1,4}:){1,3}(?::[0-9A-Fa-f]{1,4}){1,4}|(?:[0-9A-Fa-f]{1,4}:){1,2}(?::[0-9A-Fa-f]{1,4}){1,5}|[0-9A-Fa-f]{1,4}:(?::[0-9A-Fa-f]{1,4}){1,6}|:(?::[0-9A-Fa-f]{1,4}){1,7}|(?:[0-9A-Fa-f]{1,4}:){1,7}:|::)(?:%.+)?",
+        r"(?:(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){6}%{IPV4}|:(?::[0-9A-Fa-f]{1,4}){0,5}:%{IPV4}|:(?::[0-9A-Fa-f]{1,4}){1,7}|[0-9A-Fa-f]{1,4}:(?::[0-9A-Fa-f]{1,4}){0,4}:%{IPV4}|[0-9A-Fa-f]{1,4}:(?::[0-9A-Fa-f]{1,4}){1,6}|(?:[0-9A-Fa-f]{1,4}:){1,2}(?::[0-9A-Fa-f]{1,4}){0,3}:%{IPV4}|(?:[0-9A-Fa-f]{1,4}:){1,2}(?::[0-9A-Fa-f]{1,4}){1,5}|(?:[0-9A-Fa-f]{1,4}:){1,3}(?::[0-9A-Fa-f]{1,4}){0,2}:%{IPV4}|(?:[0-9A-Fa-f]{1,4}:){1,3}(?::[0-9A-Fa-f]{1,4}){1,4}|(?:[0-9A-Fa-f]{1,4}:){1,4}(?::[0-9A-Fa-f]{1,4}){0,1}:%{IPV4}|(?:[0-9A-Fa-f]{1,4}:){1,4}(?::[0-9A-Fa-f]{1,4}){1,3}|(?:[0-9A-Fa-f]{1,4}:){1,5}:%{IPV4}|(?:[0-9A-Fa-f]{1,4}:){1,5}(?::[0-9A-Fa-f]{1,4}){1,2}|(?:[0-9A-Fa-f]{1,4}:){1,6}:[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){1,7}:|::)(?:%.+)?",
     ),
     (
         "IPV4",
@@ -166,7 +166,9 @@ fn expand(
         };
         let spec = &after[..end];
         rest = &after[end + 1..];
-        if !is_name(spec.split(':').next().unwrap_or_default()) {
+        let (name, field) = spec.split_once(':').unwrap_or((spec, "x"));
+        let of_field = |c: char| c.is_alphanumeric() || "@[]_:.-".contains(c);
+        if !is_name(name) || field.is_empty() || !field.chars().all(of_field) {
             out.push_str(&format!("%\\{{{}\\}}", regex::escape(spec)));
             continue;
         }
@@ -406,18 +408,26 @@ impl Grok {
     }
 
     /// The fields a match of `text` sets, in capture order; `None` when it does not match.
-    pub fn captures(&self, text: &str) -> Option<Vec<(String, J)>> {
+    /// The error: what is to be a number and is none.
+    pub fn captures(&self, text: &str) -> Result<Option<Vec<(String, J)>>, String> {
         let re = self.re.get();
-        let m = re.captures(text)?;
+        let Some(m) = re.captures(text) else { return Ok(None) };
         let mut out: Vec<(String, J)> = Vec::new();
         for c in &self.captures {
             let Some(v) = m.name(&c.group) else { continue };
             let v = v.as_str();
             // (groups in groups: each has the text of those in it)
             crate::memgov::made(v.len() + c.field.len() + 64, "<ingest>");
+            let bad = || match v {
+                "" => "empty String".to_string(),
+                v => format!("For input string: \"{v}\""),
+            };
+            let real = || crate::esql::java_f64(v).ok_or_else(bad);
             let value = match c.typ.as_deref() {
-                Some("int" | "long") => v.parse::<i64>().map(J::from).unwrap_or(J::Null),
-                Some("float" | "double") => v.parse::<f64>().map(|f| json!(f)).unwrap_or(J::Null),
+                Some("int") => J::from(v.parse::<i32>().map_err(|_| bad())?),
+                Some("long") => J::from(v.parse::<i64>().map_err(|_| bad())?),
+                Some("float") => crate::vectors::f32_json(real()? as f32),
+                Some("double") => json!(real()?),
                 Some("boolean") => J::Bool(v.eq_ignore_ascii_case("true")),
                 _ => J::String(v.to_string()),
             };
@@ -426,7 +436,7 @@ impl Grok {
                 out.push((c.field.clone(), value));
             }
         }
-        Some(out)
+        Ok(Some(out))
     }
 }
 
@@ -476,11 +486,11 @@ mod tests {
     fn library_patterns() {
         let none = Default::default();
         let g = Grok::compile("%{IP:c} %{WORD:m} %{URIPATHPARAM:r} %{NUMBER:b:int}", &none).unwrap();
-        let caps = g.captures("55.3.244.1 GET /index.html?a=1 15824").unwrap();
+        let caps = g.captures("55.3.244.1 GET /index.html?a=1 15824").unwrap().unwrap();
         assert_eq!(caps[0].1, "55.3.244.1");
         assert_eq!(caps[3].1, 15824);
         let g = Grok::compile("%{SYSLOGTIMESTAMP:t} %{SYSLOGHOST:h} %{SYSLOGPROG}:", &none).unwrap();
-        let caps = g.captures("Jan  2 03:04:05 host1 sshd[123]: ok").unwrap();
+        let caps = g.captures("Jan  2 03:04:05 host1 sshd[123]: ok").unwrap().unwrap();
         assert_eq!(caps.len(), 4);
         assert!(Grok::compile("%{NOPE}", &none).is_err());
         for (name, _) in super::LIBRARY {
@@ -526,9 +536,9 @@ mod tests {
         for text in ["%{}", "%{:b}", "%{A B:b}"] {
             let g = Grok::compile(&format!("^{text} %{{INT:n}}$"), &none);
             let g = g.unwrap_or_else(|e| panic!("{text}: {e}"));
-            assert_eq!(g.captures(&format!("{text} 5")).unwrap()[0].1, "5", "{text}");
+            assert_eq!(g.captures(&format!("{text} 5")).unwrap().unwrap()[0].1, "5", "{text}");
         }
         let g = Grok::compile("^%{INT:n} %{IP:a$", &none).unwrap();
-        assert!(g.captures("5 %{IP:a").is_some());
+        assert!(g.captures("5 %{IP:a").unwrap().is_some());
     }
 }

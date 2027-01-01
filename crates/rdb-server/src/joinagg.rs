@@ -35,11 +35,77 @@ fn mentions(v: &J) -> bool {
     }
 }
 
+/// The aggregation of `level` that an element of a path begins with: the longest name that it is, or that a property (`.x`,
+/// `[x]`) follows.
+fn first_of<'a>(level: &'a J, element: &str) -> Option<&'a J> {
+    let level = level.as_object()?;
+    let ends = element
+        .char_indices()
+        .filter(|(_, c)| matches!(c, '.' | '['))
+        .map(|(i, _)| i);
+    let ends = ends.chain([element.len()]).collect::<Vec<_>>();
+    ends.into_iter().rev().find_map(|n| level.get(&element[..n]))
+}
+
+/// Whether `path`, from the aggregations `level` on, leads into a `children` or `parent` aggregation.
+fn into_join(mut level: &J, path: &str) -> bool {
+    for element in path.split('>') {
+        let Some(def) = first_of(level, element.trim()) else {
+            return false;
+        };
+        if def.get("children").is_some() || def.get("parent").is_some() {
+            return true;
+        }
+        level = below(def);
+    }
+    false
+}
+
+fn below(def: &J) -> &J {
+    def.get("aggs").or_else(|| def.get("aggregations")).unwrap_or(&J::Null)
+}
+
+/// An error where a pipeline or the order of buckets asks for what is in one of these aggregations: its documents are
+/// counted when all buckets are there already.
+fn goes_through(aggs: &J) -> EsResult<()> {
+    let refuse = |level: &J, path: &str| match into_join(level, path) {
+        true => Err(EsError::unsupported(format!(
+            "the path [{path}] through a [children] or [parent] aggregation"
+        ))),
+        false => Ok(()),
+    };
+    for def in aggs.as_object().into_iter().flatten().map(|(_, d)| d) {
+        goes_through(below(def))?;
+        for (kind, body) in def.as_object().into_iter().flatten() {
+            if matches!(kind.as_str(), "aggs" | "aggregations") {
+                continue;
+            }
+            // (a pipeline names those beside it, an order those within its buckets)
+            let beside = |p: &str| refuse(aggs, p);
+            match &body["buckets_path"] {
+                J::String(p) => beside(p)?,
+                J::Array(a) => a.iter().filter_map(|p| p.as_str()).try_for_each(beside)?,
+                J::Object(o) => o.values().filter_map(|p| p.as_str()).try_for_each(beside)?,
+                _ => {}
+            }
+            let orders = match &body["order"] {
+                J::Array(a) => &a[..],
+                o => std::slice::from_ref(o),
+            };
+            for (path, _) in orders.iter().filter_map(|o| o.as_object()).flatten() {
+                refuse(below(def), path)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn rewrite(srv: &Server, body: &mut J, target: &str) -> EsResult<Vec<JoinAgg>> {
     let mut out = Vec::new();
     for key in ["aggs", "aggregations"] {
         if let Some(a) = body.get_mut(key) {
             if mentions(a) {
+                goes_through(a)?;
                 walk(srv, a, target, &mut out, 0)?;
             }
         }
@@ -83,7 +149,8 @@ fn walk(srv: &Server, v: &mut J, target: &str, out: &mut Vec<JoinAgg>, depth: us
         if fields.is_empty() {
             // (no such child relation: no document joins)
             let mut node = json!({"filter": {"match_none": {}}});
-            if let Some(s) = subs {
+            if let Some(mut s) = subs {
+                walk(srv, &mut s, target, out, depth + 1)?;
                 node["aggs"] = s;
             }
             if let Some(m) = meta {
@@ -92,7 +159,9 @@ fn walk(srv: &Server, v: &mut J, target: &str, out: &mut Vec<JoinAgg>, depth: us
             *def = node;
             continue;
         }
-        let marker = format!("__join{}", out.len());
+        // (no name of the request, nor a field of a document)
+        let marker = format!("__join{}_{}", out.len(), crate::util::new_id());
+        let (by_index, by_id) = own_names();
         let children = kind == "children";
         // (the ids by index: documents of different indices do not join; and by join field)
         let mut types = Vec::new();
@@ -105,9 +174,9 @@ fn walk(srv: &Server, v: &mut J, target: &str, out: &mut Vec<JoinAgg>, depth: us
             let of = json!({"bool": {"filter": [{"term": {j.field.clone(): typ}}, {"terms": {"_index": j.indices}}]}});
             aggs.insert(
                 format!("{marker}_{i}"),
-                json!({"filter": of, "aggs": {"index": {
+                json!({"filter": of, "aggs": {by_index: {
                     "terms": {"field": "_index", "size": j.indices.len()},
-                    "aggs": {"ids": {"terms": {"field": ids, "size": MAX_IDS}}}
+                    "aggs": {by_id: {"terms": {"field": ids, "size": MAX_IDS}}}
                 }}}),
             );
             types.push(of);
@@ -127,13 +196,32 @@ fn walk(srv: &Server, v: &mut J, target: &str, out: &mut Vec<JoinAgg>, depth: us
     Ok(())
 }
 
+/// The names of the aggregations that collect the ids: nobody else knows them.
+fn own_names() -> (&'static str, &'static str) {
+    static NAMES: rdb_common::sync::OnceLock<(String, String)> = rdb_common::sync::OnceLock::new();
+    let (a, b) = NAMES.get_or_init(|| {
+        let id = crate::util::new_id();
+        (format!("__join_index_{id}"), format!("__join_ids_{id}"))
+    });
+    (a, b)
+}
+
+/// Whether an aggregation of this name collects the ids of joined documents: its buckets are not those of the request.
+pub(crate) fn is_own(name: &str) -> bool {
+    name.starts_with("__join_") && (name == own_names().0 || name == own_names().1)
+}
+
 /// The documents joined to the bucket that a replaced aggregation `j` stands in: their query.
 fn joined(j: &JoinAgg, node: &Map<String, J>, ids_taken: &mut usize) -> EsResult<J> {
     let mut any = Vec::new();
     for (i, (join, parent)) in j.fields.iter().enumerate() {
-        let found = &node[&format!("{}_{i}", j.marker)]["index"]["buckets"];
+        let found = node.get(&format!("{}_{i}", j.marker));
+        let found =
+            found.ok_or_else(|| EsError::new(500, "illegal_state_exception", "no ids of the joined documents"))?;
+        let (by_index, by_id) = own_names();
+        let found = &found[by_index]["buckets"];
         for b in found.as_array().into_iter().flatten() {
-            let ids = &b["ids"];
+            let ids = &b[by_id];
             if ids["sum_other_doc_count"].as_u64().unwrap_or(0) > 0 {
                 return Err(EsError::unsupported(format!(
                     "[children] / [parent] aggregations over more than {MAX_IDS} documents of a bucket"

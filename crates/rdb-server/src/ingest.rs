@@ -178,13 +178,20 @@ fn no_index(part: &str, path: &str) -> EsError {
 
 /// Adds a value to the list a field has; one value that is there becomes the first of a list.
 fn append(doc: &mut J, path: &str, value: J) -> EsResult<()> {
-    let there = match get(doc, path) {
-        None => return set(doc, path, value),
-        Some(v) => crate::util::json_heap(v),
-    };
+    if get(doc, path).is_none() {
+        return set(doc, path, value);
+    }
+    if let Some(J::Array(a)) = get_mut(doc, path) {
+        // (there may be thousands of values for one name: the list is not made anew for each)
+        if a.len() == a.capacity() {
+            crate::memgov::made(a.len() * std::mem::size_of::<J>(), "<ingest>");
+        }
+        a.push(value);
+        return Ok(());
+    }
+    let there = get(doc, path).map_or(0, crate::util::json_heap);
     crate::memgov::made(there, "<ingest>");
     let list = match get(doc, path) {
-        Some(J::Array(a)) => a.iter().cloned().chain([value]).collect(),
         Some(v) => vec![v.clone(), value],
         None => vec![value],
     };
@@ -216,6 +223,7 @@ pub(crate) fn type_name(v: &J) -> &'static str {
         J::Null => "null",
         J::Bool(_) => "java.lang.Boolean",
         J::Number(n) if n.is_f64() => "java.lang.Double",
+        J::Number(n) if n.as_i64().is_none_or(|i| i32::try_from(i).is_err()) => "java.lang.Long",
         J::Number(_) => "java.lang.Integer",
         J::String(_) => "java.lang.String",
         J::Array(_) => "java.util.ArrayList",
@@ -239,7 +247,7 @@ fn grows(now: usize, more: usize) {
     }
 }
 
-fn text(v: &J) -> String {
+pub fn text(v: &J) -> String {
     crate::memgov::made(crate::util::json_heap(v), "<ingest>");
     match v {
         J::String(s) => s.clone(),
@@ -394,6 +402,29 @@ fn on_time(until: std::time::Instant) -> EsResult<()> {
 
 /// The type of the error of [`on_time`]: no `ignore_failure` or `on_failure` goes on after it.
 const OUT_OF_TIME: &str = "timeout_exception";
+
+/// [`apply`] for one of the documents of a request. `slow`: how many of them took too long so far. After some of them the
+/// others are not begun: each would hold the request as long again.
+pub(crate) fn apply_within(
+    slow: &mut usize,
+    srv: &Server,
+    requested: Option<&str>,
+    index: &str,
+    id: Option<&str>,
+    source: &[u8],
+) -> EsResult<Ingested> {
+    const MOST: usize = 4;
+    if *slow >= MOST {
+        return Err(EsError::new(
+            503,
+            OUT_OF_TIME,
+            format!("the pipelines of {MOST} documents of this request took too long: this one was not processed"),
+        ));
+    }
+    let done = apply(srv, requested, index, id, source);
+    *slow += usize::from(done.as_ref().is_err_and(|e| e.typ == OUT_OF_TIME));
+    done
+}
 
 /// More processors for one document are refused: `foreach` in `foreach` multiplies the lengths of lists.
 const MAX_RUN: usize = 5_000_000;
@@ -627,7 +658,7 @@ fn convert(v: &J, to: &str, field: &str) -> EsResult<J> {
         }
         "float" | "double" => match v {
             J::Number(n) => as_kept(n.as_f64().unwrap_or(0.0)),
-            _ => as_kept(s.trim().parse::<f64>().map_err(|_| fail())?),
+            _ => as_kept(crate::util_fmt::parse_java_double(&s).ok_or_else(fail)?),
         },
         "boolean" => match s.to_ascii_lowercase().as_str() {
             "true" => J::Bool(true),
@@ -639,8 +670,8 @@ fn convert(v: &J, to: &str, field: &str) -> EsResult<J> {
             }
         },
         "string" => match v {
-            J::Array(_) | J::Object(_) => J::String(crate::mustache::text_of(v)),
-            _ => J::String(s),
+            J::Null => J::String(s),
+            _ => J::String(crate::mustache::text_of(v)),
         },
         "auto" => {
             if let Ok(i) = s.trim().parse::<i64>() {
@@ -696,23 +727,8 @@ fn only_reads(src: &str) -> bool {
         last = c;
     }
     const CHANGES: [&str; 17] = [
-        ".add",
-        ".put",
-        ".set",
-        ".remove",
-        ".clear",
-        ".sort",
-        ".replaceAll",
-        ".merge",
-        ".compute",
-        ".retain",
-        ".reverse",
-        ".shuffle",
-        ".swap",
-        ".fill",
-        ".pop",
-        ".push",
-        ".poll",
+        ".add", ".put", ".set", ".remove", ".clear", ".sort", ".replace", ".merge", ".compute", ".retain", ".reverse",
+        ".shuffle", ".swap", ".fill", ".pop", ".push", ".poll",
     ];
     // (a name may stand apart from its dot)
     let src: String = src.chars().filter(|c| !c.is_whitespace()).collect();
@@ -976,7 +992,7 @@ fn csv_cells(line: &str, sep: char, quote: char, trim: bool, most: usize) -> EsR
                     more = true;
                     break;
                 }
-                if c == quote {
+                if c == quote || matches!(c, '\n' | '\r') {
                     return Err(failed(format!("Illegal character inside unquoted field at {i}")));
                 }
                 cell.push(c);
@@ -1056,6 +1072,15 @@ fn handled(handlers: &[J], e: EsError, doc: &mut J, cx: &Cx<'_>) -> EsResult<Ste
     // (of a script the cause, not that it is one)
     let message = match e.reason.strip_prefix("runtime error: ") {
         Some(cause) if e.typ == "script_exception" => cause.to_string(),
+        // (of a file that cannot be read why)
+        _ if e.typ == "parse_exception" && e.reason.starts_with("Error parsing document in field [") => {
+            let mut why = e.extra.iter().find(|(k, _)| k == "caused_by").map(|(_, c)| c);
+            while let Some(c) = why.and_then(|w| w.get("caused_by")) {
+                why = Some(c);
+            }
+            why.and_then(|w| w["reason"].as_str())
+                .map_or(e.reason.clone(), String::from)
+        }
         _ => e.reason,
     };
     let (kind, tag, pipeline) = match from {
@@ -1174,7 +1199,7 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
             let field = render(need_str(kind, cfg, "field")?, doc)?;
             let value = match (cfg.get("value"), opt_str(cfg, "copy_from")) {
                 (Some(v), None) => render_value(v, doc, escape_of(cfg))?,
-                (None, Some(from)) => match get(doc, from) {
+                (None | Some(J::Null), Some(from)) => match get(doc, from) {
                     Some(v) => {
                         crate::memgov::made(crate::util::json_heap(v), "<ingest>");
                         v.clone()
@@ -1199,11 +1224,12 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
             set(doc, &field, value)?;
         }
         "remove" => {
-            if let Some(keep) = cfg.get("keep") {
+            if let Some(keep) = cfg.get("keep").filter(|k| !k.is_null()) {
+                let wrong = || bad("[keep] property isn't a string or a list of strings");
+                let text = |x: &J| x.as_str().map(String::from);
                 let keep: Vec<String> = match keep {
-                    J::String(s) => vec![s.clone()],
-                    J::Array(a) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
-                    _ => vec![],
+                    J::Array(a) => a.iter().map(text).collect::<Option<_>>().ok_or_else(wrong)?,
+                    one => vec![text(one).ok_or_else(wrong)?],
                 };
                 if let Some(src) = doc["_source"].as_object_mut() {
                     keep_only(src, "", &keep);
@@ -1289,9 +1315,11 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
                     at = to;
                 };
                 match plain {
-                    Some(with) => re.find_iter(s).for_each(|m| add(m.start(), m.end(), with)),
+                    Some(with) => crate::util::java_matches(s, |from| re.captures_at(s, from))
+                        .filter_map(|c| c.get(0))
+                        .for_each(|m| add(m.start(), m.end(), with)),
                     None => {
-                        for c in re.captures_iter(s) {
+                        for c in crate::util::java_matches(s, |from| re.captures_at(s, from)) {
                             let Some(m) = c.get(0) else { continue };
                             // (a group may be named in it any number of times)
                             let widest = c.iter().flatten().map(|g| g.len()).max().unwrap_or(0);
@@ -1330,7 +1358,10 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
             })?;
             let mut joined = String::new();
             for (i, x) in a.iter().enumerate() {
-                let x = text(x);
+                let x = match x {
+                    J::Null => text(x),
+                    x => crate::mustache::text_of(x),
+                };
                 grows(joined.len(), sep.len() + x.len());
                 if i > 0 {
                     joined.push_str(sep);
@@ -1521,6 +1552,8 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
                         o.insert("_key".into(), J::String(k));
                     }
                 }
+                // (what a condition saw of the item before)
+                cx.run.seen.take();
                 done = run_processors(std::slice::from_ref(inner), doc, cx);
                 if let Some(o) = doc["_ingest"].as_object_mut() {
                     // (what is there of a `foreach` around this one is back)
@@ -1532,6 +1565,8 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
                     break;
                 }
             }
+            // (and what one saw of the last item)
+            cx.run.seen.take();
             match done {
                 Ok(Step::Next) => {}
                 // the field keeps its items
@@ -1614,7 +1649,10 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
             };
             let (trim_key, trim_value) = (trim("trim_key")?, trim("trim_value")?);
             let strip = flag(cfg, "strip_brackets", false);
-            for pair in java_split(&fs, &s, 0) {
+            for (i, pair) in java_split(&fs, &s, 0).into_iter().enumerate() {
+                if i % 64 == 0 {
+                    on_time(cx.run.until)?;
+                }
                 let parts = java_split(&vs, pair, 2);
                 let [k, mut val] = parts[..] else {
                     return Err(failed(format!(
@@ -1699,7 +1737,10 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
                 o.keys().filter(|k| *k == field).cloned().collect()
             };
             let replace = flag(cfg, "override", false);
-            for f in fields {
+            // (they are taken out of the object at once: one by one, each would move all that come after it)
+            let mut gone = std::collections::HashSet::new();
+            let mut one = |doc: &mut J, f: String| -> EsResult<()> {
+                on_time(cx.run.until)?;
                 let path = format!("{before}{f}");
                 let there = get(doc, &path).is_some();
                 if !there {
@@ -1722,15 +1763,25 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
                     Some(p) => get_mut(doc, p),
                     None => doc.get_mut("_source"),
                 };
-                let Some(v) = holder.and_then(|h| h.as_object_mut()).and_then(|o| o.shift_remove(&f)) else {
-                    continue;
+                let Some(v) = holder.and_then(|h| h.as_object_mut()).and_then(|o| o.get_mut(&f)) else {
+                    return Ok(());
                 };
-                if !there || replace {
-                    set(doc, &path, v)?;
-                } else {
-                    append(doc, &path, v)?;
+                let v = v.take();
+                gone.insert(f);
+                match !there || replace {
+                    true => set(doc, &path, v),
+                    false => append(doc, &path, v),
                 }
+            };
+            let done = fields.into_iter().try_for_each(|f| one(doc, f));
+            let holder = match within {
+                Some(p) => get_mut(doc, p),
+                None => doc.get_mut("_source"),
+            };
+            if let Some(o) = holder.and_then(|h| h.as_object_mut()) {
+                o.retain(|k, _| !gone.contains(k));
             }
+            done?;
         }
         "sort" => {
             let field = need_str(kind, cfg, "field")?;
@@ -1771,7 +1822,7 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
             let mut matched = None;
             for (i, p) in patterns.iter().enumerate() {
                 let g = crate::grok::Grok::compile(p.as_str().unwrap_or_default(), &custom).map_err(failed)?;
-                if let Some(caps) = g.captures(&value) {
+                if let Some(caps) = g.captures(&value).map_err(failed)? {
                     matched = Some((i, caps));
                     break;
                 }
@@ -1784,7 +1835,7 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
             for (f, v) in caps {
                 set(doc, &f, v)?;
             }
-            if flag(cfg, "trace_match", false) && patterns.len() > 1 {
+            if flag(cfg, "trace_match", false) {
                 set(doc, "_ingest._grok_match_index", J::String(i.to_string()))?;
             }
         }
@@ -1824,10 +1875,11 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
             if flag(cfg, "keep_original", true) {
                 parts.insert("original".into(), J::String(original));
             }
-            set(doc, opt_str(cfg, "target_field").unwrap_or("url"), J::Object(parts))?;
+            // (before the target is there: one path may lie in the other)
             if flag(cfg, "remove_if_successful", false) {
                 remove(doc, field);
             }
+            set(doc, opt_str(cfg, "target_field").unwrap_or("url"), J::Object(parts))?;
         }
         "registered_domain" => {
             let field = need_str(kind, cfg, "field")?;
@@ -2120,6 +2172,55 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
                 set(doc, opt_str(cfg, "target_field").unwrap_or(kind), found)?;
             }
         }
+        "attachment" => {
+            let field = need_str(kind, cfg, "field")?;
+            check_path(field)?;
+            let file = match get(doc, field) {
+                None if !ignore_missing => return Err(missing_field(doc, field)),
+                None | Some(J::Null) if ignore_missing => return Ok(Step::Next),
+                None | Some(J::Null) => return Err(failed(format!("field [{field}] is null, cannot parse."))),
+                Some(J::String(s)) => crate::attachment::decode(s)?,
+                Some(other) => {
+                    let is = java_type(other);
+                    let why = format!("Content field [{field}] of unknown type [{is}], must be string or byte array");
+                    return Err(failed(why));
+                }
+            };
+            let name = match opt_str(cfg, "resource_name") {
+                Some(f) => string_of(doc, f, true)?,
+                None => None,
+            };
+            let said = match opt_str(cfg, "indexed_chars_field") {
+                Some(f) => {
+                    check_path(f)?;
+                    get(doc, f).filter(|v| !v.is_null()).map(|v| (f, v))
+                }
+                None => None,
+            };
+            let chars = match said {
+                Some((_, J::Number(n))) if java_type(&J::Number(n.clone())) == "java.lang.Integer" => n.as_i64(),
+                Some((f, v)) => {
+                    let is = java_type(v);
+                    let why = format!("field [{f}] of type [{is}] cannot be cast to [java.lang.Integer]");
+                    return Err(failed(why));
+                }
+                None => cfg.get("indexed_chars").and_then(int_of),
+            };
+            let chars = chars.unwrap_or(crate::attachment::USUAL_CHARS);
+            let found = crate::attachment::read(field, &file, name.as_deref(), chars, cx.run.until)?;
+            drop(file);
+            let on = cfg.get("properties").and_then(|p| p.as_array());
+            let on = |p: &str| {
+                let is = |x: &J| x.as_str().is_some_and(|x| x.eq_ignore_ascii_case(p));
+                on.is_none_or(|on| on.iter().any(is))
+            };
+            let target = opt_str(cfg, "target_field").unwrap_or("attachment");
+            check_path(target)?;
+            set(doc, target, found.properties(on))?;
+            if flag(cfg, "remove_binary", false) {
+                remove(doc, field);
+            }
+        }
         "user_agent" => {
             let field = need_str(kind, cfg, "field")?;
             let Some(agent) = string_of(doc, field, ignore_missing)? else {
@@ -2139,6 +2240,12 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
         }
     }
     Ok(Step::Next)
+}
+
+/// A setting that is a whole number of 32 bits, or a text with one.
+pub fn int_of(v: &J) -> Option<i64> {
+    let n = v.as_i64().or_else(|| v.as_str()?.parse().ok())?;
+    i32::try_from(n).ok().map(i64::from)
 }
 
 /// The text a field has; `None` for null, and for a field that is not there where that is acceptable.
@@ -2257,13 +2364,9 @@ fn registered_domain(fqdn: &str) -> Option<Vec<(&'static str, String)>> {
         ("registered_domain", root.clone()),
         ("top_level_domain", root[i..].to_string()),
     ];
-    // (the root is in lower case, the name as it was written: the same letters at its end)
-    let letters = root.chars().count();
-    let end = fqdn
-        .char_indices()
-        .rev()
-        .nth(letters.saturating_sub(1))
-        .map_or(0, |(i, _)| i);
+    // (the root is in lower case, which may be longer than the name as it was written: it has as many dots at its end)
+    let dots = root.matches('.').count();
+    let end = fqdn.rmatch_indices('.').nth(dots).map_or(0, |(i, _)| i + 1);
     if let Some(sub) = fqdn[..end].strip_suffix('.').filter(|s| !s.is_empty()) {
         out.push(("subdomain", sub.to_string()));
     }
@@ -2386,7 +2489,7 @@ fn community_flow(
     };
     let (a, b) = (ip(src)?, ip(dst)?);
     let proto: i64 = match transport {
-        J::Number(n) => n.as_i64().unwrap_or(0) as i32 as i64,
+        J::Number(_) => community_int(Some(transport), "transport protocol")?,
         J::String(s) => match s.to_lowercase().as_str() {
             "icmp" => 1,
             "igmp" => 2,
@@ -2577,20 +2680,46 @@ fn uri_path(path: &str, out: &mut serde_json::Map<String, J>) {
 /// The parts of a URI as the `uri_parts` processor gives them (ECS `url.*`).
 fn uri_parts(s: &str) -> Option<serde_json::Map<String, J>> {
     let mut out = serde_json::Map::new();
-    let Some((scheme, rest)) = s.split_once("://") else {
-        // a relative reference: a path, with a query and a fragment
-        let (rest, fragment) = match s.split_once('#') {
-            Some((r, f)) => (r, Some(f)),
-            None => (s, None),
-        };
-        let (path, query) = match rest.split_once('?') {
-            Some((p, q)) => (p, Some(q)),
-            None => (rest, None),
-        };
-        if path.contains(':') || path.contains(' ') {
+    let (all, fragment) = match s.split_once('#') {
+        Some((r, f)) => (r, Some(f)),
+        None => (s, None),
+    };
+    // (a colon after a slash or in the query is none of a scheme)
+    let scheme = match all.find([':', '/', '?']) {
+        Some(at) if all.as_bytes()[at] == b':' => Some((&all[..at], &all[at + 1..])),
+        _ => None,
+    };
+    let rest = match scheme {
+        None => all,
+        Some((scheme, rest)) => {
+            let of = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.');
+            if !scheme.starts_with(|c: char| c.is_ascii_alphabetic()) || !scheme.chars().all(of) || rest.is_empty() {
+                return None;
+            }
+            out.insert("scheme".into(), J::String(scheme.into()));
+            rest
+        }
+    };
+    if scheme.is_some() && !rest.starts_with('/') {
+        // (`mailto:a@b`: there is nothing in it but the scheme)
+        if rest.contains(' ') {
             return None;
         }
-        uri_path(path, &mut out);
+        if let Some(f) = fragment {
+            out.insert("fragment".into(), J::String(f.into()));
+        }
+        return Some(out);
+    }
+    let (rest, query) = match rest.split_once('?') {
+        Some((r, q)) => (r, Some(q)),
+        None => (rest, None),
+    };
+    let Some(rest) = rest.strip_prefix("//") else {
+        // a path, with a query and a fragment
+        if rest.contains(' ') {
+            return None;
+        }
+        uri_path(rest, &mut out);
         if let Some(q) = query {
             out.insert("query".into(), J::String(q.into()));
         }
@@ -2599,22 +2728,9 @@ fn uri_parts(s: &str) -> Option<serde_json::Map<String, J>> {
         }
         return Some(out);
     };
-    if scheme.is_empty()
-        || !scheme
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-    {
+    if rest.is_empty() {
         return None;
     }
-    out.insert("scheme".into(), J::String(scheme.into()));
-    let (rest, fragment) = match rest.split_once('#') {
-        Some((r, f)) => (r, Some(f)),
-        None => (rest, None),
-    };
-    let (rest, query) = match rest.split_once('?') {
-        Some((r, q)) => (r, Some(q)),
-        None => (rest, None),
-    };
     let (authority, path) = match rest.find('/') {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, ""),
@@ -2633,11 +2749,14 @@ fn uri_parts(s: &str) -> Option<serde_json::Map<String, J>> {
             None => (host, None),
         }
     };
-    if domain.is_empty() {
+    // (`file:///x` has no host)
+    if domain.is_empty() && !authority.is_empty() {
         return None;
     }
-    out.insert("domain".into(), J::String(domain.into()));
-    if let Some(p) = port {
+    if !domain.is_empty() {
+        out.insert("domain".into(), J::String(domain.into()));
+    }
+    if let Some(p) = port.filter(|p| !p.is_empty()) {
         out.insert("port".into(), J::from(p.parse::<u64>().ok()?));
     }
     uri_path(path, &mut out);
@@ -2786,7 +2905,7 @@ fn validate(srv: &Server, def: &J) -> EsResult<()> {
                 "grok" | "redact" => &["field", "patterns"],
                 "uri_parts" => &["field"],
                 "fingerprint" => &["fields"],
-                "registered_domain" | "user_agent" | "geoip" | "ip_location" => &["field"],
+                "registered_domain" | "user_agent" | "geoip" | "ip_location" | "attachment" => &["field"],
                 _ => &[],
             };
             if let Some(missing) = required.iter().find(|k| cfg.get(**k).is_none_or(|v| v.is_null())) {
@@ -2801,6 +2920,7 @@ fn validate(srv: &Server, def: &J) -> EsResult<()> {
                         | "user_agent"
                         | "geoip"
                         | "ip_location"
+                        | "attachment"
                 ) {
                     e.extra.push(("property_name".into(), J::String(missing.to_string())));
                 }
@@ -3252,6 +3372,11 @@ fn run(srv: &Server, requested: Option<&str>, index: &str, id: Option<&str>, sou
         J::Null => None,
         other => Some(other.to_string()),
     };
+    // (the one the request gave was looked at before)
+    if id.as_deref() == Some("") {
+        return Err(EsError::illegal("if _id is specified it must not be empty"));
+    }
+    Server::check_id(id.as_deref())?;
     crate::util::check_source(&doc["_source"])?;
     let source = serde_json::to_vec(&doc["_source"]).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
     Ok(Ingested::Doc { index, id, source })
@@ -3459,14 +3584,15 @@ fn parse_date_value(v: &J, formats: &[&str], zone: &crate::tz::Zone) -> Option<i
         _ => return None,
     };
     formats.iter().find_map(|f| match *f {
-        "UNIX" => s.trim().parse::<f64>().ok().map(|x| (x * 1000.0) as i64),
+        "UNIX" => crate::util_fmt::parse_java_double(&s).map(|x| (x * 1000.0) as i64),
         "UNIX_MS" => s.trim().parse::<i64>().ok(),
         "TAI64N" => {
             let hex = s.strip_prefix('@').unwrap_or(&s);
             let part = |from: usize, to: usize| i64::from_str_radix(hex.get(from..to)?, 16).ok();
             // (ten seconds, as TAI and UTC were apart in 1970)
             let (seconds, nanos) = (part(1, 16)?, part(16, 24)?);
-            Some(seconds.checked_mul(1000)? - 10_000 + nanos / 1_000_000)
+            let ms = seconds.checked_mul(1000)?.checked_sub(10_000)?;
+            ms.checked_add(nanos / 1_000_000)
         }
         "ISO8601" => crate::datemath::parse_date(&s, "strict_date_optional_time", zone),
         f => crate::datemath::parse_date(&s, f, zone),

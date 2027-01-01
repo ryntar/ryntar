@@ -178,6 +178,28 @@ fn compute(c: &mut Ctx, p: &Parsed, op: Op, limit: usize) -> Result<Vec<(Bytes, 
     for k in &p.keys {
         inputs.push(members(c, k)?);
     }
+    // (a set named again is gone through again, as each mention counts: Redis does so for hours if it has to, and nobody
+    // needs it)
+    const MOST_AGAIN: usize = 1 << 26;
+    let mut seen = std::collections::HashSet::new();
+    let smallest = inputs
+        .iter()
+        .map(|s| s.as_ref().map_or(0, Members::len))
+        .min()
+        .unwrap_or(0);
+    let again: usize = (p.keys.iter().zip(&inputs))
+        .filter(|(k, _)| !seen.insert(*k))
+        .map(|(_, s)| {
+            if op == Op::Union {
+                s.as_ref().map_or(0, Members::len)
+            } else {
+                smallest
+            }
+        })
+        .fold(0, usize::saturating_add);
+    if op != Op::Diff && again > MOST_AGAIN && !c.loading && !c.fed {
+        return Err(Reply::err("ERR the same large keys are named too many times"));
+    }
     let mut out: HashMap<Bytes, f64> = HashMap::new();
     match op {
         Op::Union => {
@@ -375,8 +397,9 @@ pub fn zrangestore(c: &mut Ctx, a: &[Bytes]) -> Reply {
         let mut out = Vec::new();
         for m in ms {
             if let Reply::Bulk(m) = m {
-                let s = c.zset_of(&a[2]).ok().flatten().and_then(|z| z.score(&m)).unwrap_or(0.0);
-                out.push((m, s));
+                let e = c.peek(&a[2]).map(|e| &*e.val);
+                let s = e.and_then(|v| if let Value::ZSet(z) = v { z.score(&m) } else { None });
+                out.push((m, s.unwrap_or(0.0)));
             }
         }
         out

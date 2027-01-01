@@ -435,7 +435,7 @@ mod tests {
         assert_eq!(slot(b"foo"), 12182);
         assert_eq!(slot(b"bar"), 5061);
         assert_eq!(slot(b"{user1000}.following"), slot(b"user1000"));
-        assert_eq!(slot(b"foo{}{bar}"), slot(b"foo{}{bar}"));
+        assert_eq!(slot(b"foo{}{bar}"), 8363);
         assert_eq!(slot(b"foo{}{bar}"), crc16(b"foo{}{bar}") % SLOTS);
         assert_eq!(slot(b"foo{{bar}}zap"), crc16(b"{bar") % SLOTS);
         assert_eq!(slot(b"foo{bar}{zap}"), slot(b"bar"));
@@ -483,7 +483,8 @@ mod tests {
 /// subscribers with `RYNTAR.PUBLISH`, which goes no further), as the cluster bus of Redis does.
 pub mod fanout {
     use crate::pubsub::Message;
-    use std::collections::{HashMap, VecDeque};
+    use crate::queue::Queue;
+    use std::collections::HashMap;
     use std::io::{BufWriter, Read, Write};
     use std::net::TcpStream;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -498,7 +499,7 @@ pub mod fanout {
     /// Messages on their way, as they are sent: one text for all the nodes.
     #[derive(Default)]
     pub struct Line {
-        q: Mutex<(VecDeque<Message>, usize)>,
+        q: Mutex<(Queue<Message>, usize)>,
         more: Condvar,
         /// nothing comes any more
         over: AtomicBool,
@@ -508,10 +509,10 @@ pub mod fanout {
         fn push(&self, m: Message) {
             let mut q = self.q.lock().unwrap_or_else(|p| p.into_inner());
             q.1 += m.len();
-            q.0.push_back(m);
+            q.0.push(m);
             // (a message that is larger than all that may wait goes alone)
             while q.0.len() > MAX || (q.1 > MAX_BYTES && q.0.len() > 1) {
-                let Some(old) = q.0.pop_front() else { break };
+                let Some(old) = q.0.pop() else { break };
                 q.1 -= old.len();
             }
             drop(q);
@@ -521,12 +522,12 @@ pub mod fanout {
         /// The next message; None when none came for `wait`.
         fn next(&self, wait: Duration) -> Option<Message> {
             let q = self.q.lock().unwrap_or_else(|p| p.into_inner());
-            let none = |q: &mut (VecDeque<Message>, usize)| q.0.is_empty() && !self.over.load(Ordering::Relaxed);
+            let none = |q: &mut (Queue<Message>, usize)| q.0.is_empty() && !self.over.load(Ordering::Relaxed);
             let (mut q, _) = self
                 .more
                 .wait_timeout_while(q, wait, none)
                 .unwrap_or_else(|p| p.into_inner());
-            let m = q.0.pop_front()?;
+            let m = q.0.pop()?;
             q.1 -= m.len();
             Some(m)
         }

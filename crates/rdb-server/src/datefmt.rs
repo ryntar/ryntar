@@ -25,6 +25,8 @@ pub const ISO_DAY: char = '\u{e002}';
 
 /// The parts of a pattern, or why it is none.
 pub fn items(pattern: &str) -> Result<Vec<Item>, String> {
+    // (it is gone through for every value)
+    crate::datemath::format_length(pattern)?;
     let p: Vec<char> = pattern.chars().collect();
     let mut out: Vec<Item> = Vec::new();
     let text = |out: &mut Vec<Item>, c: char| match out.last_mut() {
@@ -53,7 +55,7 @@ pub fn items(pattern: &str) -> Result<Vec<Item>, String> {
             }
             '\'' => {
                 i += 1;
-                if p.get(i) == Some(&'\'') {
+                if p.get(i) == Some(&'\'') && p.get(i + 1) != Some(&'\'') {
                     text(&mut out, '\'');
                     i += 1;
                     continue;
@@ -105,7 +107,7 @@ pub fn items(pattern: &str) -> Result<Vec<Item>, String> {
 fn check(c: char, n: usize) -> Result<(), String> {
     let most = match c {
         'S' if n > 9 => return Err(format!("Minimum width must be from 0 to 9 inclusive but was {n}")),
-        'y' | 'u' | 'n' | 'N' | 'A' | 'g' if n > 19 => {
+        'y' | 'u' | 'n' | 'N' | 'A' | 'g' | 'Y' if n > 19 => {
             return Err(format!("The minimum width must be from 1 to 19 inclusive but was {n}"))
         }
         'V' if n != 2 => return Err("Pattern letter count must be 2: V".into()),
@@ -164,6 +166,12 @@ pub fn wide(year: i64, width: usize) -> String {
 
 /// Prints an instant by the parts of a pattern, in a zone.
 pub fn print(items: &[Item], utc: i64, zone: &Zone) -> String {
+    print_nanos(items, utc, 0, zone)
+}
+
+/// [`print`] with `rest`: the nanoseconds after the millisecond.
+pub fn print_nanos(items: &[Item], utc: i64, rest: u32, zone: &Zone) -> String {
+    let rest = i64::from(rest);
     let local = zone.to_local(utc);
     let (y, mo, d, in_day) = crate::datemath::civil_of(local);
     let day = local.div_euclid(DAY);
@@ -255,10 +263,10 @@ pub fn print(items: &[Item], utc: i64, zone: &Zone) -> String {
             'h' => num(if h % 12 == 0 { 12 } else { h % 12 }),
             'm' => num(mi),
             's' => num(s),
-            'S' => format!("{ms:03}000000")[..n].to_string(),
-            'n' => num(ms * 1_000_000),
+            'S' => format!("{ms:03}{rest:06}")[..n].to_string(),
+            'n' => num(ms * 1_000_000 + rest),
             'A' => num(in_day),
-            'N' => num(in_day * 1_000_000),
+            'N' => num(in_day * 1_000_000 + rest),
             'X' if off == 0 => "Z".into(),
             'X' | 'x' => offset(n == 3 || n == 5, n == 1),
             'Z' if n < 4 => offset(false, false),
@@ -622,6 +630,8 @@ fn read_item(item: &Item, after: usize, s: &str, r: &mut Read, how: Widths) -> O
 /// given.
 pub struct Moment {
     pub local: i64,
+    /// the nanoseconds after the millisecond
+    pub rest: u32,
     pub zone: Option<Zone>,
     pub unit: Unit,
 }
@@ -632,6 +642,7 @@ pub fn parse(items: &[Item], s: &str, how: Widths, year: i64) -> Option<Moment> 
     // the optional parts it is in: where each ends, and what was read before
     let mut open: Vec<(usize, Read)> = Vec::new();
     let mut i = 0;
+    crate::util::paced(1 + items.len() / 16);
     while i < items.len() {
         match &items[i] {
             Item::Open(end) => open.push((*end, r.clone())),
@@ -641,7 +652,11 @@ pub fn parse(items: &[Item], s: &str, how: Widths, year: i64) -> Option<Moment> 
                     Item::Field(c, n, 0) => width(*c, *n, how).filter(|w| w.least == w.most).map(|w| w.most),
                     _ => None,
                 };
-                let after = items[i + 1..].iter().map_while(fixed).sum();
+                // (what has a width of its own does not ask: each run of such parts is looked at once)
+                let after = match fixed(item) {
+                    None if matches!(item, Item::Field(..)) => items[i + 1..].iter().map_while(fixed).sum(),
+                    _ => 0,
+                };
                 if read_item(item, after, s, &mut r, how).is_none() {
                     // (a part that is not there is left out)
                     (i, r) = open.pop()?;
@@ -785,6 +800,13 @@ fn moment(r: &Read, default_year: i64) -> Option<Moment> {
     let day = day.unwrap_or_else(|| first(default_year));
     Some(Moment {
         local: day.checked_mul(DAY)?.checked_add(time.unwrap_or(0))?,
+        rest: match (r.of('A'), r.of('N')) {
+            (Some(_), _) => 0,
+            (_, Some(n)) => n.rem_euclid(1_000_000) as u32,
+            _ => nano
+                .filter(|_| time.is_some())
+                .map_or(0, |n| n.rem_euclid(1_000_000) as u32),
+        },
         zone: r.zone.clone(),
         unit,
     })
@@ -795,6 +817,17 @@ mod tests {
     use super::*;
 
     /// Printed by Elasticsearch 9.5.7.
+    #[test]
+    fn a_pattern_is_no_longer_than_a_format() {
+        assert!(items(&"Y".repeat(19)).is_ok());
+        assert!(items(&"Y".repeat(20)).unwrap_err().contains("from 1 to 19"));
+        assert!(items(&"HHmm".repeat(1000)).is_ok());
+        assert!(items(&"HHmm".repeat(1100)).unwrap_err().contains("longer"));
+        // (a number of any width leaves the digits of those behind it)
+        let p = parts("yyyyMMdd").unwrap();
+        assert!(parse(&p, "20240506", Widths::Exact, 1970).is_some());
+    }
+
     #[test]
     fn letters_print_as_in_java() {
         let at = [

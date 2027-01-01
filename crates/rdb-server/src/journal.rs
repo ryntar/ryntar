@@ -235,13 +235,7 @@ fn read(
     synced: u64,
     each: &mut dyn FnMut(Op) -> EsResult<()>,
 ) -> EsResult<(Read, u64)> {
-    let damaged = |at: u64| {
-        EsError::new(
-            500,
-            "translog_corrupted_exception",
-            format!("[{path}] is damaged at byte [{at}], before the end of what was acknowledged"),
-        )
-    };
+    let damaged = |at: u64| damaged(path, at);
     let size = storage.size(path)?;
     let open = storage.open_read(path)?;
     let get = |at: u64, n: usize| match &open {
@@ -253,7 +247,7 @@ fn read(
     let mut upto = Upto::default();
     let head = if size < HEAD as u64 { Vec::new() } else { get(0, HEAD)? };
     if head.is_empty() || &head[..8] != MAGIC || u32_at(&head, 32) != crc32fast::hash(&head[..32]) {
-        return if synced > 0 {
+        return if synced > 0 || !is_blank(&head) {
             Err(damaged(0))
         } else {
             Ok((Read { valid: 0, upto }, 0))
@@ -326,16 +320,24 @@ impl Journal {
         each: &mut dyn FnMut(Op) -> EsResult<()>,
     ) -> EsResult<Journal> {
         let paths = files(&*storage, dir)?;
-        // (a file says how far the one before it was synced)
+        // (a file says how far the one before it was synced: the one that was written, not one that got no head)
         let mut synced = vec![0; paths.len()];
-        for (i, p) in paths.iter().enumerate().skip(1) {
-            synced[i - 1] = read_head(&*storage, p)?;
+        let mut last = None;
+        for (i, p) in paths.iter().enumerate() {
+            if let Some(before) = read_head(&*storage, p)? {
+                if let Some(l) = last.replace(i) {
+                    synced[l] = before;
+                }
+            }
         }
         let mut old = Vec::new();
         let mut before = 0;
         for (p, synced) in paths.iter().zip(synced) {
             let (r, _) = read(&*storage, p, synced, each)?;
-            before = r.valid;
+            // (one that got no head says nothing of the one before it)
+            if r.valid > 0 {
+                before = r.valid;
+            }
             old.push(Closed {
                 path: p.clone(),
                 len: r.valid,
@@ -564,7 +566,12 @@ impl Journal {
         // (the number is not used again, whatever becomes of the file)
         files.next += 1;
         let mut file = self.storage.append(&path)?;
-        file.write_all(&head)?;
+        if let Err(e) = file.write_all(&head) {
+            // (a file without a head tells nothing; it goes, as there is no room for one)
+            drop(file);
+            let _ = self.storage.delete(&path);
+            return Err(e.into());
+        }
         Ok(Open {
             path,
             mark,
@@ -598,7 +605,13 @@ impl Journal {
         if close {
             // (what the next file says of this one must be so)
             if let Some(o) = files.open.as_mut().filter(|o| o.synced < o.len) {
-                o.file.sync()?;
+                // (what is not on disk now may never be, though the next sync says so: only a new file is sure)
+                if let Err(e) = o.file.sync() {
+                    let e = EsError::from(e);
+                    *lock(&self.why) = e.reason.clone();
+                    self.failed.store(true, Ordering::SeqCst);
+                    return Err(refused(&e.reason));
+                }
                 o.synced = o.len;
             }
             self.close(&mut files);
@@ -635,16 +648,30 @@ impl Journal {
         Ok(())
     }
 
-    /// The files stay when the journal is dropped: the server closes.
-    pub fn keep_files(&self) {
-        self.keep.store(true, Ordering::SeqCst);
+    /// Whether the files stay when the journal is dropped: the server closes, or is not through with its start.
+    pub fn keep_files(&self, keep: bool) {
+        self.keep.store(keep, Ordering::SeqCst);
     }
 }
 
-/// How far the file before `path` was synced.
-fn read_head(storage: &dyn Storage, path: &str) -> EsResult<u64> {
+/// A file whose beginning never came to the disk: it is all zeros there. (The machine stopped while the file was new:
+/// nothing in it was synced, so nothing acknowledged.)
+fn is_blank(start: &[u8]) -> bool {
+    start.iter().all(|b| *b == 0)
+}
+
+fn damaged(path: &str, at: u64) -> EsError {
+    EsError::new(
+        500,
+        "translog_corrupted_exception",
+        format!("[{path}] is damaged at byte [{at}], before the end of what was acknowledged"),
+    )
+}
+
+/// How far the file before `path` was synced; `None`: it has no head, as it was not written to the end.
+fn read_head(storage: &dyn Storage, path: &str) -> EsResult<Option<u64>> {
     if storage.size(path)? < HEAD as u64 {
-        return Ok(0);
+        return Ok(None);
     }
     let h = match storage.open_read(path)? {
         Some(f) => f.read_at(0, HEAD)?,
@@ -652,9 +679,9 @@ fn read_head(storage: &dyn Storage, path: &str) -> EsResult<u64> {
     };
     let sum = u32::from_le_bytes(h[32..36].try_into().unwrap_or_default());
     if &h[..8] != MAGIC || sum != crc32fast::hash(&h[..32]) {
-        return Ok(0);
+        return if is_blank(&h) { Ok(None) } else { Err(damaged(path, 0)) };
     }
-    Ok(u64::from_le_bytes(h[24..32].try_into().unwrap_or_default()))
+    Ok(Some(u64::from_le_bytes(h[24..32].try_into().unwrap_or_default())))
 }
 
 /// An index that is deleted takes its journal with it.
@@ -760,13 +787,13 @@ mod tests {
         assert!(none.is_empty() && files(&*st, "u").unwrap().is_empty());
         put(&j, &ops[..2]);
         put(&j, &ops[2..]);
-        j.keep_files();
+        j.keep_files(true);
         drop(j);
         let (j, all) = open(&st).unwrap();
         assert_eq!(all, ops);
         // (a second process that ends before anything is in segments: both files are read)
         put(&j, &[op(1, 1, "c", Some("{}"))]);
-        j.keep_files();
+        j.keep_files(true);
         drop(j);
         let (j, all) = open(&st).unwrap();
         assert_eq!(all.len(), 4);
@@ -798,7 +825,7 @@ mod tests {
             put(&j, &[op(0, i, "a", Some("{\"some\":\"text\"}"))]);
             ends.push(j.size().1 as usize);
         }
-        j.keep_files();
+        j.keep_files(true);
         drop(j);
         let path = files(&*st, "u").unwrap().remove(0);
         let whole = st.read_all(&path).unwrap();
@@ -811,9 +838,9 @@ mod tests {
                 ends[1..].iter().filter(|e| **e <= cut).count(),
                 "cut at {cut}"
             );
-            j.keep_files();
+            j.keep_files(true);
         }
-        for at in HEAD..whole.len() {
+        for at in 0..whole.len() {
             let mut b = whole.clone();
             b[at] ^= 0x41;
             st.put(&path, &b).unwrap();
@@ -821,7 +848,7 @@ mod tests {
                 Ok((j, all)) => {
                     // (of the batch before the last one, only the last one could tell)
                     assert!(at >= ends[3] && all.len() == 3, "damage at {at} was not told");
-                    j.keep_files();
+                    j.keep_files(true);
                 }
                 Err(e) => assert!(
                     at < ends[3] && e.typ == "translog_corrupted_exception",
@@ -830,11 +857,26 @@ mod tests {
                 ),
             }
         }
+        // (the head of a new file that never came to the disk)
+        st.put(&path, &[0; HEAD + 10]).unwrap();
+        let (j, all) = open(&st).unwrap();
+        assert!(all.is_empty());
+        j.keep_files(true);
+        drop(j);
+        // (it does not hide that the file before it is cut)
+        st.put(&path, &whole).unwrap();
+        let empty = "u/journal-00000000000000000002.log";
+        st.put(empty, &[0; HEAD + 10]).unwrap();
+        let (j, all) = open(&st).unwrap();
+        assert_eq!((all.len(), lock(&j.files).before), (4, whole.len() as u64));
+        j.keep_files(true);
+        drop(j);
+        st.delete(empty).unwrap();
         // the file after it says how far it was synced
         st.put(&path, &whole).unwrap();
         let (j, _) = open(&st).unwrap();
         put(&j, &[op(0, 4, "b", Some("{}"))]);
-        j.keep_files();
+        j.keep_files(true);
         drop(j);
         st.put(&path, &whole[..ends[3]]).unwrap();
         assert!(open(&st).is_err());
@@ -852,7 +894,7 @@ mod tests {
             .collect();
         let (j, _) = open(&st).unwrap();
         put(&j, &ops);
-        j.keep_files();
+        j.keep_files(true);
         drop(j);
         assert!(open(&st).unwrap().1 == ops);
     }

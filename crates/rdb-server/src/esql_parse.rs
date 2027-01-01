@@ -278,11 +278,19 @@ fn quoted(src: &str, at: usize) -> EsResult<(String, usize)> {
     let bad = |at: usize, what: &str| parsing(src, at, format!("token recognition error at: '{what}'"));
     let line = |i: usize| src[i..].find(['\n', '\r']).map_or(src.len(), |n| i + n);
     if src[at..].starts_with("\"\"\"") {
-        let end = line(at);
-        let rest = &src[at + 3..end.max(at + 3)];
-        let Some(n) = rest.find("\"\"\"") else {
-            return Err(bad(at, &src[at..end]));
-        };
+        let rest = &src[at + 3..];
+        // (up to its end or that of the line, not further: there may be many texts in a line)
+        let mut n = 0;
+        loop {
+            match rest[n..].find(['"', '\n', '\r']).map(|i| n + i) {
+                Some(i) if rest[i..].starts_with("\"\"\"") => {
+                    n = i;
+                    break;
+                }
+                Some(i) if rest[i..].starts_with('"') => n = i + 1,
+                _ => return Err(bad(at, &src[at..line(at)])),
+            }
+        }
         // (two more quotes belong to the text)
         let more = rest[n + 3..].bytes().take(2).take_while(|c| *c == b'"').count();
         return Ok((rest[..n + more].to_string(), at + 6 + n + more));
@@ -577,6 +585,9 @@ fn constant(v: &J, name: &str) -> Result<(V, Ty), String> {
             _ => (V::D(n.as_f64().unwrap_or(f64::NAN)), Ty::Double),
         },
         J::Array(a) => {
+            if a.iter().any(J::is_array) {
+                return Err("START_ARRAY is not supported as a parameter".into());
+            }
             let each: Vec<(V, Ty)> = a.iter().map(|x| constant(x, name)).collect::<Result<_, _>>()?;
             let Some(first) = each.first().map(|x| x.1) else {
                 return Ok((V::Null, Ty::Null));
@@ -707,6 +718,7 @@ pub(super) fn settings(src: &str) -> EsResult<(usize, Vec<Setting>)> {
             Tok::Int(n) | Tok::Dec(n) => crate::jsonin::from_str(&n).unwrap_or(J::Null),
             Tok::Ident(w) if w.eq_ignore_ascii_case("true") => J::Bool(true),
             Tok::Ident(w) if w.eq_ignore_ascii_case("false") => J::Bool(false),
+            Tok::Ident(w) if w.eq_ignore_ascii_case("null") => J::Null,
             _ => return Err(p.unexpected("{QUOTED_STRING, INTEGER_LITERAL, DECIMAL_LITERAL, 'false', 'null', 'true'}")),
         };
         p.next();
@@ -865,6 +877,7 @@ impl<'a> Parser<'a> {
                         self.back(l.at);
                         return Err(self.unexpected("UNQUOTED_SOURCE"));
                     };
+                    crate::util::paced(1 + meta.len());
                     if let Some((_, at)) = meta.iter().find(|m| m.0 == name) {
                         let (line, Column(col, _)) = line_col(self.src, *at);
                         return Err(parsing(
@@ -933,6 +946,8 @@ impl<'a> Parser<'a> {
     }
 
     fn command(&mut self) -> EsResult<Cmd> {
+        // (DISSECT and GROK read a cast without an expression around it)
+        self.chained = 0;
         let l = self.peek().clone();
         let Tok::Ident(word) = &l.t else {
             return Err(self.unexpected(COMMANDS_EXPECTED));
@@ -1242,6 +1257,7 @@ impl<'a> Parser<'a> {
                 }
             };
         }
+        crate::util::paced(1 + p.all.len());
         if let Some((_, g)) = p.all.iter().find(|(n, _)| p.named && n == which) {
             return Ok(g.clone());
         }
@@ -1452,7 +1468,9 @@ impl<'a> Parser<'a> {
         }
         let e = if self.eat_kw("in") {
             self.expect_sym("(")?;
-            if self.is_kw("from") || self.is_kw("row") || self.is_kw("ts") {
+            let next = self.peek_at(1);
+            let column = matches!(next, Tok::Sym("," | ")" | "." | "::" | "+" | "-" | "/" | "%"));
+            if !column && (self.is_kw("from") || self.is_kw("row") || self.is_kw("ts")) {
                 return Err(unsupported("a subquery in IN is not supported by this server"));
             }
             let mut list = vec![self.expr()?];
@@ -1674,6 +1692,9 @@ impl<'a> Parser<'a> {
                 Ok(match (text.parse::<i64>(), text.parse::<u64>()) {
                     (Ok(i), _) => Ast::Val(V::I(i), whole(i)),
                     (_, Ok(u)) => Ast::Val(V::U(u), Ty::UnsignedLong),
+                    _ if !text.parse::<f64>().is_ok_and(f64::is_finite) => {
+                        return Err(parsing(self.src, at, format!("Number [{text}] is too large")))
+                    }
                     _ => Ast::Val(V::D(text.parse().unwrap_or(f64::INFINITY)), Ty::Double),
                 })
             }
@@ -1822,6 +1843,12 @@ impl<'a> Parser<'a> {
     }
 
     fn options(&mut self) -> EsResult<Node> {
+        self.enter()?;
+        let r = self.options_inner();
+        self.depth -= 1;
+        r
+    }
+    fn options_inner(&mut self) -> EsResult<Node> {
         let at = self.peek().at;
         self.expect_sym("{")?;
         let mut all: Vec<(String, Node)> = Vec::new();
@@ -1846,6 +1873,7 @@ impl<'a> Parser<'a> {
                     ),
                 ));
             }
+            crate::util::paced(1 + all.len());
             if all.iter().any(|o| o.0 == name) {
                 return Err(parsing(
                     self.src,

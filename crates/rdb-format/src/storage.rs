@@ -27,6 +27,10 @@ pub trait Mapped: Send + Sync {
     fn bytes(&self) -> &[u8];
     /// Hint that bytes `off..off + len` will be read soon (a mapping starts reading them in); a no-op by default.
     fn will_need(&self, _off: usize, _len: usize) {}
+    /// Whether a part of it could not be read and came as zeros: see [`crate::faults`].
+    fn failed(&self) -> bool {
+        false
+    }
 }
 impl Mapped for Vec<u8> {
     fn bytes(&self) -> &[u8] {
@@ -81,6 +85,11 @@ pub trait Storage: Send + Sync + 'static {
     fn create_scratch(&self, path: &str) -> Result<Box<dyn StorageWrite>> {
         self.create(path)
     }
+    /// [`Storage::create`] for a file that is small, or comes in large pieces: nothing to speak of is taken to gather
+    /// what is written. (A manifest is written where nothing can be refused any more.)
+    fn create_small(&self, path: &str) -> Result<Box<dyn StorageWrite>> {
+        self.create(path)
+    }
     /// Atomically rename with replacement.
     fn rename(&self, from: &str, to: &str) -> Result<()>;
     /// Like [`Storage::rename`], without making the new directory entry durable by itself: for files that only
@@ -92,9 +101,15 @@ pub trait Storage: Send + Sync + 'static {
     fn delete(&self, path: &str) -> Result<()>;
     /// All files under a directory prefix (recursively), paths relative to the storage root.
     fn list(&self, dir: &str) -> Result<Vec<String>>;
+    /// Removes `dir` with the directories in it, as far as no file is left there.
+    fn remove_empty(&self, _dir: &str) {}
     /// Reads the members of packs as files (`pack::PackFs`): segments may be written packed.
     fn packs(&self) -> bool {
         false
+    }
+    /// The suffixes of the members of the pack of `base`, which [`Storage::list`] does not name.
+    fn packed(&self, _base: &str) -> Result<Vec<String>> {
+        Ok(Vec::new())
     }
 
     /// Exclusive lock (lock file): protects the table directory from a second writing process.
@@ -168,6 +183,9 @@ impl Mapping {
     }
 }
 impl Mapped for Mapping {
+    fn failed(&self) -> bool {
+        self.slot.is_some_and(|s| s.failed())
+    }
     fn bytes(&self) -> &[u8] {
         if self.len == 0 {
             return &[];
@@ -230,6 +248,9 @@ struct MapCache {
     prune_at: usize,
 }
 
+/// What is gathered of a file before it is written.
+const GATHER: usize = 1 << 20;
+
 impl LocalFs {
     pub fn new(root: impl Into<PathBuf>) -> Result<Self> {
         Self::with_options(root, false, true)
@@ -249,13 +270,13 @@ impl LocalFs {
     pub fn root(&self) -> &Path {
         &self.root
     }
-    fn create_with(&self, path: &str, durable: bool) -> Result<Box<dyn StorageWrite>> {
+    fn create_with(&self, path: &str, durable: bool, gather: usize) -> Result<Box<dyn StorageWrite>> {
         let full = self.full(path)?;
         self.make_dir_of(&full)?;
         self.forget(path);
         let file = io_ctx!(File::create(&full), "create {}", full.display())?;
         Ok(Box::new(LocalWriter {
-            file: std::io::BufWriter::with_capacity(1 << 20, file),
+            file: std::io::BufWriter::with_capacity(gather, file),
             path: full,
             written: 0,
             durable,
@@ -426,7 +447,7 @@ impl LocalFile {
                     return Err(Error::corrupt(format!("{path}: read past end ({offset}+{len})")));
                 };
                 buf.copy_from_slice(&m.bytes()[offset as usize..end]);
-                if m.slot.is_some_and(|s| s.failed()) {
+                if m.failed() {
                     return Err(Error::corrupt(format!(
                         "{path}: a part of it cannot be read from the disk"
                     )));
@@ -511,10 +532,13 @@ impl Storage for LocalFs {
         io_ctx!(p.try_exists(), "look for {}", p.display())
     }
     fn create(&self, path: &str) -> Result<Box<dyn StorageWrite>> {
-        self.create_with(path, self.durable)
+        self.create_with(path, self.durable, GATHER)
     }
     fn create_scratch(&self, path: &str) -> Result<Box<dyn StorageWrite>> {
-        self.create_with(path, false)
+        self.create_with(path, false, GATHER)
+    }
+    fn create_small(&self, path: &str) -> Result<Box<dyn StorageWrite>> {
+        self.create_with(path, self.durable, 4 << 10)
     }
     fn rename(&self, from: &str, to: &str) -> Result<()> {
         let (f, t) = (self.full(from)?, self.full(to)?);
@@ -544,6 +568,22 @@ impl Storage for LocalFs {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(Error::io(format!("delete {}", full.display()), e)),
+        }
+    }
+    fn remove_empty(&self, dir: &str) {
+        fn all(dir: &Path) {
+            for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                if e.file_type().is_ok_and(|t| t.is_dir()) {
+                    all(&e.path());
+                }
+            }
+            // (one that has something in it stays)
+            let _ = std::fs::remove_dir(dir);
+        }
+        if let Some(full) = self.full(dir).ok().filter(|_| !dir.is_empty()) {
+            // (not while one of them is being made: see `make_dir_of`)
+            let _one = self.dirs.lock().unwrap_or_else(|p| p.into_inner());
+            all(&full);
         }
     }
     fn lock_exclusive(&self, path: &str) -> Result<Box<dyn std::any::Any + Send + Sync>> {
@@ -982,6 +1022,9 @@ impl Storage for FaultyStorage {
     fn list(&self, dir: &str) -> Result<Vec<String>> {
         self.inner.list(dir)
     }
+    fn remove_empty(&self, dir: &str) {
+        self.inner.remove_empty(dir)
+    }
 }
 
 #[cfg(test)]
@@ -1012,6 +1055,7 @@ mod tests {
 
     /// A page of a mapped file that the disk does not give is zeros and a mark, not the end of the process.
     #[test]
+    #[cfg_attr(miri, ignore = "Miri maps no files")]
     fn a_page_that_cannot_be_read_is_reported() {
         let d = tmp("bus");
         let page = 1 << 16;
@@ -1068,6 +1112,7 @@ mod tests {
 
     /// A new directory is there with its entry, or not at all.
     #[test]
+    #[cfg_attr(miri, ignore = "Miri syncs no directories")]
     fn new_directories_are_made_for_every_kind_of_write() {
         let d = tmp("dirs");
         let fs = LocalFs::new(&d).unwrap();
@@ -1112,6 +1157,7 @@ mod tests {
 
     /// A scratch file of a durable local storage reads back as written (it is only not fsynced).
     #[test]
+    #[cfg_attr(miri, ignore = "Miri syncs no directories")]
     fn scratch_files_read_back() {
         let d = tmp("scratch");
         let fs = LocalFs::new(&d).unwrap();
@@ -1129,6 +1175,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "Miri maps no files")]
     fn map_equals_read_all() {
         let data: Vec<u8> = (0..100_000u32).map(|i| (i * 31 % 251) as u8).collect();
         let mem = MemStorage::new();
@@ -1154,6 +1201,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "Miri maps no files")]
     fn map_survives_rename_and_delete() {
         let d = tmp("map-survive");
         let fs = LocalFs::with_options(&d, false, false).unwrap();
@@ -1175,6 +1223,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "Miri maps no files")]
     fn map_is_shared_per_path() {
         let d = tmp("map-shared");
         let fs = LocalFs::with_options(&d, false, false).unwrap();

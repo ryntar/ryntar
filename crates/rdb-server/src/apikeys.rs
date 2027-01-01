@@ -131,6 +131,56 @@ fn caller_of(id: &str, key: &J) -> Caller {
     }
 }
 
+/// Who asks, to be kept with something that goes on in their name: [`kept_caller`]. Of a user the rights as they are now;
+/// of a key which one it is.
+pub(crate) fn keep_caller(srv: &Server) -> J {
+    let Some(c) = crate::scope::caller() else {
+        return J::Null;
+    };
+    if let Some(k) = &c.key {
+        return json!({"key": k.id, "name": k.name});
+    }
+    let mut out = json!({});
+    put_owner(srv, &mut out, &c.name);
+    json!({"username": out["username"], "limited_by": out["limited_by"], "file_roles": out["file_roles"]})
+}
+
+/// The caller that was kept; `None`: there was no authentication. A key that is not valid any more is an error.
+pub(crate) fn kept_caller(srv: &Server, kept: &J) -> EsResult<Option<Arc<Caller>>> {
+    if let Some(id) = kept["key"].as_str() {
+        let no = |why: String| EsError::new(401, "security_exception", why);
+        let key = srv.meta_doc(SECTION, id);
+        let key = key.ok_or_else(|| no(format!("unable to find apikey with id {id}")))?;
+        if key["invalidated"] != J::Bool(false) {
+            return Err(no(format!("api key [{id}] has been invalidated")));
+        }
+        if expired(&key, now()) {
+            return Err(no("api key is expired".into()));
+        }
+        return Ok(Some(Arc::new(caller_of(id, &key))));
+    }
+    let Some(name) = kept["username"].as_str() else {
+        return Ok(None);
+    };
+    let rights = match kept["file_roles"].as_str() {
+        Some(t) => Credential::of_roles(name, t),
+        None => rights::rights_of(
+            name,
+            kept["limited_by"].as_object().into_iter().flat_map(|m| m.values()),
+        ),
+    };
+    Ok(Some(Arc::new(Caller::user(rights))))
+}
+
+/// What was kept, as `authorization` shows it.
+pub(crate) fn kept_shown(kept: &J) -> Option<J> {
+    if kept["key"].is_string() {
+        return Some(json!({"api_key": {"id": kept["key"], "name": kept["name"]}}));
+    }
+    let roles = kept["limited_by"].as_object()?;
+    Some(json!({"roles": roles.keys().collect::<Vec<_>>()}))
+}
+
 /// The roles a key has its rights from: it may do what each of the lists allows.
 pub(crate) fn roles(srv: &Server, id: &str) -> Vec<Vec<J>> {
     let Some(key) = srv.meta_doc(SECTION, id) else {
@@ -344,6 +394,10 @@ impl Asked {
         {
             wrong.push("API key metadata keys may not start with [_]".to_string());
         }
+        // (they are searched as a flattened field: what that would not take breaks the search for all keys)
+        if let Some(why) = metadata.as_ref().and_then(|m| unsearchable(m, 0, 0)) {
+            wrong.push(why);
+        }
         let mut roles = None;
         if let Some(given) = body.get("role_descriptors").and_then(J::as_object) {
             let mut out = Map::new();
@@ -462,22 +516,49 @@ fn store(srv: &Server, asked: Asked, owner: J) -> EsResult<J> {
         out["expiration"] = key["expiration"].clone();
     }
     let size = sized(&mut key)?;
-    let (all, old) = srv.with_meta(SECTION, |m| {
-        let keys = || m.into_iter().flat_map(|m| m.iter());
-        let all: usize = keys().map(|(_, k)| k["size"].as_u64().unwrap_or(0) as usize).sum();
-        let old = keys().filter(|(_, k)| is_old(k, made)).take(20);
-        (all, old.map(|(id, k)| (id.to_string(), k.clone())).collect::<Vec<_>>())
+    let old = srv.with_meta(SECTION, |m| {
+        let keys = m.into_iter().flat_map(|m| m.iter());
+        let old = keys.filter(|(_, k)| is_old(k, made)).take(20);
+        old.map(|(id, k)| (id.to_string(), k.clone())).collect::<Vec<_>>()
     });
     for (id, k) in old {
         srv.meta_replace(SECTION, &id, Some(&k), None)?;
     }
-    let most = match crate::memgov::GOV.ceiling() {
-        0 => MOST_OF_ALL,
-        c => MOST_OF_ALL.min(c / 10),
+    // (those that nobody can use any more make room, the oldest first)
+    let of_user = |k: &J| k["username"] == key["username"] && k["realm"] == key["realm"];
+    let mine = || {
+        srv.with_meta(SECTION, |m| {
+            let keys = m.into_iter().flat_map(|m| m.iter()).map(|(_, k)| k);
+            let keys = keys.filter(|k| of_user(k));
+            keys.map(|k| k["size"].as_u64().unwrap_or(0) as usize).sum::<usize>()
+        })
     };
-    if all + size > most {
+    let share = most_of_all() / 4 * 3;
+    loop {
+        let full = has_room(srv, size).is_err();
+        if !full && mine() + size <= share {
+            break;
+        }
+        let last = |k: &J| {
+            let over = |f: &str| k[f].as_i64().filter(|t| *t <= made);
+            over("invalidation").or_else(|| over("expiration"))
+        };
+        let gone = srv.with_meta(SECTION, |m| {
+            let keys = m.into_iter().flat_map(|m| m.iter());
+            // (those of others are not in the way of the share)
+            let keys = keys.filter(|(_, k)| full || of_user(k));
+            let gone = keys.filter_map(|(id, k)| Some((last(k)?, id, k)));
+            gone.min_by_key(|(t, id, _)| (*t, id.to_string()))
+                .map(|(_, id, k)| (id.to_string(), k.clone()))
+        });
+        let Some((id, k)) = gone else { break };
+        srv.meta_replace(SECTION, &id, Some(&k), None)?;
+    }
+    has_room(srv, size)?;
+    let mine = mine();
+    if mine + size > share {
         return Err(EsError::illegal(format!(
-            "the API keys take [{all}] bytes, the limit is [{most}]: invalidate those that are not used (they are removed a week later)"
+            "the API keys of this user take [{mine}] bytes, the limit is [{share}]: invalidate those that are not used"
         )));
     }
     srv.meta_put(SECTION, &id, key)?;
@@ -488,14 +569,40 @@ fn store(srv: &Server, asked: Asked, owner: J) -> EsResult<J> {
 
 /// Writes into the record how many bytes it takes.
 fn sized(key: &mut J) -> EsResult<usize> {
-    let size = crate::util_fmt::to_vec(key).len();
-    if size > MOST {
+    let text = crate::util_fmt::to_vec(key).len();
+    // (many small values take many times their text)
+    let tree = crate::util::json_heap(key);
+    let size = text.max(tree);
+    if text > MOST || tree > 8 * MOST {
         return Err(EsError::illegal(format!(
             "the API key takes [{size}] bytes, the limit is [{MOST}]"
         )));
     }
     key["size"] = size.into();
     Ok(size)
+}
+
+/// What all keys may take together.
+fn most_of_all() -> usize {
+    match crate::memgov::GOV.ceiling() {
+        0 => MOST_OF_ALL,
+        c => MOST_OF_ALL.min(c / 10),
+    }
+}
+
+/// Whether the keys may take `more` bytes than they do.
+fn has_room(srv: &Server, more: usize) -> EsResult<()> {
+    let most = most_of_all();
+    let all: usize = srv.with_meta(SECTION, |m| {
+        let keys = m.into_iter().flat_map(|m| m.iter());
+        keys.map(|(_, k)| k["size"].as_u64().unwrap_or(0) as usize).sum()
+    });
+    if all + more > most {
+        return Err(EsError::illegal(format!(
+            "the API keys take [{all}] bytes, the limit is [{most}]: invalidate those that are not used"
+        )));
+    }
+    Ok(())
 }
 
 /// Whether nobody has to know the key any more.
@@ -705,7 +812,11 @@ fn update(srv: &Server, me: &Me, id: &str, asked: &Asked) -> EsResult<bool> {
         updated.set(key != *old);
         if updated.get() {
             key["stamp"] = crate::util::uuid().into();
-            sized(&mut key)?;
+            let size = sized(&mut key)?;
+            let had = old["size"].as_u64().unwrap_or(0) as usize;
+            if size > had {
+                has_room(srv, size - had)?;
+            }
         }
         Ok(Some(key))
     })?;
@@ -897,8 +1008,8 @@ fn get(srv: &Server, req: &Request) -> EsResult<(u16, J)> {
         return Err(together(&wrong));
     }
     let me = me(srv);
-    // (a key may always ask for itself)
-    let own = which.own(&me);
+    // (a key may always ask for itself, but not for the rights of its owner)
+    let own = which.own(&me) && !(me.key.is_some() && req.flag("with_limited_by"));
     if !own || me.key.is_none() {
         allowed(srv, "get", own)?;
     }
@@ -1147,6 +1258,26 @@ fn check_aggs(aggs: &mut J, deep: usize) -> EsResult<()> {
     Ok(())
 }
 
+/// Why the metadata of a key cannot be searched, if so.
+fn unsearchable(v: &J, depth: usize, path: usize) -> Option<String> {
+    const LONGEST: usize = 32_000;
+    if depth > 20 {
+        return Some("API key metadata may not be deeper than 20 objects".to_string());
+    }
+    let long = |n: usize| {
+        (n > LONGEST).then(|| format!("API key metadata may have no key or value longer than {LONGEST} bytes"))
+    };
+    match v {
+        J::Object(o) => o.iter().find_map(|(k, v)| {
+            let path = path + k.len() + 1;
+            long(path).or_else(|| unsearchable(v, depth + 1, path))
+        }),
+        J::Array(a) => a.iter().find_map(|v| unsearchable(v, depth, path)),
+        J::String(s) => long(path + s.len()),
+        _ => None,
+    }
+}
+
 /// The documents a query for keys looks in: an index of this request alone, in memory, that no other request can name.
 fn searched(srv: &Server, keys: &[(String, Arc<J>)]) -> EsResult<Vec<crate::search::Target>> {
     use crate::index::{Index, NewDoc};
@@ -1172,7 +1303,14 @@ fn searched(srv: &Server, keys: &[(String, Arc<J>)]) -> EsResult<Vec<crate::sear
         }
         docs.push(NewDoc {
             id: id.clone(),
-            doc: index.parse_doc(&doc)?,
+            doc: match index.parse_doc(&doc) {
+                Ok(d) => d,
+                // (one of before there were limits for it: it is found by all but that)
+                Err(_) => {
+                    doc.as_object_mut().and_then(|o| o.shift_remove("metadata"));
+                    index.parse_doc(&doc)?
+                }
+            },
             source: Arc::from(&b"{}"[..]),
             create: true,
             if_seq: None,
@@ -1190,7 +1328,7 @@ fn searched(srv: &Server, keys: &[(String, Arc<J>)]) -> EsResult<Vec<crate::sear
 }
 
 fn query(srv: &Server, req: &Request) -> EsResult<J> {
-    let may = allowed(srv, "query", true)?;
+    let may = allowed(srv, "query", !(me(srv).key.is_some() && req.flag("with_limited_by")))?;
     let mut body = body_json(req)?;
     if body.is_null() {
         body = json!({});
@@ -1317,7 +1455,7 @@ pub(crate) fn route(srv: &Server, req: &Request, rest: &[&str]) -> Option<EsResu
         ("PUT" | "POST", ["api_key"]) => run(create(srv, req)),
         ("GET", ["api_key"]) => get(srv, req).map(|(status, v)| Response::json(status, crate::util_fmt::to_vec(&v))),
         ("DELETE", ["api_key"]) => run(invalidate(srv, req)),
-        ("POST", ["api_key", "grant"]) => run(grant(srv, req)),
+        ("POST" | "PUT", ["api_key", "grant"]) => run(grant(srv, req)),
         ("POST", ["api_key", "clone"]) => run(clone(srv, req)),
         ("POST", ["api_key", "_bulk_update"]) => run(update_many(srv, req)),
         ("PUT", ["api_key", id]) => run(update_one(srv, req, id)),
@@ -1336,7 +1474,8 @@ pub(crate) fn route(srv: &Server, req: &Request, rest: &[&str]) -> Option<EsResu
         (m, ["api_key", ..]) if is_path(&[&["_security"], rest].concat()) => {
             let allowed = match rest {
                 ["api_key"] => "GET, PUT, POST, DELETE",
-                ["api_key", "grant" | "clone" | "_bulk_update"] | ["api_key", _, _] => "POST",
+                ["api_key", "grant"] => "PUT, POST",
+                ["api_key", "clone" | "_bulk_update"] | ["api_key", _, _] => "POST",
                 _ => "PUT",
             };
             let why = format!(

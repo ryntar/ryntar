@@ -610,6 +610,7 @@ mod tests {
             mode: None,
             unmapped: None,
             format: None,
+            numeric: None,
         }
     }
 

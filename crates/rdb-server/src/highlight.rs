@@ -32,6 +32,8 @@ enum Cut {
 
 #[derive(Clone, Debug)]
 pub struct Options {
+    /// `type`: the pieces of a `semantic_text` nearest to the query (`Some(true)`); `None`: by the type of the field
+    semantic: Option<bool>,
     pre: String,
     post: String,
     cut: Cut,
@@ -257,7 +259,7 @@ fn given(o: &Map<String, J>, path: &[&str], more: &[&str]) -> EsResult<Given> {
 impl Options {
     fn of(name: &str, field: Given, all: &Given) -> EsResult<Options> {
         match field.kind.as_deref().or(all.kind.as_deref()) {
-            None | Some("unified") => {}
+            None | Some("unified" | "semantic") => {}
             Some(t @ ("plain" | "fvh")) => return Err(EsError::unsupported(format!("highlighter type [{t}]"))),
             Some(t) => {
                 return Err(EsError::illegal(format!(
@@ -275,7 +277,9 @@ impl Options {
             _ => Cut::Sentences,
         };
         let text = |a: Option<String>, b: &Option<String>, d: &str| a.or_else(|| b.clone()).unwrap_or(d.into());
+        let kind = field.kind.or_else(|| all.kind.clone());
         Ok(Options {
+            semantic: kind.map(|k| k == "semantic"),
             pre: text(field.pre, &all.pre, "<em>"),
             post: text(field.post, &all.post, "</em>"),
             cut,
@@ -409,7 +413,18 @@ pub(crate) fn fragments(
     query: &Q,
     opts: &Options,
 ) -> EsResult<Option<Vec<String>>> {
-    if !f.ty.is_text() && !matches!(f.ty, FType::Keyword { .. }) {
+    let semantic = crate::semantic::is_semantic(f);
+    if semantic && opts.semantic != Some(false) {
+        let query = opts.query.as_deref().unwrap_or(query);
+        let best = crate::semantic::best_pieces(ctx, st, row, f, query, opts.fragments, opts.by_score)?;
+        let shown = best.into_iter().filter_map(|t| {
+            let mut out = String::new();
+            put_text(&mut out, &t, opts.html);
+            trimmed(&out)
+        });
+        return Ok(Some(shown.collect::<Vec<_>>()).filter(|s| !s.is_empty()));
+    }
+    if semantic || opts.semantic == Some(true) || !f.ty.is_text() && !matches!(f.ty, FType::Keyword { .. }) {
         return Ok(None);
     }
     let own = opts.query.as_deref();
@@ -418,7 +433,7 @@ pub(crate) fn fragments(
     if !touched && opts.no_match == 0 {
         return Ok(None);
     }
-    let Some(mut vals) = st.seg.text_values(&f.source_path, row)? else {
+    let Some(mut vals) = st.seg.text_values(&f.source_path, row, f.is_stored())? else {
         return Ok(None);
     };
     // (as the index has them)
@@ -634,12 +649,31 @@ fn sentence_bounds(u: &Units) -> Vec<usize> {
         if c == MULTIVAL_SEP {
             b.push(u.u16pos[i]);
             b.push(u.u16pos[i + 1]);
-        } else if matches!(c, '.' | '!' | '?' | '。' | '！' | '？') {
+        } else if matches!(
+            c,
+            '.' | '!' | '?' | '。' | '！' | '？' | '…' | '‼' | '⁇' | '⁈' | '⁉' | '｡'
+        ) {
             let mut j = i + 1;
-            while j < n && matches!(u.chars[j].1, '"' | '\'' | ')' | ']' | '”' | '’') {
+            while j < n
+                && matches!(
+                    u.chars[j].1,
+                    '.' | '!' | '?' | '。' | '！' | '？' | '…' | '‼' | '⁇' | '⁈' | '⁉' | '｡'
+                )
+            {
                 j += 1;
             }
-            if j == n || u.chars[j].1.is_whitespace() {
+            while j < n
+                && matches!(
+                    u.chars[j].1,
+                    '"' | '\'' | ')' | ']' | '}' | '”' | '’' | '」' | '』' | '）' | '】' | '》'
+                )
+            {
+                j += 1;
+            }
+            // (a full stop ends a sentence where a space follows it, and no small letter after that: `java.text`)
+            let after = (j..n).find(|k| !u.chars[*k].1.is_whitespace() || u.chars[*k].1 == MULTIVAL_SEP);
+            let goes_on = after.is_some_and(|k| u.chars[k].1.is_lowercase());
+            if c != '.' || j == n || u.chars[j].1.is_whitespace() && !goes_on {
                 while j < n && u.chars[j].1.is_whitespace() && u.chars[j].1 != MULTIVAL_SEP {
                     j += 1;
                 }

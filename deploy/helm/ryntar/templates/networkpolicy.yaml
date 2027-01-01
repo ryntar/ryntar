@@ -26,6 +26,7 @@ spec:
       ports:
         - {port: 9200, protocol: TCP}
     {{- end }}
+{{- end }}
 {{- if .Values.gcsEmulator.enabled }}
 ---
 # the storage emulator holds all segments and snapshots: only database pods talk to it
@@ -38,5 +39,4 @@ spec:
   ingress:
     - from: [{podSelector: {matchLabels: {app: ryntar}}}]
       ports: [{port: 4443, protocol: TCP}]
-{{- end }}
 {{- end }}

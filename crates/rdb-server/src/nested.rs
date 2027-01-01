@@ -157,6 +157,7 @@ pub(crate) fn merge_tables(
     seg_id: u64,
     segs: &[SegState],
     rows: &[(u32, u32)],
+    bare: Option<&crate::keptsource::Bare>,
 ) -> EsResult<Vec<NestedTable>> {
     // an enclosing path is a proper prefix of the paths inside it: shorter paths first
     let mut paths: Vec<&str> = Vec::new();
@@ -223,7 +224,7 @@ pub(crate) fn merge_tables(
             tag: format!("n{}", out.len()),
         };
         let tag = of.tag.clone();
-        let seg = index.merge_rows(base, Some(of), seg_id, &inputs, &new_rows, Vec::new())?;
+        let seg = index.merge_rows(base, Some(of), seg_id, &inputs, &new_rows, Vec::new(), bare)?;
         done.push((path, out.len() as u32, maps));
         out.push(NestedTable {
             dir: NestedDir {
@@ -321,6 +322,7 @@ impl<'a> ShardCtx<'a> {
         ctx.knn.k = self.knn.k;
         ctx.new_exec = self.new_exec;
         ctx.until = self.until;
+        ctx.term_lists = self.term_lists.clone();
         ctx.agg_kept = self.agg_kept.clone();
         ctx = ctx.with_names(self.names()).with_runtime(&self.runtime);
         (ctx.dfs_stats, ctx.dfs_collect) = (self.dfs_stats.clone(), self.dfs_collect.clone());
@@ -724,7 +726,21 @@ impl<'a> ShardCtx<'a> {
             return Ok(out);
         };
         let scored = need && n.mode != ScoreMode::None;
-        let res = t.ctx.eval(&n.query, &t.st, scored)?;
+        let res = match n.query.has_script() {
+            // (a script runs on the objects of the documents that count, not on those of others or of deleted ones)
+            true => {
+                let mut all = RoaringBitmap::new();
+                all.insert_range(0..st.seg.rows);
+                if let Some(gone) = &st.deletes {
+                    all -= &**gone;
+                }
+                let all = crate::scorefn::only_among(st, all);
+                let objs = t.join.iter().enumerate().filter(|(_, row)| all.contains(**row));
+                let objs = RoaringBitmap::from_sorted_iter(objs.map(|(i, _)| i as u32)).unwrap_or_default();
+                crate::scorefn::among(&t.st, &objs, || t.ctx.eval(&n.query, &t.st, scored))?
+            }
+            false => t.ctx.eval(&n.query, &t.st, scored)?,
+        };
         let child_scores = res.scores.as_deref().filter(|_| scored);
         // objects arrive in row order, those of one parent together
         let mut it = res.docs.iter().peekable();
@@ -807,7 +823,7 @@ pub(crate) fn explain(
             if res.docs.contains(c as u32) {
                 count += 1;
                 let s = res.scores.as_ref().map_or(0.0, |s| s[c]);
-                if best.is_none_or(|(b, _)| s > b) {
+                if best.is_none_or(|(b, _)| if n.mode == ScoreMode::Min { s < b } else { s > b }) {
                     best = Some((s, c as u32));
                 }
             }
@@ -944,6 +960,21 @@ pub(crate) fn identity(ctx: &ShardCtx<'_>, st: &SegState, row: u32) -> EsResult<
     Ok((id, nested))
 }
 
+/// [`crate::scorefn::among`] at any level: of nested objects also the documents they are in count, so that a script on
+/// objects further down sees none of other documents.
+pub(crate) fn among<T>(ctx: &ShardCtx<'_>, st: &SegState, rows: &RoaringBitmap, f: impl FnOnce() -> T) -> T {
+    let root = ctx.scope_path().and_then(|_| ctx.root_seg(st));
+    let table = root.and_then(|r| Some((r, r.seg.nested.iter().find(|t| Arc::ptr_eq(&t.seg, &st.seg))?)));
+    let Some((root, t)) = table else {
+        return crate::scorefn::among(st, rows, f);
+    };
+    let docs: RoaringBitmap = rows
+        .iter()
+        .filter_map(|o| t.dir.root.get(o as usize).copied())
+        .collect();
+    crate::scorefn::among(root, &docs, || crate::scorefn::among(st, rows, f))
+}
+
 /// `inner_hits` of a hit — row `row` of a segment of `ctx`: for every nested query with a definition, the
 /// objects of the hit that match its inner query.
 #[cold]
@@ -969,7 +1000,9 @@ pub(crate) fn inner_hits(
             continue;
         };
         let key = (Arc::as_ptr(n) as usize, Arc::as_ptr(&t.st.seg) as usize);
-        let cached = cache.borrow().get(&key).cloned();
+        // (a script runs on the objects of this hit: the others may be of documents that are not to be seen)
+        let scripted = ih.req.query.has_script();
+        let cached = cache.borrow().get(&key).filter(|_| !scripted).cloned();
         let inner = match cached {
             Some(r) => r,
             None => {
@@ -977,7 +1010,7 @@ pub(crate) fn inner_hits(
                 crate::memgov::check_room(t.st.seg.rows as usize * 5, "<inner_hits>")?;
                 // a constant-score inner query on the clause executor: only the objects of the hits are read
                 let mut r = None;
-                if t.ctx.new_exec && crate::exec::scope_const(&t.ctx, &ih.req.query) {
+                if t.ctx.new_exec && !scripted && crate::exec::scope_const(&t.ctx, &ih.req.query) {
                     let c = crate::exec::compile(&t.ctx, &ih.req.query, &t.st, true)?;
                     if c.const_score().is_some() {
                         #[cfg(test)]
@@ -987,10 +1020,17 @@ pub(crate) fn inner_hits(
                 }
                 let r = match r {
                     Some(r) => r,
+                    None if scripted => {
+                        let one = RoaringBitmap::from_iter([row]);
+                        let found = || t.ctx.eval(&ih.req.query, &t.st, true);
+                        Inner::Res(among(ctx, st, &one, found)?)
+                    }
                     None => Inner::Res(t.ctx.eval(&ih.req.query, &t.st, true)?),
                 };
                 let r = Arc::new(r);
-                cache.borrow_mut().insert(key, r.clone());
+                if !scripted {
+                    cache.borrow_mut().insert(key, r.clone());
+                }
                 r
             }
         };
@@ -1127,6 +1167,8 @@ pub(crate) struct NestedKeys<'a> {
     pub missing: crate::search::SK,
     /// the field is not mapped (every row is missing, the legacy keys are empty)
     pub unmapped: bool,
+    /// the keys are of single precision
+    pub single: bool,
     mode: crate::search::SortMode,
     max_children: usize,
     /// `None`: no row has a selected object with a value
@@ -1151,7 +1193,7 @@ pub(crate) fn sort_prepare<'a>(
     ns: &NestedSort,
 ) -> EsResult<NestedKeys<'a>> {
     use crate::mapping::FType;
-    use crate::search::{missing_num, SortMode, SK};
+    use crate::search::{missing_float, SortMode, SK};
     if ns.max_children_below {
         return Err(EsError::new(
             400,
@@ -1176,6 +1218,7 @@ pub(crate) fn sort_prepare<'a>(
             like: m.clone(),
             missing: m,
             unmapped: true,
+            single: false,
             mode: SortMode::Min,
             max_children: 0,
             objs: None,
@@ -1197,13 +1240,21 @@ pub(crate) fn sort_prepare<'a>(
         t if t.is_text() => return Err(crate::fielddata::disabled(f, ctx)),
         FType::Range(_) => return Err(crate::ranges::no_sort(&ns.field)),
         FType::DenseVector(_) => return Err(crate::vectors::no_sort(&ns.field)),
-        FType::Ip | FType::GeoPoint | FType::GeoShape => return Err(unsupported(f.ty.name())),
-        FType::Keyword { .. } => {
+        FType::GeoPoint | FType::GeoShape => return Err(unsupported(f.ty.name())),
+        FType::Ip | FType::Version if spec.missing_value.is_some() => {
+            return Err(EsError::unsupported(format!(
+                "a custom [missing] value of a sort on field [{}] of type [{}]; use [_first] or [_last]",
+                ns.field,
+                f.ty.name()
+            )))
+        }
+        FType::Keyword { .. } | FType::Ip | FType::Version => {
             if matches!(mode, SortMode::Sum | SortMode::Avg) {
                 return Err(EsError::illegal(format!(
-                    "sort mode [{}] is not supported for field [{}] of type [keyword]: use [min] or [max]",
+                    "sort mode [{}] is not supported for field [{}] of type [{}]: use [min] or [max]",
                     format!("{mode:?}").to_lowercase(),
-                    ns.field
+                    ns.field,
+                    f.ty.name()
                 )));
             }
             let m = spec
@@ -1212,13 +1263,14 @@ pub(crate) fn sort_prepare<'a>(
                 .map(|v| Arc::from(v.as_str().map(String::from).unwrap_or_else(|| v.to_string())));
             (SK::S(None), SK::S(m))
         }
-        t if t.is_float() => (SK::F(0.0), missing_num(spec, false)?),
-        t => (SK::I(0), crate::search::missing_int(spec, t)?),
+        t if t.is_float() => (SK::F(0.0), missing_float(spec, t)?),
+        _ => (SK::I(0), crate::search::missing_int(spec, f)?),
     };
     let mut nk = NestedKeys {
         like,
         missing,
         unmapped: false,
+        single: crate::sortform::is_single(spec, &f.ty),
         mode,
         max_children: ns.max_children.unwrap_or(usize::MAX),
         objs: None,
@@ -1297,10 +1349,10 @@ impl NestedKeys<'_> {
             if allowed.as_ref().is_some_and(|a| !a.contains(row as u32)) || !dv.has(row) {
                 continue;
             }
-            count += 1;
-            if count > max_children {
+            if count == max_children {
                 break;
             }
+            count += 1;
             let more = multi.map(|m| m.range(row as u32)).unwrap_or(0..0);
             match (like, dv) {
                 (SK::S(_), Dv::K { dict, codes, .. }) => {
@@ -1359,15 +1411,18 @@ impl NestedKeys<'_> {
                 SortMode::Max => ihi,
                 SortMode::Sum => isum,
                 // (rounded half up, as the reference rounds the average of integers)
-                SortMode::Avg => (isum as f64 / values.max(1) as f64 + 0.5).floor() as i64,
+                SortMode::Avg => crate::present::java_round(isum as f64 / values.max(1) as f64) as i64,
                 _ => ilo,
             }),
-            _ => SK::F(match mode {
-                SortMode::Max => hi,
-                SortMode::Sum => sum,
-                SortMode::Avg => sum / values.max(1) as f64,
-                _ => lo,
-            }),
+            _ => {
+                let x = match mode {
+                    SortMode::Max => hi,
+                    SortMode::Sum => sum,
+                    SortMode::Avg => sum / values.max(1) as f64,
+                    _ => lo,
+                };
+                SK::F(if self.single { x as f32 as f64 } else { x })
+            }
         })
     }
 }
@@ -1433,6 +1488,10 @@ pub(crate) fn group_fields(
                 }
                 let mut raw = Vec::new();
                 match &f.null_value {
+                    // (a point or a shape is one value even when it is written as an array)
+                    _ if matches!(f.ty, crate::mapping::FType::GeoPoint | crate::mapping::FType::GeoShape) => {
+                        crate::hitfields::source_holders(o, rel, &mut raw)
+                    }
                     Some(null) => crate::hitfields::source_values_or(o, rel, null, &mut raw),
                     None => crate::hitfields::source_values(o, rel, &mut raw),
                 }
@@ -1470,7 +1529,7 @@ pub(crate) fn group_fields(
                 if let Some(x) = o.get(path) {
                     out.push(x);
                 }
-                for (i, _) in path.match_indices('.') {
+                for i in crate::util::dots(path, o) {
                     if let Some(x) = o.get(&path[..i]) {
                         holders_at(x, &path[i + 1..], out);
                     }
@@ -1595,6 +1654,8 @@ pub(crate) fn agg_up<'a>(ctx: &ShardCtx<'a>, st: &SegState, path: Option<&str>, 
                 .with_names(ctx.names())
                 .with_runtime(&ctx.runtime);
             c.new_exec = ctx.new_exec;
+            c.knn.k = ctx.knn.k;
+            c.until = ctx.until;
             c.agg_kept = ctx.agg_kept.clone();
             (c.dfs_stats, c.dfs_collect) = (ctx.dfs_stats.clone(), ctx.dfs_collect.clone());
             c.stat_segs = ctx.scope.as_ref().and_then(|s| s.root_stats.clone());

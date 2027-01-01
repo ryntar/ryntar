@@ -59,6 +59,8 @@ base64 = "0.22"
 # the sandbox of the MCP endpoint (`mcp.rs`): QuickJS, without its OS library
 rquickjs = { version = "0.15", default-features = false }
 idna = "1"
+# text out of files, for the ingest processor `attachment`
+ryntar-extract = { git = "https://github.com/ryntar/ryntar-extract", rev = "80b870336bd29e99c98f697059d26bef0e3d8676" }
 h3o = { version = "0.11", default-features = false }
 
 [dev-dependencies]

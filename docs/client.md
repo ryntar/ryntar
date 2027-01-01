@@ -96,6 +96,9 @@ let ryntar = Client::new(url)?
 
 fn only_own_tenant(call: &Call<'_>, body: &mut serde_json::Value) -> Result<(), Error> {
     let user = call.get::<User>().ok_or_else(|| Error::Rejected("no user".into()))?;
+    if let Some(part) = rdb_client::beside_query(body) {
+        return Err(Error::Rejected(format!("[{part}] is not open to users")));
+    }
     let query = body.get("query").cloned().unwrap_or_else(|| json!({"match_all": {}}));
     body["query"] = json!({"bool": {"must": [query], "filter": [{"term": {"tenant": user.tenant}}]}});
     Ok(())
@@ -111,7 +114,11 @@ let resp = ryntar.search("orders", &request).await?;
 
 - **`before`** may change the request or refuse it (`Error::Rejected`). This is where access rules belong: a
   filter added here means the other documents are never sent and totals are computed without them. Hiding a
-  field is also done here, by setting `_source`.
+  field is also done here, by setting `_source`. A filter in the `query` does not reach every part of a search:
+  `knn`, `retriever`, `suggest` and a `global` aggregation look past it, and `runtime_mappings` may give the field of
+  the filter other values. `beside_query` names such a part, so that it can be refused. Where users write whole
+  searches of their own, an alias with a filter and an account that may read only the alias are the safer way
+  ([security](security.md)).
 - **`after`** reads the response as received (log, counters, audit) and may refuse it. It does not change it.
 - **Changing rows** is an ordinary function over `Page<T>`, called where the rows are read:
   `page.hits.retain(|h| ...)`, or a loop that fills a computed field.

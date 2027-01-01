@@ -440,6 +440,9 @@ pub fn segment_topn(
                             if let Some(t) = tk.threshold() {
                                 shared.fetch_max(t, Ordering::Relaxed);
                             }
+                            if tk.needs_compact() {
+                                tk.compact(&mut |c| dk.fill(c))?;
+                            }
                             continue;
                         }
                         let mut visit = |row: u32| -> Result<()> {

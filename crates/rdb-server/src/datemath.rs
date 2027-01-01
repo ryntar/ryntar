@@ -202,7 +202,8 @@ impl Unit {
     fn round(self, local: i64, up: bool) -> i64 {
         let start = self.floor(local);
         if up {
-            self.add(start, 1).unwrap_or(start) - 1
+            // (at the end of the time there is no later unit)
+            self.add(start, 1).map_or(local, |t| t - 1)
         } else {
             start
         }
@@ -528,8 +529,15 @@ fn parse_pattern_before(pattern: &str, s: &str) -> Option<Parsed> {
     })
 }
 
-/// Dynamic mapping's `date_detection`: the first of `formats` (each may be `a||b`) that parses `s`.
+/// Dynamic mapping's `date_detection`: the first of `formats` (each may be `a||b`) that parses `s`. A number is no date:
+/// "2015" may be a year and as well a code, and the next document has "AB12".
 pub fn detect_date_format<'a>(formats: &'a [String], s: &str) -> Option<&'a str> {
+    // (Java takes the letters of its types behind a number)
+    let number = s.trim();
+    let number = number.strip_suffix(['d', 'f', 'D', 'F']).unwrap_or(number);
+    if number.parse::<f64>().is_ok() {
+        return None;
+    }
     formats
         .iter()
         .map(String::as_str)
@@ -597,10 +605,11 @@ pub fn resolve(v: &J, round_up: bool, o: &DateOpts) -> Result<i64, String> {
         (to_utc(&p, o), "")
     };
     let bad = || format!("failed to parse date math expression [{s}]");
-    let m: Vec<char> = math.chars().collect();
+    let m = math.as_bytes();
     let mut i = 0;
     while i < m.len() {
-        let op = m[i];
+        crate::util::paced(1);
+        let op = m[i] as char;
         i += 1;
         match op {
             // (each of them rounds as the bound does, wherever it is; `/1d` is `/d`)
@@ -612,12 +621,12 @@ pub fn resolve(v: &J, round_up: bool, o: &DateOpts) -> Result<i64, String> {
                 let n: i32 = if i == start {
                     1
                 } else {
-                    m[start..i].iter().collect::<String>().parse().map_err(|_| bad())?
+                    math[start..i].parse().map_err(|_| bad())?
                 };
                 if op == '/' && n != 1 {
                     return Err(format!("rounding `/` can only be used on single unit types [{math}]"));
                 }
-                let u = m.get(i).copied().and_then(Unit::of).ok_or_else(bad)?;
+                let u = m.get(i).and_then(|c| Unit::of(*c as char)).ok_or_else(bad)?;
                 i += 1;
                 let there = match op {
                     '/' => u.round_in(utc, round_up, &o.zone),
@@ -763,8 +772,10 @@ pub fn format_date(format: Option<&str>, utc: i64, zone: &crate::tz::Zone) -> St
 pub fn mentions_now(body: &str) -> bool {
     let b = body.as_bytes();
     let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    // (a line break or a tab is a letter after a backslash in JSON)
+    let escaped = |i: usize| i > 1 && b[i - 2] == b'\\' && matches!(b[i - 1], b'n' | b't' | b'r');
     body.match_indices("now")
-        .any(|(i, _)| (i == 0 || !word(b[i - 1])) && b.get(i + 3).is_none_or(|c| !word(*c)))
+        .any(|(i, _)| (i == 0 || !word(b[i - 1]) || escaped(i)) && b.get(i + 3).is_none_or(|c| !word(*c)))
 }
 
 /// Whether the answer to the request may be another each time: a script in it may ask for chance or for the time, by
@@ -775,7 +786,11 @@ pub fn leaves_to_chance(body: &str) -> bool {
         body.match_indices("Date").any(|(i, _)| before(i))
     };
     // (`script`, `map_script`, `minimum_should_match_script`)
-    let asked = body.contains("script\"") && (["andom", "shuffle"].iter().any(|w| body.contains(w)) || date());
+    let asked = body.contains("script\"")
+        && (["andom", "shuffle", "currentTimeMillis", "nanoTime"]
+            .iter()
+            .any(|w| body.contains(w))
+            || date());
     asked || body.contains("\"random_score\"")
 }
 
@@ -798,6 +813,7 @@ mod tests {
             "new Random().nextInt()",
             "UUID.randomUUID()",
             "new Date()",
+            "System.currentTimeMillis()",
             "new\nDate()",
             "Collections.shuffle(l)",
         ] {

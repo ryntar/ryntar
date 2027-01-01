@@ -109,7 +109,7 @@ fn lex(text: &str) -> EsResult<Vec<Token>> {
             i += 1;
             loop {
                 match chars.get(i) {
-                    None => {
+                    None | Some('\r' | '\n') => {
                         return Err(EsError::parsing(format!(
                             "line {line}:{col}: token recognition error at: '\"{s}'"
                         )))
@@ -231,7 +231,7 @@ enum Ex {
     In(Box<Ex>, Vec<J>),
     IsNull(Box<Ex>),
     /// `:`: whether a text is like a pattern, in either case
-    Like(Box<Ex>, String),
+    Like(Box<Ex>, Vec<String>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -340,7 +340,10 @@ impl Ex {
             Ex::Cmp(op, ..) => json!({"compare": OPS.iter().find(|x| x.1 == *op).map_or("", |x| x.0)}),
             Ex::In(_, list) => json!({"in": list}),
             Ex::IsNull(_) => json!({"is_null": true}),
-            Ex::Like(_, p) => json!({"like": p}),
+            Ex::Like(_, p) => match &p[..] {
+                [one] => json!({"like": one}),
+                all => json!({"like": all}),
+            },
         });
     }
 
@@ -376,7 +379,16 @@ impl Ex {
                     Ex::Cmp(OPS.iter().find(|x| *v == x.0)?.1, a, b)
                 }
                 "in" => Ex::In(last()?, v.as_array()?.clone()),
-                "like" => Ex::Like(last()?, v.as_str()?.to_string()),
+                "like" => Ex::Like(
+                    last()?,
+                    match v {
+                        J::String(one) => vec![one.clone()],
+                        all => {
+                            let all = all.as_array()?.iter();
+                            all.map(|p| p.as_str().map(String::from)).collect::<Option<_>>()?
+                        }
+                    },
+                ),
                 "is_null" => Ex::IsNull(last()?),
                 "function" => {
                     let f = FUNCTIONS.iter().find(|x| *v == x.0)?.1;
@@ -685,8 +697,14 @@ impl Ex {
                 J::Bool(list.iter().any(|y| order(&x, y) == Some(std::cmp::Ordering::Equal)))
             }
             Ex::IsNull(a) => J::Bool(a.eval(vals).is_null()),
-            Ex::Like(a, pattern) => J::Bool(match &*a.eval(vals) {
-                J::String(s) => like(&s.to_lowercase(), pattern),
+            Ex::Like(a, patterns) => J::Bool(match &*a.eval(vals) {
+                J::String(s) => {
+                    let s = s.to_lowercase();
+                    patterns.iter().any(|p| {
+                        crate::util::paced(1);
+                        like(&s, p)
+                    })
+                }
                 _ => false,
             }),
             Ex::Call(Fun::Concat, args, _) => {
@@ -749,6 +767,8 @@ impl Ex {
 struct Field {
     /// the field its exact values are read from; none for a text without a keyword of its own
     exact: Option<String>,
+    /// the indices do not agree on its type, or on where its exact values are
+    mixed: bool,
     ty: Ty,
     date: bool,
 }
@@ -788,11 +808,22 @@ fn fields_of(srv: &Server, target: &str) -> EsResult<crate::btree::BTreeMap<Stri
             match out.get_mut(name) {
                 None => {
                     let date = matches!(f.ty, FType::Date { .. });
-                    out.insert(name.clone(), Field { exact, ty, date });
+                    let mixed = false;
+                    out.insert(name.clone(), Field { exact, mixed, ty, date });
                 }
                 // (a text in one index and a keyword in another)
-                Some(Field { exact: e @ None, .. }) => *e = exact,
-                Some(_) => {}
+                Some(there) => {
+                    let numbers = |t: &Ty| matches!(t, Ty::Int | Ty::Dec);
+                    let one_type = there.ty == ty || numbers(&there.ty) && numbers(&ty);
+                    let one_place = there.exact.is_none() || exact.is_none() || there.exact == exact;
+                    there.mixed |= !one_type || !one_place;
+                    if there.ty != ty && one_type {
+                        there.ty = Ty::Dec;
+                    }
+                    if there.exact.is_none() {
+                        there.exact = exact;
+                    }
+                }
             }
         }
     }
@@ -918,6 +949,10 @@ impl Parser {
         let Some(f) = self.fields.get(name) else {
             return Err(self.wrong(at, format!("Unknown column [{name}]")));
         };
+        if f.mixed {
+            let why = format!("Cannot use field [{name}] due to ambiguities being mapped as incompatible types");
+            return Err(self.wrong(at, why));
+        }
         match &f.exact {
             Some(e) => Ok(Ex::Field(e.clone(), 0)),
             None => Err(self.wrong(
@@ -1230,6 +1265,8 @@ impl Parser {
             _ => vec![self.value()?],
         };
         let mut any = Vec::with_capacity(patterns.len());
+        // (those of an expression stand together: it may be long)
+        let mut likes = Vec::new();
         for p in patterns {
             let J::String(p) = p else {
                 return Err(self.wrong(
@@ -1237,14 +1274,19 @@ impl Parser {
                     format!("second argument of [:] must be [string], found value [{p}]; consider using [==] instead"),
                 ));
             };
-            any.push(match &e {
+            match &e {
                 // (`\` is a character like any other here)
                 Ex::Field(f, _) => {
                     let p = p.replace('\\', "\\\\");
-                    Cond::Q(json!({"wildcard": {f.clone(): {"value": p, "case_insensitive": true}}}))
+                    any.push(Cond::Q(
+                        json!({"wildcard": {f.clone(): {"value": p, "case_insensitive": true}}}),
+                    ));
                 }
-                e => Cond::F(Ex::Like(Box::new(e.clone()), p.to_lowercase())),
-            });
+                _ => likes.push(p.to_lowercase()),
+            }
+        }
+        if !likes.is_empty() {
+            return Ok(Cond::F(Ex::Like(Box::new(e), likes)));
         }
         Ok(match any.pop() {
             Some(one) if any.is_empty() => one,
@@ -1254,11 +1296,13 @@ impl Parser {
 
     /// `[<category>] where <condition>`: its query.
     fn event(&mut self, cat_field: &str) -> EsResult<J> {
+        let at = self.pos;
+        let any = matches!(self.peek(), Tok::Word(w) if w == "any");
         let category = match self.bump() {
             Tok::Word(w) => w,
             Tok::Str(s) => s,
             _ => {
-                self.pos = self.pos.saturating_sub(1);
+                self.pos = at;
                 return Err(self.fail("mismatched input"));
             }
         };
@@ -1272,8 +1316,16 @@ impl Parser {
             return Err(self.wrong(from, "Condition expression needs to be boolean, found [NULL]".into()));
         }
         let mut filter = vec![cond.query()];
-        if category != "any" {
-            filter.push(json!({"term": {cat_field: {"value": category}}}));
+        if !any {
+            // (a text is compared by its keyword, as in the conditions)
+            let field = match self.fields.contains_key(cat_field).then(|| self.field(cat_field, at)) {
+                Some(f) => match f? {
+                    Ex::Field(f, _) => f.to_string(),
+                    _ => cat_field.to_string(),
+                },
+                None => cat_field.to_string(),
+            };
+            filter.push(json!({"term": {field: {"value": category}}}));
         }
         Ok(json!({"bool": {"filter": filter}}))
     }
@@ -1372,7 +1424,10 @@ impl Pipe {
 pub fn in_time(srv: &Server, target: &str, body: &J) -> EsResult<J> {
     /// As long as the default `request_timeout` of `_sql`.
     const MOST: std::time::Duration = std::time::Duration::from_secs(90);
-    crate::util::finished_by(std::time::Instant::now() + MOST, || search(srv, target, body)).unwrap_or_else(|| {
+    let end = std::time::Instant::now() + MOST;
+    // (its searches have the same end: a shard whose request has none looks at no clock)
+    let done = crate::util::finished_by(end, || crate::search::until(end, || search(srv, target, body)));
+    done.filter(|_| std::time::Instant::now() < end).unwrap_or_else(|| {
         let reason = format!("the functions of the query took longer than [{}s]", MOST.as_secs());
         Err(EsError::new(429, "timeout_exception", reason))
     })
@@ -1538,7 +1593,7 @@ const MAX_STAGE_EVENTS: usize = 10_000;
 struct Event {
     time: i64,
     /// its place in the answer of its first stage
-    place: usize,
+    place: u64,
     /// the values of the keys
     fields: J,
     /// the event as it is given
@@ -1607,6 +1662,12 @@ fn sequence(
         if is_until {
             p.bump();
         }
+        // (before the keys of all are copied once more)
+        if !is_until && stages.len() == MAX_STAGES {
+            return Err(EsError::parsing(format!(
+                "a sequence of more than [{MAX_STAGES}] events"
+            )));
+        }
         let q = stage(p, cat_field)?;
         let mut k = common.clone();
         k.extend(keys(p)?);
@@ -1615,12 +1676,6 @@ fn sequence(
             break;
         }
         stages.push((q, k));
-    }
-    if stages.len() > MAX_STAGES {
-        return Err(EsError::parsing(format!(
-            "a sequence of [{}] events: the most is [{MAX_STAGES}]",
-            stages.len()
-        )));
     }
     if stages.len() < 2 {
         return Err(p.fail("mismatched input"));
@@ -1660,7 +1715,8 @@ fn sequence(
         let req = json!({
             "size": MAX_STAGE_EVENTS,
             "query": {"bool": {"filter": filter}},
-            "sort": [{ts: {"order": "asc", "format": "epoch_millis"}}],
+            // (the second: the same order of events of one time in every stage)
+            "sort": [{ts: {"order": "asc", "format": "epoch_millis"}}, "_shard_doc"],
             "fields": read,
             "track_total_hits": MAX_STAGE_EVENTS + 1
         });
@@ -1674,7 +1730,7 @@ fn sequence(
             continue;
         };
         let mut set = std::collections::HashSet::new();
-        for (place, mut h) in found.into_iter().enumerate() {
+        for mut h in found {
             let key = (
                 h["_index"].as_str().unwrap_or_default().to_string(),
                 h["_id"].as_str().unwrap_or_default().to_string(),
@@ -1682,6 +1738,7 @@ fn sequence(
             set.insert(key.clone());
             events.entry(key).or_insert_with(|| {
                 let shown = event_of(&h);
+                let place = h["sort"][1].as_u64().unwrap_or(0);
                 Event {
                     time: match &h["sort"][0] {
                         J::String(ms) => ms.parse().unwrap_or(i64::MIN),

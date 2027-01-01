@@ -142,7 +142,13 @@ pub(crate) fn compile_nested(
     st: &SegState,
     need: bool,
 ) -> EsResult<Box<dyn Clause>> {
-    let none = || -> EsResult<Box<dyn Clause>> { Ok(Box::new(MatchNone::new(Some(0.0)))) };
+    // (a segment without such objects does not know the score they have in the others)
+    let unknown = if need && n.mode != ScoreMode::None {
+        f32::NAN
+    } else {
+        0.0
+    };
+    let none = || -> EsResult<Box<dyn Clause>> { Ok(Box::new(MatchNone::new(Some(unknown)))) };
     if !ctx.mapping.nested.contains_key(&n.path) {
         if n.ignore_unmapped {
             return none();
@@ -155,6 +161,10 @@ pub(crate) fn compile_nested(
         }
     }
     let scored = need && n.mode != ScoreMode::None;
+    // (scripts: `eval_nested` tells them which objects count)
+    if n.query.has_script() {
+        return Ok(Box::new(LegacyClause::new(ctx, q, st, need, None)?));
+    }
     if scored && !nested_const(ctx, n) {
         return Ok(Box::new(LegacyClause::new(ctx, q, st, true, None)?));
     }

@@ -6,7 +6,8 @@ the implementation is chosen at startup: on x86-64 — the same code built with 
 5.8 µs vs 32.0 µs for a naive loop (8 independent accumulators). **The AVX2 branch was not executed on this machine** —
 it is checked by CI on x86-64.
 
-**unsafe — the full list (every block has a SAFETY comment):**
+**unsafe — the list at the time of this decision (every block has a SAFETY comment;
+`grep -rn 'unsafe ' crates` shows where it is today):**
 
 | where | why | test |
 |---|---|---|

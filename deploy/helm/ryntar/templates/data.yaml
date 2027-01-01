@@ -1,3 +1,6 @@
+{{- if and (eq (int .Values.coordinator.replicas) 0) (not (contains "coordinator" .Values.data.roles)) }}
+{{- fail "no node would answer clients: add coordinator to data.roles or set coordinator.replicas" }}
+{{- end }}
 apiVersion: v1
 kind: Service
 metadata: {name: {{ .Release.Name }}-data, labels: {app: ryntar, role: data}}
@@ -50,6 +53,7 @@ spec:
         {{- toYaml . | nindent 8 }}
         {{- end }}
     spec:
+      {{- include "ryntar.serviceAccount" . | nindent 6 }}
       terminationGracePeriodSeconds: {{ .Values.data.terminationGracePeriodSeconds }}
       securityContext: {{ toYaml .Values.podSecurityContext | nindent 8 }}
       affinity:
@@ -118,8 +122,16 @@ spec:
   template:
     metadata:
       labels: {app: ryntar, role: coordinator, client: "true"}
-      annotations: {prometheus.io/scrape: "true", prometheus.io/scheme: {{ include "ryntar.scrapeScheme" . }}, prometheus.io/port: "9200", prometheus.io/path: /_prometheus/metrics}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/scheme: {{ include "ryntar.scrapeScheme" . }}
+        prometheus.io/port: "9200"
+        prometheus.io/path: /_prometheus/metrics
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
     spec:
+      {{- include "ryntar.serviceAccount" . | nindent 6 }}
       terminationGracePeriodSeconds: {{ .Values.coordinator.terminationGracePeriodSeconds }}
       securityContext: {{ toYaml .Values.podSecurityContext | nindent 8 }}
       containers:

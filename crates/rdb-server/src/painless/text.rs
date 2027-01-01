@@ -564,6 +564,9 @@ fn replaced(run: &mut Run, s: &str, a: &[V], first: bool) -> EsResult<V> {
             match m.find()? {
                 true => {
                     let g = m.group(0)?.unwrap_or_default();
+                    if g.0 < end {
+                        return Err(thrown("illegal_state_exception", "No match available"));
+                    }
                     (true, g, m.piece(end, g.0))
                 }
                 false => (false, (0, 0), m.piece(end, m.text.len())),
@@ -598,6 +601,7 @@ pub fn valued(v: &V) -> EsResult<String> {
     match v {
         V::Arr(l, t) if *t == table().of_prim(types::Prim::Char).array() => {
             let l = l.borrow();
+            work_checked(l.len())?;
             let u: Vec<u16> = l.iter().filter_map(num::int).map(|c| c as u16).collect();
             Ok(String::from_utf16_lossy(&u))
         }
@@ -673,6 +677,9 @@ pub fn build(of: &Shared<Obj>, name: &str, a: &[V], this: &V) -> EsResult<Option
     match name {
         "append" => u.extend(g),
         "appendCodePoint" => {
+            check_len(u.len() + 2)?;
+            made(4);
+            check_made()?;
             let c = int(a, 0) as u32;
             match char::from_u32(c) {
                 Some(c) => u.extend(c.encode_utf16(&mut [0; 2]).iter()),
@@ -762,6 +769,7 @@ pub fn build(of: &Shared<Obj>, name: &str, a: &[V], this: &V) -> EsResult<Option
         "substring" | "subSequence" => {
             let to = if a.len() > 1 { int(a, 1) } else { n as i64 };
             let (from, to) = range(int(a, 0), to, n)?;
+            work_checked((to - from) / PIECE)?;
             return Ok(Some(said(&u[from..to])));
         }
         "indexOf" => return Ok(Some(V::I32(find_units(u, &g, int(a, 1).max(0) as usize) as i32))),

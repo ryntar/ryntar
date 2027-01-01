@@ -15,7 +15,7 @@
 //! while collecting results (non-matching nodes are still traversed); a visit limit lets the caller fall back
 //! to an exact scan when the filter is so selective that the beam would wander.
 //!
-//! File form (inside `{base}.vgr`, see `vectors.rs`): the entry point, the number of levels, then per level
+//! File form (inside `{base}.vgr`, see `vectors.rs`): the number of nodes, the entry point, that of levels, then per level
 //! (level 0 first) — for the upper levels the count and the nodes (delta varints) — and per node its degree
 //! and its sorted neighbours (delta varints).
 
@@ -158,10 +158,6 @@ impl Floor {
     }
 }
 
-/// The beam search of one level. `entry` — starting nodes (scored); `accept` — nodes that may be results;
-/// `limit` — the most nodes to score. Returns the best `ef` accepted nodes, best first, or `None` when the limit
-/// was reached.
-#[allow(clippy::too_many_arguments)]
 /// Where [`search_level`] finds the neighbours of a node: the level of a built graph (read in place), or a
 /// function that copies them out (a graph under construction, whose lists are behind locks).
 enum Nbrs<'a> {
@@ -169,6 +165,8 @@ enum Nbrs<'a> {
     Copy(&'a mut dyn FnMut(u32, &mut Vec<u32>)),
 }
 
+/// The beam search of one level from the scored nodes `entry`: the best `ef` nodes that `accept` lets in, best first;
+/// `None` when `limit` nodes were scored before the end.
 #[allow(clippy::too_many_arguments)]
 fn search_level(
     sim: &dyn Fn(u32) -> f32,
@@ -550,6 +548,7 @@ fn random_levels(n: usize, m: usize) -> Vec<u8> {
 
 /// Builds the graph of a field. `threads` — insertion threads (small graphs are built by one).
 pub fn build<S: Space>(space: &S, params: Params, threads: usize) -> Graph {
+    let wanted = WANTED.with_borrow(|w| w.clone());
     let n = space.len();
     let levels = random_levels(n, params.m);
     let mut up_at = vec![u32::MAX; n];
@@ -585,6 +584,13 @@ pub fn build<S: Space>(space: &S, params: Params, threads: usize) -> Graph {
                 if start >= n {
                     break;
                 }
+                if wanted.as_ref().is_some_and(|w| !w()) {
+                    crate::memgov::raise(crate::error::EsError::new(
+                        404,
+                        "index_not_found_exception",
+                        "the segment of the graph is gone",
+                    ));
+                }
                 for node in start..(start + 64).min(n) {
                     if node != entry {
                         b.insert(space, node as u32, &mut vis);
@@ -598,10 +604,10 @@ pub fn build<S: Space>(space: &S, params: Params, threads: usize) -> Graph {
     } else {
         // (each may be ended for want of memory where the caller may: then the build is)
         use crate::memgov;
-        let ended = rdb_common::thread::scope(|s| {
+        let ended = {
             let all: Vec<_> = (0..threads)
                 .map(|_| {
-                    s.spawn(memgov::along(|| {
+                    memgov::along(|| {
                         let r = memgov::guarded(|| {
                             work();
                             Ok(())
@@ -611,22 +617,41 @@ pub fn build<S: Space>(space: &S, params: Params, threads: usize) -> Graph {
                             next.store(n, AtomicOrdering::Relaxed);
                         }
                         r
-                    }))
+                    })
                 })
                 .collect();
-            // (all of them are waited for)
-            let all: Vec<_> = all.into_iter().map(|t| t.join()).collect();
+            // (all of them are waited for; where there are no more threads, by those there are)
+            let all = rdb_common::thread::at_most(threads, all, |work| work());
             all.into_iter().find_map(|r| match r {
                 Ok(r) => r.err(),
                 Err(p) => std::panic::resume_unwind(p),
             })
-        });
+        };
         if let Some(e) = ended {
             memgov::raise(e);
         }
     }
     b.connect(space);
     b.freeze()
+}
+
+type Wanted = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
+
+thread_local! {
+    /// Whether anybody still wants the graph that is built, see [`while_wanted`].
+    static WANTED: std::cell::RefCell<Option<Wanted>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f`, in which [`build`] ends with an error as soon as `wanted` says no.
+pub fn while_wanted<R>(wanted: Wanted, f: impl FnOnce() -> R) -> R {
+    struct Back(Option<Wanted>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            WANTED.set(self.0.take());
+        }
+    }
+    let _back = Back(WANTED.replace(Some(wanted)));
+    f()
 }
 
 /// Lowers the calling thread to the `utility` QoS class (macOS; elsewhere nothing): the scheduler then
@@ -845,9 +870,9 @@ impl Graph {
     pub fn decode(b: &[u8]) -> Option<Graph> {
         let mut at = 0usize;
         let n = get_var(b, &mut at)? as usize;
-        let entry = get_var(b, &mut at)? as u32;
+        let entry = u32::try_from(get_var(b, &mut at)?).ok()?;
         let count = get_var(b, &mut at)? as usize;
-        if count > 64 || (n > 0 && entry as usize >= n) {
+        if count > 64 || n > b.len() || (n > 0 && entry as usize >= n) {
             return None;
         }
         let mut levels = Vec::with_capacity(count);
@@ -912,7 +937,7 @@ fn get_sorted(b: &[u8], at: &mut usize, len: usize, n: usize) -> Option<Vec<u32>
     let mut out = Vec::with_capacity(len);
     let mut prev = 0u64;
     for _ in 0..len {
-        prev += get_var(b, at)?;
+        prev = prev.checked_add(get_var(b, at)?)?;
         if prev >= n as u64 {
             return None;
         }
@@ -989,6 +1014,7 @@ mod tests {
         let found = g
             .search(&sim, &|_| {}, 5, Some(&even), usize::MAX, None, &mut scored)
             .unwrap();
+        assert_eq!(found.len(), 5);
         assert!(found.iter().all(|s| s.node % 2 == 0));
         assert!(g.search(&sim, &|_| {}, 5, None, 3, None, &mut scored).is_none());
         assert!(Graph::decode(&bytes[..bytes.len() - 1]).is_none());
@@ -1008,6 +1034,7 @@ mod tests {
         let find = |ef: usize, accept: Option<&dyn Fn(u32) -> bool>| {
             g.search(&sim, &|_| {}, ef, accept, usize::MAX, None, &mut 0).unwrap()
         };
+        assert_eq!(find(1000, None).len(), 1000);
         assert!(find(1000, None).iter().all(|s| s.score == 0.0));
         assert_eq!(find(10, Some(&|x| x % 3 == 0 && x > 5900)).len(), 10);
         // (and the lists stay as short as they were)

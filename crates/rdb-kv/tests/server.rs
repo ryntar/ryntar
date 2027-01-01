@@ -401,7 +401,7 @@ fn scan_returns_every_key_once_the_cursor_ends() {
 fn until(what: &str, mut f: impl FnMut() -> bool) {
     let t0 = Instant::now();
     while !f() {
-        assert!(t0.elapsed() < Duration::from_secs(20), "timed out waiting for {what}");
+        assert!(t0.elapsed() < secs(20), "timed out waiting for {what}");
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -761,6 +761,17 @@ fn shards_move_clients_and_a_proxy_routes_them() {
     p.kv.set_cluster(Some(view("p")));
     // ("foo" is in slot 12182: shard b)
     let mut ca = Cli::new(sa.addr);
+    // (a key of another database would be in the slot of the name it is stored under)
+    ca.cmd(&["SET", "bar", "1"]);
+    for c in [
+        &["MOVE", "bar", "1"][..],
+        &["SWAPDB", "0", "1"],
+        &["COPY", "bar", "bar", "DB", "1"],
+        &["EVAL", "return redis.call('select', 1)", "0"],
+    ] {
+        assert!(matches!(ca.cmd(c), V::E(e) if e.contains("in cluster mode")), "{c:?}");
+    }
+    assert_eq!(ca.cmd(&["DEL", "bar"]), V::I(1));
     assert_eq!(
         ca.cmd(&["SET", "foo", "1"]),
         V::E(format!("MOVED 12182 127.0.0.1:{}", sb.addr.port()))
@@ -1189,7 +1200,7 @@ fn blocked_clients_wake_for_their_own_keys() {
     for i in 0..2000 {
         c.cmd(&["SET", "other", &i.to_string()]);
     }
-    assert!(t0.elapsed() < Duration::from_secs(20), "{:?}", t0.elapsed());
+    assert!(t0.elapsed() < secs(20), "{:?}", t0.elapsed());
     for (i, w) in waiting.iter_mut().enumerate() {
         let k = format!("q{i}");
         assert_eq!(c.cmd(&["RPUSH", &k, "x"]), V::I(1));
@@ -1353,7 +1364,7 @@ fn hostile_scripts_get_errors() {
     let t0 = Instant::now();
     let lib = "#!lua name=l\nwhile true do pcall(function() while true do end end) end";
     assert!(matches!(c.cmd(&["FUNCTION", "LOAD", lib]), V::E(_)));
-    assert!(t0.elapsed() < Duration::from_secs(10));
+    assert!(t0.elapsed() < secs(10));
     assert_eq!(
         c.cmd(&["EVAL", "local n = 0 for i = 1, 100000 do n = n + 1 end return n", "0"]),
         V::I(100_000)
@@ -1467,7 +1478,7 @@ fn hostile_searches_get_errors() {
     assert!(
         matches!(c.cmd(&["JSON.GET", "j", &format!("$[*]['{name}','{name}x']")]), V::E(e) if e.contains("too many"))
     );
-    assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
+    assert!(t0.elapsed() < secs(10), "{:?}", t0.elapsed());
     // a text is sorted by its lower case
     c.cmd(&["FT.CREATE", "s", "PREFIX", "1", "s:", "SCHEMA", "t", "TAG", "SORTABLE"]);
     for (k, t) in [("s:1", "b"), ("s:2", "A"), ("s:3", "C"), ("s:4", "a")] {
@@ -1544,7 +1555,7 @@ fn replicas_learn_the_history_that_begins_with_a_promotion() {
     p.stop();
 }
 
-/// More is written during a full sync than the backlog holds; and a replica that falls silent is dropped.
+/// More is written during a full sync than the backlog holds.
 #[test]
 fn a_full_sync_ends_however_much_is_written_meanwhile() {
     let (p, r) = (start(None), start(None));
@@ -1579,7 +1590,7 @@ fn a_full_sync_ends_however_much_is_written_meanwhile() {
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let t0 = Instant::now();
     t.join().unwrap();
-    assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
+    assert!(t0.elapsed() < secs(10), "{:?}", t0.elapsed());
     r.stop();
     p.stop();
 }
@@ -2098,7 +2109,7 @@ fn a_watched_key_is_checked_where_the_first_command_runs() {
     all.extend(many.iter().map(|k| k.as_str()));
     let t = Instant::now();
     assert_eq!(c.cmd(&all), V::S("OK".into()));
-    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    assert!(t.elapsed() < secs(5), "{:?}", t.elapsed());
     c.cmd(&["MULTI"]);
     c.cmd(&["INFO", "server"]);
     c.cmd(&["CLIENT", "ID"]);
@@ -2207,7 +2218,7 @@ fn a_proxy_follows_the_shard_and_finds_the_script_to_kill() {
     }
 }
 
-/// Two shards (the first has the slots up to 8191) and a proxy; `auth`: the secret of the cluster.
+/// Two shards (the first has the slots up to 8191) and a proxy.
 fn proxied() -> (Server, Server, Server, impl Fn(&str, u16) -> rdb_kv::cluster::View) {
     use rdb_kv::cluster::{Node, Shard, View};
     let (sa, sb, p) = (start(None), start(None), start(None));
@@ -2441,7 +2452,9 @@ fn a_long_index_answers_where_there_is_no_room_to_keep_it() {
             c.cmd(&["HSET", &format!("{p}{i}"), "t", &t]);
         }
     };
-    write(&mut c, "d:", 6000);
+    // (built in a transaction, in the time that a query has)
+    let many = 6000 / slow() as usize;
+    write(&mut c, "d:", many);
     write(&mut c, "e:", 400);
     let found = |c: &mut Cli, i: &str, n: i64| match c.cmd(&["FT.SEARCH", i, "*", "LIMIT", "0", "0"]) {
         V::A(v) => assert_eq!(v[0], V::I(n)),
@@ -2451,16 +2464,16 @@ fn a_long_index_answers_where_there_is_no_room_to_keep_it() {
     c.cmd(&["CONFIG", "SET", "maxmemory", &max.to_string()]);
     for policy in ["noeviction", "allkeys-lru"] {
         c.cmd(&["CONFIG", "SET", "maxmemory-policy", policy]);
-        found(&mut c, "i", 6000);
+        found(&mut c, "i", many as i64);
         found(&mut c, "j", 400);
         c.cmd(&["MULTI"]);
         c.cmd(&["FT.SEARCH", "i", "*", "LIMIT", "0", "0"]);
         match c.cmd(&["EXEC"]) {
-            V::A(v) => assert!(matches!(&v[0], V::A(r) if r[0] == V::I(6000)), "{v:?}"),
+            V::A(v) => assert!(matches!(&v[0], V::A(r) if r[0] == V::I(many as i64)), "{v:?}"),
             o => panic!("{o:?}"),
         }
         assert_eq!(c.cmd(&["SET", "x", "1"]), V::S("OK".into()), "{policy}");
-        assert_eq!(c.cmd(&["DBSIZE"]), V::I(6401), "{policy}");
+        assert_eq!(c.cmd(&["DBSIZE"]), V::I(many as i64 + 401), "{policy}");
         assert!(s.kv.used_memory() <= max);
     }
     // writes and another index go on while it is built
@@ -2468,7 +2481,7 @@ fn a_long_index_answers_where_there_is_no_room_to_keep_it() {
         let long = t.spawn(|| {
             let mut c = Cli::new(s.addr);
             for _ in 0..3 {
-                found(&mut c, "i", 6000);
+                found(&mut c, "i", many as i64);
             }
         });
         while !long.is_finished() {
@@ -2502,6 +2515,91 @@ fn a_restore_goes_on_past_the_memory_limit() {
     let _ = std::fs::remove_dir_all(&d);
     from.stop();
     to.stop();
+}
+
+/// The keys of a snapshot whose restore was cut off by the end of the process are not taken for all of them.
+#[test]
+fn half_a_restore_is_none_after_a_restart() {
+    let d = tmpdir("half-restore");
+    let s = start(Some(d.clone()));
+    s.kv.set_meta("restore:half", b"1");
+    Cli::new(s.addr).cmd(&["SET", "a", "1"]);
+    s.stop();
+    for n in [0, 1] {
+        let s = start(Some(d.clone()));
+        let mut c = Cli::new(s.addr);
+        assert_eq!(c.cmd(&["DBSIZE"]), V::I(n));
+        // (nothing is taken until the files are written anew)
+        let from = std::time::Instant::now();
+        while !matches!(c.cmd(&["SET", "b", "1"]), V::S(_)) {
+            assert!(from.elapsed() < secs(20));
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        s.stop();
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// What clients write while the keys are replaced would be in the way of theirs: a group or an entry of a stream that is
+/// there already made an error, and with it all keys were lost.
+#[test]
+fn nobody_writes_while_a_snapshot_is_restored() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    for i in 0..20_000 {
+        c.send(&["XADD", "st", &format!("{}-1", i + 1), "f", "v"]);
+    }
+    (0..20_000).for_each(|_| drop(c.read()));
+    c.cmd(&["XGROUP", "CREATE", "st", "g", "0"]);
+    let d = tmpdir("restore-writes");
+    std::fs::create_dir_all(&d).unwrap();
+    let f = d.join("dump");
+    let mut w = std::fs::File::create(&f).unwrap();
+    s.kv.dump().unwrap().write_to(&mut w).unwrap();
+    drop(w);
+    let over = std::sync::atomic::AtomicBool::new(false);
+    let refused = std::sync::atomic::AtomicUsize::new(0);
+    rdb_common::thread::scope(|t| {
+        let writes: [&[&[&str]]; 4] = [
+            &[&["XADD", "st", "*", "f", "new"]],
+            &[&["XGROUP", "CREATE", "st", "g", "0", "MKSTREAM"]],
+            &[&["EVAL", "return redis.call('XADD', KEYS[1], '*', 'f', 'new')", "1", "st"]],
+            &[&["MULTI"], &["XADD", "st", "*", "f", "new"], &["EXEC"]],
+        ];
+        for w in writes {
+            let (over, refused, addr) = (&over, &refused, s.addr);
+            t.spawn(move || {
+                let mut c = Cli::new(addr);
+                while !over.load(std::sync::atomic::Ordering::Relaxed) {
+                    let last = w.iter().map(|x| c.cmd(x)).last();
+                    if format!("{last:?}").contains("LOADING") {
+                        refused.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+        // (two at a time: one waits for the other)
+        let all: Vec<_> = (0..2)
+            .map(|_| {
+                t.spawn(|| {
+                    (0..5)
+                        .map(|_| s.kv.restore(std::slice::from_ref(&f)))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let all: Vec<_> = all.into_iter().map(|t| t.join()).collect();
+        over.store(true, std::sync::atomic::Ordering::Relaxed);
+        for r in all.into_iter().flat_map(|r| r.unwrap()) {
+            assert_eq!(r.unwrap(), 1);
+        }
+    });
+    assert!(refused.into_inner() > 0);
+    // (and they write again)
+    assert!(matches!(c.cmd(&["XLEN", "st"]), V::I(n) if n >= 20_000));
+    assert_eq!(c.cmd(&["SET", "a", "1"]), V::S("OK".into()));
+    let _ = std::fs::remove_dir_all(&d);
+    s.stop();
 }
 
 /// The keys that go first may fill the queue of the indexes: the restore must not be refused for that, with the old keys
@@ -3282,7 +3380,7 @@ fn keys_named_again_are_worth_one() {
     let t = Instant::now();
     assert_eq!(c.cmd(&[&["SINTERCARD", "100000"], &names[..]].concat()), V::I(20_000));
     assert_eq!(c.cmd(&[&["SUNIONSTORE", "to"], &names[..]].concat()), V::I(20_000));
-    assert!(t.elapsed() < Duration::from_secs(5));
+    assert!(t.elapsed() < secs(5));
     s.stop();
 }
 
@@ -3424,7 +3522,7 @@ fn clients_that_wait_for_other_things_are_not_in_the_way() {
         let t = Instant::now();
         while !matches!(c.cmd(&["INFO", "clients"]), V::B(i) if String::from_utf8_lossy(&i).contains(&format!("blocked_clients:{n}\r")))
         {
-            assert!(t.elapsed() < Duration::from_secs(5));
+            assert!(t.elapsed() < secs(5));
             std::thread::sleep(Duration::from_millis(5));
         }
     };
@@ -3676,7 +3774,7 @@ fn a_very_long_transaction_goes_through_a_proxy() {
         w.write_all(b"*1\r\n$4\r\nEXEC\r\n").unwrap();
     });
     let mut head = vec![0u8; 5 + 9 * N];
-    r.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+    r.set_read_timeout(Some(secs(60))).unwrap();
     r.read_exact(&mut head).unwrap();
     t.join().unwrap();
     let mut l = String::new();
@@ -3750,7 +3848,7 @@ fn commands_that_name_very_many_things_take_time_by_their_number() {
     let once = c.cmd(&["CONFIG", "GET", "*"]);
     let t0 = std::time::Instant::now();
     assert_eq!(c.cmd(&ask), once);
-    assert!(t0.elapsed() < std::time::Duration::from_secs(4), "{:?}", t0.elapsed());
+    assert!(t0.elapsed() < secs(4), "{:?}", t0.elapsed());
     let make = "for i = 0, 99999 do redis.call('XGROUP', 'CREATE', 'k' .. i, 'g', '0', 'MKSTREAM') end";
     c.cmd(&["EVAL", make, "0"]);
     let keys: Vec<String> = (0..100_000).map(|i| format!("k{i}")).collect();
@@ -3759,11 +3857,294 @@ fn commands_that_name_very_many_things_take_time_by_their_number() {
     ask.extend(std::iter::repeat_n(">", keys.len()));
     let t1 = std::time::Instant::now();
     assert_eq!(c.cmd(&ask), V::Nil);
-    assert!(t1.elapsed() < std::time::Duration::from_secs(4), "{:?}", t1.elapsed());
+    assert!(t1.elapsed() < secs(4), "{:?}", t1.elapsed());
     c.cmd(&["XADD", "k0", "1-1", "a", "1"]);
     // (a stream that is named again is read again: the second time there is nothing new)
     let mut ask = vec!["XREADGROUP", "GROUP", "g", "me", "STREAMS"];
     ask.extend(std::iter::repeat_n("k0", 1000));
     ask.extend(std::iter::repeat_n(">", 1000));
     assert!(matches!(c.cmd(&ask), V::A(a) if a.len() == 1));
+}
+
+/// Any client may name any other as the one to be told: one that has not subscribed took it for an answer.
+#[test]
+fn a_client_that_has_not_subscribed_is_told_of_no_keys() {
+    let s = start(None);
+    let (mut c, mut other, mut sub) = (Cli::new(s.addr), Cli::new(s.addr), Cli::new(s.addr));
+    let id = |c: &mut Cli| match c.cmd(&["CLIENT", "ID"]) {
+        V::I(n) => n.to_string(),
+        r => panic!("{r:?}"),
+    };
+    let (theirs, subs) = (id(&mut other), id(&mut sub));
+    let ok = V::S("OK".into());
+    assert_eq!(c.cmd(&["CLIENT", "TRACKING", "ON", "REDIRECT", &theirs, "BCAST"]), ok);
+    assert_eq!(c.cmd(&["SET", "k", "1"]), ok);
+    assert_eq!(other.cmd(&["GET", "k"]), b("1"));
+    sub.cmd(&["SUBSCRIBE", "__redis__:invalidate"]);
+    assert_eq!(c.cmd(&["CLIENT", "TRACKING", "OFF"]), ok);
+    assert_eq!(c.cmd(&["CLIENT", "TRACKING", "ON", "REDIRECT", &subs, "BCAST"]), ok);
+    assert_eq!(c.cmd(&["SET", "k", "2"]), ok);
+    let told = V::A(vec![b("message"), b("__redis__:invalidate"), arr(&["k"])]);
+    assert_eq!(sub.read(), told);
+    s.stop();
+}
+
+/// The ids of deleted entries are given again: the nodes of the stream stay in order, and a trim takes the oldest.
+#[test]
+fn a_stream_set_back_is_trimmed_from_its_start() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    for i in 1..=100 {
+        c.cmd(&["XADD", "s", &format!("1-{i}"), "a", "b"]);
+    }
+    for i in 51..=100 {
+        c.cmd(&["XDEL", "s", &format!("1-{i}")]);
+    }
+    let ok = V::S("OK".into());
+    assert_eq!(c.cmd(&["XSETID", "s", "1-50", "MAXDELETEDID", "0-0"]), ok);
+    for i in 51..=60 {
+        c.cmd(&["XADD", "s", &format!("1-{i}"), "a", "b"]);
+    }
+    assert_eq!(c.cmd(&["XTRIM", "s", "MAXLEN", "40"]), V::I(20));
+    assert_eq!(c.cmd(&["XLEN", "s"]), V::I(40));
+    let V::A(first) = c.cmd(&["XRANGE", "s", "-", "+", "COUNT", "1"]) else {
+        panic!()
+    };
+    let V::A(first) = &first[0] else { panic!() };
+    assert_eq!(first[0], b("1-21"));
+    s.stop();
+}
+
+/// What one more made of the greatest numbers was refused when the records were read: the server did not have its keys.
+#[test]
+fn counters_of_streams_stay_what_can_be_read_again() {
+    let d = tmpdir("counters");
+    let most = i64::MAX.to_string();
+    let s = start(Some(d.clone()));
+    let mut c = Cli::new(s.addr);
+    c.cmd(&["XADD", "s", "1-1", "a", "b"]);
+    c.cmd(&["XGROUP", "CREATE", "s", "g", "0", "ENTRIESREAD", &most]);
+    c.cmd(&["XREADGROUP", "GROUP", "g", "c", "STREAMS", "s", ">"]);
+    c.cmd(&["XCLAIM", "s", "g", "c", "0", "1-1", "RETRYCOUNT", &most]);
+    c.cmd(&["XCLAIM", "s", "g", "c", "0", "1-1"]);
+    assert_eq!(c.cmd(&["XSETID", "s", "1-1", "ENTRIESADDED", &most]), V::S("OK".into()));
+    c.cmd(&["XADD", "s", "2-1", "a", "b"]);
+    c.cmd(&["XREADGROUP", "GROUP", "g", "c", "STREAMS", "s", ">"]);
+    c.cmd(&["SET", "after", "1"]);
+    for _ in 0..2 {
+        assert_eq!(
+            c.cmd(&["BGREWRITEAOF"]),
+            V::S("Background append only file rewriting started".into())
+        );
+        until("the snapshot", || {
+            let r = c.cmd(&["INFO", "persistence"]);
+            matches!(r, V::B(t) if String::from_utf8_lossy(&t).contains("aof_rewrite_in_progress:0"))
+        });
+    }
+    s.stop();
+    let s = start(Some(d.clone()));
+    let mut c = Cli::new(s.addr);
+    assert_eq!(c.cmd(&["GET", "after"]), b("1"));
+    assert_eq!(c.cmd(&["XLEN", "s"]), V::I(2));
+    let p = c.cmd(&["XPENDING", "s", "g", "-", "+", "10"]);
+    assert!(matches!(&p, V::A(l) if l.len() == 2), "{p:?}");
+    s.stop();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Commands of a few megabytes held the keys for hours.
+#[test]
+fn one_command_does_not_take_hours() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    let t = Instant::now();
+    // (a filter that goes through all zeros for each of them)
+    let zeros = format!("{{\"a\":[{}0]}}", "0,".repeat(200_000));
+    c.cmd(&["JSON.SET", "j", "$", &zeros]);
+    assert!(matches!(c.cmd(&["JSON.GET", "j", "$.a[?($..zz)]"]), V::E(_)));
+    // (a word that the stemmer writes anew for each letter)
+    c.cmd(&["FT.CREATE", "i", "SCHEMA", "t", "TEXT"]);
+    c.cmd(&["HSET", "h", "t", &"ay".repeat(400_000)]);
+    c.cmd(&["FT.SEARCH", "i", "word"]);
+    // (one set, a hundred thousand times)
+    let members: Vec<String> = (0..4000).flat_map(|i| [i.to_string(), format!("m{i}")]).collect();
+    let mut add = vec!["ZADD", "z"];
+    add.extend(members.iter().map(String::as_str));
+    c.cmd(&add);
+    for cmd in ["ZUNION", "ZINTER"] {
+        let mut a = vec![cmd, "100000"];
+        a.resize(100_002, "z");
+        assert!(matches!(c.cmd(&a), V::E(e) if e.contains("too many times")));
+    }
+    let sum = c.cmd(&["ZUNION", "3", "z", "z", "z", "WITHSCORES"]);
+    assert!(matches!(&sum, V::A(l) if l[2] == b("m1") && l[3] == b("3")), "{sum:?}");
+    assert!(t.elapsed() < secs(20), "{:?}", t.elapsed());
+    s.stop();
+}
+
+/// A script that never ends is ended: in a coroutine, by a handler of `xpcall`, and with writes when the server stops.
+#[test]
+fn no_script_runs_for_ever() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    for text in [
+        "coroutine.wrap(function() while true do end end)()",
+        "local f = coroutine.create(function() while true do pcall(function() while true do end end) end end) \
+         while true do coroutine.resume(f) end",
+        "xpcall(function() while true do end end, function() while true do end end)",
+        "while true do coroutine.resume(coroutine.create(function() while true do end end)) end",
+    ] {
+        let addr = s.addr;
+        let t = rdb_common::thread::spawn(move || Cli::new(addr).cmd(&["EVAL", text, "0"]));
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(c.cmd(&["SCRIPT", "KILL"]), V::S("OK".into()), "{text}");
+        assert!(matches!(t.join().unwrap(), V::E(e) if e.contains("killed")), "{text}");
+        assert_eq!(c.cmd(&["EVAL", "return 1", "0"]), V::I(1));
+    }
+    let mut other = Cli::new(s.addr);
+    let text = "redis.call('SET', KEYS[1], 1) while true do pcall(function() while true do end end) end";
+    other.send(&["EVAL", text, "1", "k"]);
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(matches!(c.cmd(&["SCRIPT", "KILL"]), V::E(e) if e.starts_with("UNKILLABLE")));
+    let begun = std::time::Instant::now();
+    s.stop();
+    assert!(begun.elapsed() < secs(10));
+}
+
+/// A reply of tables in tables that hold each other is counted down to the last level.
+#[test]
+fn a_reply_of_shared_tables_is_refused() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    // (half a gigabyte is made before it is refused: seconds, and a sanitizer makes just that a hundred times as slow)
+    c.w.set_read_timeout(Some(secs(60))).unwrap();
+    let text = "local t = {} for i = 1, 4000 do t[i] = 'x' end \
+                for d = 1, 199 do t = {t} end \
+                local all = {} for i = 1, 4000 do all[i] = t end return {all, all, all, all}";
+    let r = c.cmd(&["EVAL", text, "0"]);
+    assert!(matches!(&r, V::E(_)), "a reply of gigabytes");
+    s.stop();
+}
+
+/// What a JSON document takes is counted, not guessed from a part of it.
+#[test]
+fn one_large_value_does_not_stand_for_many() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    let doc = format!(r#"["{}"{}]"#, "x".repeat(1 << 20), ",0".repeat(100_000));
+    assert_eq!(c.cmd(&["JSON.SET", "d", "$", &doc]), V::S("OK".into()));
+    let takes = |c: &mut Cli| match c.cmd(&["MEMORY", "USAGE", "d"]) {
+        V::I(n) => n,
+        v => panic!("{v:?}"),
+    };
+    let first = takes(&mut c);
+    assert!((1 << 20..12 << 20).contains(&first), "{first}");
+    c.cmd(&["JSON.ARRAPPEND", "d", "$", "1", r#"{"a":"b"}"#]);
+    assert!(takes(&mut c) > first);
+    c.cmd(&["JSON.ARRPOP", "d", "$", "0"]);
+    assert!(takes(&mut c) < first - (1 << 20) + 1000);
+    c.cmd(&["JSON.CLEAR", "d", "$"]);
+    assert!(takes(&mut c) < 1000);
+    s.stop();
+}
+
+/// A TAG field that is CASESENSITIVE finds its values as they were written, and only so.
+#[test]
+fn tags_keep_their_case_where_they_are_asked_to() {
+    let s = Server::start(Config {
+        addr: "127.0.0.1:0".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut c = Cli::new(s.addr);
+    let made = "FT.CREATE tags ON HASH PREFIX 1 t: SCHEMA a TAG CASESENSITIVE b TAG";
+    assert_eq!(c.cmd(&made.split(' ').collect::<Vec<_>>()), V::S("OK".into()));
+    c.cmd(&["HSET", "t:1", "a", "Foo", "b", "Foo"]);
+    let mut n = |q: &str| match c.cmd(&["FT.SEARCH", "tags", q, "NOCONTENT"]) {
+        V::A(l) => l[0].clone(),
+        x => x,
+    };
+    for (q, found) in [
+        ("@a:{Foo}", 1),
+        ("@a:{foo}", 0),
+        ("@a:{Fo*}", 1),
+        ("@a:{fo*}", 0),
+        ("@b:{foo}", 1),
+        ("@b:{FOO}", 1),
+    ] {
+        assert_eq!(n(q), V::I(found), "{q}");
+    }
+    s.stop();
+}
+
+/// `WAITAOF` tells what is on disk, and a client that never says who it is does not keep its place.
+#[test]
+fn what_is_on_disk_is_told_and_unknown_clients_leave() {
+    let dir = std::env::temp_dir().join(format!("kv-waitaof-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cfg = Config {
+        addr: "127.0.0.1:0".into(),
+        dir: Some(dir.clone()),
+        ..Default::default()
+    };
+    let s = Server::start(cfg).unwrap();
+    let mut c = Cli::new(s.addr);
+    c.cmd(&["SET", "a", "1"]);
+    assert_eq!(c.cmd(&["WAITAOF", "1", "0", "5000"]), V::A(vec![V::I(1), V::I(0)]));
+    assert_eq!(c.cmd(&["WAITAOF", "0", "0", "0"]), V::A(vec![V::I(1), V::I(0)]));
+    assert!(matches!(c.cmd(&["WAITAOF", "2", "0", "0"]), V::E(_)));
+    // (in a transaction it does not wait: the keys of all are locked)
+    for q in [&["MULTI"][..], &["SET", "a", "2"], &["WAITAOF", "1", "0", "0"]] {
+        c.cmd(q);
+    }
+    let t0 = std::time::Instant::now();
+    assert!(matches!(c.cmd(&["EXEC"]), V::A(_)));
+    assert!(t0.elapsed() < secs(5));
+    s.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let auth: Arc<rdb_kv::AuthFn> = Arc::new(|_: &str, p: &str| (p == "secret").then_some(true));
+    let cfg = Config {
+        addr: "127.0.0.1:0".into(),
+        auth: Some(auth),
+        maxclients: 4,
+        ..Default::default()
+    };
+    let s = Server::start(cfg).unwrap();
+    let mut known = Cli::new(s.addr);
+    assert_eq!(known.cmd(&["AUTH", "secret"]), V::S("OK".into()));
+    let _unknown: Vec<_> = (0..3).map(|_| std::net::TcpStream::connect(s.addr).unwrap()).collect();
+    until("the unknown clients have gone", || {
+        std::net::TcpStream::connect(s.addr).is_ok_and(|t| {
+            let _ = t.set_read_timeout(Some(Duration::from_millis(300)));
+            let mut b = [0u8; 1];
+            // (one that is turned away is told at once)
+            std::io::Read::read(&mut &t, &mut b).is_err()
+        })
+    });
+    assert_eq!(known.cmd(&["PING"]), V::S("PONG".into()));
+    s.stop();
+}
+
+/// A replica whose primary went while it restored a snapshot has half of its keys: they are gone once it is the primary,
+/// and what it takes then is not dropped by its next start.
+#[test]
+fn half_a_restore_does_not_outlive_the_primary() {
+    let d = tmpdir("half-primary");
+    let s = start(Some(d.clone()));
+    s.kv.set_meta("restore:half", b"1");
+    let mut c = Cli::new(s.addr);
+    c.cmd(&["SET", "a", "1"]);
+    let old = s.kv.repl.id();
+    s.kv.repl.demote();
+    s.kv.promote();
+    assert_eq!(c.cmd(&["DBSIZE"]), V::I(0));
+    // (no replica goes on from the records of before)
+    assert!(!s.kv.repl.can_continue(&old, s.kv.repl.end()));
+    until("writes are taken", || matches!(c.cmd(&["SET", "b", "1"]), V::S(_)));
+    s.stop();
+    let s = start(Some(d.clone()));
+    assert_eq!(Cli::new(s.addr).cmd(&["GET", "b"]), V::B(b"1".to_vec()));
+    s.stop();
+    let _ = std::fs::remove_dir_all(&d);
 }

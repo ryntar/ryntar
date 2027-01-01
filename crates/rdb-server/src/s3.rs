@@ -119,6 +119,9 @@ fn conf_from(client: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Clien
     };
     let read_timeout = match get("READ_TIMEOUT") {
         None => None,
+        Some(v) if crate::util::parse_duration(v.trim()) == Some(Duration::ZERO) => {
+            return Err(format!("{prefix}READ_TIMEOUT must be more than zero"))
+        }
         Some(v) => Some(crate::util::parse_duration(v.trim()).ok_or(format!("{prefix}READ_TIMEOUT is not a time"))?),
     };
     let max_retries = match get("MAX_RETRIES") {
@@ -130,13 +133,14 @@ fn conf_from(client: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Clien
                 .min(50),
         ),
     };
+    let set = |k: &str| env(k).filter(|v| !v.trim().is_empty());
     Ok(ClientConf {
         creds,
         endpoint: get("ENDPOINT").map(|v| v.trim().to_string()),
         region: get("REGION")
             .or_else(|| {
                 (client == "default")
-                    .then(|| env("AWS_REGION").or_else(|| env("AWS_DEFAULT_REGION")))
+                    .then(|| set("AWS_REGION").or_else(|| set("AWS_DEFAULT_REGION")))
                     .flatten()
             })
             .map(|v| v.trim().to_string()),
@@ -182,7 +186,9 @@ fn kept_conf(client: &str, env: &dyn Fn(&str) -> Option<String>) -> EsResult<Cli
             ))
         }
     };
-    m.insert(client.to_string(), (Some(Instant::now()), c.clone()));
+    if c.creds.is_some() {
+        m.insert(client.to_string(), (Some(Instant::now()), c.clone()));
+    }
     Ok(c)
 }
 
@@ -399,6 +405,7 @@ fn failed(status: u16, resp: ureq::Response) -> Fail {
 struct Inner {
     t: Target,
     agent: ureq::Agent,
+    fresh: ureq::Agent,
     /// where requests go: the origin, with the bucket in the host name unless `path_style`
     base: String,
     host: String,
@@ -407,8 +414,9 @@ struct Inner {
 #[derive(Clone)]
 pub struct S3Store(Arc<Inner>);
 
-/// One HTTP client for each read timeout: its connections are kept from request to request.
-static AGENTS: LazyLock<Mutex<HashMap<Duration, ureq::Agent>>> = LazyLock::new(Default::default);
+/// One HTTP client for each read timeout, whose connections are kept from request to request (`true`), and one that makes
+/// a new one for each object that is read, see [`crate::objstore::has_no_end`].
+static AGENTS: LazyLock<Mutex<HashMap<(Duration, bool), ureq::Agent>>> = LazyLock::new(Default::default);
 
 /// Drops the kept connections and the configurations of the clients: the server has stopped.
 pub fn reset() {
@@ -416,14 +424,15 @@ pub fn reset() {
     CONFS.lock().unwrap_or_else(|p| p.into_inner()).clear();
 }
 
-fn agent(read_timeout: Duration) -> ureq::Agent {
+fn agent(read_timeout: Duration, keep: bool) -> ureq::Agent {
     let mut m = AGENTS.lock().unwrap_or_else(|p| p.into_inner());
-    m.entry(read_timeout)
+    m.entry((read_timeout, keep))
         .or_insert_with(|| {
             ureq::AgentBuilder::new()
                 .timeout_connect(Duration::from_secs(10))
                 .timeout_read(read_timeout)
                 .timeout_write(read_timeout)
+                .max_idle_connections(if keep { 100 } else { 0 })
                 .max_idle_connections_per_host(16)
                 // a signed request is good for its own host only: a redirect is an error that names the region
                 .redirects(0)
@@ -448,7 +457,8 @@ impl S3Store {
             format!("{}.{authority}", t.bucket)
         };
         S3Store(Arc::new(Inner {
-            agent: agent(t.read_timeout),
+            agent: agent(t.read_timeout, true),
+            fresh: agent(t.read_timeout, false),
             base: format!("{scheme}://{host}"),
             host,
             t,
@@ -506,8 +516,13 @@ impl S3Store {
         } else {
             format!("{}{path}?{q}", i.base)
         };
-        let r = i.agent.request(method, &url).set("Authorization", &auth);
-        let mut r = crate::objstore::ending(r, i.t.read_timeout, body.len());
+        // (an object may be of any size)
+        let mut r = if method == "GET" && !key.is_empty() && crate::objstore::has_no_end() {
+            i.fresh.get(&url)
+        } else {
+            crate::objstore::ending(i.agent.request(method, &url), i.t.read_timeout, body.len())
+        };
+        r = r.set("Authorization", &auth);
         for (k, v) in signed.iter().filter(|(k, _)| k != "host") {
             r = r.set(k, v);
         }
@@ -590,7 +605,7 @@ impl S3Store {
             unavailable(format!(
                 "{}: unavailable after {} attempts: {last}",
                 name(),
-                self.0.t.retries + 1
+                n.min(self.0.t.retries) + 1
             )),
         ))
     }
@@ -866,6 +881,9 @@ impl Read for Resuming {
                 Ok(Some((_, _, r))) => self.cur = Some(r),
                 Ok(None) => return Err(std::io::Error::other("the object was deleted during the download")),
                 Err(Fail::Retry(_)) => {}
+                Err(Fail::Status(403, ..)) if self.fails < self.st.0.t.retries.min(3) => {
+                    read_again(&self.st.0.t.client)
+                }
                 Err(e) => return Err(std::io::Error::other(e.text())),
             }
         }

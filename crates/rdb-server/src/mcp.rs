@@ -37,7 +37,9 @@ const MAX_RESULT: usize = 4 << 20;
 const MAX_ERROR: usize = 64 << 10;
 const MAX_BATCH: usize = 100;
 /// Bytes of a program.
-const MAX_CODE: usize = 1 << 20;
+/// The compiler of the interpreter looks at no clock, and some of its passes go over all names for each use of one: what is
+/// this long is compiled within a moment, whatever is in it.
+const MAX_CODE: usize = 64 << 10;
 /// Bytes of the id of a message: each answer has a copy of it.
 const MAX_ID: usize = 1024;
 /// The bytes of all log lines together; what is past them is cut.
@@ -94,6 +96,9 @@ pub fn http(core: &Arc<Core>, req: &Request, caller: Option<Arc<Caller>>) -> Res
     if req.method != "POST" {
         // (no server-sent event stream: every answer is the response to its POST)
         return Response::json(405, b"{\"error\":\"POST JSON-RPC messages to /_mcp\"}".to_vec());
+    }
+    if !VERSIONS.contains(&req.header("mcp-protocol-version").unwrap_or(PROTOCOL)) {
+        return out(400, &rpc_error(&J::Null, -32600, "unsupported MCP-Protocol-Version"));
     }
     let msg = match crate::api::guarded_reading(|| Ok(crate::jsonin::from_slice::<J>(&req.body))) {
         Ok(Ok(m)) => m,
@@ -186,7 +191,9 @@ fn message(core: &Arc<Core>, cfg: &McpConfig, db: &Database, role: Role, limits:
         "tools/list" => json!({"tools": tools(cfg)}),
         "tools/call" => match p["name"].as_str() {
             Some("run") => {
-                let code = p["arguments"]["code"].as_str().unwrap_or("");
+                let Some(code) = p["arguments"]["code"].as_str() else {
+                    return Some(rpc_error(&id, -32602, "[code] must be a string"));
+                };
                 if code.len() > MAX_CODE {
                     let why = format!("[code] is {} bytes, more than {MAX_CODE}", code.len());
                     return Some(rpc_error(&id, -32602, why));
@@ -230,6 +237,8 @@ fn tools(cfg: &McpConfig) -> J {
     - index(index, doc, id?) -> writes a document\n\
     - redis(cmd, ...args) -> reply of a Redis command\n\
     - console.log(...) -> lines returned with the result\n\
+    Numbers are doubles: whole ones beyond 2^53 lose their last digits, so keep such ids as strings. Programs are at \
+    most 64 KB long.\n\
     Limits per call: {} ms, {} MB of interpreter memory, {} operations. The caller's permissions apply to every \
     operation. Example: const r = search('logs', {{size: 0, aggs: {{t: {{terms: {{field: 'status'}}}}}}}}); \
     redis('SET', 'last', JSON.stringify(r.aggregations)); return r.aggregations.t.buckets;",

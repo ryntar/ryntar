@@ -40,7 +40,8 @@ pub enum Fun {
     /// `g(f(x))`
     Chain(V, V),
     /// one after the other, of the same
-    Both(V, V),
+    /// (what the first is: it may be one of these itself, and so on)
+    Both(V, V, Face),
     And(V, V),
     Or(V, V),
     Not(V),
@@ -63,7 +64,7 @@ impl Fun {
         match self {
             Fun::Closure { taken, .. } => taken.iter().for_each(|t| f(&t.1)),
             Fun::Bound(a, ..) | Fun::Reversed(a) | Fun::Not(a) | Fun::Equal(a) | Fun::Best(_, a) => f(a),
-            Fun::Then(a, b) | Fun::Chain(a, b) | Fun::Both(a, b) | Fun::And(a, b) | Fun::Or(a, b) => {
+            Fun::Then(a, b) | Fun::Chain(a, b) | Fun::Both(a, b, _) | Fun::And(a, b) | Fun::Or(a, b) => {
                 f(a);
                 f(b);
             }
@@ -86,6 +87,7 @@ impl Fun {
             Fun::And(..) | Fun::Or(..) | Fun::Not(_) | Fun::Equal(_) | Fun::Matches(_) => {
                 table().full("java.util.function.Predicate").class()
             }
+            Fun::Both(.., face) => *face,
             _ => None,
         }
     }
@@ -220,7 +222,8 @@ pub fn is(v: &V, ty: Ty) -> bool {
         return *t == ty || ty.1 == 1 && ty.0 == usual().object.0 && types::Ty(t.0, t.1 - 1).prim().is_none();
     }
     if let (V::Fn(f), Some(c)) = (v, ty.class()) {
-        return c.fun.is_some() && f.borrow().face().is_none_or(|x| std::ptr::eq(x, c));
+        let fits = |x: &'static Class| std::ptr::eq(x, c) || table().extends(table().full(x.name), ty);
+        return c.fun.is_some() && f.borrow().face().is_none_or(fits);
     }
     table().extends(class(v), ty)
 }
@@ -342,10 +345,10 @@ fn null_def(name: &str) -> EsError {
 }
 
 /// `===`
-pub fn identical(a: &V, b: &V) -> bool {
+pub fn identical(a: &V, b: &V) -> EsResult<bool> {
     // (Java keeps one object of each small number)
     let small = |i: i64| (-128..128).contains(&i);
-    match (a, b) {
+    Ok(match (a, b) {
         (V::Null, V::Null) => true,
         (V::Bool(x), V::Bool(y)) => x == y,
         (V::I32(x), V::I32(y)) => x == y && small(*x as i64),
@@ -353,12 +356,17 @@ pub fn identical(a: &V, b: &V) -> bool {
         (V::I16(x), V::I16(y)) => x == y && small(*x as i64),
         (V::I8(x), V::I8(y)) => x == y,
         (V::Char(x), V::Char(y)) => x == y && *x < 128,
-        (V::Str(x), V::Str(y)) => Rc::ptr_eq(x, y) || x == y,
+        (V::Str(x), V::Str(y)) if Rc::ptr_eq(x, y) => true,
+        (V::Str(x), V::Str(y)) if x.len() == y.len() => {
+            work_checked(1 + x.len() / PIECE)?;
+            x == y
+        }
+        (V::Str(_), V::Str(_)) => false,
         (V::Time(x), V::Time(y)) => Rc::ptr_eq(x, y),
         (V::Fn(x), V::Fn(y)) => x.same(y),
         (V::View(..), _) | (_, V::View(..)) => false,
         _ => a.home().is_some() && a.home() == b.home(),
-    }
+    })
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -563,7 +571,7 @@ fn may_be(of: Ty, param: Ty) -> bool {
             of == usual().object
                 || (0..9).any(|i| of == types::known().boxes[i] && i > 0) && of.takes(of) && {
                     let a = types::known().boxes.iter().position(|x| *x == of).unwrap_or(0);
-                    a <= b as usize
+                    a == b as usize || (2..b as usize).contains(&a) && b != Prim::Char
                 }
                 || boxed(b) != of && of.takes(boxed(b))
         }
@@ -996,8 +1004,9 @@ fn no_setter(v: &V, name: &str) -> EsError {
 
 /// `new int[2][3]`
 pub fn array(ty: Ty, sizes: &[V]) -> EsResult<V> {
+    super::stack()?;
     let n = sizes.first().and_then(num::int).unwrap_or(0);
-    if n < 0 {
+    if let Some(n) = sizes.iter().filter_map(num::int).find(|n| *n < 0) {
         return Err(thrown("negative_array_size_exception", n.to_string()));
     }
     let n = n as usize;
@@ -1094,7 +1103,7 @@ pub fn java(run: &mut Run, f: &Fun, a: &[V]) -> EsResult<V> {
             let v = run.call(f, a)?;
             run.call(g, &[v])?
         }
-        Fun::Both(f, g) => {
+        Fun::Both(f, g, _) => {
             run.call(f, a)?;
             run.call(g, a)?
         }
@@ -1112,7 +1121,8 @@ pub fn java(run: &mut Run, f: &Fun, a: &[V]) -> EsResult<V> {
             }
         }
         Fun::Matches(re) => {
-            let s = a.first().unwrap_or(&V::Null).text()?;
+            let s = a.first().filter(|s| !matches!(s, V::Null));
+            let s = s.ok_or_else(no_text)?.text()?;
             V::Bool(regex::Matcher::new(re.clone(), &s)?.find()?)
         }
         Fun::Closure { .. } | Fun::Own(..) => V::Null,

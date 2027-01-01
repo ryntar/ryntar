@@ -6,11 +6,14 @@
 //! is. A plan changes nothing, so it does not matter how far it came.
 use super::ir::{Conv, Op, Rel, St, Stk, Xk, N, X};
 use super::lib;
+use super::table::Table;
 use super::time::Time;
-use super::types::{Member, Prim};
-use super::{check_made, grown, types, Kind, Name, Program, LOOK, MADE, V};
+use super::types::{Member, Prim, Ty};
+use super::{call, check_made, grown, types, Kind, Name, Program, LOOK, MADE, V};
 use crate::tz::Zone;
+use std::cell::RefCell;
 use std::cmp::Ordering;
+use std::fmt::Write;
 use std::rc::Rc;
 
 /// A value that is no object.
@@ -153,6 +156,26 @@ pub enum Plan {
     Value(Node),
     /// `state.x.add(value)`, all the script does: the variable (by its place), and the name
     Add(usize, Rc<str>, Node),
+    /// the value goes into what a map of the state has for a key
+    Group(Box<Group>),
+}
+
+/// `s = state.x.get(key); if (s == null) { .. } s.add(value)`, or the same by `containsKey` or `computeIfAbsent`: how a
+/// script groups. A row whose key is new is one for the interpreter, which makes what is not there; so it does not matter
+/// here how the script does that.
+pub struct Group {
+    var: usize,
+    name: Rc<str>,
+    key: Word,
+    /// the type of the variable it is in, where not everything is of it that can be added to
+    ty: Option<Ty>,
+    value: Node,
+}
+
+/// A key: a value, or a text that is put together of some.
+enum Word {
+    One(Node),
+    Of(Vec<Node>, RefCell<String>),
 }
 
 /// The most nodes of a plan. (A variable is written out where it is used.)
@@ -181,7 +204,12 @@ impl Plan {
             left: MOST,
         };
         if let ([St { k: Stk::Expr(x), .. }], "void") = (prog.body(), prog.context().ret) {
-            return m.add(x);
+            if let Some(p) = m.add(x) {
+                return Some(p);
+            }
+        }
+        if prog.context().ret == "void" {
+            return m.group(prog.body());
         }
         m.block(prog.body(), &[]).map(Plan::Value)
     }
@@ -192,7 +220,33 @@ impl Plan {
         match self {
             Plan::Value(n) => n.eval(row, vars),
             Plan::Add(var, name, n) => Plan::put(*var, name, n, row, vars),
+            Plan::Group(g) => g.put(row, vars),
         }
+    }
+
+    /// Adds what rows have in a field to a set, when that is all the script does: the set is looked for once. `go` goes to a
+    /// row. It ends at the row it has no answer for, and gives how many it did.
+    #[inline(never)]
+    pub fn add_all(&self, row: &impl Row, vars: &[(Name, V)], rows: &[u32], go: impl Fn(u32)) -> usize {
+        let Plan::Add(var, name, Node::First(field)) = self else {
+            return 0;
+        };
+        let V::Map(m) = &vars[*var].1 else { return 0 };
+        let m = m.borrow();
+        let Some(V::Set(s)) = m.get(name) else { return 0 };
+        if s.kind() != Kind::Usual {
+            return 0;
+        }
+        let Ok(mut s) = s.changing() else { return 0 };
+        let one = |r: &u32| {
+            go(*r);
+            // (a field without a value is an error of the interpreter's)
+            match row.first(*field)? {
+                P::Null => None,
+                v => put_in(&mut s, v),
+            }
+        };
+        rows.iter().map(one).take_while(Option::is_some).count()
     }
 
     /// (apart from [`Plan::run`], which is a part of the loop over the rows)
@@ -201,43 +255,100 @@ impl Plan {
         let V::Map(m) = &vars[var].1 else { return None };
         let m = m.borrow();
         let v = n.eval(row, vars)?;
-        match m.get(name)? {
-            V::Set(s) if s.kind() == Kind::Usual => {
-                let mut s = s.changing().ok()?;
-                let key = match v {
-                    P::Text(t) if s.get(t).is_some() => return Some(P::Null),
-                    P::Long(n) if s.has_long(n) => return Some(P::Null),
-                    v => v.value().key().ok()?,
-                };
-                // (a sorted one compares it with those there)
-                s.takes(&key, true).ok()?;
-                grown(s.len(), "set").ok()?;
-                s.insert(key, ());
-            }
-            V::List(l) if l.kind() == Kind::Usual => {
-                grown(l.borrow().len(), "list").ok()?;
-                let v = v.value();
-                l.putting(false, [&v]).ok()?.push(v);
-            }
-            _ => return None,
+        into(m.get(name)?, v)
+    }
+}
+
+/// Adds a value to a set.
+#[inline]
+fn put_in(s: &mut Table<()>, v: Plain) -> Option<()> {
+    let key = match v {
+        P::Text(t) if s.get(t).is_some() => return Some(()),
+        P::Long(n) if s.has_long(n) => return Some(()),
+        v => v.value().key().ok()?,
+    };
+    // (a sorted one compares it with those there)
+    s.takes(&key, true).ok()?;
+    grown(s.len(), "set").ok()?;
+    s.insert(key, ());
+    looked()
+}
+
+/// (what a script makes is looked at now and then, as in a step of it)
+#[inline]
+fn looked() -> Option<()> {
+    let (_, all) = MADE.get();
+    if all > LOOK {
+        check_made().ok()?;
+    }
+    Some(())
+}
+
+/// Adds a value to a set or a list.
+#[inline]
+fn into<'a>(to: &V, v: Plain) -> Option<Plain<'a>> {
+    match to {
+        V::Set(s) if s.kind() == Kind::Usual => {
+            put_in(&mut *s.changing().ok()?, v)?;
         }
-        // (what a script makes is looked at now and then, as in a step of it)
-        let (_, all) = MADE.get();
-        if all > LOOK {
-            check_made().ok()?;
+        V::List(l) if l.kind() == Kind::Usual => {
+            grown(l.borrow().len(), "list").ok()?;
+            let v = v.value();
+            l.putting(false, [&v]).ok()?.push(v);
+            looked()?;
         }
-        Some(P::Null)
+        _ => return None,
+    }
+    Some(P::Null)
+}
+
+impl Group {
+    /// (nothing is changed before all of it is known)
+    #[inline(never)]
+    fn put<'a>(&'a self, row: &'a impl Row, vars: &'a [(Name, V)]) -> Option<Plain<'a>> {
+        let V::Map(m) = &vars[self.var].1 else { return None };
+        let m = m.borrow();
+        let V::Map(m) = m.get(&self.name)? else { return None };
+        if m.kind() != Kind::Usual {
+            return None;
+        }
+        let m = m.borrow();
+        let to = match &self.key {
+            Word::One(n) => match n.eval(row, vars)? {
+                P::Text(t) => m.get(t)?,
+                v => m.at(&v.value().key().ok()?)?,
+            },
+            Word::Of(parts, text) => {
+                let mut text = text.borrow_mut();
+                text.clear();
+                for n in parts {
+                    match n.eval(row, vars)? {
+                        P::Text(t) => text.push_str(t),
+                        P::Int(i) => write!(text, "{i}").ok()?,
+                        P::Long(i) => write!(text, "{i}").ok()?,
+                        P::Bool(b) => text.push_str(if b { "true" } else { "false" }),
+                        _ => return None,
+                    }
+                }
+                m.get(text.as_str())?
+            }
+        };
+        if self.ty.is_some_and(|ty| !call::is(to, ty)) {
+            return None;
+        }
+        into(to, self.value.eval(row, vars)?)
     }
 }
 
 impl<'a> Maker<'a> {
     fn add(&mut self, x: &'a X) -> Option<Plan> {
-        let (of, [v]) = (match &x.k {
-            Xk::CallDef(of, name, args, ..) if &**name == "add" => (of, &args[..]),
-            _ => return None,
-        }) else {
-            return None;
-        };
+        let (of, [v]) = called(x, "add")? else { return None };
+        let (var, name) = self.kept(of)?;
+        Some(Plan::Add(var, name, self.node(v)?))
+    }
+
+    /// `state.x`: the variable (by its place), and the name.
+    fn kept(&self, of: &'a X) -> Option<(usize, Rc<str>)> {
         let (m, name) = match &of.k {
             Xk::Get(m, name, _) => (m, name),
             Xk::At(m, i, _) | Xk::MapAt(m, i) => match &i.bare().k {
@@ -254,10 +365,143 @@ impl<'a> Maker<'a> {
             .vars
             .iter()
             .position(|v| v.0 == *slot && matches!(v.1, V::Map(_)))?;
-        Some(Plan::Add(var, name.clone(), self.node(v)?))
+        Some((var, name.clone()))
+    }
+
+    /// What a variable of the script was given, if it is one.
+    fn behind(&self, x: &'a X) -> &'a X {
+        let mut x = x.bare();
+        while let Xk::Local(s, _) = &x.k {
+            match self.own.iter().rev().find(|o| o.0 == *s) {
+                Some(o) => x = o.1.bare(),
+                None => break,
+            }
+        }
+        x
+    }
+
+    /// The same of a map, which may be in a variable that says so.
+    fn map(&self, x: &'a X) -> Option<(usize, Rc<str>)> {
+        let mut x = self.behind(x);
+        while let Xk::Conv(Conv::Class(t), a) = &x.k {
+            if &*t.name() != "java.util.Map" {
+                return None;
+            }
+            x = self.behind(a);
+        }
+        self.kept(x)
+    }
+
+    /// See [`Group`].
+    fn group(&mut self, body: &'a [St]) -> Option<Plan> {
+        let (St { k: Stk::Expr(last), .. }, body) = body.split_last()? else {
+            return None;
+        };
+        // what an `if` was about: the variable that is null, or the map and the variable that is no key of it
+        let mut none = None;
+        let mut asked: Option<(&'a X, Name)> = None;
+        for (i, s) in body.iter().enumerate() {
+            match &s.k {
+                Stk::Let(slot, x) => {
+                    // (one that nobody asks for may be an error; what asks for another is asked for itself)
+                    let later = body[i + 1..]
+                        .iter()
+                        .any(|s| matches!(&s.k, Stk::Let(_, x) if first_of(x, *slot)));
+                    if self.own.len() >= 64 || self.own.iter().any(|o| o.0 == *slot) || !later && !first_of(last, *slot)
+                    {
+                        return None;
+                    }
+                    self.own.push((*slot, x));
+                }
+                Stk::If(c, _, other) if other.is_empty() && none.is_none() && asked.is_none() => match &c.bare().k {
+                    Xk::Cmp(Rel::Eq, _, a, b) | Xk::Same(false, a, b) => {
+                        let (Xk::Local(s, _), Xk::Lit(V::Null)) = (&a.bare().k, &b.bare().k) else {
+                            return None;
+                        };
+                        none = Some(*s);
+                    }
+                    Xk::Not(a) => {
+                        let (of, [k]) = called(truth(a), "containsKey")? else {
+                            return None;
+                        };
+                        let Xk::Local(k, _) = &k.bare().k else { return None };
+                        asked = Some((of, *k));
+                    }
+                    _ => return None,
+                },
+                _ => return None,
+            }
+        }
+        let (of, [value]) = called(last, "add")? else {
+            return None;
+        };
+        if none.is_some_and(|s| !matches!(&of.bare().k, Xk::Local(l, _) if *l == s)) {
+            return None;
+        }
+        let (mut of, mut ty) = (self.behind(of), None);
+        while let Xk::Conv(Conv::Class(t), a) = &of.k {
+            if ty.replace(*t).is_some() {
+                return None;
+            }
+            of = self.behind(a);
+        }
+        // (the map is asked for the same key: a variable is given a value once)
+        let same = |k: &X| asked.is_none_or(|(_, s)| matches!(&k.bare().k, Xk::Local(l, _) if *l == s));
+        let (map, key) = match (called(of, "get"), called(of, "computeIfAbsent"), &of.k) {
+            (Some((m, [k])), ..) if same(k) => (m, k),
+            (_, Some((m, [k, f])), _) if matches!(&f.bare().k, Xk::Lambda(c, ..) if c.params.len() == 1) => (m, k),
+            (None, None, Xk::At(m, k, _) | Xk::MapAt(m, k)) if same(k) => (&**m, &**k),
+            _ => return None,
+        };
+        let (var, name) = self.map(map)?;
+        if let Some((m, _)) = asked {
+            if self.map(m)? != (var, name.clone()) {
+                return None;
+            }
+        }
+        Some(Plan::Group(Box::new(Group {
+            var,
+            name,
+            key: self.word(key)?,
+            ty: ty.filter(|t| !matches!(&*t.name(), "java.util.Set" | "java.util.Collection")),
+            value: self.node(value)?,
+        })))
+    }
+
+    fn word(&mut self, x: &'a X) -> Option<Word> {
+        let mut parts = Vec::new();
+        Some(match self.parts(x, false, &mut parts)? {
+            true => Word::Of(parts, RefCell::default()),
+            false => Word::One(parts.pop()?),
+        })
+    }
+
+    /// The parts of a text; whether it is one that is made. `text`: it is a part of one.
+    fn parts(&mut self, x: &'a X, text: bool, out: &mut Vec<Node>) -> Option<bool> {
+        self.left = self.left.checked_sub(1)?;
+        let x = self.behind(x);
+        match &x.k {
+            Xk::Cat(a, b) => {
+                self.parts(a, true, out)?;
+                self.parts(b, true, out)?;
+                return Some(true);
+            }
+            Xk::Static(m, args) if m.name == "valueOf" && lib::class_of(m) == "java.lang.String" => {
+                let [a] = &args[..] else { return None };
+                self.parts(a, true, out)?;
+                return Some(true);
+            }
+            Xk::Conv(Conv::Text(_), a) if !text && matches!(self.behind(a).k, Xk::Cat(..) | Xk::Static(..)) => {
+                return self.parts(a, text, out);
+            }
+            _ => out.push(self.node(x)?),
+        }
+        Some(text)
     }
 
     fn block(&mut self, l: &'a [St], after: &[&'a [St]]) -> Option<Node> {
+        // (a call for each variable, and for each end of a branch)
+        self.left = self.left.checked_sub(1)?;
         let Some((s, rest)) = l.split_first() else {
             let (next, after) = after.split_last()?;
             return self.block(next, after);
@@ -559,6 +803,23 @@ impl<'a> Maker<'a> {
     }
 }
 
+/// A call of a method by its name, whatever is known of what it is of: that, and the arguments.
+fn called<'a>(x: &'a X, method: &str) -> Option<(&'a X, &'a [X])> {
+    match &x.bare().k {
+        Xk::CallDef(of, name, args, ..) if &**name == method => Some((of, args)),
+        Xk::Call(of, m, args) if m.name == method => Some((of, args)),
+        _ => None,
+    }
+}
+
+/// A condition without the cast of what has no known type.
+fn truth(x: &X) -> &X {
+    match &x.bare().k {
+        Xk::Conv(Conv::Def(Prim::Bool, ..) | Conv::To(Prim::Bool), a) => a.bare(),
+        _ => x.bare(),
+    }
+}
+
 /// Whether the value of an expression cannot be had without the variable.
 fn first_of(x: &X, slot: Name) -> bool {
     match &x.k {
@@ -567,7 +828,8 @@ fn first_of(x: &X, slot: Name) -> bool {
             first_of(a, slot)
         }
         Xk::And(a, _) | Xk::Or(a, _) | Xk::Elvis(a, _) => first_of(a, slot),
-        Xk::Math(_, _, a, b) | Xk::Cmp(_, _, a, b) => first_of(a, slot) || first_of(b, slot),
+        Xk::Math(_, _, a, b) | Xk::Cmp(_, _, a, b) | Xk::Cat(a, b) => first_of(a, slot) || first_of(b, slot),
+        Xk::At(a, b, _) | Xk::MapAt(a, b) => first_of(a, slot) || first_of(b, slot),
         Xk::Call(a, _, l) | Xk::CallDef(a, _, l, ..) => first_of(a, slot) || l.iter().any(|x| first_of(x, slot)),
         Xk::Static(_, l) => l.iter().any(|x| first_of(x, slot)),
         _ => false,
@@ -818,6 +1080,9 @@ impl Node {
             Node::SqlCmp(rel, a, b) => match (get(a)?, get(b)?) {
                 (P::Null, _) | (_, P::Null) => P::Null,
                 (P::Num(x), P::Num(y)) if x.is_nan() || y.is_nan() => return None,
+                (a, b) if matches!(both(N::Def, a, b), Some(N::Double)) => {
+                    P::Bool(holds(*rel, Some(super::num::order(a.real()?, b.real()?))))
+                }
                 (a, b) => P::Bool(holds(*rel, order(N::Def, a, b)?)),
             },
             Node::SqlLength(a) => match get(a)? {

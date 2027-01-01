@@ -84,7 +84,8 @@ fn parse_dir(path: &str, b: &[u8]) -> Result<Dir> {
 const PIECE: u64 = 4 << 20;
 
 /// Writes `{base}.pack` from the files `{base}.{suffix}` of `suffixes` that exist, then deletes them; the
-/// number of files packed. Through a temporary file and a rename: a pack is whole or absent.
+/// number of files packed. Through a temporary file and a rename: a pack is whole or absent. The files may be written
+/// without making them durable ([`Storage::create_scratch`]): a file that stays alone is written anew.
 pub fn write_pack(st: &dyn Storage, base: &str, suffixes: &[String]) -> Result<usize> {
     let mut members: Vec<(&String, u64)> = Vec::new();
     for s in suffixes {
@@ -92,6 +93,30 @@ pub fn write_pack(st: &dyn Storage, base: &str, suffixes: &[String]) -> Result<u
         if st.exists(&p)? {
             members.push((s, st.size(&p)?));
         }
+    }
+    // (piece by piece: a member may be larger than the memory there is)
+    // (opened for this alone: a storage keeps the files open it is asked to read from, and there may be thousands)
+    let copy = |p: &str, len: u64, w: &mut dyn StorageWrite| -> Result<()> {
+        let own = st.open_read(p)?;
+        let mut off = 0;
+        while off < len {
+            let n = (len - off).min(PIECE);
+            let piece = match &own {
+                Some(f) => f.read_at(off, n as usize)?,
+                None => st.read_at(p, off, n as usize)?,
+            };
+            w.write_all(&piece)?;
+            off += n;
+        }
+        Ok(())
+    };
+    if let [(s, len)] = members[..] {
+        let path = format!("{base}.{s}");
+        let tmp = format!("{path}.tmp");
+        let mut w = st.create(&tmp)?;
+        copy(&path, len, &mut *w)?;
+        w.finish()?;
+        st.rename_unsynced(&tmp, &path)?;
     }
     if members.len() < 2 {
         return Ok(0);
@@ -107,20 +132,7 @@ pub fn write_pack(st: &dyn Storage, base: &str, suffixes: &[String]) -> Result<u
         let pad = (ALIGN - at % ALIGN) % ALIGN;
         w.write_all(&zeros[..pad as usize])?;
         at += pad;
-        // (piece by piece: a member may be larger than the memory there is)
-        // (opened for this alone: a storage keeps the files open it is asked to read from, and there may be thousands)
-        let p = format!("{base}.{s}");
-        let own = st.open_read(&p)?;
-        let mut off = 0;
-        while off < *len {
-            let n = (len - off).min(PIECE);
-            let piece = match &own {
-                Some(f) => f.read_at(off, n as usize)?,
-                None => st.read_at(&p, off, n as usize)?,
-            };
-            w.write_all(&piece)?;
-            off += n;
-        }
+        copy(&format!("{base}.{s}"), *len, &mut *w)?;
         dir.extend_from_slice(&(s.len() as u16).to_le_bytes());
         dir.extend_from_slice(s.as_bytes());
         dir.extend_from_slice(&at.to_le_bytes());
@@ -149,6 +161,9 @@ struct Slice {
 }
 
 impl Mapped for Slice {
+    fn failed(&self) -> bool {
+        self.m.failed()
+    }
     fn bytes(&self) -> &[u8] {
         &self.m.bytes()[self.off..self.off + self.len]
     }
@@ -231,6 +246,12 @@ impl<S: Storage> PackFs<S> {
         if suffix == EXT || suffix.ends_with(".tmp") {
             return Ok(None);
         }
+        let pack = self.pack_of(base)?;
+        Ok(pack.and_then(|p| p.1.get(suffix).map(|&(o, l)| (p.0.clone(), o, l))))
+    }
+
+    /// The pack of a segment.
+    fn pack_of(&self, base: &str) -> Result<Option<Pack>> {
         let (known, forgotten) = {
             let packs = self.packs.read().unwrap_or_else(|p| p.into_inner());
             (packs.of.get(base).cloned(), packs.forgotten)
@@ -256,7 +277,7 @@ impl<S: Storage> PackFs<S> {
                 p
             }
         };
-        Ok(pack.and_then(|p| p.1.get(suffix).map(|&(o, l)| (p.0.clone(), o, l))))
+        Ok(pack)
     }
 
     /// `path` is a file of its own: it wins over a member of the same name.
@@ -287,7 +308,11 @@ impl<S: Storage> Storage for PackFs<S> {
                     return Err(corrupt(path, "read past the end"));
                 }
                 let a = (off + offset) as usize;
-                return Ok(m.bytes()[a..a + len].to_vec());
+                let out = m.bytes()[a..a + len].to_vec();
+                if m.failed() {
+                    return Err(corrupt(path, "a part of it cannot be read from the disk"));
+                }
+                return Ok(out);
             }
         }
         self.inner.read_at(path, offset, len)
@@ -319,6 +344,10 @@ impl<S: Storage> Storage for PackFs<S> {
         self.forget(path);
         self.inner.create(path)
     }
+    fn create_small(&self, path: &str) -> Result<Box<dyn StorageWrite>> {
+        self.forget(path);
+        self.inner.create_small(path)
+    }
     fn create_scratch(&self, path: &str) -> Result<Box<dyn StorageWrite>> {
         self.inner.create_scratch(path)
     }
@@ -340,8 +369,16 @@ impl<S: Storage> Storage for PackFs<S> {
     fn list(&self, dir: &str) -> Result<Vec<String>> {
         self.inner.list(dir)
     }
+    fn remove_empty(&self, dir: &str) {
+        self.inner.remove_empty(dir)
+    }
     fn packs(&self) -> bool {
         true
+    }
+    fn packed(&self, base: &str) -> Result<Vec<String>> {
+        Ok(self
+            .pack_of(base)?
+            .map_or(Vec::new(), |p| p.1.keys().cloned().collect()))
     }
     fn lock_exclusive(&self, path: &str) -> Result<Box<dyn std::any::Any + Send + Sync>> {
         self.inner.lock_exclusive(path)
@@ -366,6 +403,9 @@ mod tests {
         assert_eq!(st.map("d/seg-1.vx3").unwrap().bytes(), &[1u8; 5000][..]);
         assert_eq!(st.read_all("d/seg-1.tx2c").unwrap(), b"text");
         assert_eq!(st.size("d/seg-1.tx2c").unwrap(), 4);
+        let mut members = st.packed("d/seg-1").unwrap();
+        members.sort();
+        assert_eq!(members, ["tx2c", "vx3"]);
         assert!(st.exists("d/seg-1.vx3").unwrap() && !st.exists("d/seg-1.gx1").unwrap());
         assert_eq!(st.read_all("d/seg-1.seg").unwrap(), b"core");
         // (a member starts at a multiple of 4096 in the pack)

@@ -31,7 +31,8 @@ run the cluster over an encrypted transport (service-mesh mTLS, WireGuard).
 ## TLS
 
 Off by default. With a certificate the port speaks HTTPS only (HTTP/1.1 over TLS 1.2 or 1.3); there is no second
-plain port.
+plain port for it. The Redis port (`--kv-addr`, off by default) has no TLS: passwords and data go over it in clear, also
+between the nodes (see [kv.md](kv.md)).
 
 | flag | variable | |
 |---|---|---|
@@ -74,6 +75,8 @@ Optional. Without credentials the client API is open — the same as Elasticsear
   * `write` — `read` plus document writes (index, bulk, update, delete, by-query, refresh); a write may create its
     index;
   * `admin` — everything: index and alias management, mappings, settings, snapshots, cluster APIs.
+  The file is read once, at the start: after a change of it the nodes have to be restarted (with the Helm chart: change
+  `podAnnotations`). Users that come and go are better kept in the database, see below.
 * `RYNTAR_PASSWORD` (or `RYNTAR_PASSWORD_FILE`): password of the built-in `elastic` user with the `admin` role,
   the same convention as the Elasticsearch image.
 
@@ -97,7 +100,7 @@ dashboard:read;write=dashboard-state:...
 Give a client `monitor` too if it calls `GET /` (`info()` and `ping()` of the official clients) or `_cat/indices`: as in
 Elasticsearch these are refused without a right on the cluster.
 
-Files with one role per line mean what they meant. Servers before this version refuse a line with index roles.
+Files with one role per line mean what they meant. Servers before 1.1 refuse a line with index roles.
 
 A program that embeds the server writes `Credential::new(name, secret, Role::None).on(Role::Read, ["catalog"])`. The
 `Database` of a request has the permissions of its client. A route needs its role everywhere, so for clients with
@@ -181,14 +184,15 @@ POST /_security/api_key
   invalidate the keys of who leaves (`DELETE /_security/api_key` with `username` and `realm_name`).
 * The secret (128 random bits) is shown once. The server keeps its hash with SHA-256 and a salt of its own.
 * An invalidated or expired key is refused from the next request on; in a cluster, on a node that is behind the others, a
-  moment later. A week after its end it is removed when another key is made.
+  moment later. A week after its end it is removed when another key is made, and earlier if that key needs the room.
 * Every user of the credentials file and of the API can own keys. Who may manage which is decided by the cluster
   privileges `manage_own_api_key`, `manage_api_key`, `read_security`, `grant_api_key` and `clone_api_key`, as in
   Elasticsearch. An administrator of the credentials file has them all; the other roles of that file have none.
-* All keys together take at most 64 MiB, or a tenth of the memory limit if that is less; one takes at most 1 MiB.
+* All keys together take at most 64 MiB, or a tenth of the memory limit if that is less, those of one user three
+  quarters of that; one takes at most 1 MiB.
 * Refused: `restriction`, `remote_indices` and `remote_cluster` in `role_descriptors`, `run_as` of a grant, keys for
   other clusters (`_security/cross_cluster/api_key`, which need a paid licence in Elasticsearch).
-* The kv module and the Redis protocol do not take API keys.
+* The Redis protocol does not take API keys; `/_kv` and `/_queue` take them, with the rights of the key.
 
 ### Open endpoints
 
@@ -234,6 +238,14 @@ The same directory holds regex files of the `user_agent` processor (`ingest-user
 file by its name only, never by a path. Databases are read as data that may be damaged or hostile: each place is checked,
 and a record has limits in values, bytes and depth. Whoever may write through a pipeline, or simulate one, can read what they say.
 
+## Files in the processor `attachment`
+
+PDF and office files come from people nobody knows, and reading them is much code. The server does not do it itself: each file goes
+through a pipe to a process of its own, the same program started as `ryntar-server read-file`. It gets no environment, no
+data directory, no secret and no argument from the document; it has a limit of memory and of time, and what it answers is
+checked. A program that has the server as a library names such a program in `Config::read_files_with`; without it files are read in
+its own process. The reading code is Rust without `unsafe` of its own.
+
 ## Policies of enrichment
 
 Making, running and deleting a policy (`_enrich/policy`) needs `admin`. A run copies the match field and the fields the policy names,
@@ -276,10 +288,35 @@ state. Credentials are not logged and not part of any answer; requests are signe
 itself is never sent. Bodies of `_snapshot`, `_security`, `_reindex`, `_ingest`, `_kv`, `_queue` and `_mcp` requests do
 not go into the slow log.
 
+For `gcs` the token is read from the file of `GCS_TOKEN_FILE` (again after 5 minutes), else from `GCS_TOKEN`, else asked of
+the metadata server of the machine. `STORAGE_EMULATOR_HOST` names an emulator; it never gets a token.
+
+**Other clusters** (`_reindex` with `source.remote`): a client that may write makes the server call another host, so the
+operator names them: `--reindex-remote-whitelist` / `RYNTAR_REINDEX_REMOTE_WHITELIST` (`host:port`, comma-separated, `*` for
+any characters; `Config::reindex_remote_whitelist`). None by default, and an entry that allows every address is refused at
+the start. Every node that gets such requests needs it. Redirects are not followed, the address may hold nothing but scheme,
+host, port and path, and an answer is limited in size. `--reindex-ssl-ca` / `RYNTAR_REINDEX_SSL_CA` names a PEM file with the
+authorities that signed the certificates of these clusters (`http_ca.crt` of Elasticsearch); there is no way to leave the
+check out. The file is read when the server starts: restart it after a change.
+The credentials of the request are neither kept nor shown in tasks or errors. Over `http://` they
+go unencrypted.
+
 What a repository contains is treated as untrusted on restore: names, counts and sizes are checked before anything
 is written, and every file against the CRC-32 recorded when it was copied. That finds damage, not forgery: whoever
 can write into the repository can change what a restore brings back. Files are stored as they are, without
 encryption by ryntar (`server_side_encryption` asks S3 to encrypt them).
+
+## Inference services
+
+An endpoint of `_inference` makes the server call an address that a request named, and send it the texts of documents. It calls only
+hosts the operator names: `--inference-hosts` / `RYNTAR_INFERENCE_HOSTS` (`host:port`, comma-separated, `*` for any characters);
+`api.openai.com:443` by default, `none` for none. No redirect is followed, the answer is limited in size and checked, and at most half of
+the requests the server works on may wait for services (the others get 429).
+
+The `api_key` of an endpoint is never shown again. It is kept **in plain text** in the metadata of the server or the cluster, so
+protect the data directory and the store; it is not in snapshots. Making, changing and asking an endpoint needs the role `admin`;
+who may write to an index with a `semantic_text` field uses its endpoint without a right of their own, and so does who
+searches with a `query_vector_builder`, as in Elasticsearch.
 
 ## Resource limits that double as protection
 

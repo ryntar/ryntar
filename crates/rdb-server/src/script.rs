@@ -318,6 +318,8 @@ fn lex(s: &str) -> EsResult<(Vec<T>, Vec<bool>, Vec<usize>, bool)> {
             while i < c.len() && (c[i].is_alphanumeric() || c[i] == '_') {
                 i += 1;
             }
+            // (a cast to it rounds, which the columns do not)
+            typed |= c[st..i] == ['f', 'l', 'o', 'a', 't'];
             out.push(T::Id(c[st..i].iter().collect()));
         } else {
             let two: String = c[i..(i + 2).min(c.len())].iter().collect();
@@ -813,8 +815,9 @@ pub fn compile(src: &str) -> EsResult<Program> {
 
 /// Compiles a painless script, or one in the `expression` language.
 pub fn compile_lang(src: &str, expression: bool) -> EsResult<Program> {
+    let e = expression_of(src, expression, Marks::None)?;
     let mut out = Program {
-        e: expression_of(src, expression, Marks::None)?,
+        e: if expression { numeric(e) } else { e },
         // (the `expression` language computes in doubles only)
         open: !expression,
         typed: lex(src)?.3,
@@ -822,6 +825,35 @@ pub fn compile_lang(src: &str, expression: bool) -> EsResult<Program> {
     };
     out.settle(&|_| false);
     Ok(out)
+}
+
+/// An expression of the `expression` language, where all is a number: a condition is 1 or 0, and what is not 0 is true.
+fn numeric(e: E) -> E {
+    let all = |x: Box<E>| Box::new(numeric(*x));
+    let told = |c: E| {
+        let [one, zero] = [1.0, 0.0].map(|x| Box::new(E::Num(x, false)));
+        E::Tern(Box::new(c), one, zero)
+    };
+    match e {
+        E::Bool(b) => E::Num(b as u8 as f64, false),
+        E::DocHas(f) => told(E::DocHas(f)),
+        E::Un('-', x) => E::Un('-', all(x)),
+        E::Un(op, x) => told(E::Un(op, Box::new(condition(*x)))),
+        E::Bin(op @ (Op::And | Op::Or), a, b) => told(E::Bin(op, Box::new(condition(*a)), Box::new(condition(*b)))),
+        E::Bin(op @ (Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge), a, b) => told(E::Bin(op, all(a), all(b))),
+        E::Bin(op, a, b) => E::Bin(op, all(a), all(b)),
+        E::Tern(c, a, b) => E::Tern(Box::new(condition(*c)), all(a), all(b)),
+        E::Call(f, args) => E::Call(f, args.into_iter().map(numeric).collect()),
+        e => e,
+    }
+}
+
+/// `e` where the language asks whether it is so.
+fn condition(e: E) -> E {
+    match numeric(e) {
+        E::Tern(c, a, b) if matches!((&*a, &*b), (E::Num(a, _), E::Num(b, _)) if *a == 1.0 && *b == 0.0) => *c,
+        e => E::Bin(Op::Ne, Box::new(e), Box::new(E::Num(0.0, false))),
+    }
 }
 
 fn expression_of(src: &str, expression: bool, marks: Marks) -> EsResult<E> {
@@ -868,6 +900,8 @@ impl Doubles {
     pub fn of(v: &J) -> EsResult<Doubles> {
         let src = v.as_str().or_else(|| v.get("source").or(v.get("inline"))?.as_str());
         let always = v.get("lang").and_then(|x| x.as_str()) == Some("expression");
+        // (all of an expression is doubles: it is not read again for each hit)
+        let src = if always { Some("0") } else { src };
         let params = v.get("params").and_then(|p| p.as_object()).into_iter().flatten();
         Ok(Doubles {
             e: expression_of(src.unwrap_or_default(), always, Marks::Doubles)?,
@@ -1336,6 +1370,12 @@ fn last_place(e: &E) -> Option<usize> {
     }
 }
 
+/// Whether the word `name` is in `src`.
+fn names(src: &str, name: &str) -> bool {
+    let part = |c: char| c.is_alphanumeric() || c == '_';
+    src.split(|c| !part(c)).any(|w| w == name)
+}
+
 fn parse_source(v: &J) -> EsResult<Source> {
     let mut expression = false;
     let src = match v {
@@ -1368,6 +1408,11 @@ fn parse_source(v: &J) -> EsResult<Source> {
                     .as_i64()
                     .map_or_else(|| Val::Num(n.as_f64().unwrap_or(f64::NAN)), Val::long),
                 J::Bool(b) => Val::Bool(*b),
+                // (one the expression does not name is of no matter)
+                J::String(_) if expression && names(src, k) => {
+                    let why = format!("Parameter [{k}] must be a numeric type");
+                    return Err(EsError::illegal(why));
+                }
                 J::String(s) => Val::Str(s.clone()),
                 J::Null => Val::Null,
                 // a list of numbers is a query vector
@@ -1902,6 +1947,7 @@ fn larger(a: f64, b: f64) -> f64 {
 }
 
 fn vec_ev(f: &F, rows: &[u32], score: &[f64], ok: &mut [bool]) -> Vec<f64> {
+    crate::util::paced(rows.len());
     match f {
         F::Vec(v) => v.many(rows, ok),
         F::C(x) => vec![*x; rows.len()],
@@ -2084,6 +2130,7 @@ fn ev(e: &E, p: &HashMap<String, Val>, doc: &dyn DocView) -> EsResult<Val> {
         E::DocOr0(f) => match doc.value(f)? {
             Val::Null => Val::Num(0.0),
             // (the language `expression` has doubles only)
+            Val::Bool(b) => Val::Num(b as u8 as f64),
             v => v.into_double(),
         },
         E::DocList(_) => {
@@ -2156,15 +2203,15 @@ fn ev(e: &E, p: &HashMap<String, Val>, doc: &dyn DocView) -> EsResult<Val> {
             let a: Vec<f64> = args.iter().map(|x| num(&ev(x, p, doc)?)).collect::<EsResult<_>>()?;
             let g = |i: usize| a.get(i).copied().unwrap_or(f64::NAN);
             Val::Num(match f.as_str() {
-                "max" => rdb_common::float::higher(g(0), g(1)),
-                "min" => rdb_common::float::lower(g(0), g(1)),
+                "max" => larger(g(0), g(1)),
+                "min" => -larger(-g(0), -g(1)),
                 "abs" => g(0).abs(),
                 "sqrt" => g(0).sqrt(),
                 "log" => g(0).ln(),
                 "log10" => g(0).log10(),
                 "exp" => g(0).exp(),
                 "pow" => g(0).powf(g(1)),
-                "round" => (g(0) + 0.5).floor(),
+                "round" => crate::present::java_round(g(0)),
                 "floor" => g(0).floor(),
                 "ceil" => g(0).ceil(),
                 "__double" | MILLIS => g(0),

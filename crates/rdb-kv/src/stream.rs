@@ -302,7 +302,8 @@ impl Stream {
         self.entries.first_id().unwrap_or_default()
     }
     pub fn mem(&self) -> usize {
-        let of = |(name, g): (&Bytes, &Group)| name.len() + 200 + g.pel.len() * 128 + g.names + g.consumers.len() * 128;
+        // (the names of the consumers are there twice)
+        let of = |(n, g): (&Bytes, &Group)| n.len() + 200 + g.pel.len() * 128 + 2 * g.names + g.consumers.len() * 128;
         self.entries.mem() + self.groups.iter().map(of).sum::<usize>() + 128
     }
 
@@ -365,7 +366,8 @@ impl Stream {
         }
         self.entries.insert(id, fields);
         self.last = id;
-        self.added += 1;
+        // (all counters stay what an `i64` holds, as the commands that set them, and the records of them, take no more)
+        self.added = self.added.saturating_add(1).min(i64::MAX as u64);
     }
 
     /// The index of the node `id` is in.
@@ -390,6 +392,30 @@ impl Stream {
         } else {
             false
         }
+    }
+
+    /// Deletes these entries; how many there were.
+    pub fn delete_all(&mut self, mut ids: Vec<Sid>) -> usize {
+        ids.sort_unstable();
+        ids.dedup();
+        let (nodes, mut n, mut last) = (&mut self.nodes, 0, Sid::default());
+        let mut k = 0;
+        self.entries.remove_all(&ids, |id| {
+            (n, last) = (n + 1, id);
+            // (both are in order)
+            if nodes.get(k).is_some_and(|x| x.last < id) {
+                k = nodes.partition_point(|x| x.last < id);
+            }
+            if let Some(x) = nodes.get_mut(k) {
+                x.live -= 1;
+            }
+        });
+        if n > 0 {
+            // (a node whose entries are all deleted goes away, as in Redis)
+            nodes.retain(|x| x.live > 0);
+            self.max_deleted = self.max_deleted.max(last);
+        }
+        n
     }
 
     /// Whether ids from `start` on may have been deleted (`streamRangeHasTombstones`).
@@ -449,7 +475,7 @@ impl Stream {
     pub fn advance(&self, g: &mut Group, id: Sid) {
         if id > g.last {
             if g.read != INVALID && !self.tombstones_after(g.last) {
-                g.read += 1;
+                g.read = g.read.saturating_add(1);
             } else if self.added > 0 {
                 g.read = self.distance(id);
             }
@@ -468,7 +494,8 @@ impl Stream {
         } else if limit == usize::MAX {
             match NODE_MAX_ENTRIES.load(Relaxed) {
                 0 => 10_000,
-                n => 100 * n,
+                // (at most a million, as in Redis)
+                n => n.saturating_mul(100).min(1_000_000),
             }
         } else {
             limit

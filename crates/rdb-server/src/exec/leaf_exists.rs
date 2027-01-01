@@ -59,6 +59,7 @@ impl ExistsLeaf {
             let br = col.block_rows() as u32;
             let mut sink = BitSink::new();
             for b in (s / br) as usize..=((e - 1) / br) as usize {
+                crate::util::paced(16);
                 let base = b as u32 * br;
                 let n = col.rows_in_block(b) as u32;
                 let (ws, we) = (s.max(base), e.min(base + n));

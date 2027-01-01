@@ -27,12 +27,22 @@ impl Kv {
     /// A file for a transfer: in the data directory (the root file system of a container may be read-only),
     /// else in the temporary directory of the system.
     pub fn temp_path(&self, what: &str) -> std::path::PathBuf {
-        let dir = self.cfg.dir.clone().unwrap_or_else(std::env::temp_dir);
+        let dir = self.cfg.dir.clone().or(self.cfg.temp.clone());
+        let dir = dir.unwrap_or_else(std::env::temp_dir);
         dir.join(format!("tmp-{what}-{:016x}", crate::rand_u64()))
+    }
+
+    /// Makes such a file: it has keys in it, which are nobody else's.
+    pub(crate) fn new_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).read(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+        o.open(path)
     }
 }
 
-struct Removed(std::path::PathBuf);
+pub(crate) struct Removed(pub(crate) std::path::PathBuf);
 
 impl Drop for Removed {
     fn drop(&mut self) {
@@ -43,6 +53,12 @@ impl Drop for Removed {
 impl Kv {
     /// This replica takes writes from now on.
     pub fn promote(&self) {
+        // (the primary went while it restored a snapshot: what came of it must not pass for all, nor be served, nor be
+        // dropped by a later start with what is written from now on)
+        if self.is_half() {
+            crate::rdb_log("kv: the primary ended while a snapshot was being restored: the keys it had read by then are dropped, restore it again");
+            self.forget_half();
+        }
         self.db.renew_versions();
         // (no write comes between the new history and the record of it)
         let _all = self.db.lock_all();
@@ -130,10 +146,34 @@ impl Kv {
         self.forget_moves();
         *self.repl.primary.lock().unwrap_or_else(|p| p.into_inner()) = Some(primary.clone());
         let mut fails = 0u32;
+        // (whole copies that came to nothing, one after the other: each makes the primary write all its keys)
+        let copies = std::cell::Cell::new(0u32);
         while !stop.load(Relaxed) && self.repl.replica.load(Relaxed) && !self.stop.load(Relaxed) {
-            match self.sync_once(&primary, auth.as_ref(), &stop) {
+            let before = copies.get();
+            match self.sync_once(&primary, auth.as_ref(), &stop, &copies) {
                 Ok(()) => fails = 0,
+                Err(e) if copies.get() > before => {
+                    fails += 1;
+                    let wait = Duration::from_secs(1 << copies.get().min(8));
+                    crate::rdb_log(&format!(
+                        "kv: {} copies of the keys of {primary} failed one after the other, the next is asked for in {} s: {e}",
+                        copies.get(),
+                        wait.as_secs()
+                    ));
+                    self.repl.linked.store(false, Relaxed);
+                    let until = Instant::now() + wait;
+                    while Instant::now() < until
+                        && !stop.load(Relaxed)
+                        && self.repl.replica.load(Relaxed)
+                        && !self.stop.load(Relaxed)
+                    {
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                }
                 Err(e) => {
+                    if self.repl.linked.load(Relaxed) {
+                        fails = 0;
+                    }
                     if fails == 0 {
                         crate::rdb_log(&format!("kv: replication from {primary}: {e}"));
                     }
@@ -150,13 +190,10 @@ impl Kv {
         primary: &str,
         auth: Option<&(String, String)>,
         stop: &AtomicBool,
+        copies: &std::cell::Cell<u32>,
     ) -> Result<(), String> {
         let e = |x: std::io::Error| x.to_string();
-        let sa = std::net::ToSocketAddrs::to_socket_addrs(primary)
-            .map_err(e)?
-            .next()
-            .ok_or("no address")?;
-        let s = TcpStream::connect_timeout(&sa, Duration::from_secs(2)).map_err(e)?;
+        let s = crate::proxy::dial(primary, Duration::from_secs(2)).map_err(e)?;
         s.set_nodelay(true).map_err(e)?;
         s.set_read_timeout(Some(Duration::from_millis(200))).map_err(e)?;
         s.set_write_timeout(Some(Duration::from_secs(10))).map_err(e)?;
@@ -212,6 +249,11 @@ impl Kv {
                 if self.aof.as_ref().is_some_and(|a| a.owed()) {
                     self.settle_keys((id, o), &over)?;
                 }
+                // (what the connection before this one applied is acknowledged by the first sign of life)
+                let had = self.aof.as_ref().map_or(0, |a| a.seq());
+                if !self.wait_durable(had) {
+                    return Err("the journal cannot be written".into());
+                }
                 o
             }
             ["+FULL", id, o] => {
@@ -223,8 +265,9 @@ impl Kv {
                     .strip_prefix('$')
                     .and_then(|n| n.parse().ok())
                     .ok_or("a bad dump header")?;
+                copies.set(copies.get() + 1);
                 let tmp = Removed(self.temp_path("sync"));
-                let mut f = std::fs::File::create_new(&tmp.0).map_err(e)?;
+                let mut f = Kv::new_file(&tmp.0).map_err(e)?;
                 let n = std::io::copy(&mut (&mut r).take(len), &mut f).map_err(e)?;
                 if n != len {
                     return Err("the dump ended early".into());
@@ -245,6 +288,7 @@ impl Kv {
                 // the one for the other, and no write is acknowledged before)
                 self.repl.reset(id, o);
                 self.settle_keys((id, o), &over)?;
+                copies.set(0);
                 crate::rdb_log(&format!("kv: replica of {primary}: {} keys taken", self.db.len()));
                 o
             }
@@ -331,7 +375,13 @@ impl Kv {
                         }
                         // (what the primary took is taken, but not while there is no room for it: that may pass)
                         let bytes = std::mem::take(&mut held);
+                        // (what a journal that cannot be written does not take would wait in memory)
+                        if self.aof.as_ref().is_some_and(|a| a.failed.load(Relaxed)) {
+                            return Err("the journal of this replica cannot be written".into());
+                        }
                         room(3 * bytes);
+                        // (they stay as values: many small ones are not one large thing nobody asked for)
+                        crate::refuse::found(bytes);
                         let done = crate::refuse::accepted(|| self.run_records(&open));
                         seq = seq.max(
                             done.ok_or("there is no memory for a change of the primary: its keys are taken anew")?,
@@ -347,6 +397,10 @@ impl Kv {
                 }
             }
             buf.drain(..at);
+            // (as large as it was for a long record, it would stay so for as long as the link does)
+            if buf.capacity() > 4 * LONG && buf.capacity() > 2 * buf.len() {
+                buf.shrink_to(LONG);
+            }
             // acknowledged at once in `always` (the primary may be waiting), else every 100 ms
             let always = self
                 .aof
@@ -485,10 +539,33 @@ fn nearly_full(f: &std::fs::File) -> bool {
     free < all / 10 && free.saturating_mul(unit) < 1 << 30
 }
 
+/// A file for a replica on the disk that the journal of the primary is on: it ends before that is full.
+struct Sparing {
+    f: std::fs::File,
+    since: usize,
+}
+
+impl Write for Sparing {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        if self.since >= 16 << 20 {
+            self.since = 0;
+            if nearly_full(&self.f) {
+                return Err(std::io::ErrorKind::StorageFull.into());
+            }
+        }
+        let n = self.f.write(b)?;
+        self.since += n;
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.f.flush()
+    }
+}
+
 impl Spool {
     fn start(mut keeper: Keeper) -> std::io::Result<Spool> {
         let file = Removed(keeper.kv.temp_path("records"));
-        let mut f = std::fs::File::create_new(&file.0)?;
+        let mut f = Kv::new_file(&file.0)?;
         let (len, done) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
         let (l, d) = (len.clone(), done.clone());
         let job = rdb_common::thread::Builder::new()
@@ -635,7 +712,11 @@ pub fn serve(kv: &Arc<Kv>, sock: &TcpStream, conn: u64, addr: String, id: &[u8],
             };
             let tmp = Removed(kv.temp_path("dump"));
             let write = || -> std::io::Result<u64> {
-                let mut f = std::io::BufWriter::new(std::fs::File::create_new(&tmp.0)?);
+                let mut f = std::io::BufWriter::new(Sparing {
+                    f: Kv::new_file(&tmp.0)?,
+                    // (looked at before the first)
+                    since: usize::MAX,
+                });
                 let n = dump.write_to(&mut f)?;
                 f.flush()?;
                 Ok(n)
@@ -658,6 +739,12 @@ pub fn serve(kv: &Arc<Kv>, sock: &TcpStream, conn: u64, addr: String, id: &[u8],
                 Ok(n) => n,
                 Err(e) => {
                     crate::rdb_log(&format!("kv: a new replica gets no copy of the keys now: {e}"));
+                    let _ = send(
+                        kv,
+                        &mut w,
+                        b"-ERR the primary has no disk space for a copy of the keys\r\n",
+                        PATIENCE,
+                    );
                     return;
                 }
             };
@@ -681,7 +768,8 @@ pub fn serve(kv: &Arc<Kv>, sock: &TcpStream, conn: u64, addr: String, id: &[u8],
             o
         }
     };
-    kv.repl.attach(conn, addr, off, spool.is_some());
+    // (also one that goes on where it was: it has all there is once it says so)
+    kv.repl.attach(conn, addr, off, true);
     let gone = Arc::new(AtomicBool::new(false));
     // (the replica understands signs of life: they are no part of the records)
     let beat = Arc::new(AtomicBool::new(false));

@@ -588,6 +588,15 @@ pub struct Running {
     cov: Vec<Vec<f64>>,
 }
 
+/// What a character of a [`StrSt`] takes: its place in the list and in the index, both with room to grow.
+const CHAR_BYTES: usize = 64;
+
+/// What a [`Running`] of such names takes.
+fn running_bytes(names: impl Iterator<Item = usize>) -> usize {
+    let (n, text) = names.fold((0, 0), |(n, text), len| (n + 1, text + len));
+    n * n * 4 + n * 128 + text
+}
+
 /// Most fields of one `matrix_stats` (its state holds a covariance per pair of fields).
 const MAX_MATRIX_FIELDS: usize = 256;
 
@@ -655,7 +664,7 @@ pub(super) fn parse(kind: &str, name: &str, v: &J, subs: &[AggDef]) -> EsResult<
                 .and_then(|m| m.as_object())
                 .map(|o| o.iter().filter_map(|(k, x)| Some((k.clone(), x.as_f64()?))).collect())
                 .unwrap_or_default();
-            let mode = match v.get("mode").and_then(|x| x.as_str()) {
+            let mode = match v.get("mode").and_then(|x| Some(x.as_str()?.to_lowercase())).as_deref() {
                 None | Some("avg") => Mode::Avg,
                 Some("min") => Mode::Min,
                 Some("max") => Mode::Max,
@@ -681,7 +690,7 @@ pub(super) fn parse(kind: &str, name: &str, v: &J, subs: &[AggDef]) -> EsResult<
                     )
                 }
             };
-            let value_count = match v.get("mode").and_then(|x| x.as_str()) {
+            let value_count = match v.get("mode").and_then(|x| Some(x.as_str()?.to_lowercase())).as_deref() {
                 None | Some("sum") => false,
                 Some("value_count") => true,
                 Some(other) => {
@@ -942,6 +951,14 @@ pub(super) fn render_scripted(x: &SDef, s: SSt) -> EsResult<J> {
     Ok(json!({ "value": v }))
 }
 
+/// What orders the buckets by a `rate`. (The unit is the same for all of them; the months of a calendar are not looked at.)
+pub(super) fn rate_value(d: &SDef, s: &SSt) -> Option<f64> {
+    match (d, s) {
+        (SDef::Rate(_), SSt::Rate { sum }) => Some(sum.value),
+        _ => None,
+    }
+}
+
 /// Gives every `rate` the date histogram it is under.
 pub(super) fn mark_rates(defs: &mut [AggDef], parent: Option<RateCtx>) {
     for d in defs {
@@ -963,6 +980,22 @@ pub(super) fn mark_rates(defs: &mut [AggDef], parent: Option<RateCtx>) {
                 calendar: *calendar,
                 direct: true,
             }),
+            // (`composite` with one source that is a date histogram)
+            Kind::Composite { sources, .. } => {
+                let mut dates = sources.iter().filter_map(|s| match &s.kind {
+                    CompKind::Date { interval, months, .. } => Some((*interval, *months, s.calendar)),
+                    _ => None,
+                });
+                match (dates.next(), dates.next()) {
+                    (Some((interval, months, calendar)), None) => Some(RateCtx {
+                        interval,
+                        months,
+                        calendar,
+                        direct: true,
+                    }),
+                    _ => parent.map(|p| RateCtx { direct: false, ..p }),
+                }
+            }
             _ => parent.map(|p| RateCtx { direct: false, ..p }),
         };
         mark_rates(&mut d.subs, below);
@@ -1142,13 +1175,31 @@ pub(super) fn collect_rows(
     let _wide = crate::painless::widened(crate::painless::WIDE);
     map.run(def, state, v, |map| {
         crate::api::guarded_reading(|| {
-            for (n, row) in docs.iter().enumerate() {
-                if n % 4096 == 0 {
+            let mut it = docs.iter();
+            let mut part = Vec::with_capacity(1024);
+            for n in 0.. {
+                part.clear();
+                part.extend(it.by_ref().take(1024));
+                if part.is_empty() {
+                    break;
+                }
+                if n % 4 == 0 {
                     crate::memgov::check_search("scripted_metric")?;
                 }
-                crate::util::paced(16);
-                map.go(row, scores.map_or(0.0, |s| s[row as usize]))?;
-                map.step()?;
+                let mut rows = &part[..];
+                while let Some(&row) = rows.first() {
+                    let did = map.many(rows);
+                    if did > 0 {
+                        crate::util::paced(16 * did);
+                        rows = &rows[did..];
+                        continue;
+                    }
+                    // (this one has no such way; the next may)
+                    crate::util::paced(16);
+                    map.go(row, scores.map_or(0.0, |s| s[row as usize]))?;
+                    map.step()?;
+                    rows = &rows[1..];
+                }
             }
             Ok(())
         })
@@ -1205,12 +1256,14 @@ fn collect_plain(x: &SDef, s: &mut SSt, cols: &[Option<Col>], row: u32) {
                 }
             }
             st.count += values.len() as u64;
+            let before = st.chars.len();
             for v in values {
                 if v.is_empty() {
                     continue;
                 }
                 let units: Vec<u16> = v.encode_utf16().collect();
                 let len = units.len() as i32;
+                crate::util::paced(units.len());
                 st.total += len as u64;
                 st.min = st.min.min(len);
                 st.max = st.max.max(len);
@@ -1224,6 +1277,7 @@ fn collect_plain(x: &SDef, s: &mut SSt, cols: &[Option<Col>], row: u32) {
                     }
                 }
             }
+            crate::memgov::made((st.chars.len() - before) * CHAR_BYTES, "<agg>");
         }
         (SDef::Matrix { fields, missing, mode }, SSt::Matrix(run)) => {
             let mut names = Vec::new();
@@ -1242,6 +1296,7 @@ fn collect_plain(x: &SDef, s: &mut SSt, cols: &[Option<Col>], row: u32) {
                 vals.push(pick(&mut nums, *mode));
             }
             if !names.is_empty() {
+                crate::util::paced(1 + names.len() * names.len() / 2);
                 run.add(&names, &vals);
             }
         }
@@ -1284,6 +1339,7 @@ fn pick(nums: &mut [f64], mode: Mode) -> f64 {
 impl Running {
     fn add(&mut self, names: &[&str], vals: &[f64]) {
         if self.names.is_empty() {
+            crate::memgov::made(running_bytes(names.iter().map(|n| n.len())), "<agg>");
             self.names = names.iter().map(|s| s.to_string()).collect();
             let n = names.len();
             self.counts = vec![0; n];
@@ -1403,6 +1459,7 @@ impl Running {
         let ia: Vec<Option<usize>> = names.iter().map(|n| self.names.iter().position(|x| x == n)).collect();
         let ib: Vec<Option<usize>> = names.iter().map(|n| o.names.iter().position(|x| x == n)).collect();
         let k = names.len();
+        crate::memgov::made(running_bytes(names.iter().map(String::len)), "<reduce_aggs>");
         let n_a = self.doc_count as f64;
         let n_b = o.doc_count as f64;
         let n = n_a + n_b;
@@ -1472,6 +1529,7 @@ pub(super) fn merge(into: &mut SSt, from: SSt) {
             a.total += b.total;
             a.min = a.min.min(b.min);
             a.max = a.max.max(b.max);
+            crate::memgov::made((a.chars.len() + b.chars.len()) * CHAR_BYTES, "<reduce_aggs>");
             if a.index.len() != a.chars.len() {
                 a.index = a.chars.iter().enumerate().map(|(i, (u, _))| (*u, i)).collect();
             }
@@ -1614,8 +1672,12 @@ pub(super) fn render(x: &SDef, s: SSt, span: Option<f64>) -> J {
                 }
             };
             let order = java_hash_order(&run.names.iter().map(|s| java_string_hash(s)).collect::<Vec<_>>());
+            // (the names come twice for each field, and a request may give them any length)
+            let row: usize = run.names.iter().map(|s| 2 * (s.len() + 128)).sum();
+            crate::memgov::take(n.saturating_mul(row), "<reduce_aggs>");
             let mut fields = Vec::new();
             for &i in &order {
+                crate::util::in_time();
                 let mut f = Map::new();
                 f.insert("name".into(), json!(run.names[i]));
                 f.insert("count".into(), json!(run.counts[i]));

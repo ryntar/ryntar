@@ -95,6 +95,9 @@ impl<A: Link> Lattice<A> {
                 self.arcs[other].clear();
             }
         }
+        crate::util::paced(last - pos + 1);
+        // (there are no others any more)
+        self.reach = at;
         let arc = self.arcs[at][i];
         self.arcs[at].clear();
         self.arcs[at].push(arc);

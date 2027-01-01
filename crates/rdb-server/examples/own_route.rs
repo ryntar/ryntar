@@ -42,7 +42,7 @@ fn search(req: &Request<'_>) -> Response {
 
 fn main() -> Result<(), rdb_server::Error> {
     let server = Server::builder(Config {
-        data_dir: std::env::temp_dir().join("ryntar-example"),
+        data_dir: "ryntar-example".into(), // (here, not in a folder that is open to other users)
         memory_limit: Some(512 << 20),
         ..Config::default()
     })

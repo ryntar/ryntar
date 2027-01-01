@@ -185,7 +185,7 @@ fn copy(from: &Path, to: &Path) -> BTreeSet<(std::ffi::OsString, u64)> {
         if let Ok(Some(files)) = all() {
             return files;
         }
-        assert!(t0.elapsed() < Duration::from_secs(20), "the files never rest");
+        assert!(t0.elapsed() < secs(20), "the files never rest");
     }
 }
 fn write(addr: SocketAddr, seed: u64, ms: u64, flush: bool) {
@@ -226,7 +226,7 @@ fn end(l: Link) {
 fn wait_for(what: &str, secs: u64, f: impl Fn() -> bool) {
     let t0 = Instant::now();
     while !f() {
-        assert!(t0.elapsed() < Duration::from_secs(secs), "{what}: not within {secs} s");
+        assert!(t0.elapsed() < common::secs(secs), "{what}: not within {secs} s");
         std::thread::sleep(Duration::from_millis(5));
     }
 }
@@ -373,7 +373,7 @@ fn a_snapshot_starts_under_steady_writes() {
         kv.call(vec![b"SET".to_vec(), b"long".to_vec(), vec![b'x'; 5 << 20]])
     });
     let t0 = Instant::now();
-    while !all.is_finished() && t0.elapsed() < Duration::from_secs(30) {
+    while !all.is_finished() && t0.elapsed() < secs(30) {
         std::thread::sleep(Duration::from_millis(5));
     }
     let done = all.is_finished();
@@ -427,7 +427,8 @@ fn expired_keys_go_while_snapshots_are_due() {
     s.stop();
     let _ = std::fs::remove_dir_all(d);
     // (a second of writes at most, whatever the machine does)
-    let second = written as i64 / 8;
+    // (but for a sanitizer, where twenty that write outrun the one that deletes)
+    let second = written as i64 * slow() as i64 / 8;
     assert!(keys.iter().all(|n| *n < second.max(500)), "{keys:?} of {written}");
     // (each write is a record of some 80 bytes)
     let most = 200_000 + 160 * second as u64;
@@ -452,7 +453,7 @@ fn expired_keys_do_not_wait_for_the_disk() {
         c.cmd(&["SET", &format!("k{i}"), "v", "PX", "400"]);
     }
     let t0 = Instant::now();
-    while !aof.rewriting.load(Relaxed) && t0.elapsed() < Duration::from_secs(5) {
+    while !aof.rewriting.load(Relaxed) && t0.elapsed() < secs(5) {
         std::thread::sleep(Duration::from_millis(5));
     }
     let due = aof.rewriting.load(Relaxed);
@@ -519,7 +520,7 @@ fn a_full_sync_keeps_the_last_whole_copy() {
         let (mut copies, mut there, mut n) = (vec![], false, 0);
         let mut last = Default::default();
         let t0 = Instant::now();
-        while !there && t0.elapsed() < Duration::from_secs(60) {
+        while !there && t0.elapsed() < secs(60) {
             there = level(&r, &p);
             let c = cp.join(copies.len().to_string());
             let files = copy(&dr, &c);
@@ -615,8 +616,10 @@ fn a_replica_knows_what_it_has_before_it_is_on_disk() {
         let mut c = Cli::new(r.addr);
         assert!(matches!(c.cmd(&["SET", "k1", "x"]), V::E(e) if e.starts_with("MISCONF")));
         well();
-        // (by itself it tries again after ten seconds)
-        r.kv.rewrite(true).unwrap();
+        // (by itself it tries again after ten seconds, which may be now)
+        if let Err(e) = r.kv.rewrite(true) {
+            assert!(e.to_string().contains("already in progress"), "{e}");
+        }
         wait_for("a primary that takes writes", 20, || {
             Cli::new(r.addr).cmd(&["SET", "k1", "after"]) == V::S("OK".into())
         });
@@ -843,7 +846,7 @@ fn commands_in_transactions(secs: u64) {
                     enc(&["ECHO", "end-mark"]);
                     std::thread::sleep(Duration::from_millis(15)); // (ports)
                     let mut c = TcpStream::connect(s.addr).unwrap();
-                    c.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+                    c.set_read_timeout(Some(common::secs(15))).unwrap();
                     c.write_all(&b).unwrap();
                     let mut got = vec![];
                     let mut buf = [0; 65536];
@@ -1008,7 +1011,7 @@ fn mixed_replica() {
                     return a;
                 }
             }
-            assert!(t0.elapsed() < Duration::from_secs(200));
+            assert!(t0.elapsed() < secs(200));
             std::thread::sleep(Duration::from_millis(20));
         }
     };

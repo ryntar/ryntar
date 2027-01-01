@@ -523,7 +523,7 @@ fn small_requests_do_not_grow_without_end() {
         "maximum number of values allowed is [100]",
     );
     let q = json!({"query": format!("sequence {}", "[any where true]".repeat(300)), "timestamp_field": "d"});
-    refused("POST", "/m/_eql/search", &q.to_string(), "the most is");
+    refused("POST", "/m/_eql/search", &q.to_string(), "more than [256]");
 
     // long keys
     let key = "k".repeat(100_000);
@@ -795,7 +795,7 @@ fn processors_give_what_they_gave_piece_by_piece() {
             .clone()
     };
     assert_eq!(gsub("x", "yy", "axbxc"), "ayybyyc");
-    assert_eq!(gsub("x*", "-", "axb"), "-a-b-");
+    assert_eq!(gsub("x*", "-", "axb"), "-a--b-");
     assert_eq!(gsub("(b)(c)?", "[$1$2]", "abcb"), "a[bc][b]");
     assert_eq!(gsub("q", "$1", "abc"), "abc");
     assert_eq!(gsub("é", "e", "éaé"), "eae");
@@ -1421,7 +1421,7 @@ fn placeholders_of_dynamic_templates() {
     let p = good(&s, "GET /m/_mapping", "")["m"]["mappings"]["properties"].clone();
     assert_eq!(p["s_x"], json!({"type": "text", "meta": {"s_x": "text"}}));
     assert_eq!(p["n_x"], json!({"type": "float", "meta": {"n_x": "float"}}));
-    assert_eq!(p["c"]["copy_to"], "c_all");
+    assert_eq!(p["c"]["copy_to"], json!(["c_all"]));
     assert_eq!(p["english"]["analyzer"], "english");
     assert_eq!(p["english"]["fields"], json!({"english_k": {"type": "keyword"}}));
 }

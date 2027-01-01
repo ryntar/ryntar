@@ -192,7 +192,7 @@ fn bench(c: &mut Criterion) {
     let mut o64 = vec![0u64; N];
     g.bench_function("bitunpack/w13", |b| {
         b.iter(|| {
-            bitpack::unpack_add(&packed, 13, 0, &mut o64).unwrap();
+            bitpack::unpack_map(&packed, 13, &mut o64, |v| v).unwrap();
             black_box(o64[9])
         })
     });

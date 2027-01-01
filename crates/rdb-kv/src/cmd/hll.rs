@@ -1,5 +1,5 @@
 //! HyperLogLog: `PFADD`, `PFCOUNT`, `PFMERGE`, `PFDEBUG`, `PFSELFTEST`, in the string format of Redis
-//! (hyperloglog.c), so values move between the two with `DUMP`/`RESTORE` and `GET`/`SET`: a 16-byte header
+//! (hyperloglog.c), so values move between the two with `GET`/`SET`: a 16-byte header
 //! ("HYLL", encoding, 3 unused, cached count) and 16384 6-bit registers, sparse or dense.
 use crate::ctx::{note, Ctx};
 use crate::resp::Reply;
@@ -147,6 +147,10 @@ fn create() -> Bytes {
 
 fn check(s: &[u8]) -> Result<(), Reply> {
     if s.len() < HDR || &s[..4] != b"HYLL" || s[4] > SPARSE || (s[4] == DENSE && s.len() != DENSE_SIZE) {
+        return Err(not_hll());
+    }
+    // (each step of the sparse form is of two bytes at most and tells of one register at least)
+    if s[4] == SPARSE && s.len() > HDR + 2 * REGS {
         return Err(not_hll());
     }
     Ok(())
@@ -482,6 +486,16 @@ pub fn pfadd(c: &mut Ctx, a: &[Bytes]) -> Reply {
             return e;
         }
         let mut raises = false;
+        // (a sparse one is read from its start for each element: one that is longer than those made here, once)
+        let mut whole = None;
+        if s[4] == SPARSE && s.len() > HDR + SPARSE_MAX.load(Ordering::Relaxed) && a.len() > 34 {
+            let mut d = s.clone();
+            if to_dense(&mut d).is_err() {
+                return invalid();
+            }
+            whole = Some(d);
+        }
+        let s = whole.as_ref().unwrap_or(s);
         for e in &a[2..] {
             let (i, n) = pat_len(e);
             match register(s, i) {
@@ -502,6 +516,9 @@ pub fn pfadd(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Err(e) => return e,
     };
     let mut updated = created as usize;
+    if s[4] == SPARSE && s.len() > HDR + SPARSE_MAX.load(Ordering::Relaxed) && to_dense(s).is_err() {
+        return invalid();
+    }
     for e in &a[2..] {
         match add(s, e) {
             1 => updated += 1,

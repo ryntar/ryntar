@@ -7,13 +7,14 @@ use crate::error::{EsError, EsResult};
 use serde_json::{Map, Value as J};
 
 /// The parameters of the types of fields in Elasticsearch 9.5.7 (asked of it type by type), besides [`COMMON`].
-const FIELDS: &[(&str, &str)] = &[
+pub(crate) const FIELDS: &[(&str, &str)] = &[
     ("text", "analyzer doc_values eager_global_ordinals fielddata fielddata_frequency_filter index index_options index_phrases index_prefixes norms position_increment_gap search_analyzer search_quote_analyzer similarity store term_vector"),
     ("match_only_text", "doc_values index"),
     ("keyword", "doc_values eager_global_ordinals ignore_above index index_options normalizer norms null_value on_script_error script similarity split_queries_on_whitespace store time_series_dimension"),
     ("wildcard", "ignore_above null_value"),
     ("constant_keyword", "value"),
-    ("long integer short byte double float half_float", "coerce doc_values ignore_malformed index null_value on_script_error script store time_series_dimension time_series_metric"),
+    ("long double", "coerce doc_values ignore_malformed index null_value on_script_error script store time_series_dimension time_series_metric"),
+    ("integer short byte float half_float", "coerce doc_values ignore_malformed index null_value store time_series_dimension time_series_metric"),
     ("scaled_float", "coerce doc_values ignore_malformed index null_value scaling_factor store time_series_metric"),
     ("unsigned_long", "doc_values ignore_malformed index null_value store time_series_dimension time_series_metric"),
     ("date date_nanos", "doc_values format ignore_malformed index locale null_value on_script_error script store"),
@@ -31,6 +32,7 @@ const FIELDS: &[(&str, &str)] = &[
     ("rank_feature", "null_value positive_score_impact"),
     ("rank_features", "positive_score_impact"),
     ("sparse_vector", "index_options store"),
+    ("semantic_text", "chunking_settings index_options inference_id model_settings search_inference_id"),
     ("dense_vector", "dims element_type index index_options similarity"),
     ("histogram", "coerce ignore_malformed time_series_metric"),
     ("integer_range long_range float_range double_range date_range ip_range", "coerce doc_values format index locale store"),
@@ -38,7 +40,7 @@ const FIELDS: &[(&str, &str)] = &[
     ("aggregate_metric_double", "default_metric ignore_malformed metrics time_series_metric"),
     ("counted_keyword", "index"),
 ];
-const COMMON: &str = "type copy_to fields meta synthetic_source_keep";
+pub(crate) const COMMON: &str = "type copy_to fields meta synthetic_source_keep";
 /// Those of the types that are no fields of their own.
 const OBJECTS: &[(&str, &str)] = &[
     (
@@ -67,7 +69,7 @@ fn of_type(table: &[(&str, &'static str)], ty: &str) -> Option<&'static str> {
 }
 
 /// `Failed to parse mapping: WHY`, with its cause, as Elasticsearch answers.
-fn failed(cause: EsError) -> EsError {
+pub(crate) fn failed(cause: EsError) -> EsError {
     let mut e = EsError::mapper_parsing(format!("Failed to parse mapping: {}", cause.reason));
     e.extra.push(("caused_by".into(), J::Object(cause.cause())));
     e
@@ -82,7 +84,7 @@ fn illegal(why: String) -> EsError {
 }
 
 /// A value as Java prints it.
-fn java(v: &J) -> String {
+pub(crate) fn java(v: &J) -> String {
     match v {
         J::String(s) => s.clone(),
         J::Array(a) => format!("[{}]", a.iter().map(java).collect::<Vec<_>>().join(", ")),
@@ -95,13 +97,26 @@ fn java(v: &J) -> String {
 }
 
 fn flag(v: &J) -> EsResult<bool> {
+    flag_value(v).map_err(failed)
+}
+
+/// Without the words an error of a mapping begins with.
+pub(crate) fn flag_value(v: &J) -> EsResult<bool> {
     match v {
         J::Bool(b) => Ok(*b),
         J::String(s) if s == "true" || s == "false" => Ok(s == "true"),
-        v => Err(illegal(format!(
+        v => Err(EsError::illegal(format!(
             "Failed to parse value [{}] as only [true] or [false] are allowed.",
             java(v)
         ))),
+    }
+}
+
+/// What is not supported here is said as it is, like everywhere else.
+fn failed_or_unsupported(e: EsError) -> EsError {
+    match e.reason.starts_with("not supported by this server") {
+        true => e,
+        false => failed(e),
     }
 }
 
@@ -168,7 +183,7 @@ pub(crate) fn check(m: &J) -> EsResult<()> {
             unknown.join(" ")
         )));
     }
-    fields(o.get("properties"), "")
+    fields(o.get("properties"), "", None)
 }
 
 /// The fields of a mapping that are not columns of the documents.
@@ -179,21 +194,16 @@ fn metadata(name: &str, v: &J) -> EsResult<()> {
     for (k, v) in o {
         match (name, k.as_str()) {
             ("_source", "enabled") => {
-                if !flag(v)? {
-                    return Err(EsError::unsupported(
-                        "[_source.enabled: false]: the source of every document is kept",
-                    ));
+                flag(v)?;
+                if o.contains_key("mode") {
+                    return Err(parsing("Cannot set both [mode] and [enabled] parameters".into()));
                 }
             }
-            ("_source", "includes" | "excludes") => match v.as_array() {
-                Some(a) if a.is_empty() => {}
-                Some(_) => {
-                    return Err(EsError::unsupported(format!(
-                        "[_source.{k}] of a mapping: the source is kept whole (a search can leave fields out of its answer)"
-                    )))
+            ("_source", "includes" | "excludes") => {
+                if !v.is_array() {
+                    return Err(illegal(format!("[{name}.{k}] must be a list of names, got [{}]", java(v))));
                 }
-                None => return Err(illegal(format!("[{name}.{k}] must be a list of names, got [{}]", java(v)))),
-            },
+            }
             ("_source", "mode") => {
                 let known = ["disabled", "stored", "synthetic"];
                 if !v.as_str().is_some_and(|m| known.contains(&m.to_lowercase().as_str())) {
@@ -201,11 +211,7 @@ fn metadata(name: &str, v: &J) -> EsResult<()> {
                 }
             }
             ("_routing", "required") => {
-                if flag(v)? {
-                    return Err(EsError::unsupported(
-                        "[_routing.required: true]: documents without a routing would be taken",
-                    ));
-                }
+                flag(v)?;
             }
             ("_field_names", "enabled") => {
                 return Err(parsing(
@@ -222,19 +228,29 @@ fn metadata(name: &str, v: &J) -> EsResult<()> {
 }
 
 /// `within`: the path of the object they are of, with its dot.
-fn fields(all: Option<&J>, within: &str) -> EsResult<()> {
-    for (name, f) in all.and_then(J::as_object).into_iter().flatten() {
+/// `multi`: the field they are the multi-fields of.
+fn fields(all: Option<&J>, within: &str, multi: Option<&str>) -> EsResult<()> {
+    let Some(all) = all.and_then(J::as_object) else {
+        return Ok(());
+    };
+    for (name, f) in all {
+        match multi {
+            None => {
+                // (more than there may be are not looked at one by one)
+                crate::mapping::check_levels(name, crate::mapping::MAX_LEVELS)?;
+                crate::fieldnames::check_mapped(name, within, all)?
+            }
+            Some(of) if name.contains('.') => {
+                return Err(parsing(format!(
+                    "Field name [{name}] which is a multi field of [{of}] cannot contain '.'"
+                )))
+            }
+            Some(_) => {}
+        }
         let Some(o) = f.as_object() else { continue };
         let path = format!("{within}{name}");
         parameters(name, &path, o)?;
-        if let Some(v) = o.get("position_increment_gap") {
-            crate::analysis::position_gap(v).ok_or_else(|| {
-                EsError::mapper_parsing(format!(
-                    "Failed to parse mapping: [position_increment_gap] of the field [{name}] must be a positive number, got {v}"
-                ))
-            })?;
-        }
-        fields(o.get("properties"), &format!("{path}."))?;
+        fields(o.get("properties"), &format!("{path}."), None)?;
         for (sub, s) in o.get("fields").and_then(J::as_object).into_iter().flatten() {
             let Some(s) = s.as_object() else { continue };
             if !s.contains_key("type") {
@@ -253,7 +269,7 @@ fn fields(all: Option<&J>, within: &str) -> EsResult<()> {
                 )));
             }
         }
-        fields(o.get("fields"), &format!("{path}."))?;
+        fields(o.get("fields"), &format!("{path}."), Some(name))?;
     }
     Ok(())
 }
@@ -270,6 +286,17 @@ fn parameters(name: &str, path: &str, o: &Map<String, J>) -> EsResult<()> {
             .filter(|(k, _)| *k != "type" && !has(known, k))
             .map(|(k, v)| format!("[{k} : {}]", java(v)))
             .collect();
+        for k in ["include_in_parent", "include_in_root", "enabled"] {
+            match o.get(k) {
+                Some(J::Null) if k != "enabled" => {
+                    return Err(parsing(format!(
+                        "Mapping definition for [{name}] has unsupported parameters:  [{k} : null]"
+                    )))
+                }
+                Some(v) => flag_value(v).map(|_| ()).map_err(failed)?,
+                None => {}
+            }
+        }
         return match bad.is_empty() {
             true => Ok(()),
             false => Err(parsing(format!(
@@ -286,6 +313,11 @@ fn parameters(name: &str, path: &str, o: &Map<String, J>) -> EsResult<()> {
         if k == "boost" {
             return Err(parsing(format!("Unknown parameter [boost] on mapper [{name}]")));
         }
+        if matches!(k.as_str(), "script" | "on_script_error")
+            && matches!(ty, "integer" | "short" | "byte" | "float" | "half_float")
+        {
+            return Err(illegal(format!("Unknown parameter [{k}] for mapper [{name}]")));
+        }
         if !has(COMMON, k) && !has(known, k) {
             return Err(parsing(format!(
                 "unknown parameter [{k}] on mapper [{name}] of type [{ty}]"
@@ -296,16 +328,20 @@ fn parameters(name: &str, path: &str, o: &Map<String, J>) -> EsResult<()> {
                 "using deprecated parameters [{k}] in mapper [{name}] of type [geo_shape] is no longer allowed"
             )));
         }
-        if ty == "flattened" && k == "copy_to" {
-            return Err(illegal(format!("flattened field [{path}] does not support [copy_to]")));
+        if ty == "flattened" && matches!(k.as_str(), "copy_to" | "fields") {
+            return Err(illegal(format!("flattened field [{path}] does not support [{k}]")));
         }
-        if k == "script" && ty != "ip" {
-            return Err(EsError::unsupported(format!(
-                "[script] of the field [{path}] (a value can be computed by an ingest pipeline, or by [runtime_mappings] of a search)"
+        // (a feature may have the name of such a field, which Elasticsearch leaves empty)
+        if k == "fields" && ty == "rank_features" || k == "copy_to" && ty == "binary" {
+            return Err(EsError::mapper_parsing(format!(
+                "not supported by this server: [{k}] of the {ty} field [{path}]"
             )));
         }
     }
-    Ok(())
+    if o.contains_key("script") || o.contains_key("on_script_error") {
+        crate::fieldscript::check(name, ty, o).map_err(failed_or_unsupported)?;
+    }
+    crate::mapvalues::check(name, path, ty, o).map_err(failed_or_unsupported)
 }
 
 /// A template that can match gives a field its parameters: they have to be known, too.
@@ -313,11 +349,21 @@ fn dynamic_template(name: &str, t: &J) -> EsResult<()> {
     let Some(m) = t.get("mapping").and_then(J::as_object) else {
         return Ok(());
     };
+    // (a field that a value makes has a value, which a field with a script refuses: no document would be taken)
+    if m.contains_key("script") {
+        return Err(EsError::unsupported(format!(
+            "[script] in the dynamic template [{name}]"
+        )));
+    }
     let matches = ["match", "path_match", "match_mapping_type"];
     if !matches.iter().any(|k| t.get(k).is_some()) {
         return Ok(());
     }
     let refused = match m.get("type").and_then(J::as_str).filter(|t| !t.contains('{')) {
+        Some(crate::semantic::TYPE) => Some(EsError::illegal(format!(
+            "[{}] fields are not allowed in dynamic templates",
+            crate::semantic::TYPE
+        ))),
         Some(ty) if of_type(FIELDS, ty).is_some() || of_type(OBJECTS, ty).is_some() => parameters(name, name, m).err(),
         // (the type is that of the value: what some type knows may stand here)
         None => {
@@ -330,12 +376,16 @@ fn dynamic_template(name: &str, t: &J) -> EsResult<()> {
         }
         Some(_) => None,
     };
-    let Some(cause) = refused else { return Ok(()) };
+    refused.map_or(Ok(()), |cause| Err(invalid_template(name, t, cause)))
+}
+
+/// The error of a dynamic template that could make no field.
+pub(crate) fn invalid_template(name: &str, t: &J, cause: EsError) -> EsError {
     let mut e = EsError::mapper_parsing(format!(
         "Failed to parse mapping: dynamic template [{name}] has invalid content [{t}]"
     ));
     e.extra.push(("caused_by".into(), J::Object(cause.cause())));
-    Err(e)
+    e
 }
 
 /// Settings of an index that would be taken and not carried out. `flat`: by their full names.
@@ -346,11 +396,6 @@ pub(crate) fn settings(raw: &J) -> EsResult<()> {
         let is = |x: &str| v.as_str().is_some_and(|v| v.eq_ignore_ascii_case(x));
         match k.strip_prefix("index.").unwrap_or(k) {
             "mode" if is("logsdb") => return Err(EsError::unsupported("[index.mode: logsdb]")),
-            "mapping.source.mode" if is("disabled") => {
-                return Err(EsError::unsupported(
-                    "[index.mapping.source.mode: disabled]: the source of every document is kept",
-                ))
-            }
             _ => {}
         }
     }
@@ -369,14 +414,9 @@ mod tests {
     #[test]
     fn what_is_not_carried_out_is_refused() {
         for m in [
-            json!({"_source": {"enabled": false}}),
-            json!({"_source": {"enabled": "false"}}),
-            json!({"_source": {"includes": ["a"]}}),
-            json!({"_source": {"excludes": ["secret"]}}),
-            json!({"_routing": {"required": true}}),
             json!({"enabled": false}),
             json!({"subobjects": false}),
-            json!({"properties": {"o": {"properties": {"a": {"type": "keyword", "script": "emit('x')"}}}}}),
+            json!({"properties": {"o": {"properties": {"a": {"type": "geo_shape", "script": "emit('x')"}}}}}),
         ] {
             let e = check(&m).expect_err(&m.to_string());
             assert!(
@@ -385,11 +425,7 @@ mod tests {
                 e.reason
             );
         }
-        for s in [
-            json!({"index": {"mode": "logsdb"}}),
-            json!({"index.mapping.source.mode": "disabled"}),
-            json!({"mode": "LOGSDB"}),
-        ] {
+        for s in [json!({"index": {"mode": "logsdb"}}), json!({"mode": "LOGSDB"})] {
             assert!(settings(&s).is_err(), "{s}");
         }
         settings(&json!({"index": {"mode": "standard", "mapping.source.mode": "synthetic"}})).unwrap();
@@ -398,7 +434,12 @@ mod tests {
     #[test]
     fn defaults_are_taken() {
         for m in [
-            json!({"_source": {"enabled": true, "includes": [], "excludes": [], "mode": "synthetic"}}),
+            json!({"_source": {"includes": [], "excludes": [], "mode": "synthetic"}}),
+            json!({"_source": {"enabled": false}}),
+            json!({"_source": {"enabled": "false"}}),
+            json!({"_source": {"includes": ["a"]}}),
+            json!({"_source": {"excludes": ["secret"]}}),
+            json!({"_routing": {"required": true}}),
             json!({"_source": {}, "_routing": {"required": false}, "_field_names": {}, "enabled": "true", "subobjects": true}),
             json!({"_data_stream_timestamp": {"enabled": true}}),
             json!({"properties": {"o": {"subobjects": false, "properties": {}}, "x": {"type": "of a later version", "y": 1}}}),
@@ -469,6 +510,7 @@ mod tests {
             "binary",
             "token_count",
             "wildcard",
+            "semantic_text",
         ] {
             assert!(of_type(FIELDS, ty).is_some(), "{ty}");
         }

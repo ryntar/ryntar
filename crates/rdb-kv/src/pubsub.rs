@@ -4,7 +4,7 @@ use crate::refuse::Waiting;
 use crate::resp::{self, Reply};
 use crate::types::Bytes;
 use indexmap::IndexMap;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::io::Write;
 use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -22,6 +22,8 @@ pub struct Conn {
     /// The bytes of `q`, for those that do not lock it.
     waits: AtomicUsize,
     pub v3: AtomicBool,
+    /// It has subscribed to something, and expects messages that answer nothing.
+    pub subscribed: AtomicBool,
     dead: AtomicBool,
 }
 
@@ -31,7 +33,7 @@ pub type Message = Arc<Vec<u8>>;
 #[derive(Default)]
 struct Queue {
     /// messages, each from a place on (what the socket took at once is not there); one for all its receivers
-    list: VecDeque<(Message, usize)>,
+    list: crate::queue::Queue<(Message, usize)>,
     /// of `list`, and of the message that is being written
     bytes: Waiting,
     /// a thread writes the queue
@@ -41,7 +43,7 @@ struct Queue {
 impl Queue {
     fn push(&mut self, m: Message, at: usize) {
         self.bytes.add(m.len() - at);
-        self.list.push_back((m, at));
+        self.list.push((m, at));
     }
 }
 
@@ -78,6 +80,7 @@ impl Conn {
             q: Mutex::default(),
             waits: AtomicUsize::new(0),
             v3: AtomicBool::new(false),
+            subscribed: AtomicBool::new(false),
             dead: AtomicBool::new(false),
         }
     }
@@ -98,7 +101,7 @@ impl Conn {
     }
 
     fn next(&self) -> Option<(Message, usize)> {
-        self.q.lock().unwrap_or_else(|p| p.into_inner()).list.pop_front()
+        self.q.lock().unwrap_or_else(|p| p.into_inner()).list.pop()
     }
 
     /// `n` bytes of the queue are written (until then they are held for a client that does not read).
@@ -157,7 +160,7 @@ impl Conn {
     }
 
     fn clear(&self, q: &mut Queue) {
-        q.list = VecDeque::new();
+        q.list = Default::default();
         q.bytes = Waiting::default();
         self.waits.store(0, Ordering::Relaxed);
     }
@@ -251,7 +254,7 @@ impl Conn {
             let _w = self.w.lock().unwrap_or_else(|p| p.into_inner());
             let (m, at) = {
                 let mut q = self.q.lock().unwrap_or_else(|p| p.into_inner());
-                let Some(m) = q.list.pop_front() else {
+                let Some(m) = q.list.pop() else {
                     self.written(&mut q);
                     return;
                 };
@@ -467,7 +470,22 @@ impl PubSub {
             .get(ch)
             .cloned()
             .unwrap_or_default();
-        let pats = self.matching(ch);
+        let mut pats = self.matching(ch);
+        // (a client gets the message once for each of its patterns: one that asked for more than may wait for it goes, and
+        // the others do not wait for the copies)
+        let each = msg.len() + ch.len();
+        if pats.len().saturating_mul(each) > MAX_QUEUE {
+            let mut times: HashMap<u64, usize> = HashMap::new();
+            for c in pats.iter().flat_map(|p| &p.1) {
+                *times.entry(c.id).or_default() += 1;
+            }
+            let over = |c: &Arc<Conn>| times.get(&c.id).is_some_and(|n| n * each > MAX_QUEUE);
+            for (_, conns) in &mut pats {
+                conns.iter().filter(|c| over(c)).for_each(|c| c.end());
+                conns.retain(|c| !over(c));
+            }
+            pats.retain(|p| !p.1.is_empty());
+        }
         let n = (direct.len() + pats.iter().map(|p| p.1.len()).sum::<usize>()) as i64;
         if n == 0 {
             return 0;
@@ -489,12 +507,17 @@ impl PubSub {
 
     /// Channels with subscribers, matching `pat` when given.
     pub fn channels(&self, pat: Option<&[u8]>) -> Vec<Bytes> {
-        let m = self.channels.lock().unwrap_or_else(|p| p.into_inner());
-        let mut v: Vec<Bytes> = m
-            .keys()
-            .filter(|k| pat.map(|p| glob::matches(p, k)).unwrap_or(true))
-            .cloned()
-            .collect();
+        // (a pattern may take long: whoever subscribes, leaves or publishes meanwhile does not wait for it)
+        let all = || {
+            self.channels
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .keys()
+                .cloned()
+                .collect()
+        };
+        let mut v: Vec<Bytes> = all();
+        v.retain(|k| pat.is_none_or(|p| glob::matches(p, k)));
         v.sort();
         v
     }

@@ -70,7 +70,8 @@ pub(crate) fn indices_of(ds: &J) -> Vec<String> {
 }
 
 /// Creates a backing index of a stream from the stream's template, with `@timestamp` mapped as a date.
-fn create_backing(srv: &Server, name: &str, index: &str, with: Option<J>) -> EsResult<Arc<Index>> {
+/// `old`: the write index until now. The aliases of a stream are those of its indices: the new one gets them, too.
+fn create_backing(srv: &Server, name: &str, index: &str, with: Option<J>, old: Option<&str>) -> EsResult<Arc<Index>> {
     let mut body = srv.templates().apply(name, &J::Null);
     if !body.is_object() {
         body = json!({});
@@ -83,6 +84,27 @@ fn create_backing(srv: &Server, name: &str, index: &str, with: Option<J>) -> EsR
     if let Some(J::Object(p)) = props {
         p.entry("@timestamp").or_insert_with(|| json!({"type": "date"}));
     }
+    let cat = srv.cat();
+    for (alias, m) in old
+        .iter()
+        .flat_map(|old| cat.aliases.iter().filter_map(|(a, m)| Some((a, m.get(*old)?))))
+    {
+        let mut def = json!({});
+        let parts = [
+            ("filter", m.filter.as_ref().map(|f| (**f).clone())),
+            ("index_routing", m.index_routing.as_ref().map(|r| json!(&**r))),
+            ("search_routing", m.search_routing.as_ref().map(|r| json!(&**r))),
+            ("is_hidden", m.is_hidden.map(J::Bool)),
+        ];
+        // (which of them is written to is not said again: writes go to the last index of the stream)
+        for (k, v) in parts {
+            if let Some(v) = v {
+                def[k] = v;
+            }
+        }
+        body["aliases"][alias.as_str()] = def;
+    }
+    drop(cat);
     // (only the template of the stream counts, not those that match the name of the index)
     let how = crate::cluster::Making {
         moves: with,
@@ -123,7 +145,7 @@ fn add_backing(srv: &Server, name: &str, index: &str, doc: J, old: Option<&str>)
         }
         json!({"meta": [stream], "rolled": rolled})
     });
-    let made = match create_backing(srv, name, index, with) {
+    let made = match create_backing(srv, name, index, with, old) {
         Err(e) if e.typ == "resource_already_exists_exception" => {
             // (one with documents was not made for the stream just now)
             let full = |i: &Arc<Index>| srv.rollover_measure(i).is_ok_and(|m| m.0 > 0);
@@ -380,7 +402,8 @@ fn has_timestamp(src: &[u8]) -> bool {
             d.deserialize_map(V)
         }
     }
-    crate::jsonin::from_slice::<Doc>(src).is_ok_and(|d| d.0)
+    // (what cannot be read is refused by the parser of documents, which tells why)
+    crate::jsonin::from_slice::<Doc>(src).map_or(true, |d| d.0)
 }
 
 /// What a data stream asks of a document written to it.
@@ -530,7 +553,8 @@ pub(crate) fn byte_size(s: &str) -> Option<u64> {
     let at = s.find(|c: char| !c.is_ascii_digit() && c != '.')?;
     let (n, u) = s.split_at(at);
     let n: f64 = n.parse().ok()?;
-    let m: f64 = match u {
+    // (`256 mb` is a size, too)
+    let m: f64 = match u.trim() {
         "b" => 1.0,
         "kb" | "k" => 1024.0,
         "mb" | "m" => 1024f64.powi(2),
@@ -549,7 +573,7 @@ fn human(v: u64, units: &[(&str, u64)]) -> String {
         .find(|(_, s)| v >= *s)
         .copied()
         .unwrap_or(*units.last().unwrap_or(&("", 1)));
-    let x = v as f64 / size as f64;
+    let x = (v as u128 * 10 / size as u128) as f64 / 10.0; // (cut, not rounded)
     let t = format!("{x:.1}");
     format!("{}{u}", t.strip_suffix(".0").unwrap_or(&t))
 }
@@ -758,6 +782,8 @@ pub fn move_alias(srv: &Server, alias: &str, old: &str, new: &str, explicit_writ
             }
             meta.is_write = if explicit_write { Some(true) } else { None };
             members.insert(new.to_string(), meta);
+        } else {
+            return Err(moved_on()); // (deleted meanwhile: the next look tells that)
         }
         Ok((aliases, Vec::new()))
     })
@@ -856,6 +882,17 @@ pub fn next_name(old: &str) -> EsResult<String> {
     }
     let n: u64 = n.parse().map_err(|_| bad())?;
     Ok(format!("{prefix}-{:06}", n.checked_add(1).ok_or_else(bad)?))
+}
+
+/// What a rollover of a data stream may not bring: its next index is made by the template.
+pub(crate) fn check_rollover(body: &J) -> EsResult<()> {
+    let given = |k: &str| body[k].as_object().is_some_and(|o| !o.is_empty());
+    match ["aliases", "mappings", "settings"].into_iter().any(given) {
+        true => Err(EsError::illegal(
+            "aliases, mappings, and index settings may not be specified when rolling over a data stream",
+        )),
+        false => Ok(()),
+    }
 }
 
 /// `POST <alias>/_rollover[/<new_index>]`: a new index takes over the alias (as its write index when the

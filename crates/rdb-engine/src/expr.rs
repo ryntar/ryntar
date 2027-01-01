@@ -583,6 +583,7 @@ impl Evaluator<'_> {
     /// Evaluate all nodes for one block; the result stays in the root register.
     fn run(&mut self, src: &mut dyn ColSource) -> Result<()> {
         let n = src.rows();
+        self.release(self.e.nodes.len() - 1);
         for i in 0..self.e.nodes.len() {
             let node = self.e.nodes[i].clone();
             let [a, b, c] = node.args.map(|x| x as usize);
@@ -842,6 +843,7 @@ impl Evaluator<'_> {
         let root = self.e.nodes.len() - 1;
         if let Reg::Const(c) = &self.regs[root] {
             let c = *c;
+            self.scratch = self.take_buf();
             self.scratch.clear();
             self.scratch.resize(n, c.unwrap_or(0.0));
             self.regs[root] = Reg::Num {

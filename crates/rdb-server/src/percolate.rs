@@ -88,6 +88,14 @@ impl Slots {
     pub fn is_empty(&self) -> bool {
         self.by.is_empty()
     }
+
+    /// About the bytes they take.
+    pub fn held(&self) -> usize {
+        let of = |v: &Vec<(Option<String>, roaring::RoaringBitmap)>| -> usize {
+            v.iter().map(|(_, s)| s.serialized_size() + 96).sum()
+        };
+        self.by.iter().map(|((i, id), v)| i.len() + id.len() + 96 + of(v)).sum()
+    }
 }
 
 /// A stored query's error as a document parsing error at `pos` (a place mark, see `error::DOC_POS`).
@@ -239,10 +247,18 @@ impl Alike {
         if let Some(p) = props.get_mut("properties").and_then(|p| p.as_object_mut()) {
             p.retain(|_, v| v.get("type").and_then(|t| t.as_str()) != Some("percolator"));
         }
+        // (the documents are written without a routing)
+        if let Some(p) = props.as_object_mut() {
+            p.remove("_routing");
+        }
+        let limits = settings[name]["settings"]["index"]["mapping"].clone();
         let analysis = settings[name]["settings"]["index"]["analysis"].clone();
         let mut create = json!({"mappings": props, "settings": {"index": {"number_of_shards": 1, "number_of_replicas": 0, "hidden": true}}});
         if !analysis.is_null() {
             create["settings"]["index"]["analysis"] = analysis;
+        }
+        if !limits.is_null() {
+            create["settings"]["index"]["mapping"] = limits;
         }
         let of = index.settings.read().ok();
         Alike {
@@ -412,9 +428,12 @@ pub fn rewrite(srv: &Server, target: &str, body: &J, slots: &mut Slots) -> EsRes
     };
     slots.queries += 1;
     // the field must be a percolator field of the target
-    let named = crate::scope::narrow(srv, "POST", "_search", Some(target))?;
+    let named = match target.starts_with(crate::join::PIT) {
+        true => None,
+        false => crate::scope::narrow(srv, "POST", "_search", Some(target))?,
+    };
     let target = named.as_deref().unwrap_or(target);
-    let indices = srv.cat().resolve(target, true)?;
+    let indices = crate::join::indices_of(srv, target)?;
     if indices.is_empty() {
         return Ok(json!({"match_none": {}}));
     }

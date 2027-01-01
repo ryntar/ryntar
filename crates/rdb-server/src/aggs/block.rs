@@ -284,7 +284,9 @@ fn plan<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState, root: bool, sel: u64)
     }
     match &d.kind {
         Kind::X(x) => match &**x {
-            ext::XDef::AutoDate(def) if root && d.subs.is_empty() && !def.many => AutoPlan::compile(def, ctx, st),
+            ext::XDef::AutoDate(def) if root && d.subs.is_empty() && !def.many => {
+                AutoPlan::compile(def, d.format.as_deref(), ctx, st)
+            }
             _ => Ok(None),
         },
         _ if is_leaf(d) => {
@@ -348,7 +350,7 @@ fn field<'a>(ctx: &'a ShardCtx<'_>, st: &SegState, name: &str) -> EsResult<Optio
     if f.ty.is_text()
         || matches!(
             f.declared.as_deref(),
-            Some("histogram" | "rank_feature" | "rank_features" | crate::sparse::TYPE)
+            Some("histogram" | "rank_feature" | "rank_features" | crate::sparse::TYPE | crate::semantic::TYPE)
         )
         || matches!(
             f.ty,
@@ -1331,6 +1333,7 @@ impl Keyer {
                 let clean = m.null_count == 0 && !m.has_nan && m.has_minmax;
                 let mut loaded = false;
                 for (j, (from, to)) in ranges.iter().enumerate() {
+                    crate::util::paced(1 + sel.rows.len() / 8);
                     // (the rows of the block once for every bucket)
                     crate::memgov::tick("<agg>");
                     let inside = |v: f64| from.is_none_or(|f| v >= f) && to.is_none_or(|t| v < t);
@@ -1368,14 +1371,17 @@ impl Keyer {
                     // (the rows of the block once for every bucket)
                     crate::memgov::tick("<agg>");
                     let start = sc.grows.len();
-                    let have = f.range_cardinality(lo..hi);
-                    if have == 0 {
-                        continue;
-                    }
-                    if have == (hi - lo) as u64 {
-                        sc.grows.extend_from_slice(sel.rows);
-                        sc.groups.push((j as u32, start..sc.grows.len(), sel.all));
-                        continue;
+                    // (a group of a few rows, of which there may be many, asks for each of them)
+                    if sel.rows.len() > 64 {
+                        let have = f.range_cardinality(lo..hi);
+                        if have == 0 {
+                            continue;
+                        }
+                        if have == (hi - lo) as u64 {
+                            sc.grows.extend_from_slice(sel.rows);
+                            sc.groups.push((j as u32, start..sc.grows.len(), sel.all));
+                            continue;
+                        }
                     }
                     for &i in sel.rows {
                         if f.contains(lo + i) {
@@ -1423,16 +1429,20 @@ impl HistKey {
             None => v,
         }
     }
-    fn of_local(&self, v: f64) -> f64 {
-        if self.months > 0 {
-            crate::util_fmt::month_floor(v as i64, self.months) as f64
-        } else {
-            ((v - self.offset) / self.interval).floor() * self.interval + self.offset
+    fn by(&self) -> super::Buckets<'_> {
+        super::Buckets {
+            interval: self.interval,
+            offset: self.offset,
+            months: self.months,
+            zone: self.zone.as_ref(),
         }
+    }
+    fn of_local(&self, v: f64) -> f64 {
+        self.by().of_local(v)
     }
     #[inline]
     fn key(&self, t: i64) -> i64 {
-        f2key(self.of_local(self.local(t)))
+        f2key(self.by().key(t as f64))
     }
     /// The first instant after `t` at which the zone's offset may change (`i64::MAX`: never).
     fn period_end(&self, t: i64) -> i64 {
@@ -1468,6 +1478,7 @@ impl Pieces {
             if p.starts.len() >= cap {
                 return None;
             }
+            crate::util::paced(16);
             let key = k.key(t);
             let next = by_key.len() as u32;
             let o = *by_key.entry(key).or_insert(next);
@@ -2148,6 +2159,7 @@ impl Table {
             }
             let keyer = keyer.as_ref();
             for (j, acc) in accs.iter_mut().enumerate() {
+                crate::util::paced(1 + sel.rows.len() / 8);
                 let carry = |o: u32| carry_met(*first + j, keyer, o, base, &known);
                 match &a {
                     Assign::Nothing => {}
@@ -3095,6 +3107,7 @@ impl Tree {
             }
         }
         for (o, rows, all) in groups {
+            crate::util::paced(1 + rows.len() * self.subs.len());
             let key = self.keyer.key(o)?;
             let bucket = bucket_mut(d, s, key)?;
             bucket.count += rows.len() as u64;
@@ -3250,7 +3263,13 @@ pub(super) struct AutoPlan {
 }
 
 impl AutoPlan {
-    fn compile<'a>(def: &autodate::AutoDef, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Option<Plan<'a>>> {
+    /// `format`: that of the aggregation.
+    fn compile<'a>(
+        def: &autodate::AutoDef,
+        format: Option<&str>,
+        ctx: &ShardCtx<'_>,
+        st: &SegState,
+    ) -> EsResult<Option<Plan<'a>>> {
         if def.target() > autodate::MAX_TARGET {
             return Ok(None);
         }
@@ -3268,7 +3287,7 @@ impl AutoPlan {
         let Some(col) = Col::open(&st.seg, f.col)? else {
             return Ok(None);
         };
-        let missing = def.missing_value(Some(&f.ty))?;
+        let missing = def.missing_value(Some(&f.ty), format)?;
         let float = col.ty() == ColType::F64;
         if !float && col.ty() != ColType::I64 {
             return Ok(None);

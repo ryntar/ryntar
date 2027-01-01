@@ -27,6 +27,15 @@ pub enum Extractor {
     Dissect(String, String),
 }
 
+/// The steps of a script that making a pattern of grok counts for.
+const COMPILED: usize = 1 << 16;
+
+/// Those of reading a pattern of dissect, whose keys are compared with one another.
+fn keys_work(p: &str) -> usize {
+    let keys = p.matches("%{").count();
+    p.len() / 16 + keys * keys / 16
+}
+
 impl std::fmt::Debug for Extractor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("NamedGroupExtractor")
@@ -65,11 +74,14 @@ pub fn call(run: &mut Run, name: &str, a: &[V]) -> EsResult<V> {
         }
         "grok" => {
             let p = text::seq(a, 0)?;
+            // (what it is made into is much more than its text)
+            super::work(COMPILED + p.len());
             let g = crate::grok::Grok::compile(&p, &Default::default()).map_err(wrong)?;
             V::obj(Obj::Extractor(Rc::new(Extractor::Grok(g))))
         }
         "dissect" => {
             let p = text::seq(a, 0)?;
+            super::work(keys_work(&p));
             crate::dissect::Dissect::parse(&p).map_err(wrong)?;
             let sep = if a.len() > 1 { a[1].text()? } else { String::new() };
             V::obj(Obj::Extractor(Rc::new(Extractor::Dissect(p.to_string(), sep))))
@@ -90,6 +102,9 @@ pub fn call(run: &mut Run, name: &str, a: &[V]) -> EsResult<V> {
             let q = query(&a[0], v.len(), *elem)?;
             if name == "hamming" && *elem == 0 {
                 return Err(wrong("hamming distance is only supported for byte or bit vectors"));
+            }
+            if *elem == 2 {
+                return bits(name, v, &q).map(V::Num);
             }
             V::Num(between(name, v, &q, *elem != 0))
         }
@@ -403,7 +418,27 @@ pub fn vector(v: &V, len: usize) -> EsResult<Vec<f32>> {
     sized(q.collect::<EsResult<_>>()?, len)
 }
 
-pub fn magnitude(v: &[f32]) -> f64 {
+/// The functions of a vector of bits, whose bytes these are: its distances count the bits that differ.
+fn bits(name: &str, a: &[f32], b: &[f32]) -> EsResult<f64> {
+    let count = |of: fn(u8, u8) -> u8| -> f64 {
+        let pairs = a.iter().zip(b);
+        pairs
+            .map(|(a, b)| of(*a as i8 as u8, *b as i8 as u8).count_ones())
+            .sum::<u32>() as f64
+    };
+    Ok(match name {
+        "dotProduct" => count(|a, b| a & b),
+        "l2norm" | "l2Norm" => count(|a, b| a ^ b).sqrt(),
+        "cosineSimilarity" => return Err(wrong("cosineSimilarity is not supported for bit vectors.")),
+        _ => count(|a, b| a ^ b),
+    })
+}
+
+/// `bits`: they are the bytes of a vector of bits.
+pub fn magnitude(v: &[f32], bits: bool) -> f64 {
+    if bits {
+        return (v.iter().map(|x| (*x as i8).count_ones()).sum::<u32>() as f64).sqrt();
+    }
     (v.iter().fold(0f32, |s, x| s + x * x) as f64).sqrt()
 }
 
@@ -426,6 +461,7 @@ pub fn between(name: &str, a: &[f32], b: &[f32], bytes: bool) -> f64 {
         }
         "dotProduct" => pairs.fold(0f32, |s, (a, b)| s + a * b) as f64,
         "l1norm" | "l1Norm" => pairs.fold(0f64, |s, (a, b)| s + (a - b).abs() as f64),
+        "l2norm" | "l2Norm" if bytes => pairs.fold(0f64, |s, (a, b)| s + ((a - b) * (a - b)) as f64).sqrt(),
         "l2norm" | "l2Norm" => (pairs.fold(0f32, |s, (a, b)| s + (a - b) * (a - b)) as f64).sqrt(),
         "hamming" => pairs.map(|(a, b)| ((*a as i8) ^ (*b as i8)).count_ones()).sum::<u32>() as f64,
         _ => {
@@ -462,9 +498,10 @@ pub fn distance(d: &Vals, name: &str, a: &[V]) -> EsResult<V> {
         "planeDistance" => crate::geo::plane_m(lat, lon, num(0), num(1)),
         _ => {
             let h = a[0].text()?;
-            let (top, left, bottom, right) =
+            // (to the corner that a geohash stands for in Elasticsearch)
+            let (south, _, west, _) =
                 crate::geo::geohash_bounds(&h).ok_or_else(|| wrong(format!("unsupported symbol in geohash [{h}]")))?;
-            crate::geo::sloppy_m(lat, lon, (top + bottom) / 2.0, (left + right) / 2.0)
+            crate::geo::sloppy_m(lat, lon, south, west)
         }
     }))
 }
@@ -482,14 +519,15 @@ pub fn extract(e: &Extractor, s: &V) -> EsResult<V> {
     let mut t = Table::hashed();
     match e {
         Extractor::Grok(g) => {
-            let Some(found) = g.captures(&s) else {
+            let Some(found) = g.captures(&s).map_err(wrong)? else {
                 return Ok(V::Null);
             };
             for (k, v) in found {
-                t.insert(k.as_str(), V::from_json(&v));
+                t.insert(k.as_str(), V::read_json(&v)?);
             }
         }
         Extractor::Dissect(p, sep) => {
+            super::work(keys_work(p));
             let d = crate::dissect::Dissect::parse(p).map_err(wrong)?;
             let Ok(found) = d.fields(&s, sep) else {
                 return Ok(V::Null);
@@ -987,22 +1025,22 @@ pub fn processor(name: &str, a: &[V]) -> EsResult<Option<V>> {
         "bytes" => V::Int(run("bytes", &a[0], none)?.as_i64().unwrap_or(0)),
         "lowercase" => V::str(text::seq(a, 0)?.to_lowercase()),
         "uppercase" => V::str(text::seq(a, 0)?.to_uppercase()),
-        "urlDecode" => V::from_json(&run("urldecode", &a[0], none)?),
-        "uriParts" => V::from_json(&run("uri_parts", &a[0], serde_json::json!({"keep_original": false}))?),
+        "urlDecode" => V::read_json(&run("urldecode", &a[0], none)?)?,
+        "uriParts" => V::read_json(&run("uri_parts", &a[0], serde_json::json!({"keep_original": false}))?)?,
         "json" | "jsonLenient" => {
             let mut cfg = serde_json::json!({"target_field": "f"});
             if name == "jsonLenient" {
                 cfg["strict_json_parsing"] = J::Bool(false);
             }
             match a {
-                [v] => V::from_json(&run("json", v, cfg)?),
+                [v] => V::read_json(&run("json", v, cfg)?)?,
                 [V::Map(m), f] => {
                     let f = f.text()?;
                     let Some(V::Map(new)) = m
                         .borrow()
                         .get(&f)
                         .cloned()
-                        .map(|v| run("json", &v, cfg).map(|j| V::from_json(&j)))
+                        .map(|v| run("json", &v, cfg).and_then(|j| V::read_json(&j)))
                         .transpose()?
                     else {
                         return Err(wrong("cannot add non-map fields to root of document"));

@@ -153,6 +153,92 @@ pub struct FieldDef {
     /// nested objects, the empty string for the document itself.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub also: Vec<String>,
+    /// `coerce: false`, of the field or of the index: a number is neither written as a string nor rounded
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub strict: bool,
+    /// `index.mapping.ignore_above`, for a field without one of its own
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub above: Option<usize>,
+    /// For a multi-field: what its parent gives it
+    #[serde(default, skip_serializing_if = "Given::is_value")]
+    pub given: Given,
+}
+
+/// What a field gives the fields within it.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default, PartialEq)]
+pub enum Given {
+    /// its value
+    #[default]
+    Value,
+    /// the geohash of the point; the point (lat, lon) that stands for a null
+    Geohash { null: Option<(f64, f64)> },
+    /// nothing: shapes, vectors and histograms (Elasticsearch takes the fields and leaves them empty)
+    Nothing,
+}
+
+impl Given {
+    fn is_value(&self) -> bool {
+        *self == Given::Value
+    }
+
+    /// What a field of the type `declared` gives; `null`: its `null_value`.
+    fn by(declared: &str, null: Option<&J>) -> Given {
+        match declared {
+            "geo_point" => Given::Geohash {
+                null: null.and_then(crate::geo::parse_point),
+            },
+            "geo_shape" | "shape" | "dense_vector" | "histogram" | crate::sparse::TYPE => Given::Nothing,
+            _ => Given::Value,
+        }
+    }
+}
+
+/// What the settings of an index say of the fields that say nothing themselves.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default, PartialEq)]
+pub struct FieldDefaults {
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub strict: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ignore_malformed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub above: Option<usize>,
+}
+
+impl FieldDefaults {
+    fn of(settings: &Settings) -> FieldDefaults {
+        let word = |k: &str| settings.raw.get(format!("index.mapping.{k}")).map(json_word);
+        FieldDefaults {
+            strict: word("coerce").as_deref() == Some("false"),
+            ignore_malformed: word("ignore_malformed").as_deref() == Some("true"),
+            above: word("ignore_above").and_then(|n| n.parse().ok()),
+        }
+    }
+
+    fn settle(&self, f: &mut FieldDef) {
+        let number = (f.ty.is_integer() || f.ty.is_float()) && !matches!(f.ty, FType::Boolean | FType::Date { .. });
+        let own = |k: &str| f.extra.get(k).map(json_word);
+        f.strict = (number || matches!(f.ty, FType::Range(_))) && own("coerce").map_or(self.strict, |c| c == "false");
+        let plain = f
+            .declared
+            .as_deref()
+            .is_none_or(|d| matches!(d, "scaled_float" | "unsigned_long" | "date_nanos"));
+        let may = plain
+            && (number
+                || matches!(
+                    f.ty,
+                    FType::Boolean | FType::Date { .. } | FType::Ip | FType::GeoPoint | FType::GeoShape
+                ));
+        f.ignore_malformed = own("ignore_malformed").map_or(self.ignore_malformed && may, |i| i == "true");
+        // (the hidden columns of a join and of a histogram have a `#` after its name: nothing of them is left out)
+        let keyword = matches!(f.ty, FType::Keyword { .. })
+            && !f.path.starts_with(&format!("{}#", f.source_path))
+            && f.declared
+                .as_deref()
+                .is_none_or(|d| matches!(d, "wildcard" | "flattened"));
+        // (that of a keyword is in its type)
+        let own_above = own("ignore_above").and_then(|n| n.trim().parse().ok());
+        f.above = own_above.or(self.above.filter(|_| keyword));
+    }
 }
 
 /// One step of a keyword normalizer.
@@ -187,6 +273,9 @@ impl FieldDef {
             constant: None,
             token_count: None,
             alias_of: None,
+            strict: false,
+            above: None,
+            given: Given::Value,
             hidden: true,
             nested: None,
             also: Vec::new(),
@@ -221,7 +310,10 @@ impl FieldDef {
 
     /// A field whose column only marks the documents with a value: its queries read something else.
     pub fn is_opaque(&self) -> bool {
-        matches!(self.declared.as_deref(), Some("histogram" | crate::sparse::TYPE))
+        matches!(
+            self.declared.as_deref(),
+            Some("histogram" | crate::sparse::TYPE | crate::semantic::TYPE)
+        )
     }
 
     /// The analyzer a text of the field goes through when it is indexed; `None`: the field has none.
@@ -263,15 +355,31 @@ impl FieldDef {
                 analyzer,
                 search_analyzer,
             } => {
+                let quoted = def.contains_key("search_quote_analyzer");
                 if analyzer != "standard" {
                     def.insert("analyzer".into(), json!(analyzer));
+                } else if search_analyzer.is_some() || quoted {
+                    // (whether it was named is told by the option)
+                    def.entry("analyzer").or_insert_with(|| json!("default"));
                 }
-                if let Some(s) = search_analyzer {
+                let searched = search_analyzer.clone();
+                let searched = searched.or_else(|| {
+                    quoted
+                        .then(|| def.get("analyzer")?.as_str().map(String::from))
+                        .flatten()
+                });
+                if let Some(s) = searched {
                     def.insert("search_analyzer".into(), json!(s));
                 }
             }
-            FType::SearchAsYouType { analyzer } if analyzer != "standard" => {
-                def.insert("analyzer".into(), json!(analyzer));
+            FType::SearchAsYouType { analyzer } => {
+                def.insert("doc_values".into(), J::Bool(false));
+                def.entry("max_shingle_size").or_insert_with(|| json!(3));
+                if analyzer != "standard" {
+                    def.insert("analyzer".into(), json!(analyzer));
+                } else if def.contains_key("search_analyzer") {
+                    def.entry("analyzer").or_insert_with(|| json!("default"));
+                }
             }
             FType::Date { format } | FType::Range(crate::ranges::RangeKind::Date { format })
                 if format != "strict_date_optional_time||epoch_millis" =>
@@ -283,7 +391,22 @@ impl FieldDef {
         def
     }
 
+    /// `store: true`: its values are kept beside the source.
+    pub fn is_stored(&self) -> bool {
+        self.extra
+            .get("store")
+            .is_some_and(|v| v == &J::Bool(true) || v.as_str() == Some("true"))
+    }
+
     /// Type name as `_mapping` prints it.
+    /// `ignore_above` of a keyword field, its own or that of the index.
+    pub fn longest(&self) -> usize {
+        match &self.ty {
+            FType::Keyword { ignore_above: Some(n) } => *n,
+            _ => self.above.unwrap_or(usize::MAX),
+        }
+    }
+
     pub fn type_name(&self) -> &str {
         self.declared.as_deref().unwrap_or(self.ty.name())
     }
@@ -345,10 +468,22 @@ pub fn is_fixed_but_quiet() -> bool {
     FIXED.with(|f| f.get()) == Fix::Columns
 }
 
+/// [`fix`] while there are masters that do not know that a `constant_keyword` gets its value from a document: until
+/// then it has none.
+pub fn fix_but_constants() -> Fixed {
+    Fixed(FIXED.with(|f| f.replace(Fix::Fields)))
+}
+
+/// Whether the first value of a `constant_keyword` is that of all documents. (A replica hears it from the masters.)
+pub fn learns_constants() -> bool {
+    matches!(FIXED.with(|f| f.get()), Fix::Nothing | Fix::All)
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Fix {
     Nothing,
     Columns,
+    Fields,
     All,
 }
 
@@ -375,6 +510,8 @@ pub struct Mapping {
     pub dynamic: Dynamic,
     pub dynamic_templates: Vec<(String, J)>,
     next_col: u32,
+    #[serde(default)]
+    defaults: FieldDefaults,
     /// Declarations that are not indexable fields, printed back in `_mapping`: objects with options
     /// (`nested`, `flattened`, `enabled`, `dynamic`), `binary` fields. Path → definition without `properties`.
     #[serde(default)]
@@ -385,12 +522,24 @@ pub struct Mapping {
     /// `flattened` fields: every leaf below is a keyword
     #[serde(default)]
     pub flattened: crate::btree::BTreeSet<String>,
+    /// `semantic_text` fields (see `semantic`)
+    #[serde(default, skip_serializing_if = "no_names")]
+    pub semantic: crate::btree::BTreeSet<String>,
     /// `_meta` of the mapping
     #[serde(default)]
     pub meta: Option<J>,
+    /// `_source`: what is seen of the documents
+    #[serde(default)]
+    pub source: crate::keptsource::KeptSource,
+    /// `_routing.required`
+    #[serde(default)]
+    pub routing_required: bool,
     /// `constant_keyword` fields with a value: (path, column, value) — every document has them
     #[serde(default)]
     pub constants: Vec<(String, u32, String)>,
+    /// The fields whose values a script gives (see `fieldscript`)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scripted: Vec<String>,
     /// `index.mapping.exclude_source_vectors: false`: vectors stay in `_source` as they were written
     /// (set from the index settings when the index is opened)
     #[serde(default)]
@@ -415,9 +564,13 @@ pub struct Mapping {
     weight: usize,
 }
 
+fn no_names(names: &crate::btree::BTreeSet<String>) -> bool {
+    names.is_empty()
+}
+
 /// Checks the `meta` of a field as Elasticsearch does.
 fn check_meta(path: &str, v: &J) -> EsResult<()> {
-    let bad = |what: String| Err(EsError::mapper_parsing(format!("Failed to parse mapping: {what}")));
+    let bad = |what: String| Err(crate::mapcheck::failed(EsError::mapper_parsing(what)));
     let kind = |v: &J| match v {
         J::Bool(_) => "Boolean",
         J::Number(n) if n.is_f64() => "Double",
@@ -476,6 +629,7 @@ fn def_bytes(f: &FieldDef) -> usize {
         + list(&f.copy_to)
         + list(&f.copy_from)
         + list(&f.also)
+        + f.norm_ops.len()
         + f.nested.as_ref().map_or(0, |n| n.len())
 }
 
@@ -489,6 +643,55 @@ fn template_patterns(v: Option<&J>) -> Option<Vec<String>> {
         J::Array(a) => Some(a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()),
         _ => Some(Vec::new()),
     }
+}
+
+/// Gives a field the steps of the normalizer it names.
+fn normalize_with(f: &mut FieldDef, analysis: &J, version: u32) -> EsResult<()> {
+    let Some(name) = &f.normalizer else { return Ok(()) };
+    let def = analysis.get("normalizer").and_then(|n| n.get(name));
+    f.norm_lucene = version > 1;
+    f.norm_ops = match (name.as_str(), def) {
+        ("lowercase", None) => vec![NormOp::Lowercase],
+        (_, Some(d)) => {
+            let mut ops = Vec::new();
+            for filter in d.get("filter").and_then(|x| x.as_array()).into_iter().flatten() {
+                ops.push(match filter.as_str() {
+                    Some("lowercase") => NormOp::Lowercase,
+                    Some("uppercase") => NormOp::Uppercase,
+                    Some("asciifolding") => NormOp::AsciiFolding,
+                    Some("trim") => NormOp::Trim,
+                    other => {
+                        return Err(EsError::illegal(format!(
+                            "Custom normalizer [{name}] may not use filter [{}]",
+                            other.unwrap_or("?")
+                        )))
+                    }
+                });
+            }
+            // (once more changes nothing)
+            ops.dedup();
+            const MOST: usize = 64;
+            if ops.len() > MOST && !crate::memgov::is_acknowledged() {
+                return Err(EsError::illegal(format!(
+                    "Custom normalizer [{name}] has [{}] filters, more than the limit of [{MOST}]",
+                    ops.len()
+                )));
+            }
+            ops
+        }
+        (_, None) => {
+            return Err(EsError::mapper_parsing(format!(
+                "normalizer [{name}] not found for field [{}]",
+                f.path.rsplit('.').next().unwrap_or(&f.path)
+            )))
+        }
+    };
+    Ok(())
+}
+
+/// Tells that a field of an index that is there goes without what an older version let it have.
+pub(crate) fn mended(field: &str, what: &str, name: &str) {
+    rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Warn, "a field names what is not there or not allowed: it goes without"; field = field, parameter = what, value = name);
 }
 
 /// Checks a dynamic template the way ES does when the mapping is put.
@@ -582,7 +785,9 @@ fn template_matches(t: &J, name: &str, path: &str, mtype: &str) -> bool {
     };
     let any = |key: &str, f: &dyn Fn(&str) -> bool| template_patterns(t.get(key)).map(|ps| ps.iter().any(|p| f(p)));
     let type_ok = |p: &str| p == "*" || p == mtype;
-    any("match_mapping_type", &type_ok).unwrap_or(true)
+    let has = |key: &str| t.get(key).is_some();
+    (has("match_mapping_type") || has("match") || has("path_match"))
+        && any("match_mapping_type", &type_ok).unwrap_or(true)
         && !any("unmatch_mapping_type", &type_ok).unwrap_or(false)
         && any("match", &name_like).unwrap_or(true)
         && !any("unmatch", &name_like).unwrap_or(false)
@@ -628,14 +833,11 @@ fn date_format(path: &str, v: &J) -> EsResult<String> {
 fn ip_options(path: &str, given: &Map<String, J>, extra: &mut BTreeMap<String, J>) -> EsResult<()> {
     for (k, x) in given {
         let default = match k.as_str() {
-            "type" | "fields" | "copy_to" | "null_value" | "meta" => continue,
+            "type" | "fields" | "copy_to" | "null_value" | "meta" | "synthetic_source_keep" => continue,
             "index" | "doc_values" => J::Bool(true),
             "store" | "ignore_malformed" | "time_series_dimension" => J::Bool(false),
-            "script" | "on_script_error" => {
-                return Err(EsError::mapper_parsing(format!(
-                    "not supported by this server: parameter [{k}] on mapper [{path}] of type [ip]"
-                )))
-            }
+            // (they are in it already)
+            "script" | "on_script_error" => continue,
             _ => {
                 return Err(EsError::mapper_parsing(format!(
                     "unknown parameter [{k}] on mapper [{path}] of type [ip]"
@@ -668,7 +870,8 @@ impl Mapping {
     /// The fields that `index.mapping.total_fields.limit` counts: objects, multi-fields and those that are only kept are
     /// fields too, the hidden ones for the keys of a `flattened` field are not.
     pub fn total_fields(&self) -> usize {
-        let kept = self.disabled.iter().filter(|p| !self.fields.contains_key(*p));
+        let given = |p: &&String| !self.fields.contains_key(*p) && !self.objects.contains(*p);
+        let kept = self.disabled.iter().filter(given);
         let nested = self.nested.keys().filter(|p| !self.objects.contains(*p));
         let shown = self.fields.values().filter(|f| !f.hidden);
         shown.count() + self.objects.len() + kept.count() + nested.count()
@@ -730,6 +933,32 @@ impl Mapping {
         changed
     }
 
+    /// Leaves out what `there` has as something else: a field where it has an object, or the other way round.
+    pub fn leave_fitting(&mut self, there: &Mapping) {
+        let is_field = |m: &Mapping, p: &str| m.fields.contains_key(p);
+        let within_field = |mine: &Mapping, p: &str| {
+            let above = p.char_indices().filter(|(_, c)| *c == '.').map(|(i, _)| &p[..i]);
+            above.into_iter().any(|a| is_field(there, a) && !is_field(mine, a))
+        };
+        let is_object = |p: &str| there.objects.contains(p) || there.nested.contains_key(p);
+        let new = |p: &String| !is_field(there, p);
+        let fields = self.fields.keys().filter(|p| new(p));
+        let bad: Vec<String> = fields
+            .filter(|p| is_object(p) || within_field(self, p))
+            .cloned()
+            .collect();
+        let objects = self.objects.iter().chain(self.nested.keys()).filter(|p| !is_object(p));
+        let wrong = |p: &&String| is_field(there, p) && !is_field(self, p) || within_field(self, p);
+        let bad_objects: Vec<String> = objects.filter(wrong).cloned().collect();
+        for p in bad {
+            self.fields.remove(&p);
+        }
+        for p in bad_objects {
+            self.objects.remove(&p);
+            self.nested.remove(&p);
+        }
+    }
+
     /// Brings the definitions of the aliases to those of the fields they stand for.
     pub fn sync_aliases(&mut self) {
         let of = |f: &FieldDef| Some((f.path.clone(), f.alias_of.clone()?));
@@ -760,11 +989,26 @@ impl Mapping {
                 .is_some_and(|(k, _)| k.starts_with(&below))
     }
 
+    /// Whether nothing is known of an object at `path`. A field there is none, whatever is within it: looked at in one
+    /// read, for a document that comes at the same time may just have brought a text with its `keyword`.
+    pub(crate) fn new_object(&self, path: &str) -> bool {
+        let below = format!("{path}.");
+        let known = |f: (&String, &FieldDef)| f.0.starts_with(&below);
+        self.fields.contains_key(path)
+            || !self.objects.contains(path) && !self.fields.range(below.clone()..).next().is_some_and(known)
+    }
+
     /// A `binary` field has no column: it is only in the definitions.
-    fn is_binary(&self, path: &str) -> bool {
+    pub(crate) fn is_binary(&self, path: &str) -> bool {
         self.declared
             .get(path)
             .is_some_and(|d| d.get("type").and_then(|t| t.as_str()) == Some("binary"))
+    }
+
+    /// Whether the values of a `binary` field are doc values as well.
+    pub(crate) fn binary_doc_values(&self, path: &str) -> bool {
+        let of = self.declared.get(path).and_then(|d| d.get("doc_values"));
+        of.is_some_and(|v| json_word(v) == "true")
     }
 
     /// Refuses a definition that makes a field of an object, or an object of a field. `declared`: the type of it.
@@ -803,10 +1047,11 @@ impl Mapping {
             ))),
             None if !object && self.is_object(path) => mixed(path),
             None if declared == "object"
-                && matches!(v.get("enabled"), Some(J::Bool(false)))
-                && !self.disabled.contains(path)
                 && self.is_object(path)
-                && !self.nested.contains_key(path) =>
+                && !self.nested.contains_key(path)
+                && v.get("enabled")
+                    .and_then(crate::sparse::boolean)
+                    .is_some_and(|on| on == self.disabled.contains(path)) =>
             {
                 Err(EsError::new(
                     500,
@@ -825,19 +1070,25 @@ impl Mapping {
     }
 
     pub(crate) fn parse_type(path: &str, v: &J) -> EsResult<Option<FType>> {
-        let t = v.get("type").and_then(|t| t.as_str()).unwrap_or("object");
+        let given = v.get("type").filter(|t| !t.is_null()).map(json_word);
+        let t = given.as_deref().unwrap_or("object");
         let analyzer = v
             .get("analyzer")
             .and_then(|a| a.as_str())
+            .filter(|a| *a != "default")
             .unwrap_or("standard")
             .to_string();
         Ok(Some(match t {
             "keyword" | "constant_keyword" | "wildcard" | "completion" | "join" | "percolator" => FType::Keyword {
-                ignore_above: v.get("ignore_above").and_then(|x| x.as_u64()).map(|x| x as usize),
+                ignore_above: v.get("ignore_above").and_then(|x| json_word(x).trim().parse().ok()),
             },
             "text" | "match_only_text" => FType::Text {
                 analyzer,
-                search_analyzer: v.get("search_analyzer").and_then(|a| a.as_str()).map(String::from),
+                search_analyzer: v
+                    .get("search_analyzer")
+                    .and_then(|a| a.as_str())
+                    .filter(|a| *a != "default")
+                    .map(String::from),
             },
             "search_as_you_type" => FType::SearchAsYouType { analyzer },
             "long" | "unsigned_long" => FType::Long,
@@ -855,7 +1106,7 @@ impl Mapping {
             "geo_shape" | "shape" => FType::GeoShape,
             "ip" => FType::Ip,
             "version" => FType::Version,
-            "flattened" | crate::sparse::TYPE => FType::Keyword { ignore_above: None },
+            "flattened" | crate::sparse::TYPE | crate::semantic::TYPE => FType::Keyword { ignore_above: None },
             "token_count" => FType::Integer,
             "dense_vector" => FType::DenseVector(crate::vectors::parse_spec(path, v)?),
             "object" | "nested" | "binary" | "alias" => return Ok(None),
@@ -865,9 +1116,15 @@ impl Mapping {
             other => match crate::ranges::RangeKind::of_type(other, String::new) {
                 Some(kind) => FType::Range(kind),
                 None => {
-                    return Err(EsError::mapper_parsing(format!(
-                        "No handler for type [{other}] declared on field [{path}]"
-                    )))
+                    if let "point" | "counted_keyword" | "aggregate_metric_double" | "passthrough" = other {
+                        return Err(EsError::mapper_parsing(format!(
+                            "not supported by this server: the type [{other}] of the field [{path}]"
+                        )));
+                    }
+                    let name = path.rsplit('.').next().unwrap_or(path);
+                    return Err(crate::mapcheck::failed(EsError::mapper_parsing(format!(
+                        "The mapper type [{other}] declared on field [{name}] does not exist. It might have been created within a future version or requires a plugin to be installed. Check the documentation."
+                    ))));
                 }
             },
         }))
@@ -921,6 +1178,13 @@ impl Mapping {
             self.flattened.insert(path);
         }
         self.declared.extend(declared);
+        let semantic: Vec<_> = other
+            .semantic
+            .iter()
+            .filter(|p| self.fields.contains_key(*p))
+            .cloned()
+            .collect();
+        self.semantic.extend(semantic);
     }
 
     /// Whether the field that a value at `path` would get is one that is only kept ([`Mapping::merge_quiet`]).
@@ -941,7 +1205,7 @@ impl Mapping {
 
     /// Whether this mapping knows something from documents that `base` does not.
     pub fn learned_over(&self, base: &Mapping) -> bool {
-        self.columns_over(base) || self.quiet_over(base)
+        self.columns_over(base) || self.quiet_over(base) || self.constants_over(base)
     }
 
     /// [`Mapping::learned_over`] of what [`Mapping::merge_new_fields`] takes over.
@@ -951,6 +1215,34 @@ impl Mapping {
             Some(b) => vector_dims(b) == Some(0) && vector_dims(f) != Some(0),
         }) || self.objects.iter().any(|o| !base.objects.contains(o))
             || self.nested.keys().any(|n| !base.nested.contains_key(n))
+    }
+
+    /// [`Mapping::learned_over`] of what [`Mapping::take_constants`] takes over.
+    fn constants_over(&self, base: &Mapping) -> bool {
+        self.constants.len() > base.constants.len()
+    }
+
+    /// The value of the `constant_keyword` field `path`, which has none.
+    pub fn set_constant(&mut self, path: &str, value: &str) {
+        let Some(def) = self.fields.get_mut(path).filter(|f| f.constant.is_none()) else {
+            return;
+        };
+        def.constant = Some(value.to_string());
+        def.extra.insert("value".into(), J::String(value.to_string()));
+        let of = (def.path.clone(), def.col, value.to_string());
+        self.constants.push(of);
+        self.sync_aliases();
+    }
+
+    /// Takes the values `other` has for the fields `constant_keyword` that have none here: they get them from the first
+    /// document with one.
+    pub fn take_constants(&mut self, other: &Mapping) {
+        for (path, _, value) in &other.constants {
+            let here = self.fields.get(path);
+            if here.is_some_and(|f| f.declared.as_deref() == Some("constant_keyword")) {
+                self.set_constant(path, value);
+            }
+        }
     }
 
     /// [`Mapping::learned_over`] of what [`Mapping::merge_quiet`] takes over.
@@ -1021,9 +1313,41 @@ impl Mapping {
                 hidden: false,
                 nested,
                 also,
+                strict: false,
+                above: None,
+                given: Given::Value,
             },
         );
+        if let Some(f) = self.fields.get_mut(path) {
+            self.defaults.settle(f);
+        }
         Ok(())
+    }
+
+    /// The fields a text keeps for its own use score by the options of the text.
+    fn inner_options(&mut self, path: &str) {
+        let Some(of) = self.fields.get(path).map(|f| f.extra.clone()) else {
+            return;
+        };
+        for suffix in ["._2gram", "._3gram", "._4gram", "._index_prefix", PAIRS] {
+            let Some(f) = self
+                .fields
+                .get_mut(&format!("{path}{suffix}"))
+                .filter(|f| f.shingle != 0)
+            else {
+                continue;
+            };
+            for name in ["norms", "similarity", "index_options"] {
+                // (the pairs of words are scored as usual)
+                match of.get(name).filter(|_| name != "similarity" || suffix != PAIRS) {
+                    Some(v) => f.extra.insert(name.into(), v.clone()),
+                    None => f.extra.remove(name),
+                };
+            }
+            if f.shingle == 255 {
+                f.extra.insert("norms".into(), J::Bool(false));
+            }
+        }
     }
 
     /// The nested paths a field or object path lies in, outermost first.
@@ -1138,7 +1462,7 @@ impl Mapping {
             Some(J::Bool(false)) => Some(Dynamic::False),
             Some(J::String(s)) if s == "true" => Some(Dynamic::True),
             Some(J::String(s)) if s == "false" => Some(Dynamic::False),
-            Some(J::String(s)) if s == "strict" => Some(Dynamic::Strict),
+            Some(J::String(s)) if s.eq_ignore_ascii_case("strict") => Some(Dynamic::Strict),
             Some(other) => {
                 return Err(EsError::mapper_parsing(format!(
                     "not supported by this server: [dynamic] value [{other}] of the nested object [{path}]"
@@ -1210,7 +1534,7 @@ impl Mapping {
         let enabled = o
             .get("enabled")
             .or_else(|| self.declared.get(path).and_then(|d| d.get("enabled")));
-        if enabled == Some(&J::Bool(false)) {
+        if enabled.is_some_and(|e| json_word(e) == "false") {
             printed.insert("enabled".into(), json!(false));
             self.disabled.insert(path.to_string());
         }
@@ -1305,12 +1629,28 @@ impl Mapping {
                     opts.remove("properties");
                     if let Some(d) = opts.get("dynamic").filter(|_| declared_type == "object") {
                         object_dynamic(name, d)?;
+                        let word = J::String(json_word(d));
+                        opts.insert("dynamic".into(), word);
+                    }
+                    match opts.get("enabled").map(json_word).as_deref() {
+                        Some("true") if declared_type != "binary" => {
+                            opts.remove("enabled");
+                        }
+                        Some("false") => {
+                            opts.insert("enabled".into(), J::Bool(false));
+                        }
+                        _ => {}
                     }
                     if declared_type == "binary" || opts.get("enabled") == Some(&J::Bool(false)) {
                         self.disabled.insert(path.clone());
                     }
                     if declared_type == "binary" {
+                        let subs = opts.remove("fields");
+                        if opts.get("store").is_some_and(|s| json_word(s) == "false") {
+                            opts.remove("store");
+                        }
                         self.declared.insert(path.clone(), J::Object(opts));
+                        self.merge_subs(&path, subs.as_ref(), Given::Value)?;
                     } else {
                         if opts.keys().any(|k| k != "type") || declared_type != "object" {
                             self.declared.insert(path.clone(), J::Object(opts));
@@ -1352,9 +1692,9 @@ impl Mapping {
                     if declared_type == "join" {
                         crate::join::check_mapping(&path, v)?;
                         if let Some(f) = self.fields.get_mut(&path) {
-                            f.extra
-                                .entry("eager_global_ordinals".to_string())
-                                .or_insert(J::Bool(true));
+                            f.extra.entry("eager_global_ordinals".to_string()).or_insert(J::Bool(
+                                v.get("eager_global_ordinals").map(json_word).as_deref() != Some("false"),
+                            ));
                         }
                         // the parent ids of children, per parent relation
                         let parents: Vec<String> = self
@@ -1366,8 +1706,26 @@ impl Mapping {
                             self.flattened_key(&format!("{path}#{p}"), &path)?;
                         }
                     }
+                    let pairs = v.get("index_phrases").is_some_and(|x| json_word(x) == "true");
+                    if let (true, Some(FType::Text { analyzer, .. })) =
+                        (pairs, self.fields.get(&path).map(|f| f.ty.clone()))
+                    {
+                        let ty = FType::Text {
+                            analyzer,
+                            search_analyzer: None,
+                        };
+                        self.add_field(&format!("{path}{PAIRS}"), ty, &path, 2)?;
+                    }
                     if sayt {
-                        for (suffix, sh) in [("._2gram", 2u8), ("._3gram", 3), ("._index_prefix", 255)] {
+                        let most = v.get("max_shingle_size").and_then(|n| json_word(n).parse().ok());
+                        let most = most.unwrap_or(3u8);
+                        let kept = [
+                            ("._2gram", 2u8),
+                            ("._3gram", 3),
+                            ("._4gram", 4),
+                            ("._index_prefix", 255),
+                        ];
+                        for (suffix, sh) in kept.into_iter().filter(|k| k.1 <= most || k.1 == 255) {
                             self.add_field(
                                 &format!("{path}{suffix}"),
                                 FType::Text {
@@ -1379,41 +1737,67 @@ impl Mapping {
                             )?;
                         }
                     }
-                    if let Some(fs) = v.get("fields").and_then(|f| f.as_object()) {
-                        for (sub, sv) in fs {
-                            let sp = format!("{path}.{sub}");
-                            match sv.get("type").and_then(|t| t.as_str()) {
-                                _ if crate::memgov::is_acknowledged() => {}
-                                Some(t @ ("object" | "nested" | "alias")) => {
-                                    return Err(EsError::mapper_parsing(format!(
-                                        "Type [{t}] cannot be used in multi field"
-                                    )))
-                                }
-                                None => {
-                                    return Err(EsError::mapper_parsing(format!(
-                                        "no type specified for property [{sub}]"
-                                    )))
-                                }
-                                _ => {}
-                            }
-                            if let Some(st) = Self::parse_type(&sp, sv)? {
-                                if matches!(st, FType::DenseVector(_)) {
-                                    return Err(crate::vectors::no_multifield(sub));
-                                }
-                                if let Some(old) = self.fields.get(&sp) {
-                                    let of = sv.get("type").and_then(|t| t.as_str()).unwrap_or("object");
-                                    unchanged(&sp, old, of, &st, sv)?;
-                                    self.forget_options(&sp, sv);
-                                }
-                                self.add_field(&sp, st, &path, 0)?;
-                                self.apply_options(&sp, sv)?;
-                            }
-                        }
+                    self.inner_options(&path);
+                    let null = self.fields.get(&path).and_then(|f| f.null_value.as_ref());
+                    let given = Given::by(declared_type, null);
+                    self.merge_subs(&path, v.get("fields"), given)?;
+                    if let (crate::semantic::TYPE, Some(o)) = (declared_type, v.as_object()) {
+                        crate::semantic::hidden_parts(self, &path, o)?;
                     }
                 }
             }
         }
         Ok(())
+    }
+
+    /// Takes up the `fields` of the field `path`, which gives them `given`.
+    fn merge_subs(&mut self, path: &str, fields: Option<&J>, given: Given) -> EsResult<()> {
+        for (sub, sv) in fields.and_then(|f| f.as_object()).into_iter().flatten() {
+            let sp = format!("{path}.{sub}");
+            // (what older versions took stays readable)
+            if !crate::memgov::is_acknowledged() {
+                within_multifield(&sp, sub, sv)?;
+            }
+            let Some(st) = Self::parse_type(&sp, sv)? else { continue };
+            if let Some(old) = self.fields.get(&sp) {
+                let of = sv.get("type").and_then(|t| t.as_str()).unwrap_or("object");
+                unchanged(&sp, old, of, &st, sv)?;
+                self.forget_options(&sp, sv);
+            }
+            self.add_field(&sp, st, path, 0)?;
+            self.apply_options(&sp, sv)?;
+            if let Some(f) = self.fields.get_mut(&sp) {
+                f.given = given;
+            }
+            if let (Some(crate::semantic::TYPE), Some(o)) = (sv["type"].as_str(), sv.as_object()) {
+                crate::semantic::hidden_parts(self, &sp, o)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether `path` is within nested objects.
+    pub(crate) fn is_nested_at(&self, path: &str) -> bool {
+        !self.nested_chain(path).is_empty()
+    }
+
+    /// A field that is not shown, with values of its own.
+    pub(crate) fn hidden_field(&mut self, path: &str, ty: FType) -> EsResult<()> {
+        self.add_field(path, ty, path, 0)?;
+        if let Some(f) = self.fields.get_mut(path) {
+            f.hidden = true;
+        }
+        Ok(())
+    }
+
+    /// The fields within the field `path`.
+    pub(crate) fn subs<'a>(&'a self, path: &'a str) -> impl Iterator<Item = &'a FieldDef> {
+        let below = format!("{path}.");
+        self.fields
+            .range(below.clone()..)
+            .take_while(move |(k, _)| k.starts_with(&below))
+            .map(|(_, s)| s)
+            .filter(move |s| s.source_path == path && !s.hidden && s.alias_of.is_none())
     }
 
     /// A definition stands for the whole field: of what it had and may lose, only what `v` names stays.
@@ -1430,6 +1814,8 @@ impl Mapping {
             "fielddata",
             "search_analyzer",
             "search_quote_analyzer",
+            "ignore_above",
+            "depth_limit",
         ] {
             if v.get(name).is_none() {
                 def.extra.remove(name);
@@ -1469,7 +1855,14 @@ impl Mapping {
                     "search_analyzer" if matches!(def.ty, FType::SearchAsYouType { .. }) => {
                         def.extra.insert(k.clone(), x.clone());
                     }
-                    "type" | "fields" | "properties" | "analyzer" | "search_analyzer" | "ignore_above" | "format" => {}
+                    "analyzer"
+                        if matches!(def.ty, FType::Text { .. } | FType::SearchAsYouType { .. })
+                            && x.as_str() == Some("standard") =>
+                    {
+                        def.extra.insert(k.clone(), x.clone());
+                    }
+                    "type" | "fields" | "properties" | "analyzer" | "search_analyzer" | "ignore_above" | "format"
+                        if declared != "flattened" => {}
                     "null_value" if declared == "ip" => {
                         if !x.is_null() {
                             crate::ip::value_addr(x).map_err(|e| {
@@ -1480,8 +1873,11 @@ impl Mapping {
                         }
                     }
                     "null_value" => {
-                        def.null_value = Some(x.clone()).filter(|n| !n.is_null());
-                        def.extra.insert(k.clone(), x.clone());
+                        def.null_value = crate::mapvalues::kept(declared, k, x);
+                        match &def.null_value {
+                            Some(x) => def.extra.insert(k.clone(), x.clone()),
+                            None => def.extra.remove(k),
+                        };
                     }
                     "copy_to" => {
                         copy_to = match x {
@@ -1496,11 +1892,11 @@ impl Mapping {
                         // (a target named twice still gets a value once)
                         let mut seen = std::collections::HashSet::new();
                         copy_to.retain(|t| seen.insert(t.clone()));
-                        def.extra.insert(k.clone(), x.clone());
+                        def.extra.insert(k.clone(), json!(copy_to));
                     }
                     "ignore_malformed" => {
-                        def.ignore_malformed = x.as_bool().or_else(|| x.as_str().map(|s| s == "true")).unwrap_or(false);
-                        def.extra.insert(k.clone(), x.clone());
+                        def.ignore_malformed = json_word(x) == "true";
+                        def.extra.insert(k.clone(), J::Bool(def.ignore_malformed));
                     }
                     "normalizer" => {
                         if !matches!(def.ty, FType::Keyword { .. }) {
@@ -1512,30 +1908,51 @@ impl Mapping {
                         def.extra.insert(k.clone(), x.clone());
                     }
                     "scaling_factor" if declared == "scaled_float" => {
-                        let f = x.as_f64().filter(|f| *f > 0.0).ok_or_else(|| {
+                        let f = json_word(x).parse::<f64>().ok().filter(|f| f.is_finite());
+                        let f = f.filter(|f| *f > 0.0).ok_or_else(|| {
                             EsError::mapper_parsing(format!("[scaling_factor] must be a positive number, got [{x}]"))
                         })?;
                         def.scaling = Some(f);
-                        def.extra.insert(k.clone(), x.clone());
+                        def.extra.insert(k.clone(), J::from(f));
                     }
                     "value" if declared == "constant_keyword" => {
-                        def.constant = Some(match x {
-                            J::String(s) => s.clone(),
-                            other => other.to_string(),
-                        });
-                        def.extra.insert(k.clone(), x.clone());
+                        def.constant = Some(json_word(x));
+                        def.extra.insert(k.clone(), json!(def.constant));
+                    }
+                    // (without a value they are not there, and one is the default)
+                    "script" | "on_script_error" if x.is_null() => {}
+                    "on_script_error" if x == "fail" => {}
+                    "script" => {
+                        if def.nested.is_some() || def.source_path != path {
+                            let of = if def.nested.is_some() {
+                                "a nested object"
+                            } else {
+                                "a multi-field"
+                            };
+                            return Err(EsError::unsupported(format!("[script] of the field [{path}] in {of}")));
+                        }
+                        def.extra.insert(k.clone(), crate::fieldscript::normal(x));
                     }
                     "index" => {
-                        def.index = x.as_bool().unwrap_or(true);
-                        def.extra.insert(k.clone(), x.clone());
+                        def.index = json_word(x) != "false";
+                        match def.index {
+                            true => def.extra.remove(k),
+                            false => def.extra.insert(k.clone(), J::Bool(false)),
+                        };
                     }
                     _ => {
-                        def.extra.insert(k.clone(), x.clone());
+                        match crate::mapvalues::kept(declared, k, x) {
+                            Some(x) => def.extra.insert(k.clone(), x),
+                            None => def.extra.remove(k),
+                        };
                     }
                 }
             }
             if declared == "ip" {
                 ip_options(path, o, &mut def.extra)?;
+            }
+            if declared == crate::semantic::TYPE {
+                crate::semantic::mapping_options(path, o, &mut def.extra)?;
             }
             if declared == crate::sparse::TYPE {
                 crate::sparse::mapping_options(path, o, &mut def.extra)?;
@@ -1548,14 +1965,14 @@ impl Mapping {
                     ("preserve_position_increments", J::Bool(true)),
                     ("preserve_separators", J::Bool(true)),
                 ] {
-                    match o.get(k) {
-                        Some(x) if k != "max_input_length" && x != &d => {
+                    match o.get(k).and_then(|x| crate::mapvalues::kept(declared, k, x)) {
+                        Some(x) if k != "max_input_length" && x != d => {
                             return Err(EsError::mapper_parsing(format!(
                                 "not supported by this server: [{k}] [{x}] of the completion field [{path}]"
                             )))
                         }
                         Some(x) => {
-                            def.extra.insert(k.into(), x.clone());
+                            def.extra.insert(k.into(), x);
                         }
                         None => {
                             def.extra.insert(k.into(), d);
@@ -1588,6 +2005,7 @@ impl Mapping {
                 def.extra.insert("analyzer".into(), json!(def.token_count));
             }
             def.copy_to = copy_to.clone();
+            self.defaults.settle(def);
         }
         // the targets learn where their values come from (text targets read them from `_source`)
         let source = self.fields.get(path).map(|d| d.source_path.clone()).unwrap_or_default();
@@ -1602,7 +2020,12 @@ impl Mapping {
 
     /// Links `copy_to` targets declared after their sources, and resolves normalizers against the analysis
     /// settings of the index. Called whenever the mapping or the settings change.
-    pub fn resolve(&mut self, analysis: &J, version: u32) -> EsResult<()> {
+    pub fn resolve(&mut self, settings: &Settings) -> EsResult<()> {
+        let (analysis, version) = (&settings.analysis, settings.analysis_version);
+        self.defaults = FieldDefaults::of(settings);
+        for f in self.fields.values_mut() {
+            self.defaults.settle(f);
+        }
         use std::collections::{HashMap, HashSet};
         let sources: Vec<(String, Vec<String>)> = self
             .fields
@@ -1613,6 +2036,7 @@ impl Mapping {
         // (a source is written down at each of its targets: long names by many targets are more than the request)
         let mut known: HashMap<&str, HashSet<String>> = HashMap::new();
         let mut bytes = 0;
+        let mut illegal: Vec<(String, String)> = Vec::new();
         for (source, target) in sources.iter().flat_map(|(s, ts)| ts.iter().map(move |t| (s, t))) {
             // a value may be copied to the nested object it is in or to an enclosing level, nowhere else
             if !self.nested.is_empty() {
@@ -1622,6 +2046,11 @@ impl Mapping {
                     inner == outer || inner.strip_prefix(outer).is_some_and(|r| r.starts_with('.'))
                 };
                 if let Some(to) = to {
+                    if !from.is_some_and(|f| inside(f, to)) && crate::memgov::is_acknowledged() {
+                        mended(source, "copy_to", target);
+                        illegal.push((source.clone(), target.clone()));
+                        continue;
+                    }
                     if !from.is_some_and(|f| inside(f, to)) {
                         return Err(EsError::illegal(format!(
                             "Illegal combination of [copy_to] and [nested] mappings: [copy_to] may only copy data to the current nested document or any of its parents, however one [copy_to] directive is trying to copy data from nested object [{}] to [{to}]",
@@ -1641,7 +2070,7 @@ impl Mapping {
                 if seen.insert(source.clone()) {
                     bytes += source.len();
                     let most = most_path_bytes();
-                    if bytes > most {
+                    if bytes > most && !crate::memgov::is_acknowledged() {
                         return Err(EsError::illegal(format!(
                             "Limit of [{most}] bytes of field names in [copy_to] has been exceeded"
                         )));
@@ -1650,8 +2079,15 @@ impl Mapping {
                 }
             }
         }
+        for (source, target) in illegal {
+            if let Some(f) = self.fields.get_mut(&source) {
+                f.copy_to.retain(|t| *t != target);
+            }
+        }
         self.sync_aliases();
         self.set_weight();
+        let scripted = |f: &&FieldDef| f.alias_of.is_none() && crate::fieldscript::of(f).is_some();
+        self.scripted = self.fields.values().filter(scripted).map(|f| f.path.clone()).collect();
         self.constants = self
             .fields
             .values()
@@ -1659,36 +2095,38 @@ impl Mapping {
             .filter_map(|f| f.constant.clone().map(|c| (f.path.clone(), f.col, c)))
             .collect();
         for f in self.fields.values_mut() {
-            let Some(name) = &f.normalizer else { continue };
-            let def = analysis.get("normalizer").and_then(|n| n.get(name));
-            f.norm_lucene = version > 1;
-            f.norm_ops = match (name.as_str(), def) {
-                ("lowercase", None) => vec![NormOp::Lowercase],
-                (_, Some(d)) => {
-                    let mut ops = Vec::new();
-                    for filter in d.get("filter").and_then(|x| x.as_array()).into_iter().flatten() {
-                        ops.push(match filter.as_str() {
-                            Some("lowercase") => NormOp::Lowercase,
-                            Some("uppercase") => NormOp::Uppercase,
-                            Some("asciifolding") => NormOp::AsciiFolding,
-                            Some("trim") => NormOp::Trim,
-                            other => {
-                                return Err(EsError::illegal(format!(
-                                    "Custom normalizer [{name}] may not use filter [{}]",
-                                    other.unwrap_or("?")
-                                )))
-                            }
-                        });
-                    }
-                    ops
+            match normalize_with(f, analysis, version) {
+                // (an index that is there has to open: documents were written to it, as they are where the name of the
+                // normalizer came from a dynamic template and nobody looked for it)
+                Err(_) if crate::memgov::is_acknowledged() => {
+                    mended(&f.path, "normalizer", f.normalizer.as_deref().unwrap_or_default());
+                    f.normalizer = None;
                 }
-                (_, None) => {
-                    return Err(EsError::mapper_parsing(format!(
-                        "normalizer [{name}] of field [{}] not found",
-                        f.path
-                    )))
-                }
-            };
+                r => r?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolves the field that a document has just added at `path`, with its sub-fields, as [`Mapping::resolve`] does
+    /// with those of a request: what a dynamic template names has to be there.
+    pub fn resolve_added(
+        &mut self,
+        path: &str,
+        settings: &Settings,
+        analyzers: &crate::analysis::Registry,
+    ) -> EsResult<()> {
+        let below = format!("{path}.");
+        let added = self.fields.range_mut(path.to_string()..);
+        for (_, f) in added.take_while(|(p, _)| *p == path || p.starts_with(path)) {
+            if f.path != path && !f.path.starts_with(&below) {
+                continue;
+            }
+            normalize_with(f, &settings.analysis, settings.analysis_version)?;
+            if let FType::Text { analyzer, .. } | FType::SearchAsYouType { analyzer } = &f.ty {
+                analyzers.get(analyzer)?;
+                analyzers.get(f.search_analyzer().unwrap_or(analyzer))?;
+            }
         }
         Ok(())
     }
@@ -1726,11 +2164,31 @@ impl Mapping {
 
     pub fn from_json(m: &J) -> EsResult<Mapping> {
         let mut mp = Mapping::new();
+        // (what cannot change later is what the index is made with)
+        if let Some(v) = m.get("_source") {
+            mp.source = crate::keptsource::KeptSource::read(v)?;
+        }
+        mp.routing_required = crate::keptsource::routing_required(m).unwrap_or(false);
         mp.update(m)?;
         Ok(mp)
     }
 
     pub fn update(&mut self, m: &J) -> EsResult<()> {
+        // (an empty one says nothing)
+        if let Some(v) = m
+            .get("_source")
+            .filter(|v| v.as_object().is_some_and(|o| !o.is_empty()))
+        {
+            self.source = self.source.changed(crate::keptsource::KeptSource::read(v)?)?;
+        }
+        if let Some(now) = crate::keptsource::routing_required(m) {
+            if self.routing_required && !now {
+                return Err(EsError::illegal(
+                    "Mapper for [_routing] conflicts with existing mapper:\n\tCannot update parameter [required] from [true] to [false]",
+                ));
+            }
+            self.routing_required = now;
+        }
         if let Some(d) = m.get("dynamic") {
             self.dynamic = match json_word(d).as_str() {
                 "false" => Dynamic::False,
@@ -1752,8 +2210,8 @@ impl Mapping {
             };
         }
         if let Some(t) = m.get("dynamic_templates").and_then(|t| t.as_array()) {
-            // ES merges by name: a template with a known name replaces it in place, new names are appended
-            let mut list = self.dynamic_templates.clone();
+            // (ES takes the new list for the old one; only the layers of index templates are joined by name)
+            let mut list: Vec<(String, J)> = Vec::new();
             let mut at: std::collections::HashMap<String, usize> =
                 list.iter().enumerate().map(|(i, (n, _))| (n.clone(), i)).collect();
             for e in t {
@@ -1769,6 +2227,17 @@ impl Mapping {
                         }
                     }
                 }
+            }
+            // (each new field of a document is compared with the names of all)
+            let names = |t: &J| -> usize {
+                let of = ["match", "unmatch", "path_match", "path_unmatch", "match_mapping_type"];
+                of.iter().map(|k| t[*k].as_array().map_or(1, |a| a.len())).sum()
+            };
+            let all: usize = list.iter().map(|(_, t)| names(t)).sum();
+            if all > MAX_TEMPLATE_NAMES && !crate::memgov::is_acknowledged() {
+                return Err(EsError::illegal(format!(
+                    "[dynamic_templates] have {all} patterns, more than the limit of {MAX_TEMPLATE_NAMES}"
+                )));
             }
             self.dynamic_templates = list;
         }
@@ -1825,6 +2294,21 @@ impl Mapping {
                 return Err(too_heavy(most_path_bytes()));
             }
         }
+        // (what these fields answer with is read from the source)
+        if !self.source.is_whole() {
+            for f in self.fields.values() {
+                let kind = f
+                    .declared
+                    .as_deref()
+                    .filter(|d| matches!(*d, "completion" | "percolator"));
+                if let Some(kind) = kind.filter(|_| self.source.hides(&f.source_path)) {
+                    return Err(EsError::unsupported(format!(
+                        "a [{kind}] field [{}] that [_source] of the mapping leaves out",
+                        f.path
+                    )));
+                }
+            }
+        }
         let weight = self.weigh();
         self.check_weight(weight, self.weight)?;
         self.weight = weight;
@@ -1835,11 +2319,16 @@ impl Mapping {
     fn weigh(&self) -> usize {
         use crate::util::json_heap;
         let named = |k: &String, v: &J| 128 + 2 * k.len() + json_heap(v);
+        let texts = |l: &[String]| l.iter().map(|s| 24 + s.len()).sum::<usize>();
         self.fields.values().map(def_bytes).sum::<usize>()
             + self.objects.iter().map(|o| 48 + o.len()).sum::<usize>()
             + self.dynamic_templates.iter().map(|(k, v)| named(k, v)).sum::<usize>()
             + self.declared.iter().map(|(k, v)| named(k, v)).sum::<usize>()
             + self.meta.as_ref().map_or(0, json_heap)
+            + self.dynamic_date_formats.as_deref().map_or(0, texts)
+            + texts(&self.source.includes)
+            + texts(&self.source.excludes)
+            + self.constants.iter().map(|c| 56 + c.0.len() + c.2.len()).sum::<usize>()
     }
 
     /// Whether the definitions may take `weight` bytes, `before` until now. A mapping is copied while it is changed, for
@@ -1887,7 +2376,8 @@ impl Mapping {
     pub fn knows_all_of(&self, path: &str, o: &serde_json::Map<String, J>) -> bool {
         let known_field = |f: &FieldDef| {
             // (dimensions and constants are learned from values, and values are copied to other fields)
-            let learns = matches!(f.ty, FType::DenseVector(_)) || f.declared.as_deref() == Some("constant_keyword");
+            let learns = matches!(f.ty, FType::DenseVector(_))
+                || f.constant.is_none() && f.declared.as_deref() == Some("constant_keyword");
             !learns && f.copy_to.is_empty() && !self.flattened.contains(&f.path)
         };
         o.iter().all(|(k, v)| {
@@ -2030,6 +2520,11 @@ impl Mapping {
                 if o.get("type").is_none_or(|t| t.is_null()) {
                     o.insert("type".into(), own.into());
                 }
+                // (a date that was seen by a format of its own is read by it)
+                let date = matches!(o.get("type").and_then(|t| t.as_str()), Some("date" | "date_nanos"));
+                if let Some(f) = date_format.as_deref().filter(|f| date && *f != DEFAULT_DATE_FORMATS[0]) {
+                    o.entry("format").or_insert_with(|| f.into());
+                }
             }
             // the whole path as a single name: ancestor objects are already registered by the caller
             self.merge_flat(path, m)?;
@@ -2149,17 +2644,14 @@ impl Mapping {
                 continue;
             }
             let mut def = f.shown();
-            let subs: Vec<&FieldDef> = self
-                .fields
-                .values()
-                .filter(|s| {
-                    s.source_path == f.path && s.path != f.path && s.shingle == 0 && !s.hidden && s.alias_of.is_none()
-                })
-                .collect();
+            crate::semantic::shown(self, f, &mut def);
+            let subs: Vec<&FieldDef> = self.subs(&f.path).filter(|s| s.shingle == 0).collect();
             if !subs.is_empty() {
                 let mut fs = Map::new();
                 for s in subs {
-                    fs.insert(s.path[f.path.len() + 1..].to_string(), J::Object(s.shown()));
+                    let mut sub = s.shown();
+                    crate::semantic::shown(self, s, &mut sub);
+                    fs.insert(s.path[f.path.len() + 1..].to_string(), J::Object(sub));
                 }
                 def.insert("fields".into(), J::Object(fs));
             }
@@ -2167,11 +2659,40 @@ impl Mapping {
         }
         // objects with options and the declarations that hold no indexed field
         for (path, opts) in &self.declared {
-            merge_declared(&mut root, path, opts);
+            let mut subs = self.subs(path).filter(|_| self.is_binary(path)).peekable();
+            if subs.peek().is_none() {
+                merge_declared(&mut root, path, opts);
+                continue;
+            }
+            let shown = subs.map(|s| (s.path[path.len() + 1..].to_string(), J::Object(s.shown())));
+            let mut opts = opts.clone();
+            opts["fields"] = J::Object(shown.collect());
+            merge_declared(&mut root, path, &opts);
         }
+        // objects without fields
+        for path in &self.objects {
+            merge_declared(&mut root, path, &json!({}));
+        }
+        fn name_empty(props: &mut Map<String, J>) {
+            for o in props.values_mut().filter_map(J::as_object_mut) {
+                match o.get_mut("properties").and_then(J::as_object_mut) {
+                    Some(p) => name_empty(p),
+                    None => {
+                        o.entry("type").or_insert_with(|| json!("object"));
+                    }
+                }
+            }
+        }
+        name_empty(&mut root);
         let mut m = Map::new();
         if let Some(meta) = &self.meta {
             m.insert("_meta".into(), meta.clone());
+        }
+        if self.routing_required {
+            m.insert("_routing".into(), json!({"required": true}));
+        }
+        if let Some(s) = self.source.shown() {
+            m.insert("_source".into(), s);
         }
         if self.dynamic != Dynamic::True {
             m.insert(
@@ -2224,16 +2745,19 @@ fn merge_declared(root: &mut Map<String, J>, path: &str, opts: &J) {
         None => {
             // options first, then the properties already collected
             let mut merged = opts.as_object().cloned().unwrap_or_default();
-            for (k, v) in o.iter() {
-                merged.insert(k.clone(), v.clone());
-            }
+            merged.extend(std::mem::take(o));
             *o = merged;
         }
     }
 }
 
+/// The name, after that of a text with `index_phrases`, of the field with its pairs of words.
+pub(crate) const PAIRS: &str = "._index_phrase";
+
 /// The levels a mapping may have, whatever `index.mapping.depth.limit` says.
 pub const MAX_LEVELS: usize = 100;
+/// The patterns of all dynamic templates of an index.
+const MAX_TEMPLATE_NAMES: usize = 10_000;
 
 /// Refuses objects nested deeper than `index.mapping.depth.limit`; `path`: a field.
 pub fn check_levels(path: &str, limit: usize) -> EsResult<()> {
@@ -2413,19 +2937,43 @@ fn check_fixed(path: &str, old: &FieldDef, ty: &FType, v: &J) -> EsResult<()> {
         ("index_phrases", "false"),
         ("index_prefixes", "null"),
         ("time_series_metric", "null"),
+        ("on_script_error", "fail"),
+        ("max_shingle_size", "3"),
+        ("enable_position_increments", "true"),
+        ("positive_score_impact", "true"),
+        ("time_series_dimension", "false"),
         ("index_options", "positions"),
     ] {
         if name == "index_options" && !ty.is_text() {
             continue;
         }
         let word = |v: Option<&J>| v.map_or_else(|| default.to_string(), json_word);
-        differs(name, &word(old.extra.get(name)), &word(v.get(name)));
+        let kept = |v: Option<&J>| v.and_then(|v| crate::mapvalues::kept(old.type_name(), name, v));
+        differs(
+            name,
+            &word(kept(old.extra.get(name)).as_ref()),
+            &word(kept(v.get(name)).as_ref()),
+        );
     }
+    if let (Some(was), Some(now)) = (&old.constant, v.get("value").filter(|v| !v.is_null())) {
+        differs("value", was, &json_word(now));
+    }
+    let script = crate::fieldscript::printed;
+    differs("script", &script(old.extra.get("script")), &script(v.get("script")));
     use crate::ranges::RangeKind::Date as Dates;
     if let (FType::Date { format: was }, FType::Date { format: now })
     | (FType::Range(Dates { format: was }), FType::Range(Dates { format: now })) = (&old.ty, ty)
     {
         differs("format", was, now);
+    }
+    // (documents have been linked by them: there may be more, not fewer)
+    if old.type_name() == "join" && v.get("relations").is_some() {
+        let now = crate::join::pairs(v);
+        for (p, c) in crate::join::relations(old).iter().filter(|r| !now.contains(r)) {
+            why.push_str(&format!(
+                "\n\tCannot remove child [{c}] of parent [{p}] in join field [{path}]"
+            ));
+        }
     }
     if why.is_empty() {
         return Ok(());
@@ -2433,6 +2981,32 @@ fn check_fixed(path: &str, old: &FieldDef, ty: &FType, v: &J) -> EsResult<()> {
     Err(EsError::illegal(format!(
         "Mapper for [{path}] conflicts with existing mapper:{why}"
     )))
+}
+
+/// The types that no field within `fields` has.
+fn within_multifield(path: &str, name: &str, v: &J) -> EsResult<()> {
+    let why = match v.get("type").and_then(|t| t.as_str()) {
+        None => {
+            return Err(EsError::mapper_parsing(format!(
+                "no type specified for property [{name}]"
+            )))
+        }
+        Some(t @ ("object" | "nested" | "alias" | "passthrough" | "geo_shape" | "percolator")) => {
+            format!("Type [{t}] cannot be used in multi field")
+        }
+        Some(
+            t @ ("dense_vector"
+            | "sparse_vector"
+            | "rank_features"
+            | "histogram"
+            | "exponential_histogram"
+            | "tdigest"
+            | "aggregate_metric_double"),
+        ) => format!("Field [{name}] of type [{t}] can't be used in multifields"),
+        Some("join") => format!("join field [{path}] cannot be added inside an object or in a multi-field"),
+        Some(_) => return Ok(()),
+    };
+    Err(crate::mapcheck::failed(EsError::mapper_parsing(why)))
 }
 
 /// Declared again, a field keeps its type and its analyzer: what is indexed was made by them.
@@ -2444,7 +3018,10 @@ fn unchanged(path: &str, old: &FieldDef, declared: &str, ty: &FType, v: &J) -> E
         )));
     }
     check_fixed(path, old, ty, v)?;
-    if let (Some(was), Some(now)) = (old.scaling, v.get("scaling_factor").and_then(|f| f.as_f64())) {
+    if let (Some(was), Some(now)) = (
+        old.scaling,
+        v.get("scaling_factor").and_then(|f| json_word(f).parse::<f64>().ok()),
+    ) {
         if was != now {
             return Err(EsError::illegal(format!(
                 "Mapper for [{path}] conflicts with existing mapper:\n\tCannot update parameter [scaling_factor] from [{was:?}] to [{now:?}]"
@@ -2597,8 +3174,9 @@ impl Settings {
         lifecycle_check(&flat)?;
         let shards = int_setting(&flat, "index.number_of_shards")?.unwrap_or(1);
         if shards == 0 || shards > 1024 {
+            let bound = if shards == 0 { ">= 1" } else { "<= 1024" };
             return Err(EsError::illegal(format!(
-                "Failed to parse value [{shards}] for setting [index.number_of_shards] must be >= 1"
+                "Failed to parse value [{shards}] for setting [index.number_of_shards] must be {bound}"
             )));
         }
         let fields = as_list(flat.get("index.sort.field"));
@@ -2640,11 +3218,9 @@ impl Settings {
         for pattern in flat.iter().filter(many).map(|(k, _)| k.clone()).collect::<Vec<_>>() {
             flat.remove(&pattern);
             let set = self.raw.as_object().into_iter().flatten();
-            let fixed = |k: &str| {
-                let of = ["index.number_of_", "index.analysis", "index.sort."];
-                k == CLOSED || of.iter().any(|f| k.starts_with(f))
-            };
-            let these = set.filter(|(k, _)| crate::util::named(&pattern, k) && !fixed(k));
+            // (what cannot be changed stays)
+            let free = |k: &str| k != CLOSED && crate::ixsettings::may_change(k);
+            let these = set.filter(|(k, _)| crate::util::named(&pattern, k) && free(k));
             let these: Vec<String> = these.map(|(k, _)| k.clone()).collect();
             flat.extend(these.into_iter().map(|k| (k, J::Null)));
         }
@@ -2811,6 +3387,16 @@ mod dynamic_tests {
         }
         let same = json!({"settings": {"index": {"number_of_replicas": 2, "refresh_interval": null}}});
         assert_eq!(sent(same.clone()), same);
+    }
+
+    /// A text is no object because of the `keyword` within it.
+    #[test]
+    fn a_field_with_fields_is_no_object() {
+        let mut m = Mapping::default();
+        m.dynamic_field("e", &json!("some words")).unwrap();
+        m.dynamic_field("o.k", &json!("some words")).unwrap();
+        assert!(m.get("e.keyword").is_some());
+        assert!(m.new_object("e") && !m.new_object("o") && m.new_object("other"));
     }
 
     #[test]

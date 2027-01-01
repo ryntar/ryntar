@@ -55,6 +55,9 @@ fn pop(c: &mut Ctx, a: &[Bytes], left: bool) -> Reply {
         Ok(Some(l)) => l.len(),
     };
     let k = n.unwrap_or(1).min(len);
+    if k == 0 {
+        return Reply::Array(Vec::new());
+    }
     let mut out = Vec::with_capacity(k);
     let Ok(Some(l)) = c.list_mut(&a[1], false) else {
         return Reply::Nil;
