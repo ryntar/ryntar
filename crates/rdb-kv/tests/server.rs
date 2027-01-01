@@ -4016,6 +4016,8 @@ fn no_script_runs_for_ever() {
 fn a_reply_of_shared_tables_is_refused() {
     let s = start(None);
     let mut c = Cli::new(s.addr);
+    // (half a gigabyte is made before it is refused: seconds, and a sanitizer makes just that a hundred times as slow)
+    c.w.set_read_timeout(Some(secs(60))).unwrap();
     let text = "local t = {} for i = 1, 4000 do t[i] = 'x' end \
                 for d = 1, 199 do t = {t} end \
                 local all = {} for i = 1, 4000 do all[i] = t end return {all, all, all, all}";
