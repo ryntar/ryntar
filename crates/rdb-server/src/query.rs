@@ -989,7 +989,7 @@ fn auto_fuzz(s: &str) -> EsResult<Fuzz> {
 
 /// Parse a query and validate it against the request limits (clause count, nesting depth, terms count).
 pub fn parse(v: &J) -> EsResult<Q> {
-    let q = parse_q(v)?;
+    let q = OneQuery::of(|| parse_q(v))?;
     let mut clauses = 0usize;
     check_limits(&q, 0, &mut clauses)?;
     Ok(q)
@@ -1525,8 +1525,88 @@ pub struct Named {
     expanded: Once<usize, Option<Arc<crate::querystring::Node>>, Kept>,
     /// Whether a text has no words for any of the text fields a `multi_match` names.
     wordless: Once<(usize, String), Fields, bool>,
-    /// What the queries in `expanded` take, of all indices of the request.
+    /// The clauses of the query strings of one query, by the query ([`OneQuery`]) and the address of each of them.
+    clauses: rdb_common::sync::Mutex<HashMap<u64, HashMap<usize, usize>>>,
+    /// The terms that a pattern matches in a segment, by the segment, the nested path it is a table of, the field and the
+    /// pattern: for the highlights of its hits.
+    matching: rdb_common::sync::Mutex<HashMap<(u64, String, u32, String), Arc<Vec<u32>>>>,
+    /// What the queries in `expanded` and the terms in `matching` take, of all indices of the request.
     kept: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Named {
+    /// Counts the clauses a query string stands for: all of one query together are not to be more than the limit, as
+    /// those of a query that is written out.
+    fn count_clauses(&self, of: OneQuery, key: usize, clauses: usize) -> EsResult<()> {
+        let mut all = self.clauses.lock().unwrap_or_else(|p| p.into_inner());
+        let of = all.entry(of.0).or_default();
+        of.insert(key, clauses);
+        limits::check_clauses(of.values().sum())
+    }
+
+    /// The numbers of the terms of a segment that a pattern matches.
+    pub(crate) fn matching(
+        &self,
+        seg: &crate::index::Seg,
+        col: u32,
+        m: &crate::multiterm::TermMatcher,
+        find: impl FnOnce() -> EsResult<Vec<u32>>,
+    ) -> EsResult<Arc<Vec<u32>>> {
+        let path = seg.child.as_ref().map(|c| c.path.clone()).unwrap_or_default();
+        let key = (seg.id, path, col, format!("{m:?}"));
+        if let Some(l) = self.matching.lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
+            return Ok(l.clone());
+        }
+        let list = Arc::new(find()?);
+        let takes = 200 + key.3.len() + list.len() * 4;
+        let relaxed = std::sync::atomic::Ordering::Relaxed;
+        if self.kept.fetch_add(takes, relaxed).saturating_add(takes) <= MOST_KEPT {
+            let mut all = self.matching.lock().unwrap_or_else(|p| p.into_inner());
+            all.insert(key, list.clone());
+        } else {
+            self.kept.fetch_sub(takes, relaxed);
+        }
+        Ok(list)
+    }
+}
+
+/// Which query a query string is a part of: a number for each that was parsed.
+#[derive(Clone, Copy)]
+pub struct OneQuery(u64);
+
+impl OneQuery {
+    thread_local!(static NOW: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) });
+
+    fn new() -> u64 {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The query that is parsed.
+    pub(crate) fn now() -> OneQuery {
+        OneQuery(Self::NOW.get().unwrap_or_else(Self::new))
+    }
+
+    /// Runs `f`, in which a query is parsed.
+    fn of<R>(f: impl FnOnce() -> R) -> R {
+        struct Back(Option<u64>);
+        impl Drop for Back {
+            fn drop(&mut self) {
+                OneQuery::NOW.set(self.0);
+            }
+        }
+        let before = Self::NOW.get();
+        let _back = Back(before);
+        Self::NOW.set(Some(before.unwrap_or_else(Self::new)));
+        f()
+    }
+}
+
+/// (Equal queries look the same.)
+impl std::fmt::Debug for OneQuery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OneQuery")
+    }
 }
 
 /// An expanded query string: one that takes little is kept for the request, of others only while a shard uses it.
@@ -3123,12 +3203,23 @@ type SparseTokens = Arc<Vec<(String, f32)>>;
 
 pub(crate) type AggFilters = HashMap<(usize, u64), Arc<RoaringBitmap>>;
 
+/// A column built for an aggregation, its further values, and the rows a script failed on.
+pub(crate) type AggColumn = (
+    Arc<crate::index::Dv>,
+    Option<Arc<crate::index::MultiCol>>,
+    Option<RoaringBitmap>,
+);
+pub(crate) type AggColumns = HashMap<(usize, u64, u8), AggColumn>;
+
 /// What aggregations keep for the whole shard, one for all levels of nested objects.
 #[derive(Default)]
 pub(crate) struct AggKept {
     /// the documents of the filters, by the address of the query and the segment: kept while aggregations are
     /// collected for one bucket after another (`aggs::ext::replay`), `None` otherwise
     pub(crate) filters: rdb_common::sync::Mutex<Option<AggFilters>>,
+    /// the columns built for an aggregation, by the address of what asks for them, the segment and which of its columns it
+    /// is: kept as long as the filters are
+    pub(crate) columns: rdb_common::sync::Mutex<AggColumns>,
     /// the smallest term of a field in the dictionaries of the shard, by the level of nested objects and the field
     pub(crate) least: rdb_common::sync::Mutex<HashMap<(String, String), Option<Arc<str>>>>,
 }
@@ -6516,6 +6607,7 @@ impl<'a> ShardCtx<'a> {
         // the limits of hand-written queries apply to what the string expands to
         let mut clauses = 0usize;
         check_limits(&q, 0, &mut clauses)?;
+        self.named.count_clauses(opts.whole, key, clauses)?;
         let q = Arc::new(q);
         // (each clause has a part of the text, or all of it)
         let takes = clauses.saturating_mul(400 + ast.bytes());

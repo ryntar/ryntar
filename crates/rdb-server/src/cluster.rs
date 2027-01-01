@@ -9955,7 +9955,7 @@ mod tests {
             .map(|(n, i)| (n.clone(), i.uuid.clone()))
             .next()
             .unwrap();
-        let files = crate::analysis_files::Files::of(&[("syn.txt", "a, b\n")]);
+        let files = crate::analysis_files::Files::made_of(&[("syn.txt", "a, b\n")]);
         let op = |uuid: &str| json!({"op": "analysis_files", "name": name, "uuid": uuid, "files": files});
         // (an index made again under the same name has files of its own)
         apply_cmd(&mut s, &op("another"));

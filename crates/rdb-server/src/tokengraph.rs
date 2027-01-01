@@ -1268,50 +1268,39 @@ pub fn word_delimiter(o: &WordDelimiter, toks: Vec<Token>, src: &str) -> Vec<Tok
 /// Options of `dictionary_decompounder`.
 #[derive(Debug, Clone)]
 pub struct Decompounder {
-    pub words: WordSet,
     pub min_word: usize,
     pub min_subword: usize,
-    pub max_subword: usize,
+    /// the words of the list that are as long as they may be
+    words: std::sync::Arc<crate::endmatch::Matcher>,
 }
 
 impl Decompounder {
-    /// The lengths of the words that may be found, in units.
-    fn lengths(&self) -> &[usize] {
-        let all = self.words.lengths();
-        let (from, to) = (
-            all.partition_point(|n| *n < self.min_subword),
-            all.partition_point(|n| *n <= self.max_subword),
-        );
-        all.get(from..to).unwrap_or_default()
-    }
-
-    /// What it counts for a unit of the text at worst.
-    pub fn steps(&self) -> usize {
-        self.lengths().iter().sum()
+    pub fn new(words: &WordSet, min_word: usize, min_subword: usize, max_subword: usize) -> Decompounder {
+        let units = words.iter().map(|w| w.encode_utf16().collect::<Vec<u16>>());
+        let words: Vec<Vec<u16>> = units
+            .filter(|w| (min_subword..=max_subword).contains(&w.len()))
+            .collect();
+        crate::analysis::charge(crate::endmatch::UNIT * words.iter().map(Vec::len).sum::<usize>());
+        Decompounder {
+            min_word,
+            min_subword,
+            words: std::sync::Arc::new(crate::endmatch::Matcher::of(words.iter().map(Vec::as_slice))),
+        }
     }
 }
-
 /// Lucene's `DictionaryCompoundWordTokenFilter` as Elasticsearch sets it up: after a word, the longest word of the
 /// list at each place of it, not looking inside a word found.
 pub fn decompound(o: &Decompounder, toks: Vec<Token>) -> Vec<Token> {
     let mut out = Vec::with_capacity(toks.len());
-    let lengths = o.lengths();
     for t in toks {
         let units: Vec<u16> = t.term.encode_utf16().collect();
         let mut parts = Vec::new();
         if units.len() >= o.min_word {
+            let longest = o.words.at_each(&units);
             let mut i = 0;
             while i + o.min_subword <= units.len() {
-                let mut best = None;
-                for &n in lengths.iter().take_while(|n| **n <= units.len() - i) {
-                    crate::analysis::work(n);
-                    if let Ok(w) = String::from_utf16(&units[i..i + n]) {
-                        if o.words.contains(&w) {
-                            best = Some((n, w));
-                        }
-                    }
-                }
-                if let Some((n, w)) = best {
+                let n = longest[i] as usize;
+                if let Some(w) = String::from_utf16(&units[i..i + n]).ok().filter(|_| n > 0) {
                     // (as a part, and as a token)
                     crate::analysis::charge(80 + std::mem::size_of::<Token>() + 2 * w.len());
                     parts.push(w);
@@ -1350,17 +1339,4 @@ fn offsets_of_all_units_are_those_of_each() {
             assert_eq!(*at, offset_after(src, 0, u), "{src} {u}");
         }
     }
-}
-
-/// Only lengths that a word of the list has are tried.
-#[test]
-fn a_decompounder_takes_steps_by_its_words() {
-    let of = |max| Decompounder {
-        words: WordSet::new(["ab", "cde", "a"].map(String::from), false),
-        min_word: 1,
-        min_subword: 2,
-        max_subword: max,
-    };
-    assert_eq!(of(usize::MAX).steps(), 5);
-    assert_eq!(of(2).steps(), 2);
 }

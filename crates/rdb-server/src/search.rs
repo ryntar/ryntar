@@ -3468,21 +3468,23 @@ fn search_shard(
             }
             if k > 0 {
                 let native = ctx.new_exec
-                    && exec::topk::rank_segment(
-                        &ctx,
-                        st,
-                        si,
-                        doc_base,
-                        shard_idx,
-                        req,
-                        specs,
-                        k,
-                        after,
-                        &docs,
-                        res.scores.as_deref(),
-                        &mut cands,
-                        &mut max_score,
-                    )?;
+                    && crate::scorefn::among(st, &docs, || {
+                        exec::topk::rank_segment(
+                            &ctx,
+                            st,
+                            si,
+                            doc_base,
+                            shard_idx,
+                            req,
+                            specs,
+                            k,
+                            after,
+                            &docs,
+                            res.scores.as_deref(),
+                            &mut cands,
+                            &mut max_score,
+                        )
+                    })?;
                 if !native {
                     #[cfg(test)]
                     if ctx.new_exec {
@@ -5491,15 +5493,23 @@ fn fetch_part(
             let st = &t.snap.segs[c.seg];
             let mapping = t.index.mapping();
             let mut at = |ctx: &ShardCtx<'_>| -> EsResult<()> {
-                let mut done = Default::default();
+                // (what is found of the objects of a segment serves the other hits they are shown in)
+                let key = (std::ptr::from_ref(req) as usize, Arc::as_ptr(&st.seg) as usize);
+                let keep = nest.is_some() && !req.query.has_script();
+                let kept = inner_cache.explained.borrow_mut().remove(&key).filter(|_| keep);
+                let mut done = kept.unwrap_or_default();
                 let mut ex = crate::hitfields::Explainer::new(ctx, &mut done);
                 let rows = hits.iter().map(|i| page[*i].row).collect();
                 crate::nested::among(ctx, st, &rows, || {
                     for i in hits {
                         explained[*i] = ex.explain(&req.query, st, page[*i].row)?;
                     }
-                    Ok(())
-                })
+                    EsResult::Ok(())
+                })?;
+                if keep {
+                    inner_cache.explained.borrow_mut().insert(key, done);
+                }
+                Ok(())
             };
             match nest {
                 Some(level) => at(level.ctx)?,
@@ -5772,6 +5782,23 @@ fn fetch_part(
             let mut matched = Vec::new();
             let mut at = |ctx: &ShardCtx<'_>| -> EsResult<()> {
                 for (i, (name, q)) in named.iter().enumerate() {
+                    if nest.is_some() && !q.has_script() {
+                        let key = (std::ptr::from_ref(*q) as usize, Arc::as_ptr(&st.seg) as usize);
+                        let known = inner_cache.named.borrow().get(&key).map(|rows| rows.contains(c.row));
+                        let is = match known {
+                            Some(is) => is,
+                            None => {
+                                let rows = ctx.eval(q, st, false)?.docs;
+                                let is = rows.contains(c.row);
+                                inner_cache.named.borrow_mut().insert(key, rows);
+                                is
+                            }
+                        };
+                        if is {
+                            matched.push(J::String(name.to_string()));
+                        }
+                        continue;
+                    }
                     let key = (i, c.shard_idx, c.seg);
                     let rows = match named_rows.entry(key) {
                         std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
@@ -6152,6 +6179,22 @@ fn serialized_part(
     Ok(hits)
 }
 
+/// Whether the keys of a sort come from a script, which is to see only the rows that are sorted.
+fn runs_script(s: &SortSpec, ctx: &ShardCtx<'_>) -> bool {
+    match &s.field {
+        SortField::Script(_) => true,
+        SortField::Field(f) => ctx.runtime_field(f).is_some(),
+        SortField::Nested(ns) => {
+            ctx.runtime_field(&ns.field).is_some()
+                || ns
+                    .levels
+                    .iter()
+                    .any(|(_, q)| q.as_ref().is_some_and(|q| q.has_script()))
+        }
+        _ => false,
+    }
+}
+
 /// The hits of one `inner_hits` definition for one hit: of the nested objects `rows` of a table (those of
 /// the hit that matched, with their scores), the page the definition asks for, fetched as hits.
 pub(crate) fn nested_page(
@@ -6163,7 +6206,26 @@ pub(crate) fn nested_page(
     cache: &crate::nested::InnerCache,
 ) -> EsResult<J> {
     let specs = effective_specs(req);
-    let srcs = crate::nested::among(&t.ctx, &t.st, rows, || key_sources(&specs, &t.ctx, &t.st))?;
+    let key = (std::ptr::from_ref(req) as usize, Arc::as_ptr(&t.st.seg) as usize);
+    let kept = cache.sorts.borrow().get(&key).cloned();
+    let srcs = match kept {
+        Some(s) => s,
+        None if specs.iter().any(|s| runs_script(s, &t.ctx)) => {
+            let own = || key_sources(&specs, &t.ctx, &t.st);
+            std::rc::Rc::new(crate::nested::among(&t.ctx, &t.st, rows, own)?)
+        }
+        None => {
+            // (the keys of a nested sort are there for every object)
+            let nested = specs.iter().filter(|s| matches!(s.field, SortField::Nested(_))).count();
+            crate::memgov::check_room(
+                t.st.seg.rows as usize * std::mem::size_of::<SK>() * nested,
+                "<inner_hits>",
+            )?;
+            let all = std::rc::Rc::new(key_sources(&specs, &t.ctx, &t.st)?);
+            cache.sorts.borrow_mut().insert(key, all.clone());
+            all
+        }
+    };
     let mut max_score = f32::NEG_INFINITY;
     let mut cands: Vec<Cand> = Vec::with_capacity(rows.len() as usize);
     for row in rows {

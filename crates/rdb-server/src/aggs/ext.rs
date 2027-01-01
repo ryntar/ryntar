@@ -818,12 +818,7 @@ pub(super) fn unsupported_field(f: &FieldDef, agg: &str) -> EsError {
 }
 
 /// The values of a field in a segment: its column, or the terms of a text field with `fielddata`.
-fn column_of(
-    ctx: &ShardCtx<'_>,
-    st: &SegState,
-    f: &FieldDef,
-    bad: &mut Option<super::scripts::Failed>,
-) -> EsResult<Column> {
+fn column_of(ctx: &ShardCtx<'_>, st: &SegState, f: &FieldDef, bad: &mut super::scripts::Failed) -> EsResult<Column> {
     if crate::fielddata::enabled(f) {
         let (dv, multi) = crate::fielddata::column(ctx, st, f)?;
         return Ok((dv, Some(multi)));
@@ -858,7 +853,7 @@ pub(super) fn prep(
     x: &XDef,
     ctx: &ShardCtx<'_>,
     st: &SegState,
-    bad: &mut Option<super::scripts::Failed>,
+    bad: &mut super::scripts::Failed,
 ) -> EsResult<XPrep> {
     let mut p = XPrep {
         seg: CUR_SEG.with(|c| c.get()),
@@ -1109,7 +1104,8 @@ pub(super) fn prep(
                             None => {
                                 let mut least: Option<Arc<str>> = None;
                                 for s in &ctx.snap.segs {
-                                    if let Dv::K { dict, .. } = column_of(ctx, s, f, &mut None)?.0.whole() {
+                                    if let Dv::K { dict, .. } = column_of(ctx, s, f, &mut Default::default())?.0.whole()
+                                    {
                                         if let Some(m) = dict.iter().min() {
                                             if least.as_ref().is_none_or(|l| m < l) {
                                                 least = Some(m.clone());
@@ -1937,7 +1933,7 @@ fn background(def: &SigDef, ctx: &ShardCtx<'_>, terms: bool) -> EsResult<Backgro
         }
         match &f.nested {
             None => {
-                let (dv, multi) = column_of(ctx, st, f, &mut None)?;
+                let (dv, multi) = column_of(ctx, st, f, &mut Default::default())?;
                 if let (0, Dv::K { dict, .. }) = (def.min_doc_count, dv.whole()) {
                     crate::memgov::check_room(dict.len() * std::mem::size_of::<TKey>(), "<agg>")?;
                     bg.terms.extend(dict.iter().map(|t| TKey::S(t.clone())));
@@ -1959,7 +1955,7 @@ fn background(def: &SigDef, ctx: &ShardCtx<'_>, terms: bool) -> EsResult<Backgro
                 let Some(level) = crate::nested::agg_down(ctx, st, path)? else {
                     continue;
                 };
-                let (dv, multi) = column_of(ctx, &level.st, f, &mut None)?;
+                let (dv, multi) = column_of(ctx, &level.st, f, &mut Default::default())?;
                 if let (0, Dv::K { dict, .. }) = (def.min_doc_count, dv.whole()) {
                     crate::memgov::check_room(dict.len() * std::mem::size_of::<TKey>(), "<agg>")?;
                     bg.terms.extend(dict.iter().map(|t| TKey::S(t.clone())));

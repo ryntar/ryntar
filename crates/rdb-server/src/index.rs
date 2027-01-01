@@ -3141,12 +3141,12 @@ impl Shard {
 /// of a bulk's document, which needs the same lock. With a writer queued between the two both waited for ever.
 ///
 /// The number goes up with every change that may alter the answer of a search over the same segments: a part of the
-/// keys of cached results.
-pub struct MappingCell(Arc<RwLock<Arc<Mapping>>>, AtomicU64);
+/// keys of cached results. The third counts those of the changes that were a new key of a flattened field and no more.
+pub struct MappingCell(Arc<RwLock<Arc<Mapping>>>, AtomicU64, AtomicU64);
 
 impl MappingCell {
     pub fn new(m: Mapping) -> Self {
-        MappingCell(Arc::new(RwLock::new(Arc::new(m))), AtomicU64::new(0))
+        MappingCell::restored(m, 0)
     }
 
     /// The mapping as it is at any time, for the segments of the index.
@@ -3159,14 +3159,25 @@ impl MappingCell {
     }
 
     /// A mapping read from the disk, with the number it was written with.
-    fn restored(m: Mapping, generation: u64) -> Self {
-        MappingCell(Arc::new(RwLock::new(Arc::new(m))), AtomicU64::new(generation))
+    fn restored(mut m: Mapping, generation: u64) -> Self {
+        m.set_weight();
+        MappingCell(
+            Arc::new(RwLock::new(Arc::new(m))),
+            AtomicU64::new(generation),
+            AtomicU64::new(0),
+        )
     }
 
     /// The mapping together with its number (a change moves the number under the write lock).
     pub fn stamped(&self) -> (u64, Arc<Mapping>) {
         let m = self.0.read().unwrap_or_else(|p| p.into_inner());
         (self.generation(), m.clone())
+    }
+
+    /// The mapping with its number, and how many keys of flattened fields were added until then.
+    fn counted(&self) -> ((u64, u64), Arc<Mapping>) {
+        let m = self.0.read().unwrap_or_else(|p| p.into_inner());
+        ((self.generation(), self.2.load(Ordering::Acquire)), m.clone())
     }
 
     pub fn snapshot(&self) -> Arc<Mapping> {
@@ -3262,7 +3273,8 @@ pub struct Index {
     /// The aliases and data streams it is in (`_index` in a query matches them too), kept by [`CatalogWrite::put`].
     names: RwLock<Arc<Vec<String>>>,
     /// the number of the mapping in `{uuid}/mapping.json` (see [`Index::keep_mapping`])
-    mapping_kept: Mutex<Option<u64>>,
+    /// and how many keys of flattened fields it has of those added since the start
+    mapping_kept: Mutex<Option<(u64, u64)>>,
     /// the documents that bring new fields, one after another (see [`Index::learn`])
     learning: rdb_common::sync::Turn,
     /// it is a copy that takes the new fields of a document (see [`Index::learner`])
@@ -4196,7 +4208,7 @@ impl Index {
             name: self.name.clone(),
             uuid: self.uuid.clone(),
             settings: self.settings.clone(),
-            mapping: MappingCell(Arc::new(RwLock::new(mapping)), AtomicU64::new(0)),
+            mapping: MappingCell(Arc::new(RwLock::new(mapping)), AtomicU64::new(0), AtomicU64::new(0)),
             analyzers: self.analyzers.clone(),
             shards: Vec::new(),
             seg_ids: SegIds::new(),
@@ -4273,9 +4285,16 @@ impl Index {
     /// gives a field to, and the catalog, which has the mapping too, is written later: after a crash in between the
     /// columns would have no field, and the next new field would be given the column of another one.
     fn keep_mapping(&self) -> EsResult<()> {
+        self.keep_mapping_for(false)
+    }
+
+    /// `journal`: for operations that are to be in the journal only. Who does them again finds the keys of the flattened
+    /// fields in the documents, and gives them columns anew: no segment has those of before, as none is named without the
+    /// whole mapping. So new keys alone are not written down (any document may have some, and the mapping is large then).
+    fn keep_mapping_for(&self, journal: bool) -> EsResult<()> {
         let mut kept = self.mapping_kept.lock().unwrap_or_else(|p| p.into_inner());
-        let (generation, mapping) = self.mapping.stamped();
-        if *kept == Some(generation) {
+        let ((generation, keys), mapping) = self.mapping.counted();
+        if kept.is_some_and(|(of, had)| of == generation || journal && generation - of == keys - had) {
             return Ok(());
         }
         #[derive(serde::Serialize)]
@@ -4289,7 +4308,7 @@ impl Index {
             &format!("{}/mapping.json", self.uuid),
             &Kept { generation, mapping },
         )?;
-        *kept = Some(generation);
+        *kept = Some((generation, keys));
         Ok(())
     }
 
@@ -5347,7 +5366,7 @@ impl Index {
         if new == 0 || crate::memgov::is_acknowledged() {
             return Ok(());
         }
-        let known: usize = m.fields.iter().filter(|(_, f)| f.hidden).map(|(k, _)| k.len()).sum();
+        let known = m.hidden_bytes();
         let most = crate::mapping::most_path_bytes();
         if known + new > most {
             return Err(EsError::illegal(format!(
@@ -5431,8 +5450,14 @@ impl Index {
     /// to keep documents with random keys from growing it without bound.
     fn add_flattened_key(&self, key: &str, root: &str) -> EsResult<()> {
         let most = self.most_flattened();
-        if self.mapping_brief().fields.len() >= most {
-            return Err(too_many_flattened(key));
+        {
+            let m = self.mapping_brief();
+            if m.get(key).is_some() {
+                return Ok(());
+            }
+            if m.fields.len() >= most {
+                return Err(too_many_flattened(key));
+            }
         }
         if self.learns {
             return self.change_own(|m| m.flattened_key(key, root));
@@ -5453,7 +5478,12 @@ impl Index {
         if m.fields.len() >= most {
             return Err(too_many_flattened(key));
         }
-        m.flattened_key(key, root)
+        let before = self.mapping.generation();
+        let done = m.flattened_key(key, root);
+        self.mapping
+            .2
+            .fetch_add(self.mapping.generation() - before, Ordering::AcqRel);
+        done
     }
 
     /// A `binary` field has nothing in the index, the fields within it have its text.
@@ -5496,28 +5526,9 @@ impl Index {
             if values.is_empty() {
                 return Ok(());
             }
-            let mut key = String::with_capacity(path.len() + 1);
-            key.push_str(path);
-            key.push('.');
-            let subs = mapping
-                .fields
-                .range::<str, _>((std::ops::Bound::Excluded(key.as_str()), std::ops::Bound::Unbounded))
-                .take_while(|(k, _)| k.starts_with(key.as_str()))
-                .map(|(_, s)| s)
-                .filter(|s| s.source_path == path && !s.hidden && s.alias_of.is_none());
-            return self.index_defs(std::iter::once(f).chain(subs), &values, out);
+            return self.index_defs(std::iter::once(f).chain(mapping.subs(path)), &values, out);
         }
-        // subfields (multi-fields) are in the BTreeMap right after "path."
-        let prefix = format!("{path}.");
-        let subs: Vec<FieldDef> = mapping
-            .fields
-            .range(prefix.clone()..)
-            .take_while(|(k, _)| k.starts_with(&prefix))
-            .map(|(_, s)| s)
-            // (the keys of a flattened object are fields of their own, not multi-fields of the object)
-            .filter(|s| s.source_path == path && !s.hidden && s.alias_of.is_none())
-            .cloned()
-            .collect();
+        let subs: Vec<FieldDef> = mapping.subs(path).cloned().collect();
         let f = f.clone();
         drop(mapping);
         if let (J::Array(a), FType::Range(_)) = (v, &f.ty) {
@@ -6223,7 +6234,7 @@ impl Index {
     fn keep_writes(&self) -> EsResult<()> {
         let Some(j) = self.journal.get() else { return Ok(()) };
         if j.is_much() {
-            j.commit(false, &|| self.keep_mapping())?;
+            j.commit(false, &|| self.keep_mapping_for(true))?;
         }
         if self
             .this
@@ -6241,7 +6252,7 @@ impl Index {
     pub fn sync_journal(&self) -> EsResult<()> {
         let Some(j) = self.journal.get() else { return Ok(()) };
         let sync = self.settings.read().map_or(true, |s| s.synced_writes());
-        j.commit(sync, &|| self.keep_mapping())
+        j.commit(sync, &|| self.keep_mapping_for(true))
     }
 
     /// What the journal needs now and then: a sync of asynchronous writes, a refresh where it has grown too large or
@@ -6263,7 +6274,7 @@ impl Index {
         };
         // (one that has failed refuses that until it is begun anew, below)
         if sync && !j.has_failed() {
-            j.commit(true, &|| self.keep_mapping())?;
+            j.commit(true, &|| self.keep_mapping_for(true))?;
         }
         if !look {
             return Ok(());

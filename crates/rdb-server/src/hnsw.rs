@@ -321,7 +321,7 @@ impl Building {
             let mut nb = |n: u32, out: &mut Vec<u32>| {
                 out.clear();
                 if let Ok(g) = self.list(n, l).lock() {
-                    out.extend(g.iter().map(|x| x.0));
+                    out.extend(g.iter().map(of));
                 }
             };
             let nbrs = Nbrs::Copy(&mut nb);
@@ -336,7 +336,7 @@ impl Building {
             let mut nb = |n: u32, out: &mut Vec<u32>| {
                 out.clear();
                 if let Ok(g) = self.list(n, l).lock() {
-                    out.extend(g.iter().map(|x| x.0));
+                    out.extend(g.iter().map(of));
                 }
             };
             let nbrs = Nbrs::Copy(&mut nb);
@@ -357,7 +357,7 @@ impl Building {
             let max = self.max_conn(l);
             let chosen = diverse(space, found.iter().filter(|c| c.node != node).copied(), max);
             if let Ok(mut own) = self.list(node, l).lock() {
-                own.extend(chosen.iter().map(|c| (c.node, c.score)));
+                own.extend(chosen.iter().map(|c| (c.node | APART, c.score)));
                 if own.len() > max {
                     shrink(space, &mut own, max);
                 }
@@ -386,7 +386,7 @@ impl Building {
         }
         let first = |node: u32, pick: &dyn Fn(u32, f32) -> bool| -> Option<u32> {
             let list = self.l0[node as usize].lock().ok()?;
-            list.iter().find(|x| pick(x.0, x.1)).map(|x| x.0)
+            list.iter().find(|x| pick(of(x), x.1)).map(of)
         };
         // where the next one that is put behind a node goes: the lists stay short, so what belongs to a full one goes to
         // the last one that was put there
@@ -394,7 +394,7 @@ impl Building {
         let mut put = |behind: u32, node: u32| {
             let at = place.entry(behind).or_insert(behind);
             if let Ok(mut list) = self.l0[*at as usize].lock() {
-                if list.iter().all(|x| x.0 != node) {
+                if list.iter().all(|x| of(x) != node) {
                     list.push((node, space.sim(*at, node)));
                 }
                 // (a node that is full already takes one more, which leads on)
@@ -435,9 +435,9 @@ impl Building {
             next.push(from);
             while let Some(x) = next.pop() {
                 if let Ok(list) = self.l0[x as usize].lock() {
-                    for (y, _) in list.iter() {
-                        if !std::mem::replace(&mut found[*y as usize], true) {
-                            next.push(*y);
+                    for y in list.iter().map(|e| e.0 & !APART) {
+                        if !std::mem::replace(&mut found[y as usize], true) {
+                            next.push(y);
                         }
                     }
                 }
@@ -455,7 +455,7 @@ impl Building {
     fn freeze(self) -> Graph {
         let n = self.levels.len();
         let take = |m: &Mutex<Vec<(u32, f32)>>| -> Vec<u32> {
-            let mut v: Vec<u32> = m.lock().map(|g| g.iter().map(|x| x.0).collect()).unwrap_or_default();
+            let mut v: Vec<u32> = m.lock().map(|g| g.iter().map(of).collect()).unwrap_or_default();
             v.sort_unstable();
             v
         };
@@ -509,22 +509,39 @@ fn diverse<S: Space>(space: &S, cands: impl Iterator<Item = Scored>, max: usize)
     out
 }
 
+/// In the lists of a graph that is built: this neighbour is known to differ from the others that have the mark, too.
+const APART: u32 = 1 << 31;
+
+/// The neighbour of an entry of such a list.
+#[inline]
+fn of(entry: &(u32, f32)) -> u32 {
+    entry.0 & !APART
+}
+
 /// Brings an overflowing list back to `max` entries: drops the worst entry that is closer to a better
-/// neighbour than to the node, or the worst entry when every one is diverse.
+/// neighbour than to the node, or the worst entry when every one is diverse. Two entries found to differ once are not
+/// compared again.
 fn shrink<S: Space>(space: &S, list: &mut Vec<(u32, f32)>, max: usize) {
-    list.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    list.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(of(a).cmp(&of(b))));
     while list.len() > max {
         let mut drop = list.len() - 1;
+        let mut from = 0;
         'find: for i in (1..list.len()).rev() {
-            let (ni, si) = list[i];
-            for &(nj, _) in &list[..i] {
-                if space.sim(ni, nj) >= si {
-                    drop = i;
+            let (ni, si) = (of(&list[i]), list[i].1);
+            let known = list[i].0 & APART != 0;
+            for e in &list[..i] {
+                if known && e.0 & APART != 0 {
+                    continue;
+                }
+                if space.sim(ni, of(e)) >= si {
+                    (drop, from) = (i, i);
                     break 'find;
                 }
             }
         }
         list.remove(drop);
+        // (the entries behind the one that was dropped were compared with all before them)
+        list[from..].iter_mut().for_each(|e| e.0 |= APART);
     }
 }
 
@@ -550,6 +567,7 @@ fn random_levels(n: usize, m: usize) -> Vec<u8> {
 pub fn build<S: Space>(space: &S, params: Params, threads: usize) -> Graph {
     let wanted = WANTED.with_borrow(|w| w.clone());
     let n = space.len();
+    assert!(n <= APART as usize, "a segment has fewer rows");
     let levels = random_levels(n, params.m);
     let mut up_at = vec![u32::MAX; n];
     let mut slots = 0usize;
@@ -969,6 +987,33 @@ mod tests {
             ((s >> 33) as f32) / (1u64 << 31) as f32
         };
         Points((0..n).map(|_| [r(), r(), r(), r()]).collect())
+    }
+
+    /// A list keeps the entries it keeps when every pair is compared each time.
+    #[test]
+    fn lists_shrink_as_if_every_pair_was_compared() {
+        fn all_pairs(p: &Points, list: &mut Vec<(u32, f32)>, max: usize) {
+            list.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            while list.len() > max {
+                let close = |i: &usize| list[..*i].iter().any(|e| p.sim(list[*i].0, e.0) >= list[*i].1);
+                let drop = (1..list.len()).rev().find(close).unwrap_or(list.len() - 1);
+                list.remove(drop);
+            }
+        }
+        let p = points(900);
+        for node in 0..30u32 {
+            let (mut a, mut b): (Vec<(u32, f32)>, Vec<(u32, f32)>) = Default::default();
+            for x in (30..900u32).filter(|x| x % 3 == node % 3) {
+                a.push((x, p.sim(node, x)));
+                b.push((x, p.sim(node, x)));
+                if a.len() > 16 {
+                    shrink(&p, &mut a, 16);
+                    all_pairs(&p, &mut b, 16);
+                    let plain: Vec<(u32, f32)> = a.iter().map(|e| (of(e), e.1)).collect();
+                    assert_eq!(plain, b);
+                }
+            }
+        }
     }
 
     #[test]

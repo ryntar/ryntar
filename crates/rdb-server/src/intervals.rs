@@ -525,12 +525,17 @@ impl Source {
 
     /// The source in a segment. The terms of a prefix or a pattern are listed in each copy of it, so they count together
     /// as the parts do ([`MAX_PARTS`]).
-    fn bind<'a>(&self, tf: &'a TextField) -> EsResult<Node<'a>> {
-        self.bound(tf, &std::cell::Cell::new(MAX_PARTS))
+    fn bind<'a>(&self, tf: &'a TextField, own: &crate::spans::Own<'_>) -> EsResult<Node<'a>> {
+        self.bound(tf, own, &std::cell::Cell::new(MAX_PARTS))
     }
 
-    fn bound<'a>(&self, tf: &'a TextField, left: &std::cell::Cell<usize>) -> EsResult<Node<'a>> {
-        let all = |v: &[Source]| -> EsResult<Vec<Node<'a>>> { v.iter().map(|s| s.bound(tf, left)).collect() };
+    fn bound<'a>(
+        &self,
+        tf: &'a TextField,
+        own: &crate::spans::Own<'_>,
+        left: &std::cell::Cell<usize>,
+    ) -> EsResult<Node<'a>> {
+        let all = |v: &[Source]| -> EsResult<Vec<Node<'a>>> { v.iter().map(|s| s.bound(tf, own, left)).collect() };
         // (a part that is nowhere in the segment leaves nothing)
         let every = |v: &[Source], of: fn(Vec<Node<'a>>) -> Node<'a>| -> EsResult<Node<'a>> {
             let parts = all(v)?;
@@ -541,7 +546,7 @@ impl Source {
             })
         };
         let one = |s: &Source, of: &dyn Fn(Box<Node<'a>>) -> Node<'a>| -> EsResult<Node<'a>> {
-            Ok(match s.bound(tf, left)? {
+            Ok(match s.bound(tf, own, left)? {
                 Node::Empty => Node::Empty,
                 n => of(Box::new(n)),
             })
@@ -551,7 +556,7 @@ impl Source {
             Source::Term(t) => tf.term(t).map_or(Node::Empty, Node::Term),
             Source::Multi(m) => {
                 let mut lists = Vec::new();
-                for i in tf.terms()?.matching(m) {
+                for &i in own(m)?.iter() {
                     limits::check_clauses(lists.len() + 1)?;
                     let more = left.get().checked_sub(1).ok_or_else(too_many)?;
                     left.set(more);
@@ -570,7 +575,7 @@ impl Source {
             Source::Extended(s, b, a) => one(s, &|s| Node::Extended(s, *b, *a))?,
             Source::Beside(s, before) => one(s, &|s| Node::Beside(s, *before))?,
             Source::Script(s, code) => one(s, &|s| Node::Script(s, code.clone()))?,
-            Source::Related { a, b, rel, negate } => match (a.bound(tf, left)?, b.bound(tf, left)?) {
+            Source::Related { a, b, rel, negate } => match (a.bound(tf, own, left)?, b.bound(tf, own, left)?) {
                 (Node::Empty, _) => Node::Empty,
                 (a, Node::Empty) if *negate => a,
                 (_, Node::Empty) => Node::Empty,
@@ -993,9 +998,10 @@ pub fn places(
     ctx: &ShardCtx<'_>,
     f: &crate::mapping::FieldDef,
     tf: &TextField,
+    own: &crate::spans::Own<'_>,
     doc: u32,
 ) -> EsResult<Vec<(u32, u32)>> {
-    let list = checked(&of_rule(q, ctx, f, &mut 0)?.bind(tf)?, doc)?;
+    let list = checked(&of_rule(q, ctx, f, &mut 0)?.bind(tf, own)?, doc)?;
     Ok(list.iter().map(|i| (i.start as u32, i.end as u32 + 1)).collect())
 }
 
@@ -1021,7 +1027,7 @@ pub fn eval(
     mut found: impl FnMut(u32, f32),
 ) -> EsResult<()> {
     let source = of_rule(q, ctx, f, &mut 0)?;
-    let node = source.bind(tf)?;
+    let node = source.bind(tf, &|m| Ok(Arc::new(tf.terms()?.matching(m))))?;
     let least = source.min_extent();
     let mut candidates = node.candidates();
     if let Some(d) = deletes {

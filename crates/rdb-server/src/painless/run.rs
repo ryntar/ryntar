@@ -292,10 +292,7 @@ impl Run<'_> {
         // (one step can go over a large list or string: that counts too)
         let limits = &self.limits;
         if self.steps + (self.worked + WORK.get()) / WORK_PER_STEP > limits.steps {
-            return Err(thrown(
-                "painless_error",
-                "The maximum number of statements that can be executed in a loop has been reached.",
-            ));
+            return Err(thrown("painless_error", super::ENDLESS));
         }
         let (large, all) = MADE.with(|m| m.get());
         if all > LOOK || large > limits.made {

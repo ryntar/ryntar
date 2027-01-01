@@ -595,6 +595,11 @@ impl Layers {
 
     /// Adds one layer: an object with `settings`, `mappings` and `aliases`.
     fn add(&mut self, part: &J) {
+        self.add_settings(part);
+        self.add_others(part);
+    }
+
+    fn add_settings(&mut self, part: &J) {
         if let Some(s) = part.get("settings") {
             for (k, v) in flat_settings(s) {
                 match self.settings.get_mut(&k).filter(|_| k == "index.analysis") {
@@ -610,6 +615,9 @@ impl Layers {
                 }
             }
         }
+    }
+
+    fn add_others(&mut self, part: &J) {
         if let Some(m) = part.get("mappings") {
             let m = m.get("_doc").filter(|_| only_key(m).is_some()).unwrap_or(m);
             if let J::Object(m) = m {
@@ -993,6 +1001,10 @@ impl Templates {
 
     /// What a composable template and its components give.
     fn composed(&self, t: &J) -> Layers {
+        self.composed_by(t, |all, part| all.add(part))
+    }
+
+    fn composed_by(&self, t: &J, add: impl Fn(&mut Layers, &J)) -> Layers {
         let mut out = Layers::new(false);
         // (one that is named again is laid over the others once, where it comes last)
         let mut of = names(t.get("composed_of"));
@@ -1002,19 +1014,42 @@ impl Templates {
         for c in of.into_iter().rev() {
             crate::util::in_time();
             if let Some(part) = self.component.get(&c).and_then(|c| c.get("template")) {
-                out.add(part);
+                add(&mut out, part);
             }
         }
         if let Some(part) = t.get("template") {
-            out.add(part);
+            add(&mut out, part);
         }
         out
     }
 
     /// What the templates contribute to an index of this name, and the name of the composable template used.
     fn resolve(&self, index: &str) -> (Layers, Option<String>) {
+        self.resolve_by(index, |all, part| all.add(part))
+    }
+
+    /// The settings of an index of this name, without those of the analysis. (It is asked for each document of an index
+    /// that is not there yet: nothing else of the templates is put together.)
+    pub fn plain_settings(&self, index: &str) -> Map<String, J> {
+        fn plain(o: &Map<String, J>) -> Map<String, J> {
+            let others = o.iter().filter(|(k, _)| !k.contains("analysis"));
+            let of = |(k, v): (&String, &J)| match v {
+                J::Object(below) if k == "index" => (k.clone(), J::Object(plain(below))),
+                _ => (k.clone(), v.clone()),
+            };
+            others.map(of).collect()
+        }
+        let add = |all: &mut Layers, part: &J| {
+            if let Some(J::Object(s)) = part.get("settings") {
+                all.add_settings(&json!({"settings": plain(s)}));
+            }
+        };
+        self.resolve_by(index, add).0.settings
+    }
+
+    fn resolve_by(&self, index: &str, add: impl Fn(&mut Layers, &J)) -> (Layers, Option<String>) {
         if let Some((name, t)) = self.winner(index) {
-            return (self.composed(t), Some(name.clone()));
+            return (self.composed_by(t, add), Some(name.clone()));
         }
         let mut legacy: Vec<(&String, &Arc<J>)> = self
             .legacy
@@ -1024,7 +1059,7 @@ impl Templates {
         legacy.sort_by_key(|(n, b)| (b.get("order").and_then(whole).unwrap_or(0), (*n).clone()));
         let mut out = Layers::new(true);
         for (_, t) in legacy {
-            out.add(t);
+            add(&mut out, t);
         }
         (out, None)
     }

@@ -506,3 +506,47 @@ fn clients_side_by_side() {
         }
     });
 }
+
+/// Any document may have new keys of a flattened field: the mapping, which has all of them, is written with the segments
+/// that name their columns, and not for each. After a crash they come back with the documents.
+#[test]
+fn new_keys_of_a_flattened_field_do_not_write_the_mapping() {
+    let dir = Dir::new();
+    let s = S::open(&dir);
+    let fields = json!({"f": {"type": "flattened"}, "g": {"type": "text", "fields": {"k": {"type": "keyword"}}}});
+    s.ok(
+        "PUT",
+        "/a",
+        json!({"settings": {"refresh_interval": "-1"}, "mappings": {"properties": fields}}),
+    );
+    let file = dir.0.join(format!("{}/mapping.json", s.uuid("a")));
+    let written = || std::fs::read_to_string(&file).unwrap();
+    s.ok("PUT", "/a/_doc/0", json!({"f": {"k0": "v0"}, "g": "one"}));
+    let first = std::fs::read(&file).ok();
+    for i in 1..50 {
+        s.ok(
+            "PUT",
+            &format!("/a/_doc/{i}"),
+            json!({"f": {format!("k{i}"): format!("v{i}")}}),
+        );
+    }
+    assert!(std::fs::read(&file).ok() == first);
+    // (a field of its own is written down, and the keys with it)
+    s.ok("PUT", "/a/_doc/50", json!({"n": 1}));
+    assert!(written().contains("f.k49"));
+    s.ok("PUT", "/a/_doc/51", json!({"f": {"last": "v51"}, "g": "two"}));
+    assert!(!written().contains("f.last"));
+    let after = S::open(&dir.crash());
+    after.ok("POST", "/a/_refresh", J::Null);
+    for q in [
+        json!({"f.k7": "v7"}),
+        json!({"f.last": "v51"}),
+        json!({"f": "v20"}),
+        json!({"g.k": "two"}),
+    ] {
+        let r = after.ok("POST", "/a/_search", json!({"query": {"term": q}}));
+        assert_eq!(r["hits"]["total"]["value"], 1, "{q}");
+    }
+    s.ok("POST", "/a/_refresh", J::Null);
+    assert!(written().contains("f.last"));
+}

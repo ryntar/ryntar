@@ -6248,7 +6248,7 @@ impl Server {
                 for kind in ["tokenizer", "filter", "char_filter"] {
                     def[kind] = s.analysis.get(kind).cloned().unwrap_or(json!({}));
                 }
-                files = s.analysis_files.updated(&files);
+                files = s.analysis_files.with(&files);
                 let mut flat = crate::btree::BTreeMap::new();
                 crate::mapping::flatten_settings("", &s.raw, &mut flat);
                 shingles = shingle_diff(&flat);
@@ -7299,6 +7299,28 @@ mod server_tests {
         // (the stop words are not updateable)
         let (_, r) = call(&s, "POST", "/w/_analyze", r#"{"analyzer":"plain","text":"the car"}"#);
         assert_eq!(r["tokens"][0]["token"], "car");
+        // (nor is another filter of the same file, which documents are indexed with)
+        let one = json!({"settings": {"analysis": {
+            "filter": {
+                "old": {"type": "synonym", "synonyms_path": "analysis/syn.txt"},
+                "new": {"type": "synonym", "synonyms_path": "analysis/syn.txt", "updateable": true}
+            },
+            "analyzer": {
+                "old": {"tokenizer": "standard", "filter": ["old"]},
+                "new": {"tokenizer": "standard", "filter": ["new"]}
+            }
+        }}});
+        assert_eq!(call(&s, "PUT", "/both", &one.to_string()).0, 200);
+        std::fs::write(conf.join("analysis/syn.txt"), "quick, fast, rapid, swift\n").unwrap();
+        let (_, r) = call(&s, "POST", "/both/_reload_search_analyzers", "");
+        assert_eq!(r["reload_details"][0]["reloaded_analyzers"], json!(["new"]));
+        let words = |s: &Server, analyzer: &str| {
+            let body = json!({"analyzer": analyzer, "text": "quick"}).to_string();
+            call(s, "POST", "/both/_analyze", &body).1["tokens"]
+                .as_array()
+                .map(Vec::len)
+        };
+        assert_eq!((words(&s, "old"), words(&s, "new")), (Some(3), Some(4)));
         // a file that cannot be read any more changes nothing
         std::fs::remove_file(conf.join("analysis/syn.txt")).unwrap();
         assert_eq!(call(&s, "POST", "/w/_reload_search_analyzers", "").0, 400);
@@ -7310,9 +7332,10 @@ mod server_tests {
         s.save_catalog().unwrap();
         let (s2, dir2) = server();
         std::fs::copy(dir.join("catalog.json"), dir2.join("catalog.json")).unwrap();
-        assert_eq!(s2.load_catalog().unwrap(), 1);
+        assert_eq!(s2.load_catalog().unwrap(), 2);
         let (st, r) = call(&s2, "POST", "/w/_analyze", r#"{"analyzer":"syn","text":"quick"}"#);
         assert_eq!((st, r["tokens"].as_array().map(Vec::len)), (200, Some(3)), "{r}");
+        assert_eq!((words(&s2, "old"), words(&s2, "new")), (Some(3), Some(4)));
         let _ = std::fs::remove_dir_all(dir);
         let _ = std::fs::remove_dir_all(dir2);
     }

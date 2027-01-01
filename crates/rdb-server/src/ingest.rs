@@ -39,6 +39,9 @@ pub enum Ingested {
 
 const METADATA: [&str; 6] = ["_index", "_id", "_routing", "_version", "_version_type", "_ingest"];
 
+/// Those of them a script sees, among the fields of the document. (`_ingest` is for templates only.)
+const SCRIPTED: [&str; 5] = ["_index", "_id", "_routing", "_version", "_version_type"];
+
 /// Splits a path into the object it starts from (`_source`, or the document itself for metadata) and the
 /// keys below it.
 fn locate(path: &str) -> (bool, Vec<&str>) {
@@ -323,6 +326,11 @@ struct Run {
     until: std::time::Instant,
     /// the document as conditions see it, until a processor may have changed it
     seen: std::cell::RefCell<Option<crate::painless::V>>,
+    /// The document as the scripts of a `foreach` have it, which is what it is: in `doc` are only its metadata, until
+    /// [`Self::settle`]. (To take it over and back for each item would be as much work as the document times its items.)
+    live: std::cell::RefCell<Option<crate::painless::V>>,
+    /// a `foreach` goes over its items with a script
+    looping: std::cell::Cell<bool>,
     /// where the error that is on its way came from
     origin: std::cell::RefCell<Option<Origin>>,
     /// what each processor did, for a simulation that asks for it
@@ -364,12 +372,25 @@ impl Run {
         list.push(J::Object(o));
     }
 
+    /// Puts the document of [`Self::live`] into `doc`.
+    fn settle(&self, doc: &mut J) -> EsResult<()> {
+        let Some(live) = self.live.take() else { return Ok(()) };
+        let J::Object(mut all) = live.checked_json()? else {
+            return Err(failed("ctx must stay an object"));
+        };
+        all.retain(|k, _| !SCRIPTED.contains(&k.as_str()));
+        doc["_source"] = J::Object(all);
+        Ok(())
+    }
+
     fn new() -> Run {
         Run {
             nested: Default::default(),
             ran: Default::default(),
             until: std::time::Instant::now() + MAX_TIME,
             seen: Default::default(),
+            live: Default::default(),
+            looping: Default::default(),
             origin: Default::default(),
             told: Default::default(),
         }
@@ -699,15 +720,76 @@ fn convert(v: &J, to: &str, field: &str) -> EsResult<J> {
     })
 }
 
+/// The script of a `script` processor, without what every processor has beside it.
+fn script_of(cfg: &J) -> J {
+    const SCRIPT: [&str; 6] = ["source", "inline", "id", "params", "lang", "options"];
+    let all = cfg.as_object().into_iter().flatten();
+    let own = all.filter(|(k, _)| SCRIPT.contains(&k.as_str()));
+    J::Object(own.map(|(k, v)| (k.clone(), v.clone())).collect())
+}
+
+/// Why a date processor does not read `v` by the last of its formats.
+fn unreadable_date(v: &J, formats: &[&str]) -> EsError {
+    let v = text(v);
+    let why = match formats.last() {
+        None | Some(&"TAI64N") => None,
+        Some(&("UNIX" | "UNIX_MS")) => Some(("number_format_exception", format!("For input string: \"{v}\""))),
+        Some(f) => {
+            let f = if *f == "ISO8601" { "iso8601" } else { f };
+            let why = format!("failed to parse date field [{v}] with format [{f}]");
+            Some(("illegal_argument_exception", why))
+        }
+    };
+    let mut e = failed(format!("unable to parse date [{v}]"));
+    e.extra
+        .extend(why.map(|(typ, why)| ("caused_by".to_string(), json!({"type": typ, "reason": why}))));
+    e
+}
+
 /// The document as a script sees it: the fields with the metadata next to them.
 fn script_ctx(doc: &J) -> J {
     let mut ctx = doc["_source"].as_object().cloned().unwrap_or_default();
-    for k in METADATA {
+    for k in SCRIPTED {
         if let Some(v) = doc.get(k) {
             ctx.insert(k.to_string(), v.clone());
         }
     }
     J::Object(ctx)
+}
+
+/// Gives `ctx`, what a script saw of `doc`, the metadata that `doc` has now.
+fn told_of(ctx: &crate::painless::V, doc: &J) {
+    for k in SCRIPTED {
+        ctx.set_entry(k, doc.get(k).map(crate::painless::V::from_json));
+    }
+}
+
+/// Whether the processor changes nothing but the item of the `foreach` around it: what was seen of the rest stays true.
+fn only_item(kind: &str, cfg: &J) -> bool {
+    const PLAIN: [&str; 11] = [
+        "set",
+        "remove",
+        "convert",
+        "uppercase",
+        "lowercase",
+        "trim",
+        "gsub",
+        "split",
+        "join",
+        "html_strip",
+        "bytes",
+    ];
+    let inside = |k: &str| match cfg.get(k) {
+        None => true,
+        Some(f) => f
+            .as_str()
+            .is_some_and(|f| f.starts_with("_ingest._value.") || f == "_ingest._value"),
+    };
+    // (`keep` of `remove` names what stays of the document)
+    PLAIN.contains(&kind)
+        && cfg["field"].is_string()
+        && ["field", "target_field"].into_iter().all(inside)
+        && cfg.get("on_failure").is_none()
 }
 
 /// Whether nothing in the text of a script can change what it is given. (`false`: it may be that something does.)
@@ -737,15 +819,25 @@ fn only_reads(src: &str) -> bool {
 }
 
 /// The condition of a processor (`if`): a Painless expression over the document.
-fn condition(cond: &J, doc: &J, cx: &Cx<'_>) -> EsResult<bool> {
+fn condition(cond: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<bool> {
     let def = match cond {
         J::String(_) => std::borrow::Cow::Borrowed(cond),
         _ => std::borrow::Cow::Owned(cx.srv.script_def(cond)?),
     };
     let (program, params) = crate::painless::parsed_kept(&def, &crate::painless::context::CONDITION)?;
     let reads = only_reads(def.as_str().or_else(|| def["source"].as_str()).unwrap_or("="));
-    let kept = cx.run.seen.borrow().clone().filter(|_| reads);
-    let ctx = kept.unwrap_or_else(|| crate::painless::V::from_json(&script_ctx(doc)));
+    let live = cx.run.live.borrow().clone();
+    let kept = live.or_else(|| cx.run.seen.borrow().clone()).filter(|_| reads);
+    let ctx = match kept {
+        Some(ctx) => {
+            told_of(&ctx, doc);
+            ctx
+        }
+        None => {
+            cx.run.settle(doc)?;
+            crate::painless::V::from_json(&script_ctx(doc))
+        }
+    };
     let ctx = if reads { ctx } else { ctx.sealed() };
     let before = (!reads).then(|| ctx.to_json());
     let out = program.run(vec![
@@ -760,7 +852,7 @@ fn condition(cond: &J, doc: &J, cx: &Cx<'_>) -> EsResult<bool> {
             "runtime error: Mutating ingest documents in conditionals is not supported",
         ));
     }
-    if reads {
+    if reads && cx.run.live.borrow().is_none() {
         *cx.run.seen.borrow_mut() = Some(ctx);
     }
     match out?.to_json() {
@@ -1130,7 +1222,9 @@ fn run_list(list: &[J], doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
                 continue;
             }
         }
-        cx.run.seen.take();
+        if !only_item(kind, cfg) {
+            cx.run.seen.take();
+        }
         // (a called pipeline comes before its processors, whose results say the rest)
         let calls = kind == "pipeline";
         let before = cx.run.told.borrow().as_ref().map_or(0, Vec::len);
@@ -1427,7 +1521,7 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
                 .filter_map(|x| x.as_str())
                 .collect();
             let v = get(doc, field).cloned().ok_or_else(|| missing_field(doc, field))?;
-            let unable = || failed(format!("unable to parse date [{}]", text(&v)));
+            let unable = || unreadable_date(&v, &formats);
             let zone = match opt_str(cfg, "timezone") {
                 Some(z) => crate::tz::Zone::parse(&render(z, doc)?).ok_or_else(unable)?,
                 None => crate::tz::Zone::UTC,
@@ -1438,10 +1532,10 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
                     return Err(failed(format!("the locale [{l}] is not supported, only English")));
                 }
             }
-            let ms = parse_date_value(&v, &formats, &zone).ok_or_else(unable)?;
+            let (ms, rest) = parse_date_value(&v, &formats, &zone).ok_or_else(unable)?;
             let out_format = opt_str(cfg, "output_format");
-            let rendered =
-                crate::datemath::format_date(Some(out_format.unwrap_or("yyyy-MM-dd'T'HH:mm:ss.SSSXXX")), ms, &zone);
+            let out_format = Some(out_format.unwrap_or("yyyy-MM-dd'T'HH:mm:ss.SSSXXX"));
+            let rendered = crate::datemath::format_nanos(out_format, ms, rest, &zone);
             set(
                 doc,
                 opt_str(cfg, "target_field").unwrap_or("@timestamp"),
@@ -1449,26 +1543,49 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
             )?;
         }
         "script" => {
-            let def = cx.srv.script_def(cfg)?;
+            let def = cx.srv.script_def(&script_of(cfg))?;
             let (program, params) = crate::painless::parsed_kept(&def, &crate::painless::context::INGEST)?;
-            let mut before = script_ctx(doc);
             let told = doc.get("_version").is_some_and(|v| !v.is_null() && v != "-3");
+            let live = cx.run.live.take();
+            let ctx = match &live {
+                Some(ctx) => {
+                    told_of(ctx, doc);
+                    ctx.clone()
+                }
+                None => crate::painless::V::from_json(&script_ctx(doc)),
+            };
             if !told {
-                before["_version"] = json!(-3);
+                ctx.set_entry("_version", Some(crate::painless::V::from_json(&json!(-3))));
             }
-            let ctx = crate::painless::V::from_json(&before);
-            program.run(vec![
+            let done = program.run(vec![
                 ("ctx", ctx.clone()),
                 ("params", crate::painless::V::params(&params)),
-            ])?;
-            let J::Object(mut after) = ctx.to_json() else {
-                return Err(failed("ctx must stay an object"));
+            ]);
+            let looping = cx.run.looping.get();
+            if looping {
+                *cx.run.live.borrow_mut() = Some(ctx.clone());
+            }
+            // (what it changed stays, also when it failed then)
+            let after = match looping {
+                true => Ok(SCRIPTED
+                    .iter()
+                    .filter_map(|k| Some((k.to_string(), ctx.entry(k)?.to_json())))
+                    .collect()),
+                false => ctx.checked_json().and_then(|after| match after {
+                    J::Object(after) => Ok(after),
+                    _ => Err(failed("ctx must stay an object")),
+                }),
+            };
+            let mut after: Map<String, J> = match (after, &done) {
+                (Ok(after), _) => after,
+                (Err(_), Err(e)) => return Err(e.clone()),
+                (Err(e), _) => return Err(e),
             };
             if !told && after.get("_version") == Some(&json!(-3)) {
                 after.shift_remove("_version");
                 after.extend(doc.get("_version").map(|v| ("_version".to_string(), v.clone())));
             }
-            for k in METADATA {
+            for k in SCRIPTED {
                 match after.shift_remove(k) {
                     Some(v) => doc[k] = v,
                     None => {
@@ -1478,7 +1595,10 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
                     }
                 }
             }
-            doc["_source"] = J::Object(after);
+            if !looping {
+                doc["_source"] = J::Object(after);
+            }
+            done?;
         }
         "drop" => return Ok(Step::Drop),
         "terminate" => return Ok(Step::Terminate),
@@ -1545,6 +1665,11 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
             let (outer_value, outer_key) = (outer("_ingest._value"), outer("_ingest._key"));
             let mut out: Vec<(J, J)> = Vec::with_capacity(items.len());
             let mut done = Ok(Step::Next);
+            let around = cx.run.looping.replace(false);
+            cx.run.settle(doc)?;
+            cx.run
+                .looping
+                .set(inner["script"].is_object() && inner["script"].get("on_failure").is_none());
             for (key, item) in items {
                 if let Some(o) = doc["_ingest"].as_object_mut() {
                     o.insert("_value".into(), item);
@@ -1552,8 +1677,6 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
                         o.insert("_key".into(), J::String(k));
                     }
                 }
-                // (what a condition saw of the item before)
-                cx.run.seen.take();
                 done = run_processors(std::slice::from_ref(inner), doc, cx);
                 if let Some(o) = doc["_ingest"].as_object_mut() {
                     // (what is there of a `foreach` around this one is back)
@@ -1567,6 +1690,8 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
             }
             // (and what one saw of the last item)
             cx.run.seen.take();
+            cx.run.looping.set(around);
+            cx.run.settle(doc)?;
             match done {
                 Ok(Step::Next) => {}
                 // the field keeps its items
@@ -1924,19 +2049,7 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
             };
             let refs: Vec<&str> = formats.iter().map(String::as_str).collect();
             let v = get(doc, field).cloned().ok_or_else(|| missing_field(doc, field))?;
-            let ms = parse_date_value(&v, &refs, &zone).ok_or_else(|| {
-                let mut e = failed(format!("unable to parse date [{}]", text(&v)));
-                let r = format!(
-                    "failed to parse date field [{}] with format [{}]",
-                    text(&v),
-                    refs.last().unwrap_or(&"")
-                );
-                e.extra.push((
-                    "caused_by".into(),
-                    json!({"type": "illegal_argument_exception", "reason": r}),
-                ));
-                e
-            })?;
+            let (ms, _) = parse_date_value(&v, &refs, &zone).ok_or_else(|| unreadable_date(&v, &refs))?;
             let date = crate::datemath::format_date(Some(&name_format), ms, &zone);
             doc["_index"] = J::String(format!(
                 "<{prefix}{{{date}||/{rounding}{{{name_format}|{zone_text}}}}}>"
@@ -3001,7 +3114,7 @@ fn validate(srv: &Server, def: &J) -> EsResult<()> {
                 }
             }
             if kind == "script" && cfg.get("id").is_none() {
-                crate::painless::parse(cfg, &crate::painless::context::INGEST)?;
+                crate::painless::parse(&script_of(cfg), &crate::painless::context::INGEST)?;
             }
             if kind == "foreach" {
                 check(srv, cfg.get("processor").map(|p| json!([p])).as_ref(), "processor")?;
@@ -3240,8 +3353,7 @@ fn pipeline_settings(srv: &Server, name: &str) -> (Option<String>, Option<String
     }
     // not there yet: the write creates it from the matching templates. An alias without a write index lands
     // here too, as in Elasticsearch (IngestService.resolvePipelines); the write is refused afterwards.
-    let body = srv.with_templates(|t| t.apply(name, &J::Null));
-    let settings = &body["settings"];
+    let settings = srv.with_templates(|t| t.plain_settings(name));
     (
         pick(settings.get("index.default_pipeline")),
         pick(settings.get("index.final_pipeline")),
@@ -3576,26 +3688,27 @@ fn simulate(srv: &Server, req: &Request, id: Option<&str>) -> EsResult<Response>
     ok(crate::util::object([("docs", out.into())]))
 }
 
-/// A date of the `date` / `date_index_name` processors: the first of `formats` that parses it.
-fn parse_date_value(v: &J, formats: &[&str], zone: &crate::tz::Zone) -> Option<i64> {
+/// A date of the `date` / `date_index_name` processors: the first of `formats` that parses it. Milliseconds, and the
+/// nanoseconds after them.
+fn parse_date_value(v: &J, formats: &[&str], zone: &crate::tz::Zone) -> Option<(i64, u32)> {
     let s = match v {
         J::String(s) => s.clone(),
         J::Number(n) => n.to_string(),
         _ => return None,
     };
     formats.iter().find_map(|f| match *f {
-        "UNIX" => crate::util_fmt::parse_java_double(&s).map(|x| (x * 1000.0) as i64),
-        "UNIX_MS" => s.trim().parse::<i64>().ok(),
+        "UNIX" => crate::util_fmt::parse_java_double(&s).map(|x| ((x * 1000.0) as i64, 0)),
+        "UNIX_MS" => s.trim().parse::<i64>().ok().map(|ms| (ms, 0)),
         "TAI64N" => {
             let hex = s.strip_prefix('@').unwrap_or(&s);
             let part = |from: usize, to: usize| i64::from_str_radix(hex.get(from..to)?, 16).ok();
             // (ten seconds, as TAI and UTC were apart in 1970)
             let (seconds, nanos) = (part(1, 16)?, part(16, 24)?);
             let ms = seconds.checked_mul(1000)?.checked_sub(10_000)?;
-            ms.checked_add(nanos / 1_000_000)
+            Some((ms.checked_add(nanos / 1_000_000)?, 0))
         }
-        "ISO8601" => crate::datemath::parse_date(&s, "strict_date_optional_time", zone),
-        f => crate::datemath::parse_date(&s, f, zone),
+        "ISO8601" => crate::datemath::parse_nanos(&s, "strict_date_optional_time", zone),
+        f => crate::datemath::parse_nanos(&s, f, zone),
     })
 }
 

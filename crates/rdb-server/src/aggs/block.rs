@@ -201,6 +201,16 @@ pub(super) fn count_key_range(
     }
 }
 
+/// Whether [`count_key_range`] may count the aggregation, as far as its definition tells: no plan is made for the others.
+pub(super) fn may_count(d: &AggDef) -> bool {
+    d.subs.is_empty()
+        && match &d.kind {
+            Kind::Histogram { .. } => true,
+            Kind::X(x) => matches!(&**x, ext::XDef::AutoDate(_)),
+            _ => false,
+        }
+}
+
 /// Counts of [`count_key_range`].
 pub(super) enum Counted {
     Nothing,
@@ -277,7 +287,7 @@ fn run(
 /// of the table of objects too) for a segment, `None` when block mode does not cover it there.
 fn plan<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState, root: bool, sel: u64) -> EsResult<Option<Plan<'a>>> {
     if let (Kind::Nested { path }, true) = (&d.kind, root) {
-        return NestedPlan::compile(d, path, ctx, st);
+        return NestedPlan::compile(d, path, ctx, st, sel);
     }
     if !d.subs.is_empty() && d.subs.iter().any(|s| !leaf_or_bucket(s)) {
         return Ok(None);
@@ -296,7 +306,7 @@ fn plan<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState, root: bool, sel: u64)
             Ok(Some(Plan::Table(Table::new(None, vec![acc], 1))))
         }
         _ => {
-            let Some(keyer) = Keyer::compile(d, ctx, st)? else {
+            let Some(keyer) = Keyer::compile(d, ctx, st, sel)? else {
                 return Ok(None);
             };
             if d.subs.iter().all(is_leaf) {
@@ -311,7 +321,7 @@ fn plan<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState, root: bool, sel: u64)
                 let n = keyer.ords();
                 return Ok(Some(Plan::Table(Table::new(Some(keyer), accs, n))));
             }
-            Ok(Tree::compile_with(d, keyer, ctx, st)?.map(Plan::Tree))
+            Ok(Tree::compile_with(d, keyer, ctx, st, sel)?.map(Plan::Tree))
         }
     }
 }
@@ -691,6 +701,7 @@ enum Keyer {
         r: Reader,
         missing: u32,
         missing_key: Option<TKey>,
+        takes: Option<Takes>,
     },
     /// keyword `terms` over few rows: ordinals in the order the codes are met (`codes[o]` the code of ordinal
     /// `o`, the dictionary's length for the key `missing_key` of the rows without a value)
@@ -698,12 +709,14 @@ enum Keyer {
         r: Reader,
         missing: u32,
         missing_key: Option<TKey>,
+        filter: Option<Arc<TermFilter>>,
         map: FxHashMap<u32, u32>,
         codes: Vec<u32>,
     },
     /// `terms` over numbers: ordinals in the order the values are met
     Num {
         r: Reader,
+        filter: Option<Arc<TermFilter>>,
         float: bool,
         map: FxHashMap<u64, u32>,
         keys: Vec<TKey>,
@@ -732,6 +745,14 @@ enum Keyer {
     },
     /// date histogram with a calendar interval or a zone: the segment's range cut into pieces of one key
     Pieces { r: Reader, p: Arc<Pieces>, last: usize },
+    /// the same, where the segment's range has far more pieces than rows are selected: ordinals are given to keys as they
+    /// are met
+    Dates {
+        r: Reader,
+        key: Arc<HistKey>,
+        map: FxHashMap<i64, u32>,
+        keys: Vec<i64>,
+    },
     Range {
         r: Reader,
         ranges: Arc<Vec<(Option<f64>, Option<f64>)>>,
@@ -746,11 +767,74 @@ enum Keyer {
     Missing { r: Reader },
 }
 
+/// Whether `sel` rows are too few for a table of `n` keys.
+fn sparse(sel: u64, n: u64) -> bool {
+    n > 64 && sel.saturating_mul(FEW) < n
+}
+
+/// Whether the keys `q * interval + offset` of the quotients `qa..=qz` are distinct: consecutive ones differ by `interval`
+/// up to two roundings of at most ulp(m) each, so they are when the interval exceeds four of them.
+fn apart(interval: f64, offset: f64, qa: i64, qz: i64) -> bool {
+    let m = (qa.unsigned_abs().max(qz.unsigned_abs()) as f64 + 1.0) * interval.abs() + offset.abs();
+    interval > 4.0 * m * f64::EPSILON
+}
+
+/// Which codes of a dictionary the `include` / `exclude` of a `terms` takes, each asked for once.
+struct Takes {
+    filter: Arc<TermFilter>,
+    /// by code: 0 not asked yet, 1 taken, 2 not
+    known: Vec<u8>,
+}
+
+impl Takes {
+    fn new(filter: Arc<TermFilter>) -> Takes {
+        Takes {
+            filter,
+            known: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn has(&mut self, c: u32, r: &Reader, missing: &Option<TKey>) -> EsResult<bool> {
+        match self.known.get(c as usize) {
+            Some(1) => Ok(true),
+            Some(2) => Ok(false),
+            _ => self.ask(c, r, missing),
+        }
+    }
+
+    #[cold]
+    fn ask(&mut self, c: u32, r: &Reader, missing: &Option<TKey>) -> EsResult<bool> {
+        if self.known.is_empty() {
+            // (the code after the last is that of the missing values)
+            let n = r.col.dict().len() as usize + 1;
+            crate::memgov::take(n, "<agg>");
+            self.known = vec![0; n];
+        }
+        crate::util::paced(4);
+        let yes = accepts(&self.filter, c, r, missing)?;
+        self.known[c as usize] = if yes { 1 } else { 2 };
+        Ok(yes)
+    }
+}
+
+/// Whether a `terms` takes the value with the code `c`; past the codes: the key of the documents without a value.
+fn accepts(f: &TermFilter, c: u32, r: &Reader, missing: &Option<TKey>) -> EsResult<bool> {
+    if c < r.col.dict().len() {
+        return Ok(f.accepts(&TKey::S(Arc::from(r.col.dict().get_str(c)?))));
+    }
+    Ok(missing.as_ref().is_some_and(|k| f.accepts(k)))
+}
+
 impl Keyer {
-    fn compile(d: &AggDef, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Option<Keyer>> {
+    /// `sel`: as many rows are selected (`u64::MAX`: not known).
+    fn compile(d: &AggDef, ctx: &ShardCtx<'_>, st: &SegState, sel: u64) -> EsResult<Option<Keyer>> {
         match &d.kind {
             Kind::Terms {
-                field: name, missing, ..
+                field: name,
+                missing,
+                filter,
+                ..
             } => {
                 let Some((f, col)) = field(ctx, st, name)? else {
                     return Ok(None);
@@ -771,12 +855,16 @@ impl Keyer {
                         r: Reader::new(col, &st.seg, As::C),
                         missing,
                         missing_key,
+                        takes: filter.clone().map(Takes::new),
                     }));
                 }
                 let float = col.ty() == ColType::F64;
                 let r = Reader::new(col, &st.seg, if float { As::F } else { As::I });
+                // (a key the request rules out has no bucket)
+                let mkey = mkey.filter(|k| filter.as_ref().is_none_or(|f| f.accepts(k)));
                 let mut k = Keyer::Num {
                     r,
+                    filter: filter.clone(),
                     float,
                     map: FxHashMap::default(),
                     keys: Vec::new(),
@@ -836,6 +924,11 @@ impl Keyer {
                     if n > cap {
                         return Ok(Keyer::wide(r, *interval, *offset, qa as i64, qz as i64, cap));
                     }
+                    if sparse(sel, n) && apart(*interval, *offset, qa as i64, qz as i64) {
+                        bump!(FEW_KEYS);
+                        let window = sel.saturating_mul(FEW).max(64);
+                        return Ok(Keyer::wide(r, *interval, *offset, qa as i64, qz as i64, window));
+                    }
                     // the keys of the ordinals must be distinct (they are unless the interval is lost in the
                     // magnitude of the values)
                     let key = |o: u64| (qa + o as f64) * interval + offset;
@@ -861,6 +954,17 @@ impl Keyer {
                     months: *months,
                     zone: zone.clone(),
                 };
+                // (the intervals of a month or more are few in any range)
+                let exact = (lo as f64).abs() < EXACT && (hi as f64).abs() < EXACT;
+                if *months == 0 && exact && sparse(sel, ((hi - lo) as f64 / interval) as u64) {
+                    bump!(FEW_KEYS);
+                    return Ok(Some(Keyer::Dates {
+                        r,
+                        key: Arc::new(key),
+                        map: FxHashMap::default(),
+                        keys: Vec::new(),
+                    }));
+                }
                 let cap = (MAX_ORDS as usize).min(st.seg.rows as usize * 4 + 1024);
                 let Some(p) = Pieces::build(&key, lo, hi, cap) else {
                     return Ok(None);
@@ -914,10 +1018,7 @@ impl Keyer {
     /// [`Keyer::Wide`] for quotients `qa..=qz` of a column read as doubles (`r`), `cap` ordinals at most in
     /// the dense window, `None` when the keys of distinct quotients could be equal doubles.
     fn wide(r: Reader, interval: f64, offset: f64, qa: i64, qz: i64, cap: u64) -> Option<Keyer> {
-        // consecutive keys `q * interval + offset` differ by `interval` up to two roundings of at most
-        // ulp(m) each: distinct when the interval exceeds four of them
-        let m = (qa.unsigned_abs().max(qz.unsigned_abs()) as f64 + 1.0) * interval.abs() + offset.abs();
-        if !(interval > 4.0 * m * f64::EPSILON) {
+        if !apart(interval, offset, qa, qz) {
             return None;
         }
         // the window: from a little below the median quotient of the blocks' smallest values
@@ -953,12 +1054,14 @@ impl Keyer {
                 r,
                 missing,
                 missing_key,
+                takes,
             } if sel.saturating_mul(FEW) < r.col.dict().len() as u64 => {
                 bump!(FEW_KEYS);
                 Keyer::Few {
                     r,
                     missing,
                     missing_key,
+                    filter: takes.map(|t| t.filter),
                     map: FxHashMap::default(),
                     codes: Vec::new(),
                 }
@@ -969,7 +1072,10 @@ impl Keyer {
 
     /// Ordinals are given to keys as they are met (the tables grow with them).
     fn grows(&self) -> bool {
-        matches!(self, Keyer::Num { .. } | Keyer::Wide { .. } | Keyer::Few { .. })
+        matches!(
+            self,
+            Keyer::Num { .. } | Keyer::Wide { .. } | Keyer::Few { .. } | Keyer::Dates { .. }
+        )
     }
 
     /// The same keys with buffers of its own (for a part collected on another thread); `None` for keys
@@ -980,12 +1086,14 @@ impl Keyer {
                 r,
                 missing,
                 missing_key,
+                takes,
             } => Keyer::Code {
                 r: r.fresh()?,
                 missing: *missing,
                 missing_key: missing_key.clone(),
+                takes: takes.as_ref().map(|t| Takes::new(t.filter.clone())),
             },
-            Keyer::Num { .. } | Keyer::Wide { .. } | Keyer::Few { .. } => return Ok(None),
+            Keyer::Num { .. } | Keyer::Wide { .. } | Keyer::Few { .. } | Keyer::Dates { .. } => return Ok(None),
             Keyer::Fixed {
                 r,
                 interval,
@@ -1025,17 +1133,26 @@ impl Keyer {
                 r,
                 missing,
                 missing_key,
+                filter,
                 map,
                 codes,
             } => Keyer::Few {
                 r: r.fresh()?,
+                filter: filter.clone(),
                 missing: *missing,
                 missing_key: missing_key.clone(),
                 map: map.clone(),
                 codes: codes.clone(),
             },
+            Keyer::Dates { r, key, map, keys } => Keyer::Dates {
+                r: r.fresh()?,
+                key: key.clone(),
+                map: map.clone(),
+                keys: keys.clone(),
+            },
             Keyer::Num {
                 r,
+                filter,
                 float,
                 map,
                 keys,
@@ -1043,6 +1160,7 @@ impl Keyer {
                 last,
             } => Keyer::Num {
                 r: r.fresh()?,
+                filter: filter.clone(),
                 float: *float,
                 map: map.clone(),
                 keys: keys.clone(),
@@ -1060,6 +1178,7 @@ impl Keyer {
             Keyer::Code { r, missing_key, .. } => r.col.dict().len() as usize + missing_key.is_some() as usize,
             Keyer::Num { keys, .. } => keys.len(),
             Keyer::Few { codes, .. } => codes.len(),
+            Keyer::Dates { keys, .. } => keys.len(),
             Keyer::Fixed { n, .. } => *n as usize,
             Keyer::Wide { d, qs, .. } => *d as usize + qs.len(),
             Keyer::Pieces { p, .. } => p.keys.len(),
@@ -1105,6 +1224,7 @@ impl Keyer {
                 GKey::H(f2key(q as f64 * interval + offset))
             }
             Keyer::Pieces { p, .. } => GKey::H(p.keys[o as usize]),
+            Keyer::Dates { keys, .. } => GKey::H(keys[o as usize]),
             Keyer::Range { .. } | Keyer::Filters { .. } | Keyer::All | Keyer::Missing { .. } => GKey::I(o as usize),
         })
     }
@@ -1113,18 +1233,26 @@ impl Keyer {
     fn assign(&mut self, b: usize, sel: Sel, geo: &Geo, sc: &mut Scratch) -> EsResult<Assign> {
         let n = sel.rows.len();
         match self {
-            Keyer::Code { r, missing, .. } => {
+            Keyer::Code {
+                r,
+                missing,
+                missing_key,
+                takes,
+            } => {
                 let m = *r.meta(b);
+                let mut one = |r: &Reader, c: u32| -> EsResult<Assign> {
+                    let out = match takes {
+                        Some(t) if c != NONE => !t.has(c, r, missing_key)?,
+                        _ => c == NONE,
+                    };
+                    Ok(if out { Assign::Nothing } else { Assign::One(c) })
+                };
                 if m.null_count == 0 && m.has_minmax && m.min == m.max {
                     bump!(ONE_BUCKET_BLOCKS);
-                    return Ok(Assign::One(m.min as u32));
+                    return one(r, m.min as u32);
                 }
                 if r.empty(b) {
-                    return Ok(if *missing == NONE {
-                        Assign::Nothing
-                    } else {
-                        Assign::One(*missing)
-                    });
+                    return one(r, *missing);
                 }
                 r.load_rows(b, sel.rows)?;
                 sc.ords.clear();
@@ -1135,44 +1263,63 @@ impl Keyer {
                     sc.ords
                         .extend(sel.rows.iter().map(|&i| if r.ok(i) { r.c[i as usize] } else { miss }));
                 }
+                if let Some(t) = takes {
+                    for o in sc.ords.iter_mut().filter(|o| **o != NONE) {
+                        if !t.has(*o, r, missing_key)? {
+                            *o = NONE;
+                        }
+                    }
+                }
                 Ok(Assign::Rows)
             }
             Keyer::Few {
-                r, missing, map, codes, ..
+                r,
+                missing,
+                missing_key,
+                filter,
+                map,
+                codes,
             } => {
                 let m = *r.meta(b);
-                let mut ord = |c: u32| -> u32 {
+                let mut ord = |r: &Reader, c: u32| -> EsResult<u32> {
                     if c == NONE {
-                        return NONE;
+                        return Ok(NONE);
                     }
-                    let next = codes.len() as u32;
-                    let o = *map.entry(c).or_insert(next);
-                    if o == next {
+                    if let Some(&o) = map.get(&c) {
+                        return Ok(o);
+                    }
+                    let takes = match filter {
+                        Some(f) => accepts(f, c, r, missing_key)?,
+                        None => true,
+                    };
+                    let o = if takes { codes.len() as u32 } else { NONE };
+                    map.insert(c, o);
+                    if takes {
                         codes.push(c);
                     }
-                    o
+                    Ok(o)
+                };
+                let one = |o: u32| match o {
+                    NONE => Assign::Nothing,
+                    o => Assign::One(o),
                 };
                 if m.null_count == 0 && m.has_minmax && m.min == m.max {
-                    return Ok(Assign::One(ord(m.min as u32)));
+                    return Ok(one(ord(r, m.min as u32)?));
                 }
                 if r.empty(b) {
-                    return Ok(match *missing {
-                        NONE => Assign::Nothing,
-                        c => Assign::One(ord(c)),
-                    });
+                    return Ok(one(ord(r, *missing)?));
                 }
                 r.load_rows(b, sel.rows)?;
                 let miss = *missing;
                 sc.ords.clear();
-                sc.ords.extend(
-                    sel.rows
-                        .iter()
-                        .map(|&i| ord(if r.ok(i) { r.c[i as usize] } else { miss })),
-                );
+                for &i in sel.rows {
+                    sc.ords.push(ord(r, if r.ok(i) { r.c[i as usize] } else { miss })?);
+                }
                 Ok(Assign::Rows)
             }
             Keyer::Num {
                 r,
+                filter,
                 float,
                 map,
                 keys,
@@ -1195,11 +1342,14 @@ impl Keyer {
                         sc.ords.push(last.1);
                         continue;
                     }
-                    let next = keys.len() as u32;
-                    let o = *map.entry(bits).or_insert(next);
-                    if o == next {
-                        keys.push(if *float { TKey::F(bits) } else { TKey::I(bits as i64) });
-                    }
+                    let o = *map.entry(bits).or_insert_with(|| {
+                        let key = if *float { TKey::F(bits) } else { TKey::I(bits as i64) };
+                        if filter.as_ref().is_some_and(|f| !f.accepts(&key)) {
+                            return NONE;
+                        }
+                        keys.push(key);
+                        keys.len() as u32 - 1
+                    });
                     *last = (bits, o);
                     sc.ords.push(o);
                 }
@@ -1322,6 +1472,25 @@ impl Keyer {
                 }
                 Ok(Assign::Rows)
             }
+            Keyer::Dates { r, key, map, keys } => {
+                if r.empty(b) {
+                    return Ok(Assign::Nothing);
+                }
+                r.load_rows(b, sel.rows)?;
+                sc.ords.clear();
+                for &i in sel.rows {
+                    if !r.ok(i) {
+                        sc.ords.push(NONE);
+                        continue;
+                    }
+                    let k = key.key(r.i[i as usize]);
+                    sc.ords.push(*map.entry(k).or_insert_with(|| {
+                        keys.push(k);
+                        keys.len() as u32 - 1
+                    }));
+                }
+                Ok(Assign::Rows)
+            }
             Keyer::Range { r, ranges } => {
                 let m = *r.meta(b);
                 sc.groups.clear();
@@ -1414,6 +1583,7 @@ impl Keyer {
 /// The key function of a date histogram on integer instants, exactly the legacy one: the value as a double,
 /// to the wall clock of the zone, then `month_floor` or `floor((v - offset) / interval) * interval +
 /// offset`.
+#[derive(Clone)]
 struct HistKey {
     interval: f64,
     offset: f64,
@@ -2287,7 +2457,14 @@ impl Table {
         if c == 0 {
             return Ok(());
         }
-        let b = bucket_mut(d, s, k.key(o as u32)?)?;
+        let key = k.key(o as u32)?;
+        // (counts from an index are of every key)
+        if let (Kind::Terms { filter: Some(f), .. }, GKey::T(key)) = (&d.kind, &key) {
+            if !f.accepts(key) {
+                return Ok(());
+            }
+        }
+        let b = bucket_mut(d, s, key)?;
         b.count += c;
         for (j, a) in self.accs.iter().enumerate() {
             if let Acc::Card { precision, .. } = a {
@@ -3014,7 +3191,11 @@ fn run_table(
             .ok_or_else(|| internal("leaf no longer compiles"))?;
         let keyer = match &t.keyer {
             None => None,
-            Some(_) => Some(Keyer::compile(d, ctx, st)?.ok_or_else(|| internal("keys no longer compile"))?),
+            Some(_) => {
+                let keyer =
+                    Keyer::compile(d, ctx, st, docs.len())?.ok_or_else(|| internal("keys no longer compile"))?;
+                Some(keyer.for_rows(docs.len()))
+            }
         };
         let n = keyer.as_ref().map_or(1, Keyer::ords);
         t = Table::new(keyer, accs, n);
@@ -3048,7 +3229,7 @@ enum Node {
 }
 
 impl Tree {
-    fn compile_with(d: &AggDef, keyer: Keyer, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Option<Tree>> {
+    fn compile_with(d: &AggDef, keyer: Keyer, ctx: &ShardCtx<'_>, st: &SegState, sel: u64) -> EsResult<Option<Tree>> {
         let mut subs = Vec::with_capacity(d.subs.len());
         for sd in &d.subs {
             if is_leaf(sd) {
@@ -3061,10 +3242,10 @@ impl Tree {
             if !sd.subs.iter().all(leaf_or_bucket) {
                 return Ok(None);
             }
-            let Some(k) = Keyer::compile(sd, ctx, st)? else {
+            let Some(k) = Keyer::compile(sd, ctx, st, sel)? else {
                 return Ok(None);
             };
-            match Tree::compile_with(sd, k, ctx, st)? {
+            match Tree::compile_with(sd, k, ctx, st, sel)? {
                 Some(t) => subs.push(Node::Tree(t)),
                 None => return Ok(None),
             }
@@ -3194,7 +3375,7 @@ struct NestedPlan<'a> {
 }
 
 impl<'a> NestedPlan<'a> {
-    fn compile(d: &AggDef, path: &str, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Option<Plan<'a>>> {
+    fn compile(d: &AggDef, path: &str, ctx: &ShardCtx<'a>, st: &SegState, sel: u64) -> EsResult<Option<Plan<'a>>> {
         if d.subs
             .iter()
             .any(|s| !matches!(s.kind, Kind::Nested { .. }) && !leaf_or_bucket(s))
@@ -3207,9 +3388,12 @@ impl<'a> NestedPlan<'a> {
                 plans: Vec::new(),
             }))));
         };
+        // (as many objects as the selected documents have on average: it is for the size of tables only)
+        let share = sel.min(st.seg.rows as u64) as f64 / st.seg.rows.max(1) as f64;
+        let objects = (level.st.seg.rows as f64 * share).ceil() as u64;
         let mut plans = Vec::with_capacity(d.subs.len());
         for sd in &d.subs {
-            match plan(sd, &level.ctx, &level.st, true, u64::MAX)? {
+            match plan(sd, &level.ctx, &level.st, true, objects)? {
                 Some(p) => plans.push(p),
                 None => return Ok(None),
             }

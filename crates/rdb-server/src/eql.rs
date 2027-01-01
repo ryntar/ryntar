@@ -437,37 +437,43 @@ impl Filter {
         ctx: &crate::query::ShardCtx<'_>,
         st: &crate::index::SegState,
     ) -> EsResult<roaring::RoaringBitmap> {
-        let mut names = Vec::new();
-        self.0.fields(&mut names);
+        let mut mentions = Vec::new();
+        self.0.fields(&mut mentions);
+        // (a condition may name a field many times: it is read once)
+        let mut names = mentions.clone();
+        names.sort_unstable();
+        names.dedup();
         let cols = names
-            .into_iter()
+            .iter()
             .map(|f| Column::of(ctx, st, f))
             .collect::<EsResult<Vec<_>>>()?;
+        let of: Vec<usize> = mentions.iter().filter_map(|m| names.binary_search(m).ok()).collect();
         let mut docs = roaring::RoaringBitmap::new();
-        let (mut vals, mut further) = (vec![J::Null; cols.len()], vec![0; cols.len()]);
+        let mut vals = Vals {
+            at: vec![0; of.len()],
+            of,
+            lists: vec![Vec::new(); cols.len()],
+        };
         for row in (0..st.seg.rows).filter(|r| st.live(*r)) {
-            crate::util::paced(64);
-            for ((v, n), c) in vals.iter_mut().zip(&mut further).zip(&cols) {
-                *v = c.first(row);
-                *n = c.further(row).len();
+            crate::util::paced(64 + vals.at.len());
+            for (list, c) in vals.lists.iter_mut().zip(&cols) {
+                list.clear();
+                list.push(c.first(row));
+                list.extend((0..c.further(row).len()).map(|i| c.value(row, i)));
             }
-            // (the value of each field, 0: the first)
-            let mut at = vec![0; if further.iter().any(|n| *n > 0) { cols.len() } else { 0 }];
+            vals.at.fill(0);
             loop {
                 if *self.0.eval(&vals) == J::Bool(true) {
                     docs.insert(row);
                     break;
                 }
-                crate::util::paced(64);
-                let Some(i) = (0..at.len()).find(|i| at[*i] < further[*i]) else {
+                crate::util::paced(64 + vals.at.len());
+                let more = |i: &usize| vals.at[*i] + 1 < vals.lists[vals.of[*i]].len();
+                let Some(i) = (0..vals.at.len()).find(more) else {
                     break;
                 };
-                at[i] += 1;
-                vals[i] = cols[i].value(row, at[i] - 1);
-                for i in 0..i {
-                    at[i] = 0;
-                    vals[i] = cols[i].first(row);
-                }
+                vals.at[i] += 1;
+                vals.at[..i].fill(0);
             }
         }
         Ok(docs)
@@ -673,12 +679,28 @@ fn like(text: &str, pattern: &str) -> bool {
     p[j..].iter().all(|c| *c == '*')
 }
 
+/// The values a condition is asked about.
+#[derive(Default)]
+struct Vals {
+    /// for every mention of a field: which field it is, and which of its values counts
+    of: Vec<usize>,
+    at: Vec<usize>,
+    /// the values of every field in the document, at least one (`null`)
+    lists: Vec<Vec<J>>,
+}
+
+impl Vals {
+    fn of(&self, mention: usize) -> Option<&J> {
+        self.lists.get(*self.of.get(mention)?)?.get(*self.at.get(mention)?)
+    }
+}
+
 impl Ex {
     /// The value; `vals`: those of the fields.
-    fn eval<'a>(&'a self, vals: &'a [J]) -> Cow<'a, J> {
+    fn eval<'a>(&'a self, vals: &'a Vals) -> Cow<'a, J> {
         const NULL: Cow<J> = Cow::Owned(J::Null);
         Cow::Owned(match self {
-            Ex::Field(_, i) => return vals.get(*i).map_or(NULL, Cow::Borrowed),
+            Ex::Field(_, i) => return vals.of(*i).map_or(NULL, Cow::Borrowed),
             Ex::Lit(v) => return Cow::Borrowed(v),
             Ex::Cmp(op, a, b) => {
                 use std::cmp::Ordering::*;
@@ -1218,7 +1240,7 @@ impl Parser {
                     true => Ex::IsNull(Box::new(Ex::Lit(l))),
                     false => Ex::Cmp(whole, Box::new(Ex::Lit(l)), Box::new(Ex::Lit(r))),
                 };
-                Cond::Q(all_or_none(*e.eval(&[]) == J::Bool(true)))
+                Cond::Q(all_or_none(*e.eval(&Vals::default()) == J::Bool(true)))
             }
             (Ex::Field(f, _), J::Null) if whole == Op::Eq => Cond::Q(json!({"exists": {"field": f}})).not(),
             (e, J::Null) if whole == Op::Eq => Cond::F(Ex::IsNull(Box::new(e))),

@@ -448,7 +448,7 @@ pub(super) fn run(
     // (made last, when nothing else speaks against it: they are what takes the time)
     let mut made = Vec::with_capacity(scripts.len());
     for (_, f) in &scripts {
-        made.push((*f, scripts::column(ctx, st, f, false)?));
+        made.push((*f, scripts::column(ctx, st, f, false, Some(docs))?));
     }
     let plain = made
         .iter()

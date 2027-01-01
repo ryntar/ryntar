@@ -58,6 +58,14 @@ pub use time::Time;
 
 /// Statements a script may execute (the loop counter of Painless, applied to the whole script).
 const MAX_STEPS: u64 = 1_000_000;
+/// How the error of a script that reached it begins.
+const ENDLESS: &str = "The maximum number of statements that can be executed in a loop has been reached.";
+
+/// Whether a script failed because it went on for too long.
+pub fn is_endless(e: &EsError) -> bool {
+    e.reason.contains(ENDLESS) || e.extra.iter().any(|(_, v)| v.to_string().contains(ENDLESS))
+}
+
 const MAX_DEPTH: usize = 200;
 /// The most operators of chains (`a + b + c`, `a.b.c`) in one statement.
 const MAX_CHAINED: usize = 1_000;
@@ -458,6 +466,23 @@ impl V {
             }
             j => V::from_json(j),
         })
+    }
+
+    /// What a map has for a name.
+    pub fn entry(&self, name: &str) -> Option<V> {
+        match self {
+            V::Map(m) => m.borrow().get(name).cloned(),
+            _ => None,
+        }
+    }
+
+    /// Gives a map, which no script works on now, what it has for a name.
+    pub fn set_entry(&self, name: &str, v: Option<V>) {
+        let V::Map(m) = self else { return };
+        match v {
+            Some(v) => drop(m.inside().map(|mut m| m.insert(name, v))),
+            None => drop(m.inside().map(|mut m| m.remove(&name.into()))),
+        }
     }
 
     /// The parameters of a script: their maps have no order but that of Java.
@@ -1692,10 +1717,7 @@ fn work(n: usize) {
 fn work_checked(n: usize) -> EsResult<()> {
     work(n);
     if WORK.with(|w| w.get()) / WORK_PER_STEP > limits().steps && RUNS.get() > 0 {
-        return Err(thrown(
-            "painless_error",
-            "The maximum number of statements that can be executed in a loop has been reached.",
-        ));
+        return Err(thrown("painless_error", ENDLESS));
     }
     Ok(())
 }

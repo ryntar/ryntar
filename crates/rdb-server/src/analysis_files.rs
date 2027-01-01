@@ -35,7 +35,9 @@ const SETTINGS: [&str; 12] = [
     "user_dictionary",
 ];
 
-/// The files an index was made with: path as the settings give it → text (lines end in `\n`).
+/// The files an index was made with: path as the settings give it → text (lines end in `\n`). One that was read again
+/// for the filters that take new words at search time is there beside it, under [`again`]: an analyzer that documents are
+/// indexed with may have a filter of the same file, and goes on with the words of before.
 #[derive(Clone, Default)]
 pub struct Files(Arc<Kept>);
 
@@ -69,17 +71,29 @@ impl Files {
     pub fn is_empty(&self) -> bool {
         self.0.texts.is_empty()
     }
+    #[cfg(test)]
     pub fn get(&self, path: &str) -> Option<&str> {
         self.0.texts.get(path).map(String::as_str)
     }
-    /// These files with those of `newer` in place of the ones of the same path.
+    /// The text of `path` for the filter `d`.
+    pub fn of(&self, d: &J, path: &str) -> Option<&str> {
+        let newer = is_updateable(d).then(|| self.0.texts.get(&again(path))).flatten();
+        newer.or_else(|| self.0.texts.get(path)).map(String::as_str)
+    }
+    /// These files and those that [`collect_updateable`] read again.
     pub fn updated(&self, newer: &Files) -> Files {
         let mut all = self.0.texts.clone();
-        all.extend(newer.0.texts.iter().map(|(k, v)| (k.clone(), v.clone())));
+        all.extend(newer.0.texts.iter().map(|(k, v)| (again(k), v.clone())));
+        Files::new(all)
+    }
+    /// These files with those of `other` in place of the ones of the same path.
+    pub fn with(&self, other: &Files) -> Files {
+        let mut all = self.0.texts.clone();
+        all.extend(other.0.texts.iter().map(|(k, v)| (k.clone(), v.clone())));
         Files::new(all)
     }
     #[cfg(test)]
-    pub fn of(files: &[(&str, &str)]) -> Files {
+    pub fn made_of(files: &[(&str, &str)]) -> Files {
         Files::new(files.iter().map(|(p, t)| (p.to_string(), t.to_string())).collect())
     }
 }
@@ -296,6 +310,19 @@ pub fn collect(analysis: &J) -> EsResult<Files> {
     collect_under(&base, &paths)
 }
 
+/// The name of a file that was read again. (No path of a file has such a character.)
+fn again(path: &str) -> String {
+    format!("\0{path}")
+}
+
+fn is_updateable(d: &J) -> bool {
+    match d.get("updateable") {
+        Some(J::Bool(b)) => *b,
+        Some(v) => v.as_str() == Some("true"),
+        None => false,
+    }
+}
+
 /// Reads again the files of the filters that take new words at search time (`updateable`).
 pub fn collect_updateable(analysis: &J) -> EsResult<Files> {
     let named = |of: &str| {
@@ -312,11 +339,7 @@ pub fn collect_updateable(analysis: &J) -> EsResult<Files> {
         .flat_map(|f| f.as_array().map_or(std::slice::from_ref(f), Vec::as_slice));
     let updateable: Vec<J> = named("filter")
         .chain(inline)
-        .filter(|d| match d.get("updateable") {
-            Some(J::Bool(b)) => *b,
-            Some(v) => v.as_str() == Some("true"),
-            None => false,
-        })
+        .filter(|d| is_updateable(d))
         .cloned()
         .collect();
     collect(&J::Array(updateable))
@@ -414,7 +437,7 @@ mod tests {
 
     #[test]
     fn files_survive_serialization() {
-        let files = Files::of(&[("a.txt", "один\nдва"), ("b/c.txt", "")]);
+        let files = Files::made_of(&[("a.txt", "один\nдва"), ("b/c.txt", "")]);
         let text = serde_json::to_string(&files).unwrap();
         let back: Files = crate::jsonin::from_str(&text).unwrap();
         assert_eq!(back.get("a.txt"), Some("один\nдва"));

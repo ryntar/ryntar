@@ -132,6 +132,7 @@ pub(crate) fn alone<T>(f: impl FnOnce() -> T) -> T {
 /// Counts steps of a loop that may be longer than the text and what is made of it.
 #[inline]
 pub(crate) fn work(steps: usize) {
+    crate::util::paced(steps);
     take(&STEPS, steps)
 }
 
@@ -493,8 +494,6 @@ pub enum DictionaryStep {
 pub struct WordSet {
     words: Arc<std::collections::HashSet<String>>,
     ignore_case: bool,
-    /// the lengths of the words in UTF-16 units, the shortest first
-    lengths: Arc<Vec<usize>>,
 }
 
 impl WordSet {
@@ -504,18 +503,13 @@ impl WordSet {
             true => words.map(|w| lower(&w)).collect(),
             false => words.collect(),
         };
-        let lengths: crate::btree::BTreeSet<usize> = words.iter().map(|w| w.encode_utf16().count()).collect();
         WordSet {
             words: Arc::new(words),
             ignore_case,
-            lengths: Arc::new(lengths.into_iter().collect()),
         }
     }
-    /// The lengths a word of the set may have, in UTF-16 units. (Those of a set that ignores case are of the lower
-    /// case, which is as long but for a few letters: not to be used for it.)
-    pub fn lengths(&self) -> &[usize] {
-        debug_assert!(!self.ignore_case);
-        &self.lengths
+    pub fn iter(&self) -> impl Iterator<Item = &str> {
+        self.words.iter().map(String::as_str)
     }
     pub fn contains(&self, w: &str) -> bool {
         match self.ignore_case {
@@ -568,8 +562,6 @@ pub struct Analyzer {
     pub search_only: Vec<String>,
     /// About how many times as much as the text it may make at worst (see [`Analyzer::check`]).
     pub growth: usize,
-    /// About how many steps it may take for each unit of the text at worst, see [`steps`].
-    pub steps: usize,
     /// `position_increment_gap`
     pub gap: Option<u32>,
 }
@@ -578,23 +570,6 @@ pub struct Analyzer {
 pub fn position_gap(v: &J) -> Option<u32> {
     let n = v.as_i64().or_else(|| v.as_str()?.trim().parse().ok())?;
     u32::try_from(n).ok().filter(|n| *n <= i32::MAX as u32)
-}
-
-/// The steps a text may take where the analyzer may take many for each unit of it: some seconds, and more only for a text
-/// that is itself long.
-fn most_steps(text: usize) -> usize {
-    (1usize << 32).max(text.saturating_mul(512))
-}
-
-/// What [`Analyzer::analyze_all`] counts with [`work`] for a unit of the text: rules and words of a list that are as long
-/// as the settings are allowed to be, and are compared at every place.
-fn steps(a: &Analyzer) -> usize {
-    let chars = a.char_filters.iter().map(CharFilter::steps);
-    let filters = a.filters.iter().map(|f| match f {
-        Filter::Decompound(o) => o.steps(),
-        _ => 0,
-    });
-    chars.chain(filters).fold(0, usize::saturating_add)
 }
 
 /// What the analysis of one text may make: a quarter of the memory there is, at most 1 GB.
@@ -1679,15 +1654,16 @@ impl Analyzer {
             false => most_made().max(text.len().saturating_mul(160)),
         };
         let _back = Back(PASS.replace(most));
-        within_steps(most, most_steps(text.len()), || self.analyze_all(text))
+        // (the steps are some seconds, and more only for a text that is itself long)
+        let steps = (1usize << 32).max(text.len().saturating_mul(512));
+        within_steps(most, steps, || self.analyze_all(text))
     }
 
     /// Whether the text may make so much that a limit is needed ([`within`] of the caller goes first).
     fn may_grow(&self, text: &str) -> bool {
         // (also of a chain that makes no more than the text: a long text of short words takes a multiple of its size as
         // tokens, and once a document is accepted nothing of it can be refused)
-        let much = text.len().saturating_mul(self.growth) > unchecked()
-            || text.len().saturating_mul(self.steps) > most_steps(text.len());
+        let much = text.len().saturating_mul(self.growth) > unchecked();
         much && LEFT.get() == usize::MAX
     }
 
@@ -1902,7 +1878,6 @@ fn std_analyzer(name: &str, filters: Vec<Filter>) -> Analyzer {
         graph: false,
         search_only: vec![],
         growth: 1,
-        steps: 0,
         gap: None,
     }
 }
@@ -1912,7 +1887,6 @@ pub fn builtin(name: &str) -> Option<Analyzer> {
     let mut a = builtin_chain(name)?;
     a.graph = a.makes_graphs();
     a.growth = growth(&a);
-    a.steps = steps(&a);
     Some(a)
 }
 
@@ -1929,7 +1903,6 @@ fn builtin_chain(name: &str) -> Option<Analyzer> {
             graph: false,
             search_only: vec![],
             growth: 1,
-            steps: 0,
             gap: None,
         },
         // the `simple` analyzer followed by the English stop words
@@ -1942,7 +1915,6 @@ fn builtin_chain(name: &str) -> Option<Analyzer> {
             graph: false,
             search_only: vec![],
             growth: 1,
-            steps: 0,
             gap: None,
         },
         "whitespace" => Analyzer {
@@ -1954,7 +1926,6 @@ fn builtin_chain(name: &str) -> Option<Analyzer> {
             graph: false,
             search_only: vec![],
             growth: 1,
-            steps: 0,
             gap: None,
         },
         "keyword" => Analyzer {
@@ -1966,7 +1937,6 @@ fn builtin_chain(name: &str) -> Option<Analyzer> {
             graph: false,
             search_only: vec![],
             growth: 1,
-            steps: 0,
             gap: None,
         },
         "english" => std_analyzer(
@@ -2216,7 +2186,6 @@ fn builtin_chain(name: &str) -> Option<Analyzer> {
             graph: false,
             search_only: vec![],
             growth: 1,
-            steps: 0,
             gap: None,
         },
         "bengali" => std_analyzer(
@@ -2278,7 +2247,6 @@ fn builtin_chain(name: &str) -> Option<Analyzer> {
             graph: false,
             search_only: vec![],
             growth: 1,
-            steps: 0,
             gap: None,
         },
         "thai" => Analyzer {
@@ -2294,7 +2262,6 @@ fn builtin_chain(name: &str) -> Option<Analyzer> {
             graph: false,
             search_only: vec![],
             growth: 1,
-            steps: 0,
             gap: None,
         },
         // HMMChineseTokenizer, Porter stemming of the Latin words, then the punctuation stop list
@@ -2310,7 +2277,6 @@ fn builtin_chain(name: &str) -> Option<Analyzer> {
             graph: false,
             search_only: vec![],
             growth: 1,
-            steps: 0,
             gap: None,
         },
         // JapaneseTokenizer (search mode) → base forms → part-of-speech stop tags → width → stop words →
@@ -2336,7 +2302,6 @@ fn builtin_chain(name: &str) -> Option<Analyzer> {
             graph: false,
             search_only: vec![],
             growth: 1,
-            steps: 0,
             gap: None,
         },
         "nori" => Analyzer {
@@ -2352,7 +2317,6 @@ fn builtin_chain(name: &str) -> Option<Analyzer> {
             graph: false,
             search_only: vec![],
             growth: 1,
-            steps: 0,
             gap: None,
         },
         "cjk" => std_analyzer(
@@ -2448,7 +2412,7 @@ impl Cx<'_> {
     fn file(&self, d: &J, setting: &str) -> EsResult<Option<&str>> {
         match d.get(setting).and_then(|p| p.as_str()) {
             None => Ok(None),
-            Some(path) => match self.files.get(path) {
+            Some(path) => match self.files.of(d, path) {
                 Some(text) => Ok(Some(text)),
                 None => Err(EsError::illegal(format!("IOException while reading {setting}: {path}"))),
             },
@@ -2829,16 +2793,17 @@ fn read_filter_step(spec: &J, defs: &J, cx: Cx, before: &Before) -> EsResult<Ste
         }
         "dictionary_decompounder" => {
             synonyms = ForSynonyms::Skipped;
-            Filter::Decompound(Decompounder {
-                words: cx.word_set(d, "word_list")?.ok_or_else(|| {
-                    EsError::illegal(format!(
-                        "word_list must be provided for [{name}], either as a path to a file, or directly"
-                    ))
-                })?,
-                min_word: int(d, "min_word_size", 5)?,
-                min_subword: int(d, "min_subword_size", 2)?.max(1),
-                max_subword: int(d, "max_subword_size", 15)?,
-            })
+            let words = cx.word_set(d, "word_list")?.ok_or_else(|| {
+                EsError::illegal(format!(
+                    "word_list must be provided for [{name}], either as a path to a file, or directly"
+                ))
+            })?;
+            Filter::Decompound(Decompounder::new(
+                &words,
+                int(d, "min_word_size", 5)?,
+                int(d, "min_subword_size", 2)?.max(1),
+                int(d, "max_subword_size", 15)?,
+            ))
         }
         "keyword_marker" => {
             let present = |k: &str| d.get(k).is_some_and(|v| !v.is_null());
@@ -3129,7 +3094,6 @@ fn assemble(name: &str, char_filters: Vec<CharFilter>, mut tokenizer: Tokenizer,
     }
     let mut a = Analyzer {
         growth: 1,
-        steps: 0,
         gap: None,
         name: name.to_string(),
         char_filters,
@@ -4155,7 +4119,6 @@ fn custom(name: &str, d: &J, analysis: &J, cx: Cx) -> EsResult<Analyzer> {
             graph: false,
             search_only: vec![],
             growth: 1,
-            steps: 0,
             gap: None,
         });
     }
@@ -4273,10 +4236,9 @@ impl Registry {
             };
             let a = Analyzer {
                 growth: growth(&a),
-                steps: steps(&a),
                 ..a
             };
-            grows |= a.growth > 1 || a.steps > 0;
+            grows |= a.growth > 1;
             analyzers.insert(name.clone(), Arc::new(a));
         }
         if version < 2 {
@@ -4508,7 +4470,11 @@ mod tests {
         if let Some(J::Object(o)) = filters.get(0).filter(|f| f.get("tokenizer").is_some()) {
             d = J::Object(o.clone());
         }
-        let reg = Registry::new(&serde_json::json!({"analyzer": {"a": d}}), VERSION, &Files::of(files))?;
+        let reg = Registry::new(
+            &serde_json::json!({"analyzer": {"a": d}}),
+            VERSION,
+            &Files::made_of(files),
+        )?;
         Ok((*reg.get("a")?).clone())
     }
 

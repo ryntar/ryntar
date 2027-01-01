@@ -351,6 +351,11 @@ impl<'a> ShardCtx<'a> {
     /// The table of `path` for a segment of this context, with the context it is evaluated in and, per
     /// object, the row of this context's segment it belongs to. `None` — the segment has no such objects.
     pub(crate) fn table(&self, path: &str, st: &SegState) -> EsResult<Option<Table<'a>>> {
+        self.table_of(path, st, None)
+    }
+
+    /// The same while a page is fetched.
+    fn table_of(&self, path: &str, st: &SegState, cache: Option<&InnerCache>) -> EsResult<Option<Table<'a>>> {
         let Some(root) = self.root_seg(st) else { return Ok(None) };
         let Some(ti) = root.seg.nested.iter().position(|t| t.dir.path == path) else {
             return Ok(None);
@@ -358,14 +363,55 @@ impl<'a> ShardCtx<'a> {
         let Some(ctx) = self.child_ctx(path) else {
             return Ok(None);
         };
+        // (a level further down than the next one: it is put together from those between)
+        let key = || {
+            let scope = self.scope_path().unwrap_or_default();
+            (Arc::as_ptr(&root.seg) as usize, ti, scope.to_string())
+        };
+        let kept = cache.and_then(|c| c.joins.borrow().get(&key()).cloned());
+        let join = match kept {
+            Some(j) => Join::Kept(j),
+            None => {
+                let join = Join::from(join_rows(&root.seg, ti, self.scope_path())?);
+                if let (Join::Kept(j), Some(c)) = (&join, cache) {
+                    c.joins.borrow_mut().insert(key(), j.clone());
+                }
+                join
+            }
+        };
         Ok(Some(Table {
             ctx,
             st: SegState {
                 seg: root.seg.nested[ti].seg.clone(),
                 deletes: None,
             },
-            join: join_rows(&root.seg, ti, self.scope_path())?,
+            join,
         }))
+    }
+}
+
+/// See [`Table::join`].
+pub enum Join<'a> {
+    Own(&'a [u32]),
+    Kept(Arc<[u32]>),
+}
+
+impl<'a> From<Cow<'a, [u32]>> for Join<'a> {
+    fn from(j: Cow<'a, [u32]>) -> Join<'a> {
+        match j {
+            Cow::Borrowed(j) => Join::Own(j),
+            Cow::Owned(j) => Join::Kept(j.into()),
+        }
+    }
+}
+
+impl std::ops::Deref for Join<'_> {
+    type Target = [u32];
+    fn deref(&self) -> &[u32] {
+        match self {
+            Join::Own(j) => j,
+            Join::Kept(j) => j,
+        }
     }
 }
 
@@ -374,7 +420,7 @@ pub struct Table<'a> {
     pub ctx: Arc<ShardCtx<'a>>,
     pub st: SegState,
     /// row of the enclosing level per object; never decreases
-    pub join: Cow<'a, [u32]>,
+    pub join: Join<'a>,
 }
 
 pub(crate) fn not_nested(path: &str) -> EsError {
@@ -846,9 +892,23 @@ pub(crate) fn explain(
 
 // ------------------------------------------------------------------ inner hits
 
-/// The inner queries evaluated while fetching a page, by (nested query, table): once per segment, however
-/// many hits of the segment are on the page.
-pub type InnerCache = std::cell::RefCell<std::collections::HashMap<(usize, usize), Arc<Inner>>>;
+/// What is found while fetching a page for all objects of a table, by (what it is about, table): once per segment, however
+/// many hits of the segment are on the page. What runs a script is not here: it sees the objects of one hit.
+#[derive(Default)]
+pub struct InnerCache {
+    /// by the nested query
+    queries: PerTable<Arc<Inner>>,
+    /// where the keys of a sort come from, by the request of the `inner_hits`
+    pub(crate) sorts: PerTable<std::rc::Rc<Vec<crate::search::KeySrc>>>,
+    /// the parts of an explained query, by the request
+    pub(crate) explained: PerTable<crate::hitfields::Evaluated>,
+    /// the objects a named query matches, by the query
+    pub(crate) named: PerTable<RoaringBitmap>,
+    /// the object (or document) each one is in, by the segment of the documents, the table and the nested path of who asks
+    joins: std::cell::RefCell<std::collections::HashMap<(usize, usize, String), Arc<[u32]>>>,
+}
+
+type PerTable<T> = std::cell::RefCell<std::collections::HashMap<(usize, usize), T>>;
 
 /// An inner query of `inner_hits` on a table: evaluated once by the legacy evaluator, or compiled once to a
 /// clause with a constant score that gives the matching objects of one hit at a time (clause executor).
@@ -995,14 +1055,14 @@ pub(crate) fn inner_hits(
             continue;
         }
         let empty = json!({"hits": {"total": {"value": 0, "relation": "eq"}, "max_score": null, "hits": []}});
-        let Some(t) = ctx.table(path, st)? else {
+        let Some(t) = ctx.table_of(path, st, Some(cache))? else {
             out.insert(name.to_string(), empty);
             continue;
         };
         let key = (Arc::as_ptr(n) as usize, Arc::as_ptr(&t.st.seg) as usize);
         // (a script runs on the objects of this hit: the others may be of documents that are not to be seen)
         let scripted = ih.req.query.has_script();
-        let cached = cache.borrow().get(&key).filter(|_| !scripted).cloned();
+        let cached = cache.queries.borrow().get(&key).filter(|_| !scripted).cloned();
         let inner = match cached {
             Some(r) => r,
             None => {
@@ -1029,7 +1089,7 @@ pub(crate) fn inner_hits(
                 };
                 let r = Arc::new(r);
                 if !scripted {
-                    cache.borrow_mut().insert(key, r.clone());
+                    cache.queries.borrow_mut().insert(key, r.clone());
                 }
                 r
             }
@@ -1602,7 +1662,7 @@ pub(crate) struct AggLevel<'a> {
     pub st: SegState,
     /// `nested`: per object of the path, the row it belongs to at the level of the aggregation (never
     /// decreases). `reverse_nested`: per object of the level of the aggregation, its row at the target.
-    pub join: Cow<'a, [u32]>,
+    pub join: Join<'a>,
 }
 
 /// `nested` aggregation: the objects of `path` (`None` — the path is not nested, or the segment has none).
@@ -1676,7 +1736,7 @@ pub(crate) fn agg_up<'a>(ctx: &ShardCtx<'a>, st: &SegState, path: Option<&str>, 
     Ok(AggLevel {
         ctx: up_ctx,
         st: up_st,
-        join: join_rows(&root.seg, ti, path)?,
+        join: join_rows(&root.seg, ti, path)?.into(),
     })
 }
 

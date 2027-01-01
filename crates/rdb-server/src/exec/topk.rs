@@ -295,6 +295,26 @@ impl<'a> SegRank<'a> {
         self.starts.iter().map(|s| s.0).max()
     }
 
+    /// The last row before the place where the scroll goes on, among those whose only key ranks `r` (`u32::MAX`: all of
+    /// them are before it; `None`: none is, or it is no matter of rows). Equal keys go by shard and document.
+    fn behind(&self, r: u64) -> Option<u32> {
+        if self.specs.len() > 1 {
+            return None;
+        }
+        let of = |(s, at): &(u64, StartAt<'_>)| match at {
+            StartAt::Cursor(c) if *s == r => match self.shard_idx.cmp(&c.shard_idx) {
+                Ordering::Less => Some(u32::MAX),
+                Ordering::Greater => None,
+                Ordering::Equal => {
+                    let row = c.doc - self.keys.doc(0);
+                    (row >= 0).then(|| u32::try_from(row).unwrap_or(u32::MAX))
+                }
+            },
+            _ => None,
+        };
+        self.starts.iter().filter_map(of).max()
+    }
+
     /// Whether a row of first-key rank `r` comes after every start.
     fn passes(&mut self, r: u64, row: u32) -> EsResult<bool> {
         let SegRank {
@@ -425,7 +445,12 @@ impl<'a> SegRank<'a> {
         let mut cut: Option<(u64, u32)> = None;
         let mut next_compact = 2 * need + 64;
         let (mut ivals, mut fvals, mut codes, mut valid) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let behind = floor.and_then(|f| self.behind(f));
         for (best, worst, a, z) in blocks {
+            // (a block of the cursor's key and before its document)
+            if best == worst && floor == Some(best) && behind.is_some_and(|b| z - 1 <= b) {
+                continue;
+            }
             if self.bound.is_some_and(|b| best > b) || cut.is_some_and(|c| (best, a) > c) {
                 break;
             }
@@ -477,6 +502,9 @@ impl<'a> SegRank<'a> {
                     self.keys.rank0(row)?
                 };
                 if self.bound.is_some_and(|b| r > b) || cut.is_some_and(|c| (r, row) > c) {
+                    continue;
+                }
+                if floor.is_some_and(|f| r == f) && behind.is_some_and(|b| row <= b) {
                     continue;
                 }
                 if floor.is_some_and(|f| r <= f) && !self.passes(r, row)? {
@@ -582,11 +610,10 @@ impl<'a> SegRank<'a> {
         Ok(w.out.len() >= w.need)
     }
 
-    /// The rows without a value that are live matches, in row order, fed as one group of rank `r` until `f`
-    /// says to stop (`collect`: into a vector instead).
-    fn missing_rows(&self, ck: &ColKey, mut f: impl FnMut(u32) -> EsResult<bool>) -> EsResult<()> {
+    /// The rows without a value from `from` on, in row order, given to `f` until it says to stop.
+    fn missing_rows(ck: &ColKey, from: u32, mut f: impl FnMut(u32) -> EsResult<bool>) -> EsResult<()> {
         let Some(c) = &ck.col else {
-            for row in 0..ck.rows() {
+            for row in from..ck.rows() {
                 if !f(row)? {
                     return Ok(());
                 }
@@ -595,7 +622,7 @@ impl<'a> SegRank<'a> {
         };
         let br = c.block_rows();
         let mut valid = Vec::new();
-        for b in 0..c.blocks() {
+        for b in from as usize / br..c.blocks() {
             let m = c.block_meta(b);
             if m.null_count == 0 {
                 continue;
@@ -603,7 +630,7 @@ impl<'a> SegRank<'a> {
             let n = c.rows_in_block(b);
             let a = (b * br) as u32;
             if m.null_count as usize >= n {
-                for row in a..a + n as u32 {
+                for row in a.max(from)..a + n as u32 {
                     if !f(row)? {
                         return Ok(());
                     }
@@ -611,7 +638,7 @@ impl<'a> SegRank<'a> {
                 continue;
             }
             c.validity(b, &mut valid)?;
-            for i in 0..n {
+            for i in from.saturating_sub(a) as usize..n {
                 if valid[i / 64] >> (i % 64) & 1 == 0 && !f(a + i as u32)? {
                     return Ok(());
                 }
@@ -673,6 +700,8 @@ impl<'a> SegRank<'a> {
         }
         let floor = self.floor();
         let bound = self.bound;
+        // the group of the cursor's key, once it is entered after the cursor's document
+        let mut entered: Option<i64> = None;
         let mut miss_pending = ck.has_missing && range.is_none() && floor.is_none_or(|f| ck.miss_rank >= f);
         while let Some((key, rows)) = cur.next_group() {
             let r = ck.rank_of_vix_key(key);
@@ -717,6 +746,11 @@ impl<'a> SegRank<'a> {
                 }
                 continue;
             }
+            if let (Some(b), false) = (self.behind(r), with_missing || entered == Some(key)) {
+                entered = Some(key);
+                cur.seek(key, Some(b));
+                continue;
+            }
             if !with_missing {
                 // the common case: the group's rows as they come
                 let mut flow = Flow::More;
@@ -739,10 +773,13 @@ impl<'a> SegRank<'a> {
             // the rows without a value belong to this group: collected, merged in row order
             let mut all: Vec<u32> = rows.collect();
             miss_pending = false;
-            self.missing_rows(ck, |row| {
+            Self::missing_rows(ck, 0, |row| {
                 all.push(row);
                 Ok(true)
             })?;
+            if let Some(b) = self.behind(r) {
+                all.retain(|row| *row > b);
+            }
             all.sort_unstable();
             all.dedup();
             for row in all {
@@ -782,18 +819,11 @@ impl<'a> SegRank<'a> {
         w.eq = self.starts.iter().any(|s| s.0 == r);
         let check_multi = std::mem::replace(&mut w.check_multi, false);
         let mut flow = Flow::More;
-        // (rows are collected per block: the feed needs `self` mutably)
-        let mut rows: Vec<u32> = Vec::new();
-        self.missing_rows(ck, |row| {
-            rows.push(row);
-            Ok(true)
-        })?;
-        for row in rows {
+        let from = self.behind(r).map_or(0, |b| b.saturating_add(1));
+        Self::missing_rows(ck, from, |row| {
             flow = self.feed(w, ck, kc, test, r, row)?;
-            if !matches!(flow, Flow::More) {
-                break;
-            }
-        }
+            Ok(matches!(flow, Flow::More))
+        })?;
         w.check_multi = check_multi;
         if let Flow::More = flow {
             if self.end_group(w, r)? {
@@ -808,6 +838,11 @@ impl<'a> SegRank<'a> {
 pub(crate) struct Sorted {
     pub total: u64,
     pub cands: Vec<Cand>,
+}
+
+/// Whether a sort goes by a runtime field.
+fn by_script(ctx: &ShardCtx<'_>, s: &SortSpec) -> bool {
+    matches!(&s.field, crate::search::SortField::Field(f) if ctx.runtime_field(f).is_some())
 }
 
 /// What a segment's total needs, given the total so far (as the window executor counts).
@@ -835,6 +870,10 @@ pub(crate) fn sorted_shard(
     after: Option<&Vec<SK>>,
 ) -> EsResult<Option<Sorted>> {
     let spec0 = &specs[0];
+    // (the script of a runtime field runs on the documents that were found: they come first)
+    if specs.iter().any(|s| by_script(ctx, s)) {
+        return Ok(None);
+    }
     // spans of level 2 (obs): the plan of the shard, then each segment's walk or selection
     let trace = crate::obs::current();
     let t_plan = crate::obs::clock(&trace);

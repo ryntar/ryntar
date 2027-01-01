@@ -3128,9 +3128,15 @@ struct Part {
     best: Vec<Worst>,
     /// (similarity, ordinal) of the candidates of a graph search, best first
     cands: Option<Vec<(f32, u32)>>,
-    /// candidates found on int8 vectors: their exact scores, as `cands` (scored in the segment's own job, side by
+    /// candidates found on int8 vectors: their rows and exact scores, as `cands` (scored in the segment's own job, side by
     /// side with the other segments; only the shard's best by similarity count)
-    exact: Vec<f32>,
+    exact: Vec<(u32, f32)>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Searches read the vectors of a segment after another, as if they did not fit together.
+    pub(crate) static ONE_BY_ONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// A `knn` clause: of the query DSL, or of the top-level `knn` section of a search.
@@ -3427,7 +3433,6 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
     };
     let t_load = crate::obs::clock(&trace);
     // (vectors still to be read from their files — the first search of the segments — are read side by side)
-    // (unless they do not fit all together: each looks for room only for itself)
     let unread: usize = match segs.len() {
         1 => 0,
         _ => segs
@@ -3437,8 +3442,13 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
             .map(|d| d.len as usize / 4 * 5)
             .sum(),
     };
-    let loaded: Vec<(Option<Arc<VecCol>>, Option<Arc<VecGraph>>)> = match unread > 0 && crate::memgov::has_room(unread)
-    {
+    // Where they do not fit together a segment is searched after another, and its vectors are let go before those of the
+    // next are read: what this search holds itself cannot be taken from the cache to make room.
+    let apart = unread > 0 && !crate::memgov::has_room(unread);
+    #[cfg(test)]
+    let apart = apart || ONE_BY_ONE.get();
+    let loaded: Vec<(Option<Arc<VecCol>>, Option<Arc<VecGraph>>)> = match unread > 0 {
+        _ if apart => Vec::new(),
         true => {
             use rayon::prelude::*;
             let mode = crate::exec::Mode::current();
@@ -3453,7 +3463,11 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
     // candidates by their approximate similarities (comparable across segments), scored after all segments
     let one = |si: usize, ef: usize, floor: Option<&hnsw::Floor>| -> EsResult<Part> {
         let st = &segs[si];
-        let Some(col) = loaded[si].0.clone() else {
+        let (col, graph) = match loaded.get(si) {
+            Some(l) => l.clone(),
+            None => load(st)?,
+        };
+        let Some(col) = col else {
             return Ok(Part {
                 best: Vec::new(),
                 cands: None,
@@ -3491,7 +3505,6 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
                 top.offer(score, base + row as i64, si, row);
             }
         };
-        let graph = &loaded[si].1;
         let mut cands = Vec::new();
         let searched = graph.as_ref().and_then(|g| {
             graph_scores(
@@ -3533,7 +3546,10 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
         );
         let t_exact = crate::obs::clock(&trace);
         let exact = match (&cands, quantized) {
-            (Some(c), true) => exact_scores(&col, spec, sim, &qv, c),
+            (Some(c), true) => {
+                let scores = exact_scores(&col, spec, sim, &qv, c);
+                c.iter().map(|(_, ord)| col.row(*ord as usize)).zip(scores).collect()
+            }
             _ => Vec::new(),
         };
         if quantized {
@@ -3548,7 +3564,7 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
     let run = |jobs: &[(usize, usize)], floor: &hnsw::Floor| -> Vec<(usize, EsResult<Part>)> {
         // (only a search for all `ef` candidates may raise the floor: its `ef`-th best bounds the shard's)
         let job = |&(i, e): &(usize, usize)| (i, one(i, e, (e == ef).then_some(floor)));
-        if jobs.len() <= 1 {
+        if jobs.len() <= 1 || apart {
             return jobs.iter().map(job).collect();
         }
         // The jobs are taken from a queue in their order (largest segments first) by as many workers as the
@@ -3600,7 +3616,11 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
     order.sort_by_key(|&i| std::cmp::Reverse(segs[i].seg.rows));
     // (a segment scanned on its int8 form because its graph is not built yet costs the same for any number
     // of candidates: it is scanned for all of them at once)
-    let unbuilt = |i: usize| loaded[i].1.as_ref().is_some_and(|g| g.graph.is_none());
+    // (and one whose vectors are read for this search alone is not read twice)
+    let unbuilt = |i: usize| match loaded.get(i) {
+        Some(l) => l.1.as_ref().is_some_and(|g| g.graph.is_none()),
+        None => true,
+    };
     let first: Vec<(usize, usize)> = order
         .iter()
         .map(|&i| (i, if unbuilt(i) { ef } else { share(i) }))
@@ -3639,7 +3659,7 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
     let mut top = TopK::new(k);
     // the candidates found on int8 vectors: the shard's best `rescore` of them by similarity count, with the
     // exact scores their segments' jobs gave them
-    let mut approx: Vec<(f32, usize, u32, f32)> = Vec::new();
+    let mut approx: Vec<(f32, usize, u32, (u32, f32))> = Vec::new();
     for (si, part) in parts {
         let part = part?;
         for w in part.best {
@@ -3649,16 +3669,14 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
             approx.extend(cands.into_iter().zip(part.exact).map(|((a, ord), x)| (a, si, ord, x)));
         }
     }
-    let cmp = |a: &(f32, usize, u32, f32), b: &(f32, usize, u32, f32)| {
+    let cmp = |a: &(f32, usize, u32, (u32, f32)), b: &(f32, usize, u32, (u32, f32))| {
         b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2))
     };
     if approx.len() > rescore {
         approx.select_nth_unstable_by(rescore, cmp);
         approx.truncate(rescore);
     }
-    for &(_, si, ord, score) in &approx {
-        let Some(col) = loaded[si].0.as_deref() else { continue };
-        let row = col.row(ord as usize);
+    for &(_, si, _, (row, score)) in &approx {
         if threshold.is_none_or(|t| score >= t) {
             top.offer(score, bases[si] + row as i64, si, row);
         }

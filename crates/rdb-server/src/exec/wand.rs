@@ -1015,10 +1015,29 @@ fn scorer_from(b: &Bound, from: u32) -> EsResult<Box<dyn DocScorer + '_>> {
             let ps: Vec<Box<dyn DocScorer + '_>> =
                 parts.iter().map(|p| scorer_from(p, from)).collect::<EsResult<_>>()?;
             if *min >= ps.len() {
-                Box::new(ConjScorer::new(ps, Vec::new(), from))
+                Box::new(ConjScorer::new(ps, 0, Vec::new(), from))
             } else {
                 Box::new(SumScorer::new(ps, *min, from))
             }
+        }
+        Bound::Bool {
+            must,
+            should,
+            filter,
+            must_not,
+            min_should,
+            boost,
+            ..
+        } if !plain_bool(must, should, filter, must_not, *min_should, *boost)
+            && by_ranges(must, should, *min_should, *boost) =>
+        {
+            Box::new(BoundedBool::new(
+                (must, should),
+                (filter, must_not),
+                *min_should,
+                *boost,
+                from,
+            )?)
         }
         Bound::Bool {
             must,
@@ -1045,7 +1064,7 @@ fn scorer_from(b: &Bound, from: u32) -> EsResult<Box<dyn DocScorer + '_>> {
             };
             match (of.len(), must.is_empty()) {
                 (1, _) if opt.is_empty() => of.remove(0),
-                (_, false) => Box::new(ConjScorer::new(of, opt, from)),
+                (_, false) => Box::new(ConjScorer::new(of, 0, opt, from)),
                 (_, true) => Box::new(SumScorer::new(of, 1, from)),
             }
         }
@@ -1079,6 +1098,18 @@ fn plain_bool(
         false => min_should == 0 && scored(must) && scored(should),
         true => min_should == 1 && !should.is_empty() && scored(should),
     }
+}
+
+/// Whether a `bool` with filters, excluded clauses, a boost or several optional parts that have to match is scored by
+/// ranges of rows ([`BoundedBool`]).
+fn by_ranges(must: &[BPart], should: &[BPart], min_should: usize, boost: f32) -> bool {
+    let scored = |l: &[BPart]| l.iter().all(|p| matches!(p, BPart::Scored(_)));
+    boost > 0.0
+        && boost.is_finite()
+        && match must.is_empty() {
+            false => min_should == 0 && scored(must) && scored(should),
+            true => min_should >= 1 && min_should <= should.len() && scored(should),
+        }
 }
 
 // ------------------------------------------------------------------------------------------ scorers
@@ -1527,9 +1558,18 @@ struct ConjScorer<'a> {
 }
 
 impl<'a> ConjScorer<'a> {
-    fn new(ps: Vec<Box<dyn DocScorer + 'a>>, opt: Vec<Box<dyn DocScorer + 'a>>, from: u32) -> ConjScorer<'a> {
-        let mut order: Vec<usize> = (0..ps.len()).collect();
+    /// The last `tests` of `ps` are [`Fence`]s.
+    fn new(
+        ps: Vec<Box<dyn DocScorer + 'a>>,
+        tests: usize,
+        opt: Vec<Box<dyn DocScorer + 'a>>,
+        from: u32,
+    ) -> ConjScorer<'a> {
+        let scored = ps.len() - tests;
+        let mut order: Vec<usize> = (0..scored).collect();
         order.sort_by_key(|&i| (ps[i].cost(), i));
+        // (a test of a row costs less than the other parts)
+        order.splice(scored.min(1)..scored.min(1), scored..ps.len());
         let n = ps.len();
         let mut s = ConjScorer {
             pace: Default::default(),
@@ -1778,7 +1818,8 @@ impl DocScorer for ConjScorer<'_> {
     }
 }
 
-/// At least `min` of the parts on the row (`min < parts`). With `min == 1` and a threshold: MaxScore over ranges of rows —
+/// At least `min` of the parts on the row. With a threshold the ranges of rows are passed over in which the bounds of the
+/// parts together do not beat it. With `min == 1`: MaxScore over these ranges —
 /// the parts whose bounds in the range together cannot beat the threshold do not lead (they are only advanced to the
 /// rows the others lead to, and not even then when the row cannot become competitive), and a range where all of them
 /// cannot is passed over.
@@ -2000,27 +2041,40 @@ impl<'a> SumScorer<'a> {
         }
     }
 
-    /// The first row `>= target` that at least `min` parts are on.
+    /// The first row `>= target` that at least `min` parts are on, and above the threshold if there is one.
     fn find_several(&mut self, mut target: u32) -> u32 {
+        let mut docs: Vec<u32> = Vec::with_capacity(self.ps.len());
         loop {
             crate::util::paced(self.ps.len());
-            let mut row = NO_MORE;
-            for p in &mut self.ps {
-                row = row.min(p.advance(target));
+            if let Some(thr) = self.thr.filter(|_| target > self.end) {
+                target = self.in_range(target, thr);
             }
+            if target == NO_MORE {
+                return NO_MORE;
+            }
+            docs.clear();
+            docs.extend(self.ps.iter_mut().map(|p| p.advance(target)));
+            // (fewer parts than it takes are on any row before this one)
+            let row = match docs.len() < self.min {
+                true => NO_MORE,
+                false => *docs.select_nth_unstable(self.min - 1).1,
+            };
             if row == NO_MORE {
                 return NO_MORE;
             }
-            let mut count = 0;
-            for (i, p) in self.ps.iter().enumerate() {
-                self.on[i] = p.doc() == row;
-                count += usize::from(self.on[i]);
+            if row > target {
+                // (those behind may be on it, too; and what is known of the range may end before it)
+                target = row;
+                continue;
             }
-            if count >= self.min {
-                for (i, p) in self.ps.iter_mut().enumerate().filter(|(i, _)| self.on[*i]) {
+            for (i, p) in self.ps.iter_mut().enumerate() {
+                self.on[i] = p.doc() == row;
+                if self.on[i] {
                     self.scores[i] = p.score();
                 }
-                self.score = sum_in_order(&self.on, &self.scores);
+            }
+            self.score = sum_in_order(&self.on, &self.scores);
+            if self.thr.is_none_or(|thr| self.score > thr) {
                 return row;
             }
             target = row + 1;
@@ -2054,9 +2108,6 @@ impl DocScorer for SumScorer<'_> {
         self.ps.iter().map(|p| p.cost()).sum()
     }
     fn set_min_competitive(&mut self, thr: f32) {
-        if self.min != 1 {
-            return;
-        }
         if self.thr.is_none() {
             // (the bounds so far are those of all rows: ranges begin after the rows that are read already, for which the
             // parts, which have moved on, no longer tell a bound)
@@ -2117,6 +2168,206 @@ impl Check<'_> {
             Check::V(v) => v.matches(row),
             Check::B(b) => Ok(b.contains(row)),
         }
+    }
+}
+
+/// A filter or an excluded clause as a part of a [`ConjScorer`]: it is asked about the rows the others lead to.
+struct Fence<'a> {
+    check: Check<'a>,
+    /// whether the rows of the clause are wanted, or the others
+    within: bool,
+    doc: u32,
+    err: Option<EsError>,
+}
+
+impl<'a> Fence<'a> {
+    fn all(filter: &'a [Box<dyn Clause>], must_not: &'a [Box<dyn Clause>]) -> EsResult<Vec<Fence<'a>>> {
+        let all = filter
+            .iter()
+            .map(|c| (c, true))
+            .chain(must_not.iter().map(|c| (c, false)));
+        all.map(|(c, within)| {
+            Ok(Fence {
+                check: Check::of(&**c)?,
+                within,
+                doc: 0,
+                err: None,
+            })
+        })
+        .collect()
+    }
+
+    /// Whether the row is let through. (False also for an error, which is kept.)
+    #[inline]
+    fn lets(&mut self, row: u32) -> bool {
+        match self.check.matches(row) {
+            Ok(is) => is == self.within,
+            Err(e) => {
+                self.err.get_or_insert(e);
+                false
+            }
+        }
+    }
+}
+
+impl DocScorer for Fence<'_> {
+    fn doc(&self) -> u32 {
+        self.doc
+    }
+    fn next(&mut self) -> u32 {
+        self.advance(self.doc.saturating_add(1))
+    }
+    fn advance(&mut self, target: u32) -> u32 {
+        self.doc = target;
+        while self.doc != NO_MORE && self.err.is_none() && !self.lets(self.doc) {
+            crate::util::paced(1);
+            self.doc += 1;
+        }
+        if self.err.is_some() {
+            self.doc = NO_MORE;
+        }
+        self.doc
+    }
+    fn approach(&mut self, target: u32) -> u32 {
+        self.doc = match target {
+            NO_MORE => NO_MORE,
+            t if self.lets(t) => t,
+            _ if self.err.is_some() => NO_MORE,
+            t => t + 1,
+        };
+        self.doc
+    }
+    fn score(&mut self) -> f32 {
+        0.0
+    }
+    fn max_score(&self) -> f32 {
+        0.0
+    }
+    fn cost(&self) -> u64 {
+        u64::MAX
+    }
+    fn status(&self) -> EsResult<()> {
+        self.err.clone().map_or(Ok(()), Err)
+    }
+}
+
+/// A `bool` ([`by_ranges`]) whose parts pass over ranges of rows that cannot be competitive: a [`ConjScorer`] of the
+/// `must` parts, with the filters among them, or a [`SumScorer`] of the `should` parts, whose rows are tested here. Its
+/// score is theirs times the boost.
+struct BoundedBool<'a> {
+    of: Box<dyn DocScorer + 'a>,
+    tests: Vec<Fence<'a>>,
+    boost: f32,
+    doc: u32,
+    /// no score is above it
+    bound: f32,
+    /// no later row is competitive
+    done: bool,
+}
+
+impl<'a> BoundedBool<'a> {
+    fn new(
+        (must, should): (&'a [BPart], &'a [BPart]),
+        (filter, must_not): (&'a [Box<dyn Clause>], &'a [Box<dyn Clause>]),
+        min_should: usize,
+        boost: f32,
+        from: u32,
+    ) -> EsResult<BoundedBool<'a>> {
+        let (mut of, mut opt) = (scored_parts(must, from)?, scored_parts(should, from)?);
+        let mut tests = Fence::all(filter, must_not)?;
+        let most = |l: &[Box<dyn DocScorer + 'a>]| l.iter().map(|p| p.max_score().max(0.0) as f64).sum();
+        // (the arithmetic of the score over the greatest ones of the parts: rounding is monotone)
+        let bound = both(most(&of), most(&opt)) * boost;
+        let of: Box<dyn DocScorer + 'a> = match (must.is_empty(), opt.len()) {
+            (false, _) => {
+                let n = tests.len();
+                of.extend(tests.drain(..).map(|t| Box::new(t) as Box<dyn DocScorer + 'a>));
+                Box::new(ConjScorer::new(of, n, opt, from))
+            }
+            (true, 1) => opt.remove(0),
+            (true, _) => Box::new(SumScorer::new(opt, min_should, from)),
+        };
+        let mut s = BoundedBool {
+            doc: of.doc(),
+            of,
+            tests,
+            boost,
+            bound: if bound.is_nan() { f32::INFINITY } else { bound },
+            done: false,
+        };
+        s.pass();
+        Ok(s)
+    }
+
+    /// Moves on from a row that a test does not let through.
+    fn pass(&mut self) -> u32 {
+        let mut pace = crate::util::Pace::default();
+        while self.doc != NO_MORE && !self.tests.iter_mut().all(|t| t.lets(self.doc)) {
+            pace.step(1 + self.tests.len());
+            self.doc = match self.tests.iter().any(|t| t.err.is_some()) {
+                true => NO_MORE,
+                false => self.of.next(),
+            };
+        }
+        self.doc
+    }
+}
+
+impl DocScorer for BoundedBool<'_> {
+    fn doc(&self) -> u32 {
+        self.doc
+    }
+    fn next(&mut self) -> u32 {
+        if self.done {
+            self.doc = NO_MORE;
+        } else if self.doc != NO_MORE {
+            self.doc = self.of.next();
+        }
+        self.pass()
+    }
+    fn advance(&mut self, target: u32) -> u32 {
+        if self.doc >= target {
+            return self.doc;
+        }
+        self.doc = if self.done { NO_MORE } else { self.of.advance(target) };
+        self.pass()
+    }
+    fn score(&mut self) -> f32 {
+        self.of.score() * self.boost
+    }
+    fn max_score(&self) -> f32 {
+        self.bound
+    }
+    fn cost(&self) -> u64 {
+        self.of.cost()
+    }
+    fn set_min_competitive(&mut self, thr: f32) {
+        // (a later row with an equal score loses the tie)
+        if thr >= self.bound {
+            self.done = true;
+            return;
+        }
+        // the greatest score of the parts that is not above the threshold with the boost
+        let mut own = thr / self.boost;
+        while own * self.boost > thr {
+            own = own.next_down();
+        }
+        if !own.is_nan() {
+            self.of.set_min_competitive(own);
+        }
+    }
+    fn block_end(&mut self, target: u32) -> u32 {
+        self.of.block_end(target)
+    }
+    fn group_end(&mut self, target: u32) -> u32 {
+        self.of.group_end(target)
+    }
+    fn bound_upto(&mut self, target: u32, end: u32) -> f32 {
+        loose(self.of.bound_upto(target, end) as f64 * self.boost as f64)
+    }
+    fn status(&self) -> EsResult<()> {
+        self.tests.iter().try_for_each(|t| t.status())?;
+        self.of.status()
     }
 }
 

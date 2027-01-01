@@ -562,6 +562,13 @@ pub struct Mapping {
     /// about how many bytes all this takes (see [`Mapping::weigh`])
     #[serde(skip)]
     weight: usize,
+    /// bytes of the paths of the hidden fields
+    #[serde(skip)]
+    hidden_bytes: usize,
+    /// Those of [`Self::flattened`] that have no fields within them but hidden ones, which may be many. (One that is not
+    /// here yet is looked through.)
+    #[serde(skip)]
+    alone: crate::btree::BTreeSet<String>,
 }
 
 fn no_names(names: &crate::btree::BTreeSet<String>) -> bool {
@@ -1787,14 +1794,21 @@ impl Mapping {
     /// A field that is not shown, with values of its own.
     pub(crate) fn hidden_field(&mut self, path: &str, ty: FType) -> EsResult<()> {
         self.add_field(path, ty, path, 0)?;
-        if let Some(f) = self.fields.get_mut(path) {
+        if let Some(f) = self.fields.get_mut(path).filter(|f| !f.hidden) {
             f.hidden = true;
+            self.hidden_bytes += path.len();
         }
         Ok(())
     }
 
-    /// The fields within the field `path`.
+    /// The fields within the field `path`. (The keys of a flattened object are fields of their own, not of it.)
     pub(crate) fn subs<'a>(&'a self, path: &'a str) -> impl Iterator<Item = &'a FieldDef> {
+        let some = !self.alone.contains(path);
+        some.then(|| self.subs_of(path)).into_iter().flatten()
+    }
+
+    fn subs_of<'a>(&'a self, path: &'a str) -> impl Iterator<Item = &'a FieldDef> {
+        // (they are right after "path.")
         let below = format!("{path}.");
         self.fields
             .range(below.clone()..)
@@ -2161,6 +2175,7 @@ impl Mapping {
                 f.extra = extra;
             }
             self.weight += def_bytes(f);
+            self.hidden_bytes += path.len();
         }
         Ok(())
     }
@@ -2315,6 +2330,7 @@ impl Mapping {
         let weight = self.weigh();
         self.check_weight(weight, self.weight)?;
         self.weight = weight;
+        self.look_at_hidden();
         Ok(())
     }
 
@@ -2352,6 +2368,14 @@ impl Mapping {
 
     pub(crate) fn set_weight(&mut self) {
         self.weight = self.weigh();
+        self.look_at_hidden();
+    }
+
+    fn look_at_hidden(&mut self) {
+        let hidden = self.fields.values().filter(|f| f.hidden);
+        self.hidden_bytes = hidden.map(|f| f.path.len()).sum();
+        let alone = self.flattened.iter().filter(|p| self.subs_of(p).next().is_none());
+        self.alone = alone.cloned().collect();
     }
 
     /// Before the mapping is copied where the work cannot be ended.
@@ -2442,9 +2466,8 @@ impl Mapping {
         fields.sum::<usize>() + self.objects.iter().map(|p| p.len()).sum::<usize>()
     }
 
-    fn hidden_bytes(&self) -> usize {
-        let hidden = self.fields.values().filter(|f| f.hidden);
-        hidden.map(|f| f.path.len()).sum()
+    pub(crate) fn hidden_bytes(&self) -> usize {
+        self.hidden_bytes
     }
 
     pub fn dynamic_field(&mut self, path: &str, v: &J) -> EsResult<Option<()>> {

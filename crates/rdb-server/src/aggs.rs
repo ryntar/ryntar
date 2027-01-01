@@ -4539,26 +4539,29 @@ fn ignored_column(st: &SegState) -> (Arc<Dv>, Arc<crate::index::MultiCol>) {
     (Arc::new(dv), Arc::new(m))
 }
 
-/// A keyword column of the `_id`s of a segment.
+/// The `_id`s of the rows of a segment the search found: a keyword column whose dictionary is in the order of the rows.
 fn id_column(st: &SegState) -> (Arc<Dv>, Arc<crate::index::MultiCol>) {
-    let rows = st.seg.rows as usize;
-    let all = st.seg.idt.all_ids().unwrap_or_default();
-    let mut order: Vec<u32> = (0..rows.min(all.len()) as u32).collect();
-    order.sort_by(|a, b| all[*a as usize].cmp(&all[*b as usize]));
-    let mut codes = vec![0u32; rows];
-    let mut dict: Vec<Arc<str>> = Vec::with_capacity(rows);
-    for r in order {
-        let id = &all[r as usize];
-        if dict.last().is_none_or(|d| **d != **id) {
-            dict.push(Arc::from(&**id));
-        }
-        codes[r as usize] = dict.len() as u32 - 1;
+    let rows = crate::scorefn::only_among(st, live_rows(st));
+    let (from, to) = (rows.min().unwrap_or(0), rows.max().map_or(0, |r| r + 1));
+    let n = (to - from) as usize;
+    crate::memgov::take(n * 4 + rows.len() as usize * std::mem::size_of::<Arc<str>>(), "<agg>");
+    let mut codes = vec![0u32; n];
+    let mut dict: Vec<Arc<str>> = Vec::with_capacity(rows.len() as usize);
+    let mut ids = st.seg.idt.cursor();
+    for row in &rows {
+        crate::util::paced(4);
+        // (no two documents that are there have the same one)
+        let id: Arc<str> = Arc::from(&*String::from_utf8_lossy(ids.get(row)));
+        crate::memgov::made(id.len() + 16, "<agg>");
+        codes[(row - from) as usize] = dict.len() as u32;
+        dict.push(id);
     }
     let dv = Dv::K {
         codes,
         valid: None,
         dict: Arc::new(dict),
     };
+    let dv = Dv::Part { from, dv: Box::new(dv) };
     (Arc::new(dv), no_multi())
 }
 
@@ -4737,7 +4740,7 @@ fn values_of(
     st: &SegState,
     f: &FieldDef,
     all: bool,
-    bad: &mut Option<scripts::Failed>,
+    bad: &mut scripts::Failed,
 ) -> EsResult<ext::Column> {
     if !scripts::is_computed(f) {
         return Ok((st.seg.dv(f.col)?, st.seg.multi.get(&f.col).cloned()));
@@ -4746,11 +4749,43 @@ fn values_of(
         return rf.column(st, ctx).map(|(dv, multi)| (dv, Some(multi)));
     }
     let left = scripts::left(ctx, st, f).filter(|_| !all);
-    let (column, failed) = left.map_or_else(|| scripts::column(ctx, st, f, all), Ok)?;
+    // (each script has a field of its own, by whose number it is known)
+    let (dv, multi, failed) = kept_column(ctx, st, (f.col as usize, SCRIPTED), || {
+        let ((dv, multi), failed) = left.map_or_else(|| scripts::column(ctx, st, f, all, bad.reached()), Ok)?;
+        Ok((dv, multi, failed))
+    })?;
     if let Some(rows) = failed {
-        bad.get_or_insert_default().add(rows, f);
+        bad.add(rows, f);
     }
-    Ok(column)
+    Ok((dv, multi))
+}
+
+/// Which column of an aggregation [`kept_column`] is asked for.
+const SCRIPTED: u8 = 0;
+const BUILT: u8 = 1;
+const FILLED: u8 = 2;
+
+/// The column `build` makes of a segment for an aggregation, kept for the next bucket where aggregations are collected
+/// bucket by bucket (see [`kept_docs`]). `of`: the address of the definition, and which of its columns it is.
+fn kept_column(
+    ctx: &ShardCtx<'_>,
+    st: &SegState,
+    of: (usize, u8),
+    build: impl FnOnce() -> EsResult<crate::query::AggColumn>,
+) -> EsResult<crate::query::AggColumn> {
+    if !ctx.agg_kept.filters.lock().is_ok_and(|f| f.is_some()) {
+        return build();
+    }
+    let key = (of.0, st.seg.id, of.1);
+    let kept = ctx.agg_kept.columns.lock().ok().and_then(|m| m.get(&key).cloned());
+    if let Some(c) = kept {
+        return Ok(c);
+    }
+    let made = build()?;
+    if let Ok(mut m) = ctx.agg_kept.columns.lock() {
+        m.insert(key, made.clone());
+    }
+    Ok(made)
 }
 
 /// The points of a `geo_point` as one number each: its columns are the latitudes and the longitudes, and two points
@@ -5088,7 +5123,18 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
             )));
         }
     }
-    let mut bad = None;
+    let mut bad = scripts::Failed::of_node();
+    // (a column of this node, built once for all buckets it is collected for)
+    let once = |which: u8, build: &mut dyn FnMut() -> EsResult<ext::Column>| -> EsResult<ext::Column> {
+        let made = kept_column(ctx, st, (std::ptr::from_ref(d) as usize, which), || {
+            build().map(|(dv, multi)| (dv, multi, None))
+        })?;
+        Ok((made.0, made.1))
+    };
+    let shared = |which: u8, build: &dyn Fn() -> EsResult<(Arc<Dv>, Arc<crate::index::MultiCol>)>| {
+        let (dv, multi) = once(which, &mut || build().map(|(dv, multi)| (dv, Some(multi))))?;
+        EsResult::Ok((dv, multi.unwrap_or_else(no_multi)))
+    };
     let all = matches!(d.kind, Kind::Terms { min_doc_count: 0, .. });
     let (dv, own_multi) = match &field {
         Some(f) => {
@@ -5098,8 +5144,8 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
         None => (None, None),
     };
     // (an empty bucket for each term of the shard: the script runs on all documents, whatever the query)
-    if let (true, Some(b)) = (all, &bad) {
-        return Err(b.first(ctx, st));
+    if all && bad.any() {
+        return Err(bad.first(ctx, st));
     }
     let docs = match &d.kind {
         Kind::Filter(q) => vec![filter_once(ctx, q, st)?],
@@ -5134,12 +5180,12 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
                 kind: MetricKind::ValueCount,
                 ..
             },
-        ) => Some(ignored_column(st)),
+        ) => Some(shared(BUILT, &|| Ok(ignored_column(st)))?),
         (true, _) => return Err(EsError::unsupported("this aggregation on the [_ignored] field")),
     };
     // the `_id`s a `children` aggregation collects (see `joinagg`)
     let ignored = match (field_name == Some(crate::joinagg::ID_FIELD), &d.kind) {
-        (true, Kind::Terms { .. }) => Some(id_column(st)),
+        (true, Kind::Terms { .. }) => Some(shared(BUILT, &|| Ok(id_column(st)))?),
         _ => ignored,
     };
     let ignored = match rt {
@@ -5147,7 +5193,9 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
         None => terms.or(ignored),
     };
     let ignored = match (&field, &d.kind) {
-        (Some(f), Kind::Cardinality { .. }) if matches!(f.ty, FType::GeoPoint) => Some(point_column(st, f)?),
+        (Some(f), Kind::Cardinality { .. }) if matches!(f.ty, FType::GeoPoint) => {
+            Some(shared(BUILT, &|| point_column(st, f))?)
+        }
         _ => ignored,
     };
     let const_key = (field_name == Some("_index")).then(|| TKey::S(Arc::from(ctx.index.name.as_str())));
@@ -5236,7 +5284,7 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
         }
     }
     if let Kind::TimeSeries { .. } = &d.kind {
-        comp.push(crate::tseries::column(ctx, st)?);
+        comp.push(once(BUILT, &mut || Ok((crate::tseries::column(ctx, st)?, None)))?.0);
     }
     if let Kind::Composite { sources, .. } | Kind::MultiTerms { sources, .. } = &d.kind {
         for s in sources {
@@ -5252,7 +5300,11 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
                 continue;
             }
             if let CompKind::Tile(grid) = &s.kind {
-                let (dv, multi) = tile_column(ctx, st, s, grid)?;
+                let of = (std::ptr::from_ref(s) as usize, BUILT);
+                let (dv, multi, _) = kept_column(ctx, st, of, || {
+                    let (dv, multi) = tile_column(ctx, st, s, grid)?;
+                    Ok((dv, multi, None))
+                })?;
                 comp.push(dv);
                 mcomp.push(multi);
                 continue;
@@ -5337,11 +5389,27 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
     };
     let (dv, multi) = match &d.kind {
         Kind::Histogram { fill, shift, .. } if range.is_none() && (fill.is_some() || *shift != 0.0) => {
-            let (dv, multi) = filled_column(dv.as_deref(), multi.as_deref(), st.seg.rows, *fill, *shift);
+            let (dv, multi) = once(FILLED, &mut || {
+                Ok(filled_column(
+                    dv.as_deref(),
+                    multi.as_deref(),
+                    st.seg.rows,
+                    *fill,
+                    *shift,
+                ))
+            })?;
             (Some(dv), multi)
         }
         Kind::Range { fill: Some(x), .. } if range.is_none() => {
-            let (dv, multi) = filled_column(dv.as_deref(), multi.as_deref(), st.seg.rows, Some(*x), 0.0);
+            let (dv, multi) = once(FILLED, &mut || {
+                Ok(filled_column(
+                    dv.as_deref(),
+                    multi.as_deref(),
+                    st.seg.rows,
+                    Some(*x),
+                    0.0,
+                ))
+            })?;
             (Some(dv), multi)
         }
         _ => (dv, multi),
@@ -5351,9 +5419,9 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
         _ => None,
     };
     // (a row the script failed on is looked at on the uncommon path)
-    let (special, bad) = match bad {
-        Some(b) => (Special::Bad, Some(Box::new((b, special)))),
-        None => (special, None),
+    let (special, bad) = match bad.any() {
+        true => (Special::Bad, Some(Box::new((bad, special)))),
+        false => (special, None),
     };
     let multi = match special {
         Special::No => multi,
@@ -6344,6 +6412,7 @@ fn read_top<'d>(
         if !has_top(&d.subs) {
             continue;
         }
+        cut_for_top(d, s);
         let hop = matches!(d.kind, Kind::Nested { .. } | Kind::ReverseNested { .. });
         if hop {
             hops.push(d);
@@ -6354,6 +6423,73 @@ fn read_top<'d>(
         }
     }
     Ok(())
+}
+
+/// Leaves out the buckets that [`ShardAggs::finish_shard`] leaves out, where that is known before the hits below them are
+/// read: a document for each of a million buckets, of which ten are sent, is most of the work.
+fn cut_for_top(d: &AggDef, s: &mut St) {
+    let order_known = |order: &[(OrderKey, bool)]| {
+        // (these have their values already)
+        let ready = |d: &AggDef| {
+            d.subs.is_empty()
+                && matches!(
+                    d.kind,
+                    Kind::Metric { .. } | Kind::Cardinality { .. } | Kind::TopHits { .. }
+                )
+        };
+        !has_path(order) || d.subs.iter().all(ready)
+    };
+    match (&d.kind, s) {
+        (
+            Kind::Terms {
+                size,
+                shard_size,
+                order,
+                min_doc_count,
+                filter,
+                ..
+            },
+            St::Terms { buckets, other, .. },
+        ) if *min_doc_count > 0 && order_known(order) => {
+            if let Some(f) = filter {
+                buckets.retain(|k, _| f.accepts(k));
+            }
+            let keep = shard_keep(order, *size, *shard_size);
+            if buckets.len() > keep {
+                let mut list: Vec<(TKey, Bucket)> = buckets.drain(..).collect();
+                let count = |l: &[(TKey, Bucket)]| l.iter().map(|(_, b)| b.count).sum::<u64>();
+                let total = count(&list);
+                top_buckets(&mut list, keep, order, &d.subs);
+                *other += total - count(&list);
+                *buckets = list.into_iter().collect();
+            }
+        }
+        (
+            Kind::MultiTerms {
+                sources,
+                size,
+                shard_size,
+                order,
+                ..
+            },
+            St::MTerms(map, other, _),
+        ) if order_known(order) => {
+            let keep = shard_keep(order, *size, *shard_size);
+            if map.len() > keep {
+                let mut list: Vec<(Vec<Option<TKey>>, Bucket)> = std::mem::take(map).into_iter().collect();
+                sort_multi(&mut list, sources, order, &d.subs);
+                *other += list[keep..].iter().map(|(_, b)| b.count).sum::<u64>();
+                list.truncate(keep);
+                *map = list.into_iter().collect();
+            }
+        }
+        (Kind::Composite { sources, size, after }, St::Comp(map, _)) => {
+            *map = comp_page(sources, std::mem::take(map), after.as_ref(), *size)
+                .into_iter()
+                .collect();
+        }
+        _ => {}
+    }
 }
 
 fn has_top(defs: &[AggDef]) -> bool {
@@ -7421,12 +7557,12 @@ impl ShardAggs {
         if self.deferred {
             ext::enter_segment(ctx, st);
         }
+        if !self.defs.iter().all(block::may_count) {
+            return Ok(false);
+        }
         let mut counted = Vec::with_capacity(self.defs.len());
         for d in &self.defs {
-            if matches!(d.kind, Kind::Global(_)) {
-                return Ok(false);
-            }
-            let Some(p) = block::plan_root(d, ctx, st, u64::MAX)? else {
+            let Some(p) = block::plan_root(d, ctx, st, n)? else {
                 return Ok(false);
             };
             match block::count_key_range(p, st, kr, n)? {
@@ -7622,6 +7758,7 @@ impl ShardAggs {
         }
         let mut paged = vec![false; self.defs.len()];
         let _leaving = scripts::leaving();
+        let _reached = (ctx.mapping.computed.is_some() && self.defs.len() == 1).then(|| scripts::reached(docs));
         if ctx.new_exec && !self.wants_zero && !self.deferred {
             for ((d, s), p) in self.defs.iter().zip(self.states.iter_mut()).zip(&mut paged) {
                 *p = comp::run(d, s, ctx, st, docs, scores)?;
@@ -7920,7 +8057,8 @@ impl ShardAggs {
                         for (_, b) in list.iter_mut() {
                             walk(&d.subs, &mut b.subs, single);
                         }
-                        *other = total - list.iter().map(|(_, b)| b.count).sum::<u64>();
+                        // (`cut_for_top` may have left some out before)
+                        *other += total - list.iter().map(|(_, b)| b.count).sum::<u64>();
                         *error = shard_error(order, list.len(), keep, single, 0);
                         *map = list.into_iter().collect();
                     }

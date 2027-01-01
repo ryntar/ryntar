@@ -112,6 +112,7 @@ mod dslife;
 #[cfg(test)]
 mod edge_tests;
 mod embed;
+mod endmatch;
 mod enrich;
 mod eql;
 mod error;

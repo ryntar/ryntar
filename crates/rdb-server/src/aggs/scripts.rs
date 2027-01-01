@@ -76,6 +76,18 @@ struct Script {
     each: bool,
     /// a source of a `composite`: over a keyword field Elasticsearch does not run it
     source: bool,
+    long: Long,
+}
+
+/// On how many rows a script ran into the limit of its statements, in all segments of the request.
+#[derive(Debug, Default)]
+struct Long(std::sync::atomic::AtomicUsize);
+
+/// (scripts are the same whatever became of them)
+impl PartialEq for Long {
+    fn eq(&self, _: &Long) -> bool {
+        true
+    }
 }
 
 /// The scripts of the aggregations of a request.
@@ -315,6 +327,7 @@ fn source(
         field,
         each,
         source: comp,
+        long: Long::default(),
     };
     out.scores |= script.source_text().contains("_score");
     // (the same script twice is one field)
@@ -474,9 +487,28 @@ pub(super) fn with_scores<R>(ctx: &ShardCtx<'_>, scores: Option<&[f32]>, f: impl
 pub(super) struct Failed {
     rows: RoaringBitmap,
     fields: Vec<FieldDef>,
+    /// the rows that are known to reach the aggregation
+    reached: Option<RoaringBitmap>,
 }
 
 impl Failed {
+    /// Nothing yet, for the node whose columns are made next: the rows said to reach it ([`reached`]) are not those of the
+    /// nodes below it.
+    pub fn of_node() -> Failed {
+        Failed {
+            reached: REACHED.take(),
+            ..Failed::default()
+        }
+    }
+
+    pub fn reached(&self) -> Option<&RoaringBitmap> {
+        self.reached.as_ref()
+    }
+
+    pub fn any(&self) -> bool {
+        !self.rows.is_empty()
+    }
+
     pub fn add(&mut self, rows: RoaringBitmap, f: &FieldDef) {
         self.rows |= rows;
         self.fields.push(f.clone());
@@ -492,7 +524,8 @@ impl Failed {
 
     /// The failure of a row, once more.
     pub fn error(&self, ctx: &ShardCtx<'_>, st: &SegState, row: u32) -> EsError {
-        let lost = || EsError::new(500, "exception", "a script failed only once");
+        // (a row that was not asked any more, see `LONG`)
+        let lost = || EsError::illegal("a script ran into the limit of its statements on too many documents");
         for f in &self.fields {
             let Some((_, s)) = script_of(ctx, f) else { continue };
             let text = matches!(f.ty, FType::Keyword { .. } | FType::Ip);
@@ -710,13 +743,18 @@ fn columns(d: &AggDef) -> Option<usize> {
     d.subs.iter().try_fold(own, |n, s| Some(n + columns(s)?))
 }
 
+/// A script that runs into the limit of its statements on so many rows is not asked for the others.
+const LONG: usize = 16;
+
 /// The column of the field `f` of a script in a segment, and the rows whose script failed. It has the values of the rows
-/// the search found there, or `all`.
+/// the search found there, or `all`. `reached`: these rows reach the aggregation, so the first failure among them is the
+/// answer, and the rows after it are not looked at.
 pub(super) fn column(
     ctx: &ShardCtx<'_>,
     st: &SegState,
     f: &FieldDef,
     all: bool,
+    reached: Option<&RoaringBitmap>,
 ) -> EsResult<(Column, Option<RoaringBitmap>)> {
     let Some((_, s)) = script_of(ctx, f) else {
         return Err(EsError::new(500, "exception", "a field of a script without its script"));
@@ -727,6 +765,8 @@ pub(super) fn column(
         true => live,
         false => crate::scorefn::only_among(st, live),
     };
+    let first_ends = reached.is_some_and(|r| docs.is_subset(r));
+    let relaxed = std::sync::atomic::Ordering::Relaxed;
     let text = matches!(f.ty, FType::Keyword { .. } | FType::Ip);
     let ip = matches!(f.ty, FType::Ip);
     // (few rows have a column of their own)
@@ -747,6 +787,11 @@ pub(super) fn column(
                 crate::memgov::check_search("<agg>")?;
             }
             crate::util::paced(16);
+            // (the others count as failed: it is said when one of them reaches the aggregation)
+            if s.long.0.load(relaxed) >= LONG {
+                failed |= docs.iter().skip(n).collect::<RoaringBitmap>();
+                break;
+            }
             if to.plain(&mut run, row, first, &mut has)? {
                 continue;
             }
@@ -756,9 +801,15 @@ pub(super) fn column(
                 Ok(()) => {}
                 // (it is an error only where the row reaches the aggregation; want of memory is one now)
                 Err(e) if e.status == 429 => return Err(e),
-                Err(_) => {
+                Err(e) => {
                     has.clear((row - first) as usize);
                     failed.insert(row);
+                    if first_ends {
+                        break;
+                    }
+                    if crate::painless::is_endless(&e) {
+                        s.long.0.fetch_add(1, relaxed);
+                    }
                 }
             }
         }
@@ -770,6 +821,24 @@ pub(super) fn column(
         dv = Dv::Part { from, dv: Box::new(dv) };
     }
     Ok(((Arc::new(dv), multi), (!failed.is_empty()).then_some(failed)))
+}
+
+thread_local! {
+    static REACHED: RefCell<Option<RoaringBitmap>> = const { RefCell::new(None) };
+}
+
+/// While it is held the next node prepared on this thread gets all of some rows.
+pub(super) struct Reached(());
+
+pub(super) fn reached(docs: &RoaringBitmap) -> Reached {
+    REACHED.replace(Some(docs.clone()));
+    Reached(())
+}
+
+impl Drop for Reached {
+    fn drop(&mut self) {
+        REACHED.take();
+    }
 }
 
 type Made = (Column, Option<RoaringBitmap>);

@@ -169,6 +169,8 @@ pub struct Opts {
     pub quote_field_suffix: Option<String>,
     /// a `simple_query_string` query
     pub simple: bool,
+    /// the query it is a part of
+    pub whole: crate::query::OneQuery,
 }
 
 const QUERY_STRING_KEYS: &[&str] = &[
@@ -397,6 +399,7 @@ impl Opts {
             f => crate::query::parse_fuzz(f)?,
         };
         Ok(Opts {
+            whole: crate::query::OneQuery::now(),
             // (a query over all fields is lenient unless told otherwise, even for the fields its text names)
             lenient: flag("lenient")?.unwrap_or_else(|| fields.iter().any(|(f, _)| f == "*")),
             fields,

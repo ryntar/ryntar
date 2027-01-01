@@ -503,6 +503,9 @@ enum Node<'a> {
 /// The terms of the field that a pattern matches, in all segments.
 type Dicts<'a> = dyn Fn(&Arc<TermMatcher>) -> EsResult<Arc<Vec<String>>> + 'a;
 
+/// The numbers of the terms of the segment that a pattern matches.
+pub(crate) type Own<'a> = dyn Fn(&TermMatcher) -> EsResult<Arc<Vec<u32>>> + 'a;
+
 /// The terms of each field and pattern, found once per request and shard: every segment of a query with scores asks for
 /// them. (Known by the address of the pattern, which is held for that.)
 #[derive(Default)]
@@ -531,7 +534,12 @@ impl PatternTerms {
 }
 
 /// Binds a query to a segment. `terms` collects every term involved (for the idf of the query).
-fn bind<'a>(q: &SpanQ, tf: &'a TextField, of_index: &Dicts<'_>, terms: &mut Vec<String>) -> EsResult<Node<'a>> {
+fn bind<'a>(
+    q: &SpanQ,
+    tf: &'a TextField,
+    (of_index, own): (&Dicts<'_>, &Own<'_>),
+    terms: &mut Vec<String>,
+) -> EsResult<Node<'a>> {
     Ok(match q {
         SpanQ::Term { term } => {
             terms.push(term.clone());
@@ -543,8 +551,7 @@ fn bind<'a>(q: &SpanQ, tf: &'a TextField, of_index: &Dicts<'_>, terms: &mut Vec<
         SpanQ::Multi { matcher, .. } => {
             crate::memgov::check_search("span_multi")?;
             let mut lists = Vec::new();
-            let dict = tf.terms()?;
-            for i in dict.matching(matcher) {
+            for &i in own(matcher)?.iter() {
                 crate::query::limits::check_clauses(lists.len() + 1)?;
                 lists.push(tf.try_posting(i as usize)?);
             }
@@ -568,7 +575,7 @@ fn bind<'a>(q: &SpanQ, tf: &'a TextField, of_index: &Dicts<'_>, terms: &mut Vec<
         } => Node::Near {
             clauses: clauses
                 .iter()
-                .map(|c| bind(c, tf, of_index, terms))
+                .map(|c| bind(c, tf, (of_index, own), terms))
                 .collect::<EsResult<_>>()?,
             slop: *slop,
             in_order: *in_order,
@@ -576,13 +583,13 @@ fn bind<'a>(q: &SpanQ, tf: &'a TextField, of_index: &Dicts<'_>, terms: &mut Vec<
         SpanQ::Adjacent(clauses) => Node::Adjacent(
             clauses
                 .iter()
-                .map(|(gap, c)| Ok((*gap, bind(c, tf, of_index, terms)?)))
+                .map(|(gap, c)| Ok((*gap, bind(c, tf, (of_index, own), terms)?)))
                 .collect::<EsResult<_>>()?,
         ),
         SpanQ::Or(clauses) => Node::Or(
             clauses
                 .iter()
-                .map(|c| bind(c, tf, of_index, terms))
+                .map(|c| bind(c, tf, (of_index, own), terms))
                 .collect::<EsResult<_>>()?,
         ),
         SpanQ::Not {
@@ -594,17 +601,17 @@ fn bind<'a>(q: &SpanQ, tf: &'a TextField, of_index: &Dicts<'_>, terms: &mut Vec<
             // the excluded terms do not take part in scoring
             let mut unused = Vec::new();
             Node::Not {
-                include: Box::new(bind(include, tf, of_index, terms)?),
-                exclude: Box::new(bind(exclude, tf, of_index, &mut unused)?),
+                include: Box::new(bind(include, tf, (of_index, own), terms)?),
+                exclude: Box::new(bind(exclude, tf, (of_index, own), &mut unused)?),
                 pre: *pre,
                 post: *post,
             }
         }
-        SpanQ::First { inner, end } => Node::First(Box::new(bind(inner, tf, of_index, terms)?), *end),
+        SpanQ::First { inner, end } => Node::First(Box::new(bind(inner, tf, (of_index, own), terms)?), *end),
         SpanQ::Filter { a, b, rel, negate } => {
             let (a, b) = (
-                Box::new(bind(a, tf, of_index, terms)?),
-                Box::new(bind(b, tf, of_index, terms)?),
+                Box::new(bind(a, tf, (of_index, own), terms)?),
+                Box::new(bind(b, tf, (of_index, own), terms)?),
             );
             match (rel, negate) {
                 (Rel::Containing, false) => Node::Containing(a, b),
@@ -936,10 +943,15 @@ pub(crate) fn places(ctx: &ShardCtx<'_>, q: &Positional, st: &SegState, row: u32
         return Ok(Vec::new());
     };
     let tf = st.seg.text_field(f, &ctx.index.analyzers)?;
+    // (looked for in the dictionary once, and not for every hit of the segment)
+    let own = |m: &TermMatcher| {
+        let find = || Ok(tf.terms()?.matching(m));
+        ctx.names().matching(&st.seg, f.col, m, find)
+    };
     if q.interval_scoring {
-        return crate::intervals::places(&q.query, ctx, f, &tf, row);
+        return crate::intervals::places(&q.query, ctx, f, &tf, &own, row);
     }
-    let node = bind(&q.query, &tf, &|_| Ok(Arc::default()), &mut Vec::new())?;
+    let node = bind(&q.query, &tf, (&|_| Ok(Arc::default()), &own), &mut Vec::new())?;
     Ok(node.spans(row).iter().map(|s| (s.start, s.end)).collect())
 }
 
@@ -984,7 +996,8 @@ pub fn eval(ctx: &ShardCtx<'_>, q: &Positional, boost: f32, st: &SegState, need:
             Ok(out.into_iter().collect())
         })
     };
-    let node = bind(&q.query, &tf, &of_index, &mut terms)?;
+    let own = |m: &TermMatcher| Ok(Arc::new(tf.terms()?.matching(m)));
+    let node = bind(&q.query, &tf, (&of_index, &own), &mut terms)?;
     let mut candidates = node.candidates();
     if let Some(d) = &st.deletes {
         candidates -= &**d;

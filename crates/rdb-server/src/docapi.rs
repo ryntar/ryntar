@@ -829,22 +829,6 @@ fn full_fields(
     m: &crate::mapping::Mapping,
     wanted: &dyn Fn(&str) -> bool,
 ) -> EsResult<crate::btree::BTreeSet<String>> {
-    let index = crate::util::url_encode(&i.name);
-    let any = |field: &str, level: Option<&str>| -> EsResult<bool> {
-        crate::util::in_time();
-        let mut q = json!({"exists": {"field": field}});
-        if let Some(path) = level {
-            q = json!({"nested": {"path": path, "query": q}});
-        }
-        let q = json!({"query": q, "size": 0, "terminate_after": 1, "track_total_hits": 1});
-        let (status, r) = srv.call("POST", &format!("/{index}/_search"), vec![], &q);
-        match status {
-            // (a type that has no such query: it is not said to be empty)
-            400 => Ok(true),
-            s if s >= 400 => Err(error_of(s, &r)),
-            _ => Ok(crate::join::whole(r)?["hits"]["total"]["value"].as_u64().unwrap_or(0) > 0),
-        }
-    };
     let mut full = crate::btree::BTreeSet::new();
     for name in [
         "_id",
@@ -857,25 +841,101 @@ fn full_fields(
     ] {
         full.insert(name.to_string());
     }
-    for name in ["_ignored", "_routing"] {
-        if wanted(name) && any(name, None)? {
-            full.insert(name.to_string());
-        }
-    }
-    let mut nested = false;
+    let mut asked: Vec<(&str, Option<&str>)> = Vec::new();
+    asked.extend(
+        ["_ignored", "_routing"]
+            .into_iter()
+            .filter(|n| wanted(n))
+            .map(|n| (n, None)),
+    );
     for f in m.fields.values() {
         if f.shingle != 0 || f.hidden || !wanted(&f.path) {
             continue;
         }
-        if f.constant.is_some() || any(&f.path, f.nested.as_deref())? {
-            nested |= f.nested.is_some();
-            full.insert(f.path.clone());
+        match f.constant {
+            Some(_) => drop(full.insert(f.path.clone())),
+            None => asked.push((&f.path, f.nested.as_deref())),
         }
     }
-    if nested {
+    // most are found in the segments that are here; the others are empty, or in the shards of other nodes
+    let snaps: Vec<_> = i.shards.iter().map(|s| s.snapshot()).collect();
+    let ctxs: Vec<_> = snaps
+        .iter()
+        .map(|snap| crate::query::ShardCtx::new(i, snap, m, false))
+        .collect();
+    let here = |field: &str, level: Option<&str>| -> bool {
+        let Ok(q) = crate::query::parse(&exists(field, level)) else {
+            return false;
+        };
+        ctxs.iter().zip(&snaps).any(|(ctx, snap)| {
+            snap.segs.iter().any(|st| {
+                crate::util::in_time();
+                let found = ctx.eval(&q, st, false);
+                found.is_ok_and(|r| match &st.deletes {
+                    Some(d) => !r.docs.is_subset(d),
+                    None => !r.docs.is_empty(),
+                })
+            })
+        })
+    };
+    let (mut found, left): (Vec<_>, Vec<_>) = asked.into_iter().partition(|(f, level)| here(f, *level));
+    for some in left.chunks(FIELDS_AT_ONCE) {
+        with_values(srv, &crate::util::url_encode(&i.name), some, &mut found)?;
+    }
+    if found.iter().any(|(_, level)| level.is_some()) {
         full.insert("_nested_path".to_string());
     }
+    full.extend(found.into_iter().map(|(f, _)| f.to_string()));
     Ok(full)
+}
+
+/// The fields one search is asked about by [`with_values`].
+const FIELDS_AT_ONCE: usize = 200;
+
+/// The query for the documents that have a value of a field, which is in the objects of `level`.
+fn exists(field: &str, level: Option<&str>) -> J {
+    let q = json!({"exists": {"field": field}});
+    match level {
+        Some(path) => json!({"nested": {"path": path, "query": q}}),
+        None => q,
+    }
+}
+
+/// Adds those of the fields that a document of the index has a value of: asked for with one search.
+fn with_values<'a>(
+    srv: &Server,
+    index: &str,
+    fields: &[(&'a str, Option<&'a str>)],
+    found: &mut Vec<(&'a str, Option<&'a str>)>,
+) -> EsResult<()> {
+    crate::util::in_time();
+    let filters: Map<String, J> = fields
+        .iter()
+        .enumerate()
+        .map(|(at, (f, level))| (at.to_string(), exists(f, *level)))
+        .collect();
+    let q = json!({"size": 0, "track_total_hits": false, "aggs": {"f": {"filters": {"filters": filters}}}});
+    let (status, r) = srv.call("POST", &format!("/{index}/_search"), vec![], &q);
+    match status {
+        400 => match fields {
+            // (a type that has no such query: it is not said to be empty)
+            [one] => found.push(*one),
+            _ => {
+                let (a, b) = fields.split_at(fields.len() / 2);
+                with_values(srv, index, a, found)?;
+                with_values(srv, index, b, found)?;
+            }
+        },
+        s if s >= 400 => return Err(error_of(s, &r)),
+        _ => {
+            let r = crate::join::whole(r)?;
+            let counts = &r["aggregations"]["f"]["buckets"];
+            let some = fields.iter().enumerate();
+            let some = some.filter(|(at, _)| counts[at.to_string()]["doc_count"].as_u64() > Some(0));
+            found.extend(some.map(|(_, f)| *f));
+        }
+    }
+    Ok(())
 }
 
 /// `GET /{index}/_mapping/field/{fields}`: the definition of each field that matches, by its full path. A
