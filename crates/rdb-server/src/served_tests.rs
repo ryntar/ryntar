@@ -229,3 +229,10 @@ fn msearch_template() {
     let known = [11, 20, 21, 25, 26];
     replay(include_str!("testdata/es_recorded_msearch_template.jsonl"), &known);
 }
+
+#[test]
+fn mtermvectors() {
+    // (fields without stored vectors that nobody named; options that are refused; `null` for a name; a pattern)
+    let known = [11, 12, 14, 15, 28, 30, 31, 32, 34, 35, 37, 38];
+    replay(include_str!("testdata/es_recorded_mtermvectors.jsonl"), &known);
+}

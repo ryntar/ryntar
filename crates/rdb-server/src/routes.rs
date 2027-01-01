@@ -45,6 +45,7 @@ const API_ROOTS: &[&str] = &[
     "_mget",
     "_monitoring",
     "_msearch",
+    "_mtermvectors",
     "_nodes",
     "_open",
     "_pit",

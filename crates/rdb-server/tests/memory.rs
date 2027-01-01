@@ -4038,6 +4038,7 @@ const ATTACKS: &[Attack] = &[
             ("PUT", "/_synonyms/w16/r1"),
             ("POST", "/few/_rank_eval"),
             ("POST", "/few/_msearch/template"),
+            ("POST", "/few/_mtermvectors"),
             ("PUT", "/_application/search_application/w12"),
             ("PUT", "/_security/role/w13"),
             ("PUT", "/_security/user/w14"),

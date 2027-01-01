@@ -1444,15 +1444,176 @@ fn terms_enum_dict(
     Ok(Some((out, targets.len())))
 }
 
-/// `GET|POST /{index}/_termvectors/{id}`: terms of the text fields of one document, with positions and
-/// offsets, as the field's analyzer produces them.
-pub fn termvectors(srv: &Server, req: &Request, index: &str, id: Option<&str>) -> EsResult<Response> {
-    if !matches!(req.method.as_str(), "GET" | "POST") {
-        return Err(bad_method(req));
+/// `GET|POST [/{index}]/_mtermvectors`: [`termvectors`] of several documents.
+pub fn mtermvectors(srv: &Server, req: &Request, default_index: Option<&str>) -> EsResult<Response> {
+    const OWN: [&str; 7] = [
+        "fields",
+        "offsets",
+        "positions",
+        "payloads",
+        "term_statistics",
+        "field_statistics",
+        "routing",
+    ];
+    // (of the request that is made for a document)
+    const URL: [&str; 2] = ["realtime", "preference"];
+    for k in ["version", "version_type"] {
+        if req.param(k).is_some() {
+            return Err(EsError::unsupported(format!("[{k}] of _mtermvectors")));
+        }
     }
-    let t0 = std::time::Instant::now();
+    let known: Vec<&str> = OWN.iter().chain(&URL).chain(&["ids"]).copied().collect();
+    crate::synsets::known_params(req, &known)?;
+    let parse = |why: String| EsError::new(400, "parse_exception", why);
     let body = body_json(req)?;
-    let id = id.or_else(|| body.get("_id").and_then(J::as_str));
+    if !body.is_null() && !body.is_object() {
+        return Err(parse(format!(
+            "Expected [START_OBJECT] but found [{}]",
+            token_name(&body)
+        )));
+    }
+    // what is not said of a document is as the URL says, and then `parameters`
+    let mut rest = Map::new();
+    for k in OWN {
+        if let Some(v) = req.param(k) {
+            let v = match k {
+                "fields" => v.split(',').map(J::from).collect::<Vec<_>>().into(),
+                "routing" => v.into(),
+                _ => J::Bool(v != "false"),
+            };
+            rest.insert(k.into(), v);
+        }
+    }
+    let with = |rest: &Map<String, J>, own: &Map<String, J>| {
+        let mut all = rest.clone();
+        all.extend(own.iter().map(|(k, v)| (k.clone(), v.clone())));
+        crate::memgov::made(
+            all.iter().map(|(k, v)| 64 + k.len() + crate::util::json_heap(v)).sum(),
+            "<mtermvectors>",
+        );
+        all
+    };
+    let mut entries: Vec<Map<String, J>> = Vec::new();
+    let mut ids: Vec<J> = Vec::new();
+    for (k, v) in body.as_object().into_iter().flatten() {
+        match (k.as_str(), v) {
+            ("docs", J::Array(list)) => {
+                for d in list {
+                    crate::util::in_time();
+                    let J::Object(own) = d else {
+                        return Err(EsError::illegal("docs array element should include an object"));
+                    };
+                    check_termvectors(d)?;
+                    entries.push(with(&rest, own));
+                }
+            }
+            ("ids", J::Array(list)) => {
+                for id in list {
+                    match id {
+                        J::String(_) | J::Number(_) | J::Bool(_) => ids.push(crate::mapping::json_word(id).into()),
+                        _ => return Err(EsError::illegal("ids array element should only contain ids")),
+                    }
+                }
+            }
+            ("parameters", J::Object(own)) => {
+                check_termvectors(v)?;
+                rest = with(&rest, own);
+            }
+            (_, J::Object(_)) => return Err(parse(format!("no parameter named [{k}] and type OBJECT"))),
+            _ => return Err(parse(format!("_mtermvectors: Parameter [{k}] not supported"))),
+        }
+    }
+    drop(body);
+    ids.extend(
+        req.param("ids")
+            .into_iter()
+            .flat_map(|l| l.split(','))
+            .filter(|i| !i.is_empty())
+            .map(J::from),
+    );
+    for id in ids {
+        crate::util::in_time();
+        let mut one = with(&rest, &Map::new());
+        one.insert("_id".into(), id);
+        entries.push(one);
+    }
+    let mut problems = Vec::new();
+    for (i, e) in entries.iter().enumerate().take_while(|(i, _)| *i < 10_000) {
+        let none = |k: &str| e.get(k).is_none_or(J::is_null);
+        let said = problems.len();
+        if none("_index") && default_index.is_none() {
+            problems.push("index is missing".to_string());
+        }
+        if none("_id") && none("doc") {
+            problems.push("id or doc is missing".to_string());
+        }
+        if problems.len() > said {
+            problems.push(format!("at multi term vectors for doc {i}"));
+        }
+        if problems.len() > 100 {
+            break;
+        }
+    }
+    if entries.is_empty() {
+        problems.push("multi term vectors: no documents requested".into());
+    }
+    if !problems.is_empty() {
+        let why: String = (problems.iter().enumerate())
+            .map(|(i, p)| format!("{}: {p};", i + 1))
+            .collect();
+        return Err(EsError::new(
+            400,
+            "action_request_validation_exception",
+            format!("Validation Failed: {why}"),
+        ));
+    }
+    let params: Vec<(String, String)> = URL
+        .iter()
+        .filter_map(|k| Some((k.to_string(), req.param(k)?.to_string())))
+        .collect();
+    let word = |v: Option<J>| v.filter(|v| !v.is_null()).map(|v| listed(&v));
+    let mut docs: Vec<J> = Vec::new();
+    // (as in `_mget`)
+    let (mut held, mut largest) = (0usize, 0usize);
+    for mut e in entries {
+        crate::util::in_time();
+        crate::memgov::check_room(held.saturating_add(largest.saturating_mul(3)), "<mtermvectors>")?;
+        let index = word(e.remove("_index"))
+            .or(default_index.map(String::from))
+            .unwrap_or_default();
+        let id = word(e.remove("_id"));
+        let mut path = format!("/{}/_termvectors", crate::util::url_encode(&index));
+        if let Some(id) = &id {
+            path = format!("{path}/{}", crate::util::url_encode(id));
+        }
+        let (status, text, v) = srv.call_text("POST", &path, params.clone(), &J::Object(e));
+        held = held.saturating_add(text.len());
+        largest = largest.max(text.len());
+        docs.push(match status {
+            200 => crate::util::raw_json(std::str::from_utf8(&text).unwrap_or("null").trim_end()),
+            _ => {
+                let mut e = v.get("error").cloned().unwrap_or(v);
+                for at in ["/reason", "/root_cause/0/reason"] {
+                    // (the action is that of the whole request)
+                    if let Some(J::String(t)) = e.pointer_mut(at).filter(|_| status == 403) {
+                        *t = t.replacen("[indices:data/read/tv]", "[indices:data/read/mtv[shard]]", 1);
+                    }
+                }
+                let mut one = Map::new();
+                one.insert("_index".into(), index.into());
+                if let Some(id) = id {
+                    one.insert("_id".into(), id.into());
+                }
+                one.insert("error".into(), e);
+                one.into()
+            }
+        });
+    }
+    ok(crate::util::object([("docs", docs.into())]))
+}
+
+/// Refuses what the body of a request for term vectors does not have.
+fn check_termvectors(body: &J) -> EsResult<()> {
     for (k, v) in body.as_object().into_iter().flatten() {
         let bad = |why: String| {
             let why = format!("failed to parse term vectors request. {why}");
@@ -1468,6 +1629,19 @@ pub fn termvectors(srv: &Server, req: &Request, index: &str, id: Option<&str>) -
             _ => return bad(format!("unknown field [{k}]")),
         }
     }
+    Ok(())
+}
+
+/// `GET|POST /{index}/_termvectors/{id}`: terms of the text fields of one document, with positions and
+/// offsets, as the field's analyzer produces them.
+pub fn termvectors(srv: &Server, req: &Request, index: &str, id: Option<&str>) -> EsResult<Response> {
+    if !matches!(req.method.as_str(), "GET" | "POST") {
+        return Err(bad_method(req));
+    }
+    let t0 = std::time::Instant::now();
+    let body = body_json(req)?;
+    let id = id.or_else(|| body.get("_id").and_then(J::as_str));
+    check_termvectors(&body)?;
     let flag = |name: &str, default: bool| -> bool {
         match (req.param(name), body.get(name).and_then(|x| x.as_bool())) {
             (Some(v), _) => v != "false",

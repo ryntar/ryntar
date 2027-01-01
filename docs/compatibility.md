@@ -89,7 +89,7 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 | custom `routing` | a document with a routing lives on the shard of its routing (Elasticsearch's murmur3 placement); `GET` / `_update` / `DELETE` take `routing`; a search `routing` (or an alias's `search_routing`) searches only the shards it leads to (`scripts/compat/dfs.txt`). Indices made by versions before 2026-12-04 place every document by `_id` and refuse search routing over several shards |
 | `search_type` | `query_then_fetch`, `dfs_query_then_fetch` (term statistics of all shards; in cluster mode a DFS phase between nodes, also for a search with a `knn` section and a query) |
 | `_cat/indices`, `_cat/aliases`, `_cat/health`, `_cat/count`, `_cat/shards`, `_cat/segments`, `_cat/nodes`, `_cat/master`, `_cat/allocation`, `_cat/templates`, `_cat/component_templates`, `_cat/recovery`, `_cat/thread_pool`, `_cat/repositories`, `_cat/snapshots[/{repo}]` and the empty tables (`plugins`, `tasks`, `pending_tasks`, `nodeattrs`, `fielddata`); `format=json`, `h=` (names, short names, patterns), `v`, `s=`, `bytes=`, `help` | yes; every column of ES that this server does not know is left out of the answer, and refused in `s=` |
-| `_mget` (`docs` / `ids`, per-document `_source`, `routing`, `stored_fields`, `version`), `/{index}/_explain/{id}`, `_validate/query` (`explain`, `?q=`), `_field_caps` (`fields`, `types`, `filters`, `index_filter`, `include_unmapped`, `include_empty_fields`; `runtime_mappings` are refused), `/{index}/_terms_enum`, `/{index}/_termvectors[/{id}]` (stored or artificial document, `positions`, `offsets`, `term_statistics`, `field_statistics`) | yes |
+| `_mget` (`docs` / `ids`, per-document `_source`, `routing`, `stored_fields`, `version`), `/{index}/_explain/{id}`, `_validate/query` (`explain`, `?q=`), `_field_caps` (`fields`, `types`, `filters`, `index_filter`, `include_unmapped`, `include_empty_fields`; `runtime_mappings` are refused), `/{index}/_terms_enum`, `/{index}/_termvectors[/{id}]` and `_mtermvectors` (stored or artificial document, `positions`, `offsets`, `term_statistics`, `field_statistics`) | yes |
 | `_stats` and `/{index}/_stats[/{metric}]` (`level=cluster\|indices\|shards`; a shard entry has `routing` the statistics and `seq_no`, without `commit`, `retention_leases`, `shard_path`), `_segments`, `_recovery`, `_search_shards`, `_flush`, `_cache/clear`, `_resolve/index` | yes; `docs`, `store` and `segments` are measured, the operation counters this server does not keep are zero; `_flush` and `_cache/clear` are acknowledgements (segments are durable when published) |
 | `_cluster/settings` (persistent / transient, `flat_settings`, `include_defaults`, `null` resets), `_cluster/state[/{metrics}[/{index}]]`, `_cluster/stats`, `_cluster/pending_tasks`, `_cluster/allocation/explain`, `_nodes`, `_nodes/stats`, `_license`, `_xpack` | yes; `search.max_buckets`, `search.default_search_timeout`, `indices.lifecycle.poll_interval` and `xpack.applications.rules.max_rules_per_ruleset` act; those of recovery, `logger.*`, `cluster.info.*` and `xpack.monitoring.collection.*` are stored and change nothing; any other is 400. Those of allocation (`cluster.routing.*`) are stored on a single node, which has nothing to place; in a cluster a value that would hold shards back or move them (`allocation.enable: none`, `allocation.exclude._name`) is refused, since shards are placed by rules of this server: a node that is stopped hands its shards over first |
 | `_cluster/health` (`wait_for_status`, per index) | yes; in cluster mode `_cluster/state` prints the cluster's own routing state. `_cat/*`, `_nodes` (by names, roles, `_local`, `_master`; with the metrics asked for), `_recovery`, `_search_shards` and `_cluster/allocation/explain` describe every node and copy, whichever node is asked |
@@ -1078,7 +1078,7 @@ Not implemented (a pipeline that uses one is refused): `inference`, `circle`, `g
 ## Not served
 
 Checked on 2026-12-19 against `develop` (`f467dde`), one request each: these Elasticsearch APIs, all in its free
-Basic licence, have no endpoint here: `_mtermvectors`, `_disk_usage` and
+Basic licence, have no endpoint here: `_disk_usage` and
 `_field_usage_stats` of an index, `_data_stream/_modify`, `_cluster/reroute`, `_nodes/hot_threads`, `_nodes/usage`,
 the parts of `_security` not
 named in `security.md` (tokens, SAML, OIDC, role mappings, service accounts); `_ml/*` (this server runs no models; `_inference` calls services outside); cross-cluster search (`cluster:index` names are read as
@@ -1322,7 +1322,9 @@ BM25 with Lucene arithmetic (float, SmallFloat norms, k1 + 1 in the weight) — 
   column, where Elasticsearch fails. Conditions on computed values or between columns, `NULL` in a comparison, `HAVING`
   with arithmetic, `ORDER BY` a computed column, `NULLS FIRST / LAST` and the options of `MATCH` and `QUERY` are refused.
 * `fields`: values that `copy_to` brings from several fields may come in another order; `docvalue_fields: ["*"]` leaves out the fields without doc values.
-* `_termvectors`: text fields only; `filter` and `per_field_analyzer` are refused; the statistics are those of the
+* `_termvectors`, `_mtermvectors`: text fields only, whatever their `term_vector` (Elasticsearch leaves out the fields without
+  stored vectors when no `fields` are given, and the positions that are not stored);
+  `filter`, `per_field_analyzer`, `dfs`, `version` and `version_type` are refused; the statistics are those of the
   index (Elasticsearch: of one shard) and left out for an alias with a filter.
 * `_validate/query`: errors are given as `type: reason`; `all_shards` is not looked at.
 

@@ -206,7 +206,7 @@ pub(crate) fn place(method: &str, parts: &[&str]) -> Option<Place> {
         [_, "_lifecycle", "explain"] => FIRST,
         ["_ilm", "move", _] => Path(&[(2, One)]),
         // ---- names in the body or in a context
-        ["_msearch", "template"] => Handler,
+        ["_msearch", "template"] | ["_mtermvectors"] => Handler,
         ["_rank_eval"] => Insert(0, Any),
         ["_bulk" | "_msearch" | "_mget" | "_reindex" | "_query" | "_sql" | "_pit"] | ["_sql", _] => Handler,
         ["_sql", "async", _] | ["_sql", "async", "status" | "delete", _] => Handler,
@@ -245,7 +245,7 @@ pub(crate) fn place(method: &str, parts: &[&str]) -> Option<Place> {
             _ => return None,
         },
         // (the index in the path is the one of lines without their own)
-        [_, "_bulk" | "_msearch" | "_mget"] | [_, "_msearch", "template"] => Handler,
+        [_, "_bulk" | "_msearch" | "_mget" | "_mtermvectors"] | [_, "_msearch", "template"] => Handler,
         [_, "_rank_eval"] => FIRST,
         [_, "_search" | "_count" | "_refresh" | "_flush" | "_forcemerge" | "_field_caps" | "_search_shards"] => FIRST,
         [_, "_stats" | "_segments" | "_recovery" | "_mapping" | "_settings" | "_pit" | "_analyze"] => FIRST,
@@ -363,6 +363,7 @@ fn action(method: &str, parts: &[&str]) -> (&'static str, &'static str) {
             "_update_by_query" => ("indices:data/write/update/byquery", "index,write,all"),
             "_explain" => ("indices:data/read/explain", READ),
             "_termvectors" => ("indices:data/read/tv", READ),
+            "_mtermvectors" => ("indices:data/read/mtv", READ),
             "_rank_eval" => ("indices:data/read/rank_eval", READ),
             "_field_caps" => ("indices:data/read/field_caps", "view_index_metadata,manage,read,all"),
             "_terms_enum" => ("indices:data/read/xpack/termsenum/list", READ),
@@ -2095,8 +2096,10 @@ mod tests {
         Admin GET /x/_cache/clear
         Read POST /_cluster/allocation/explain
         Read POST /_msearch/template
+        Read POST /_mtermvectors
         Read POST /_rank_eval
         Read POST /x/_msearch/template
+        Read POST /x/_mtermvectors
         Read POST /x/_rank_eval
         Read POST /x/_lifecycle/explain
         Admin GET /_ingest/pipeline/_simulate

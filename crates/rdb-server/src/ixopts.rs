@@ -129,9 +129,11 @@ fn defaults(method: &str, parts: &[&str]) -> Option<IndicesOptions> {
     };
     Some(match (method, parts) {
         // (what looks up documents, or an index to write to, takes a name)
-        (_, [_, "_doc" | "_create" | "_update" | "_source" | "_explain" | "_termvectors" | "_bulk" | "_mget", ..]) => {
-            return None
-        }
+        (
+            _,
+            [_, "_doc" | "_create" | "_update" | "_source" | "_explain" | "_termvectors" | "_mtermvectors" | "_bulk"
+            | "_mget", ..],
+        ) => return None,
         (_, ["_cluster", "health", ..]) => IndicesOptions {
             ignore_unavailable: true,
             ..ALL
