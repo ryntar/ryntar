@@ -165,6 +165,29 @@ fn first_bit(p: &[u8], bit: u8) -> i64 {
     }
 }
 
+/// [`first_bit`] without the bits `first` of the first byte and `last` of the last one: they count as the other ones.
+fn first_bit_within(p: &[u8], bit: u8, first: u8, last: u8) -> i64 {
+    let without = |b: u8, mask: u8| if bit == 1 { b & !mask } else { b | mask };
+    let (head, rest, tail) = match p {
+        [] => return first_bit(p, bit),
+        [b] => return first_bit(&[without(without(*b, first), last)], bit),
+        [b, rest @ .., e] => (without(*b, first), rest, without(*e, last)),
+    };
+    let none = |x: i64, len: usize| x == -1 || x == len as i64 * 8;
+    let x = first_bit(&[head], bit);
+    if !none(x, 1) {
+        return x;
+    }
+    let x = first_bit(rest, bit);
+    if !none(x, rest.len()) {
+        return 8 + x;
+    }
+    match first_bit(&[tail], bit) {
+        -1 => -1,
+        x => (1 + rest.len() as i64) * 8 + x,
+    }
+}
+
 pub fn bitpos(c: &mut Ctx, a: &[Bytes]) -> Reply {
     let bit = match parse_i64(&a[2]) {
         Some(b @ (0 | 1)) => b as u8,
@@ -201,17 +224,9 @@ pub fn bitpos(c: &mut Ctx, a: &[Bytes]) -> Reply {
     let Some((from, to, first, last)) = range(s.len(), start, end_v, isbit) else {
         return Reply::Int(-1);
     };
-    // the bits outside the range are made the opposite of the one looked for
-    let mut p = s[from..=to].to_vec();
+    let p = &s[from..=to];
     let n = p.len();
-    if bit == 1 {
-        p[0] &= !first;
-        p[n - 1] &= !last;
-    } else {
-        p[0] |= first;
-        p[n - 1] |= last;
-    }
-    let pos = first_bit(&p, bit);
+    let pos = first_bit_within(p, bit, first, last);
     if end.is_some() && bit == 0 && pos == (n as i64) * 8 {
         return Reply::Int(-1);
     }
@@ -277,6 +292,13 @@ pub fn bitop(c: &mut Ctx, a: &[Bytes]) -> Reply {
             c.notify(note::GENERIC, "del", dst);
         }
         return Reply::Int(0);
+    }
+    let had = match c.peek(dst).map(|e| &*e.val) {
+        Some(Value::Str(s)) => s.len(),
+        _ => 0,
+    };
+    if let Err(e) = c.grow(max.saturating_sub(had)) {
+        return e;
     }
     c.del(dst);
     c.put(dst, Value::Str(out), 0);

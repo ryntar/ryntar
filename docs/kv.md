@@ -42,6 +42,14 @@ names of the keys are copied in 1024 parts, each when it is written or before a 
 loses nothing that was acknowledged in `always` mode, and at most about a second in `everysec`
 (`scripts/kv-kill.py` checks both).
 
+The directory belongs to one server at a time, which holds the file `lock` in it, and its files are for the user of that
+server alone. A snapshot ends with a checksum: one that is damaged or cut short, or a directory that lacks its snapshot or
+one of its journals, stops the start with an error instead of an emptier store (snapshots of versions before 1.7 have no
+checksum and are read as before). A record that a crash left unfinished at the end of a journal, zeros included, is cut off
+and kept in `journal.<n>.cut`. When the disk failed to take the end of a journal (`journal.<n>.unsynced` says so), what was
+written after that is put aside too: it may depend on what is missing. An automatic snapshot that fails is tried again after
+10 seconds, then later and later, up to 10 minutes.
+
 A replica that has to take all keys of its primary keeps the files of its last whole copy until the new keys are on disk:
 the journal that goes with these is called `journal.<n>.new` until then, and a start without their snapshot removes
 it. Meanwhile `SAVE`, `BGSAVE` and `BGREWRITEAOF` are errors there. In memory it has the keys already, and `INFO
@@ -200,7 +208,8 @@ encodings of Redis (insertion order up to 128 entries, sorted integers in small 
 ### Limits and errors
 
 - A value, the result of a script and the matches of a JSON path take at most 512 MB each, and so does a reply: a
-  quarter of the memory of the server when that is less. The replies of one `EXEC` share this limit. `XREAD`,
+  quarter of the memory of the server when that is less: a larger one is the error `the reply would be larger than ...`, and
+  a command that would have removed what it returns (`SPOP`, `LPOP` with a count) removes nothing. The replies of one `EXEC` share this limit. `XREAD`,
   `XREADGROUP` and `XAUTOCLAIM` return the entries that fit, one at least, as with a smaller `COUNT`.
 - A proxy refuses `CLIENT TRACKING`, and commands over all keys (`DBSIZE`, `KEYS`, `FLUSHALL`) inside `MULTI`. In a
   transaction it runs what is about the client's connection or the server (`CLIENT`, `SUBSCRIBE`, `INFO`, `CONFIG`)
@@ -251,6 +260,10 @@ name, with the reasons: `crates/rdb-kv/tests/redis-suite/skip.txt`.
   `EXPLAINSCORE`. With several shards the `FT.*` commands, `SCAN` and `RANDOMKEY` need a connection to a node of a shard.
 - `INCRBYFLOAT` and `HINCRBYFLOAT` compute with 64-bit doubles, Redis on x86-64 with 80-bit ones: `0.1` and `0.2` give
   `0.30000000000000004` here and `0.3` there, and past 17 significant digits Redis may answer with more digits.
+- Numbers in hexadecimal (`ZADD z 0x10 a`), which Redis reads with `strtod`: an error here, also in `INCRBYFLOAT` and as
+  the end of a range of scores. Nodes of older versions could not read them in the journal.
+- In database 0, names of keys that begin with the bytes `FF FE` and one of `01` to `0F`: keys of the other databases are
+  kept under such names, so the key shows up in that database instead. Such bytes are no UTF-8 text.
 - A `BYLEX` range over members of different scores: undefined in Redis, and the results differ.
 
 ## What only ryntar has
@@ -267,6 +280,7 @@ curl 'localhost:9200/users/_search?q=city:Oslo'
 The index belongs to the hashes: after a crash, or a change of the primary, documents under the prefix whose hash is
 gone are deleted (with an empty prefix none are, as nothing would tell them from documents written by others). The hashes that exist when the index is declared are indexed at once; the answer counts them in `indexed`,
 and those the index does not take (a value that does not fit the mapping) in `refused`, with the first errors.
+Hashes of the databases 1 to 15 are in no index.
 Prefixes may overlap: a hash is a document of every index whose prefix its key has.
 A key is the `_id` of its document, which may have 512 bytes: hashes with longer keys are not indexed, and the log says so.
 

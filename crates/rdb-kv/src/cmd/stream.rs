@@ -473,7 +473,7 @@ pub fn xread(c: &mut Ctx, a: &[Bytes]) -> Reply {
 fn nogroup(key: &[u8], g: &[u8], cmd: &str) -> Reply {
     Reply::err(format!(
         "NOGROUP No such key '{}' or consumer group '{}'{}",
-        String::from_utf8_lossy(key),
+        String::from_utf8_lossy(crate::dbs::user(key)),
         String::from_utf8_lossy(g),
         if cmd.is_empty() {
             String::new()
@@ -861,7 +861,7 @@ pub fn xgroup(c: &mut Ctx, a: &[Bytes]) -> Reply {
                 return Reply::err(format!(
                     "NOGROUP No such consumer group '{}' for key name '{}'",
                     String::from_utf8_lossy(g),
-                    String::from_utf8_lossy(key)
+                    String::from_utf8_lossy(crate::dbs::user(key))
                 ));
             };
             grp.last = id;
@@ -900,7 +900,7 @@ pub fn xgroup(c: &mut Ctx, a: &[Bytes]) -> Reply {
                     return Reply::err(format!(
                         "NOGROUP No such consumer group '{}' for key name '{}'",
                         String::from_utf8_lossy(g),
-                        String::from_utf8_lossy(key)
+                        String::from_utf8_lossy(crate::dbs::user(key))
                     ));
                 }
                 _ => {}
@@ -1559,7 +1559,7 @@ pub fn xinfo(c: &mut Ctx, a: &[Bytes]) -> Reply {
                 return Reply::err(format!(
                     "NOGROUP No such consumer group '{}' for key name '{}'",
                     String::from_utf8_lossy(&a[3]),
-                    String::from_utf8_lossy(&a[2])
+                    String::from_utf8_lossy(crate::dbs::user(&a[2]))
                 ));
             };
             Reply::Array(

@@ -264,15 +264,39 @@ fn number(b: &[u8]) -> (Tok, usize) {
     }
     let run = |from: usize, is: fn(&u8) -> bool| t[from..].iter().take_while(|c| is(c)).count();
     if word(b"0x") {
-        let n = run(2, u8::is_ascii_hexdigit);
-        if n > 0 {
+        let whole = run(2, u8::is_ascii_hexdigit);
+        let mut n = 2 + whole;
+        let mut part = 0;
+        if t.get(n) == Some(&b'.') {
+            part = run(n + 1, u8::is_ascii_hexdigit);
+            n += if whole + part > 0 { 1 + part } else { 0 };
+        }
+        if whole + part > 0 {
+            let digits = t[2..n].iter().filter(|c| **c != b'.');
             let digit = |c: &u8| f64::from(char::from(*c).to_digit(16).unwrap_or(0));
-            let x = t[2..2 + n].iter().fold(0.0, |x, c| x * 16.0 + digit(c));
-            return (signed(x), sign + 2 + n);
+            let x = digits.fold(0.0, |x, c| x * 16.0 + digit(c));
+            let mut exp = -4 * i32::try_from(part).unwrap_or(i32::MAX / 8);
+            if matches!(t.get(n), Some(b'p' | b'P')) {
+                let s = usize::from(matches!(t.get(n + 1), Some(b'-' | b'+')));
+                let e = run(n + 1 + s, u8::is_ascii_digit);
+                if e > 0 {
+                    // (past these any number is 0 or infinite)
+                    let most = |x: i32, c: &u8| (x * 10 + i32::from(c - b'0')).min(100_000);
+                    let by = t[n + 1 + s..n + 1 + s + e].iter().fold(0, most);
+                    exp = exp.saturating_add(if t[n + 1] == b'-' { -by } else { by });
+                    n += 1 + s + e;
+                }
+            }
+            // (in two steps: one power may be out of reach where the number is not)
+            let exp = exp.clamp(-5000, 5000);
+            let x = x * 2f64.powi(exp / 2) * 2f64.powi(exp - exp / 2);
+            return (signed(x), sign + n);
         }
     }
     let mut n = run(0, u8::is_ascii_digit);
-    if n == 0 {
+    // (a number may begin with its point, but not a token)
+    let bare = sign == 1 && t.first() == Some(&b'.') && t.get(1).is_some_and(u8::is_ascii_digit);
+    if n == 0 && !bare {
         let why = if sign == 1 { "invalid number" } else { "invalid token" };
         return (Tok::Bad(why), 0);
     }

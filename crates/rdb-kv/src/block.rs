@@ -384,6 +384,20 @@ mod tests {
     use super::*;
     use std::time::Instant;
 
+    /// Nobody outside can tell which names share a line: it is no plain hash of the name.
+    #[test]
+    fn lines_of_groups_are_told_by_a_secret() {
+        let plain = |n: &[u8]| {
+            use std::hash::Hasher;
+            let mut h = rustc_hash::FxHasher::default();
+            h.write(n);
+            h.finish() | 1 << 63
+        };
+        assert!(Line::group(b"a") == Line::group(b"a") && Line::group(b"a") != Line::group(b"b"));
+        assert!((0..8u8).any(|i| Line::group(&[i]).0 != plain(&[i])));
+        assert!((0..100u8).all(|i| ![Line::READERS, Line::LISTS, Line::ZSETS].contains(&Line::group(&[i]))));
+    }
+
     /// A writer waits for the clients it woke and those they woke, and for nobody else's.
     #[test]
     fn a_writer_waits_for_its_own_clients() {

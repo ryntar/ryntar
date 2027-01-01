@@ -3506,7 +3506,10 @@ pub fn tagvals(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Ok(v) => v,
         Err(e) => return e,
     };
-    Reply::Set(vals.into_iter().map(|v| Reply::Bulk(v.into_bytes())).collect())
+    match super::Room::new().many(vals.len(), vals.iter().map(String::len).sum()) {
+        Ok(()) => Reply::Set(vals.into_iter().map(|v| Reply::Bulk(v.into_bytes())).collect()),
+        Err(e) => e,
+    }
 }
 
 pub fn info(c: &mut Ctx, a: &[Bytes]) -> Reply {

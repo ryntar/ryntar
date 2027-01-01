@@ -156,6 +156,24 @@ fn check(s: &[u8]) -> Result<(), Reply> {
     Ok(())
 }
 
+/// Whether the steps of the sparse form tell of all registers, and of no more.
+fn adds_up(s: &[u8]) -> bool {
+    let (mut idx, mut p) = (0usize, HDR);
+    while s[4] == SPARSE && p < s.len() {
+        let b = s[p];
+        let (n, step) = if is_zero(b) {
+            (zero_len(b), 1)
+        } else if is_xzero(b) {
+            (xzero_len(s, p), 2)
+        } else {
+            (val_len(b), 1)
+        };
+        idx += n;
+        p += step;
+    }
+    s[4] == DENSE || idx == REGS
+}
+
 /// Sparse to dense, in place; Err when the sparse form is broken.
 fn to_dense(s: &mut Bytes) -> Result<(), ()> {
     if s[4] == DENSE {
@@ -484,6 +502,11 @@ pub fn pfadd(c: &mut Ctx, a: &[Bytes]) -> Reply {
     if let Some(Value::Str(s)) = c.peek(&a[1]).map(|e| &*e.val) {
         if let Err(e) = check(s) {
             return e;
+        }
+        // (an element may be told of before the place that is broken, and the next after it: nothing is changed then. A
+        // record was accepted)
+        if !adds_up(s) && !crate::num::of_record() {
+            return invalid();
         }
         let mut raises = false;
         // (a sparse one is read from its start for each element: one that is longer than those made here, once)

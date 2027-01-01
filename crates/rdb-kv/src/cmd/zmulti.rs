@@ -1,5 +1,6 @@
 //! Sorted sets over several keys (union, intersection, difference, stores, multi-key pops), list multi-key pops
 //! and LCS.
+use super::zset::pairs;
 use super::{eq, float, int, syntax};
 use crate::block::Line;
 use crate::ctx::{note, wrongtype, Ctx};
@@ -150,6 +151,46 @@ fn parse(a: &[Bytes], at: usize, op: Op, store: bool, name: &str) -> Result<Pars
 }
 
 impl Parsed {
+    /// Puts the keys in the order of their sizes, in which Redis adds the scores up: another order may give another last
+    /// digit. Whether that changed anything.
+    fn by_size(&mut self, c: &mut Ctx, op: Op) -> bool {
+        // (a record has them in the order they were added up in; a difference adds nothing)
+        if op == Op::Diff || crate::num::of_record() {
+            return false;
+        }
+        let len = |v: &Value| match v {
+            Value::ZSet(z) => z.len(),
+            Value::Set(s) => s.all().len(),
+            _ => 0,
+        };
+        let size: Vec<usize> = (self.keys.iter())
+            .map(|k| c.peek(k).map_or(0, |e| len(&e.val)))
+            .collect();
+        if size.is_sorted() {
+            return false;
+        }
+        let mut order: Vec<usize> = (0..size.len()).collect();
+        order.sort_by_key(|&i| size[i]);
+        self.keys = order.iter().map(|&i| std::mem::take(&mut self.keys[i])).collect();
+        self.weights = order.iter().map(|&i| self.weights[i]).collect();
+        true
+    }
+
+    /// The command that stores this under `dst`.
+    fn record(&self, name: &[u8], dst: &Bytes) -> Vec<Bytes> {
+        let mut rec = vec![name.to_vec(), dst.clone(), self.keys.len().to_string().into_bytes()];
+        rec.extend(self.keys.iter().cloned());
+        rec.push(b"WEIGHTS".to_vec());
+        rec.extend(self.weights.iter().map(|w| crate::num::fmt_f64(*w).into_bytes()));
+        let agg: &[u8] = match self.agg {
+            Agg::Sum => b"SUM",
+            Agg::Min => b"MIN",
+            Agg::Max => b"MAX",
+        };
+        rec.extend([b"AGGREGATE".to_vec(), agg.to_vec()]);
+        rec
+    }
+
     /// Leaves out the keys named again that cannot change the result: a million names of one large set are a million
     /// times the work. (With SUM each of them counts, as in Redis.)
     fn once(&mut self, op: Op) {
@@ -272,30 +313,11 @@ pub(crate) fn store(c: &mut Ctx, dst: &[u8], items: Vec<(Bytes, f64)>, event: &'
     Reply::Int(n as i64)
 }
 
-fn pairs(items: Vec<(Bytes, f64)>, withscores: bool, v3: bool) -> Reply {
-    if !withscores {
-        return Reply::Array(items.into_iter().map(|(m, _)| Reply::Bulk(m)).collect());
-    }
-    if v3 {
-        return Reply::Array(
-            items
-                .into_iter()
-                .map(|(m, s)| Reply::Array(vec![Reply::Bulk(m), Reply::Double(s)]))
-                .collect(),
-        );
-    }
-    let mut v = Vec::with_capacity(items.len() * 2);
-    for (m, s) in items {
-        v.push(Reply::Bulk(m));
-        v.push(Reply::Double(s));
-    }
-    Reply::Array(v)
-}
-
 fn read_op(c: &mut Ctx, a: &[Bytes], op: Op, name: &str) -> Reply {
     let p = match parse(a, 1, op, false, name) {
         Ok(mut p) => {
             p.once(op);
+            p.by_size(c, op);
             p
         }
         Err(e) => return e,
@@ -308,15 +330,22 @@ fn read_op(c: &mut Ctx, a: &[Bytes], op: Op, name: &str) -> Reply {
 }
 
 fn store_op(c: &mut Ctx, a: &[Bytes], op: Op, name: &str, event: &'static str) -> Reply {
-    let p = match parse(a, 2, op, true, name) {
+    let (p, moved) = match parse(a, 2, op, true, name) {
         Ok(mut p) => {
             p.once(op);
-            p
+            let moved = p.by_size(c, op);
+            (p, moved)
         }
         Err(e) => return e,
     };
     match compute(c, &p, op, 0) {
-        Ok(v) => store(c, &a[1], v, event),
+        Ok(v) => {
+            if moved && !(v.is_empty() && !c.exists(&a[1])) {
+                // (whoever reads the record adds up in the order of its keys)
+                c.journals(vec![p.record(&a[0], &a[1])]);
+            }
+            store(c, &a[1], v, event)
+        }
         Err(e) => e,
     }
 }
@@ -495,6 +524,7 @@ fn zpop_first(
         } else {
             z.iter().take(k2).map(|(m, s)| (m.clone(), s)).collect()
         };
+        super::zset::fits(&picked, true, super::Room::of_write(c))?;
         crate::refuse::room(picked.len() * 200);
         let Ok(Some(z)) = c.zset_mut(k, false) else { continue };
         for (m, _) in &picked {
@@ -523,7 +553,10 @@ fn lpop_first(
             Ok(_) => continue,
             Err(e) => return Err(e),
         }
-        let k2 = n.min(c.list_of(k).ok().flatten().map_or(0, |l| l.len()));
+        let mut room = super::Room::of_write(c);
+        let Ok(Some(l)) = c.list_of(k) else { continue };
+        let k2 = n.min(l.len());
+        room.many(k2, super::list::bytes_of(l, k2, left))?;
         let mut out = Vec::with_capacity(k2);
         // (and the reply, which is made of them)
         crate::refuse::room(k2 * 64);

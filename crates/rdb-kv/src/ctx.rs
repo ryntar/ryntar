@@ -143,6 +143,9 @@ pub struct Ctx<'a> {
     pub custom_journal: bool,
     /// Called from a Lua script (SORT orders what it would leave unordered, as Redis does there).
     pub script: bool,
+    /// The keys it reads count as found or missing ones (`keyspace_hits`): not those a command looks at to change them, as in
+    /// Redis.
+    pub(crate) counts: bool,
     /// The script or the transaction has changed something: what the server is short of (memory under `maxmemory`, replicas)
     /// does not stop it in the middle any more, as in Redis.
     pub wrote: bool,
@@ -189,6 +192,7 @@ impl<'a> Ctx<'a> {
             retry_as: None,
             custom_journal: false,
             script: false,
+            counts: true,
             wrote: false,
             alone: false,
             leaves: false,
@@ -515,9 +519,12 @@ impl Ctx<'_> {
     }
 
     pub fn get(&mut self, key: &[u8]) -> Option<&Value> {
-        let kv = self.kv;
+        let (kv, counts) = (self.kv, self.counts);
         let hit = self.entry(key).map(|e| &*e.val);
         let st = &kv.stats;
+        if !counts {
+            return hit;
+        }
         if hit.is_some() {
             st.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         } else {

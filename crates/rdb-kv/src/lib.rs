@@ -379,7 +379,8 @@ pub struct Kv {
     /// The last primary of a view of [`Kv::sentinel`] that had one.
     last_primary: Mutex<Option<sentinel::Addr>>,
     sentinel_on: AtomicBool,
-    pub(crate) pub_fwd: std::sync::Once,
+    /// the thread that hands messages on to the other nodes is there
+    pub(crate) pub_fwd: AtomicBool,
     script_kill: AtomicBool,
     script_busy: AtomicBool,
     script_wrote: AtomicBool,
@@ -619,7 +620,7 @@ impl Kv {
             sentinel_view: RwLock::new(None),
             last_primary: Mutex::new(None),
             sentinel_on: AtomicBool::new(false),
-            pub_fwd: std::sync::Once::new(),
+            pub_fwd: AtomicBool::new(false),
             script_kill: AtomicBool::new(false),
             script_busy: AtomicBool::new(false),
             script_wrote: AtomicBool::new(false),
@@ -993,7 +994,7 @@ impl Kv {
                     Err(e) => return refused(e),
                 }
             }
-            let lk = if spec.flags & cmd::ALL != 0 {
+            let lk = if spec.whole(argv) {
                 self.db.lock_all()
             } else {
                 self.db.lock(spec.keys(argv).map(|i| argv[i].as_slice()))
@@ -2555,6 +2556,7 @@ fn apply(c: &mut Ctx, spec: &Spec, argv: &[Bytes]) -> Reply {
     log::read_failed();
     json::limit_paths(if c.loading { usize::MAX } else { cmd::max_reply() });
     num::reads_records(c.loading);
+    c.counts = !spec.write() || spec.flags & cmd::READS != 0;
     let mut r = if c.fed {
         fed(c, spec, argv)
     } else if c.loading {
