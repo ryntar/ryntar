@@ -1877,6 +1877,34 @@ fn wait_primary(c: &Cluster, alive: &[usize], what: &str) -> usize {
     }
 }
 
+/// The primary once another node may take its place: one without replicas, as in its first moments, says that it goes on
+/// alone, and is waited for.
+fn followed_primary(c: &Cluster) -> usize {
+    let p = wait_primary(c, &[0, 1, 2], "at the start");
+    let state = || {
+        let r = ureq::get(&format!("http://127.0.0.1:{}/_internal/state", c.ports[p]))
+            .set("x-ryntar-cluster-auth", "a secret of this test only")
+            .call()
+            .expect("the state");
+        serde_json::from_str::<J>(&r.into_string().unwrap()).unwrap()["meta"]["kv"]["primary"].clone()
+    };
+    let mut kept = Kept::default();
+    let end = Instant::now() + Duration::from_secs(60);
+    loop {
+        let _ = kept.ask(c.kv[p], &["SET", "probe", "1"]);
+        let has = kept.ask(c.kv[p], &["WAIT", "1", "1000"]);
+        let said = state();
+        if has.as_ref().is_ok_and(|n| n.starts_with(':') && n != ":0")
+            && said["history"].is_string()
+            && said["alone"].is_null()
+        {
+            return p;
+        }
+        assert!(Instant::now() < end, "no replica has the keys: {has:?} {said}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// What a writer was told: the values of its counter and the ids of its stream.
 type Acked = (Vec<u64>, Vec<String>);
 
@@ -1964,7 +1992,7 @@ fn redis_strings(port: u16, args: &[&str]) -> BTreeSet<String> {
 #[test]
 fn the_kv_module_fails_over_without_losing_acknowledged_writes() {
     let mut c = Cluster::start_with("kv", true);
-    let p = wait_primary(&c, &[0, 1, 2], "at the start");
+    let p = followed_primary(&c);
     // the others are replicas
     for i in (0..3).filter(|&i| i != p) {
         let r = redis(c.kv[i], &["SET", "x", "1"]).unwrap();
@@ -2371,7 +2399,7 @@ fn a_node_is_ready_once_it_has_the_keys() {
 #[test]
 fn a_kv_primary_that_was_frozen_acknowledges_no_lost_writes() {
     let c = Cluster::start_with("kvfrozen", true);
-    let p = wait_primary(&c, &[0, 1, 2], "at the start");
+    let p = followed_primary(&c);
     let signal = |s: &str| {
         // (the one of the shell: slim images have no program of this name)
         let ok = Command::new("sh")
@@ -3311,7 +3339,7 @@ fn a_dynamic_template_may_make_a_flattened_field() {
 #[test]
 fn a_kv_primary_that_leaves_loses_no_writes() {
     let mut c = Cluster::start_with("kvleave", true);
-    let p = wait_primary(&c, &[0, 1, 2], "at the start");
+    let p = followed_primary(&c);
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let w = writers(c.kv.clone(), stop.clone());
     std::thread::sleep(Duration::from_secs(1));
