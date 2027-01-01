@@ -270,7 +270,7 @@ PDF and office files come from people nobody knows, and reading them is much cod
 through a pipe to a process of its own, the same program started as `ryntar-server read-file`. It gets no environment, no
 data directory, no secret and no argument from the document; it has a limit of memory and of time, and what it answers is
 checked. A program that has the server as a library names such a program in `Config::read_files_with`; without it files are read in
-its own process. The reading code is Rust without `unsafe` of its own.
+its own process, where only the reading of a PDF ends when its time is over. The reading code is Rust without `unsafe` of its own.
 
 ## Policies of enrichment
 

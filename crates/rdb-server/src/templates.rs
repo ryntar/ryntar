@@ -1301,23 +1301,6 @@ impl Templates {
         }
     }
 
-    /// Whether any template sets a default or final pipeline (a pre-check the write paths run per request, so
-    /// it only looks at the keys of the settings and allocates nothing).
-    pub fn mentions_pipeline(&self) -> bool {
-        fn has(v: &J) -> bool {
-            match v {
-                J::Object(o) => o
-                    .iter()
-                    .any(|(k, x)| k.ends_with("default_pipeline") || k.ends_with("final_pipeline") || has(x)),
-                _ => false,
-            }
-        }
-        let new = self.index.values().chain(self.component.values());
-        let new = new.filter_map(|t| t.get("template")?.get("settings"));
-        let legacy = self.legacy.values().filter_map(|t| t.get("settings"));
-        new.chain(legacy).any(has)
-    }
-
     /// The body an index of this name is created with: the templates, then the request on top.
     /// A request to an index no template matches is returned unchanged.
     pub fn apply(&self, index: &str, request: &J) -> J {
@@ -1460,26 +1443,34 @@ mod tests {
         t
     }
 
+    /// The pipelines of an index that is not there yet are found by these names (see `ingest::has_pipeline`).
     #[test]
-    fn mentions_pipeline_finds_every_spelling() {
+    fn pipelines_are_found_in_every_spelling() {
         let with = |b: J| {
-            Templates {
-                index: [("t".to_string(), Arc::new(b))].into(),
-                ..Default::default()
-            }
-            .mentions_pipeline()
+            let mut t = Templates::default();
+            let mut all = json!({"index_patterns": ["a*"]});
+            all.as_object_mut().unwrap().extend(b.as_object().unwrap().clone());
+            t.put(Kind::Index, "t", all, false).unwrap();
+            let s = t.plain_settings("a1");
+            s.get("index.default_pipeline")
+                .or(s.get("index.final_pipeline"))
+                .cloned()
         };
-        assert!(with(json!({"template": {"settings": {"index.default_pipeline": "p"}}})));
-        assert!(with(
-            json!({"template": {"settings": {"index": {"final_pipeline": "p"}}}})
-        ));
-        assert!(with(json!({"template": {"settings": {"default_pipeline": "p"}}})));
-        assert!(!with(
-            json!({"_meta": {"note": "no default_pipeline here"}, "template": {"settings": {"a": 1}}})
-        ));
-        assert!(!with(
-            json!({"_meta": {"default_pipeline": "x"}, "template": {"mappings": {"properties": {"final_pipeline": {"type": "long"}}}}})
-        ));
+        let p = Some(json!("p"));
+        assert_eq!(
+            with(json!({"template": {"settings": {"index.default_pipeline": "p"}}})),
+            p
+        );
+        assert_eq!(
+            with(json!({"template": {"settings": {"index": {"final_pipeline": "p"}}}})),
+            p
+        );
+        assert_eq!(with(json!({"template": {"settings": {"default_pipeline": "p"}}})), p);
+        let other =
+            json!({"_meta": {"note": "no default_pipeline here"}, "template": {"settings": {"index.priority": 1}}});
+        assert_eq!(with(other), None);
+        let other = json!({"_meta": {"default_pipeline": "x"}, "template": {"mappings": {"properties": {"final_pipeline": {"type": "long"}}}}});
+        assert_eq!(with(other), None);
     }
 
     /// The body of a request as it is kept, or what it was refused with.

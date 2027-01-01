@@ -1,0 +1,254 @@
+# Names of time zones in English as Java has them (CLDR): before the tab what stands before "Standard Time" (S),
+# "Daylight Time" (D), "Summer Time" (U) or "Time" (T), then which of these there are, then the zone.
+Abidjan	DT	Africa/Abidjan
+Accra	DT	Africa/Accra
+Acre	SUT	America/Rio_Branco
+Addis Ababa	DT	Africa/Addis_Ababa
+Afghanistan	T	Asia/Kabul
+Alaska	DST	America/Anchorage
+Almaty	DT	Asia/Almaty
+Amazon	SUT	America/Manaus
+American Samoa	DST	Pacific/Pago_Pago
+Amman	DST	Asia/Amman
+Antananarivo	DT	Indian/Antananarivo
+Arabian	DST	Asia/Riyadh
+Argentina	SUT	America/Argentina/Buenos_Aires
+Armenia	SUT	Asia/Yerevan
+Asmara	DT	Africa/Asmara
+Atlantic	DST	America/Halifax
+Australian Central	DST	Australia/Adelaide
+Australian Central Western	DST	Australia/Eucla
+Australian Eastern	DST	Australia/Sydney
+Australian Western	DST	Australia/Perth
+Azerbaijan	SUT	Asia/Baku
+Azores	SUT	Atlantic/Azores
+Bamako	DT	Africa/Bamako
+Bangkok	DT	Asia/Bangkok
+Bangladesh	SUT	Asia/Dhaka
+Bangui	DT	Africa/Bangui
+Banjul	DT	Africa/Banjul
+Bhutan	T	Asia/Thimphu
+Bishkek	DT	Asia/Bishkek
+Bissau	DT	Africa/Bissau
+Blantyre	DT	Africa/Blantyre
+Bolivia	T	America/La_Paz
+Bougainville	DST	Pacific/Bougainville
+Brasilia	SUT	America/Sao_Paulo
+Brazzaville	DT	Africa/Brazzaville
+Brunei	DT	Asia/Brunei
+Bujumbura	DT	Africa/Bujumbura
+Canton Island	DT	Pacific/Enderbury
+Cape Verde	SUT	Atlantic/Cape_Verde
+Caracas	DT	America/Caracas
+Cayenne	DT	America/Cayenne
+Central	DST	America/Chicago
+Central Africa	T	Africa/Maputo
+Central European	SUT	Europe/Paris
+Central Indonesia	T	Asia/Makassar
+Chagos Archipelago	DT	Indian/Chagos
+Chamorro	S	Pacific/Guam
+Chatham	DST	Pacific/Chatham
+Chile	SUT	America/Santiago
+China	DST	Asia/Shanghai
+Christmas Island	DT	Indian/Christmas
+Chuuk	DT	Pacific/Chuuk
+Cocos Islands	T	Asia/Yangon
+Cocos Islands	D	Indian/Cocos
+Colombia	SUT	America/Bogota
+Colombo	DT	Asia/Colombo
+Comoros	DT	Indian/Comoro
+Conakry	DT	Africa/Conakry
+Cook Islands	SUT	Pacific/Rarotonga
+Coordinated Universal	T	Etc/UTC
+Coyhaique	DST	America/Coyhaique
+Cuba	DST	America/Havana
+Dakar	DT	Africa/Dakar
+Damascus	DST	Asia/Damascus
+Danmarkshavn	DT	America/Danmarkshavn
+Dar es Salaam	DT	Africa/Dar_es_Salaam
+Davis	DT	Antarctica/Davis
+Dawson	DT	America/Dawson
+Dili	DT	Asia/Dili
+Djibouti	DT	Africa/Djibouti
+Douala	DT	Africa/Douala
+Dubai	DT	Asia/Dubai
+Dumont d’Urville	T	Antarctica/DumontDUrville
+Dumont d’Urville Station	DT	Antarctica/DumontDUrville
+Dushanbe	DT	Asia/Dushanbe
+East Africa	T	Africa/Asmara
+Easter Island	SUT	Pacific/Easter
+Eastern	DST	America/New_York
+Eastern European	SUT	Europe/Athens
+Eastern Indonesia	T	Asia/Jayapura
+Ecuador	T	America/Guayaquil
+Fakaofo	DT	Pacific/Fakaofo
+Falkland Islands	SUT	Atlantic/Stanley
+Fernando de Noronha	SUT	America/Noronha
+Fiji	SUT	Pacific/Fiji
+Freetown	DT	Africa/Freetown
+French Guiana	T	America/Cayenne
+French Southern & Antarctic	T	Indian/Kerguelen
+Funafuti	DT	Pacific/Funafuti
+Gaborone	DT	Africa/Gaborone
+Galapagos	T	Pacific/Galapagos
+Galápagos Islands	DT	Pacific/Galapagos
+Gambier	DT	Pacific/Gambier
+Georgia	SUT	Asia/Tbilisi
+Gilbert Islands	T	Pacific/Wallis
+Greenland	SUT	America/Nuuk
+Greenwich Mean	T	Africa/Abidjan
+Guadalcanal	DT	Pacific/Guadalcanal
+Guam	DT	Pacific/Guam
+Guayaquil	DT	America/Guayaquil
+Gulf	S	Asia/Dubai
+Guyana	DT	America/Guyana
+Harare	DT	Africa/Harare
+Hawaii-Aleutian	DT	America/Adak
+Hawaii-Aleutian	S	Pacific/Honolulu
+Ho Chi Minh City	DT	Asia/Ho_Chi_Minh
+Hong Kong	SUT	Asia/Hong_Kong
+Honolulu	DT	Pacific/Honolulu
+India	S	Asia/Kolkata
+Indian Ocean	T	Indian/Chagos
+Indochina	T	Asia/Bangkok
+Iran	DST	Asia/Tehran
+Irkutsk	SUT	Asia/Irkutsk
+Israel	DST	Asia/Jerusalem
+Jakarta	DT	Asia/Jakarta
+Japan	DST	Asia/Tokyo
+Jayapura	DT	Asia/Jayapura
+Johannesburg	DT	Africa/Johannesburg
+Juba	DT	Africa/Juba
+Kabul	DT	Asia/Kabul
+Kamchatka	SUT	Asia/Kamchatka
+Kampala	DT	Africa/Kampala
+Kathmandu	DT	Asia/Kathmandu
+Kazakhstan	T	Asia/Almaty
+Kerguelen Islands	DT	Indian/Kerguelen
+Khartoum	DT	Africa/Khartoum
+Khovd	SUT	Asia/Hovd
+Kigali	DT	Africa/Kigali
+Kinshasa	DT	Africa/Kinshasa
+Kiritimati	DT	Pacific/Kiritimati
+Kolkata	DT	Asia/Kolkata
+Korean	DST	Asia/Seoul
+Kosrae	DT	Pacific/Kosrae
+Kostanay	DT	Asia/Qostanay
+Krasnoyarsk	SUT	Asia/Krasnoyarsk
+Kuala Lumpur	DT	Asia/Kuala_Lumpur
+Kuching	DT	Asia/Kuching
+Kwajalein Atoll	DT	Pacific/Kwajalein
+Kyrgyzstan	T	Asia/Bishkek
+La Paz	DT	America/La_Paz
+Lagos	DT	Africa/Lagos
+Libreville	DT	Africa/Libreville
+Line Islands	T	Pacific/Kiritimati
+Lomé	DT	Africa/Lome
+Lord Howe	DST	Australia/Lord_Howe
+Luanda	DT	Africa/Luanda
+Lubumbashi	DT	Africa/Lubumbashi
+Lusaka	DT	Africa/Lusaka
+Magadan	SUT	Asia/Magadan
+Mahé	DT	Indian/Mahe
+Majuro	DT	Pacific/Majuro
+Makassar	DT	Asia/Makassar
+Malabo	DT	Africa/Malabo
+Malaysia	T	Asia/Kuala_Lumpur
+Maldives	DT	Indian/Maldives
+Maputo	DT	Africa/Maputo
+Marquesas	T	Pacific/Marquesas
+Marquesas Islands	DT	Pacific/Marquesas
+Marshall Islands	T	Pacific/Kwajalein
+Maseru	DT	Africa/Maseru
+Mauritius	SUT	Indian/Mauritius
+Mawson	T	Antarctica/Mawson
+Mawson Station	DT	Antarctica/Mawson
+Mayotte	DT	Indian/Mayotte
+Mbabane	DT	Africa/Mbabane
+Mexican Pacific	DST	America/Mazatlan
+Mogadishu	DT	Africa/Mogadishu
+Monrovia	DT	Africa/Monrovia
+Moscow	SUT	Europe/Moscow
+Mountain	DST	America/Denver
+Muscat	DT	Asia/Muscat
+Myanmar	T	Asia/Rangoon
+Nairobi	DT	Africa/Nairobi
+Nauru	DT	Pacific/Nauru
+Nepal	T	Asia/Kathmandu
+New Caledonia	SUT	Pacific/Noumea
+New Zealand	DST	Pacific/Auckland
+Newfoundland	DST	America/St_Johns
+Niamey	DT	Africa/Niamey
+Niue	DT	Pacific/Niue
+Norfolk Island	DST	Pacific/Norfolk
+Nouakchott	DT	Africa/Nouakchott
+N’Djamena	DT	Africa/Ndjamena
+Omsk	SUT	Asia/Omsk
+Ouagadougou	DT	Africa/Ouagadougou
+Pacific	DST	America/Los_Angeles
+Pakistan	SUT	Asia/Karachi
+Palau	DT	Pacific/Palau
+Palmer Land	DST	Antarctica/Palmer
+Papua New Guinea	T	Pacific/Chuuk
+Paraguay	SUT	America/Asuncion
+Paramaribo	DT	America/Paramaribo
+Peru	SUT	America/Lima
+Philippine	SUT	Asia/Manila
+Phnom Penh	DT	Asia/Phnom_Penh
+Phoenix Islands	T	Pacific/Enderbury
+Pitcairn	T	Pacific/Pitcairn
+Pitcairn Islands	DT	Pacific/Pitcairn
+Pohnpei	DT	Pacific/Pohnpei
+Pontianak	DT	Asia/Pontianak
+Port Moresby	DT	Pacific/Port_Moresby
+Porto-Novo	DT	Africa/Porto-Novo
+Punta Arenas	DST	America/Punta_Arenas
+Reykjavik	DT	Atlantic/Reykjavik
+Rothera	T	Antarctica/Rothera
+Rothera Station	DT	Antarctica/Rothera
+Réunion	DT	Indian/Reunion
+Saipan	DT	Pacific/Saipan
+Samara	SUT	Europe/Samara
+Samoa	DST	Pacific/Apia
+Seychelles	T	Indian/Mahe
+Showa Station	DT	Antarctica/Syowa
+Singapore	DST	Asia/Singapore
+Solomon Islands	T	Pacific/Guadalcanal
+South Africa	S	Africa/Johannesburg
+South Georgia	DT	Atlantic/South_Georgia
+St. Helena	DT	Atlantic/St_Helena
+St. Pierre & Miquelon	DST	America/Miquelon
+Suriname	T	America/Paramaribo
+Syowa	T	Antarctica/Syowa
+Tahiti	DT	Pacific/Tahiti
+Taiwan	DST	Asia/Taipei
+Tajikistan	T	Asia/Dushanbe
+Tarawa	DT	Pacific/Tarawa
+Thimphu	DT	Asia/Thimphu
+Timor-Leste	T	Asia/Dili
+Tokelau	T	Pacific/Fakaofo
+Tonga	SUT	Pacific/Tongatapu
+Turkmenistan	SUT	Asia/Ashgabat
+Tuvalu	T	Pacific/Funafuti
+Türkiye	SUT	Europe/Istanbul
+Ulaanbaatar	SUT	Asia/Ulaanbaatar
+Uruguay	SUT	America/Montevideo
+Uzbekistan	SUT	Asia/Tashkent
+Vanuatu	SUT	Pacific/Efate
+Venezuela	T	America/Caracas
+Vientiane	DT	Asia/Vientiane
+Vladivostok	SUT	Asia/Vladivostok
+Vostok	T	Antarctica/Vostok
+Vostok Station	DT	Antarctica/Vostok
+Wake Island	DT	Pacific/Wake
+Wallis & Futuna	DT	Pacific/Wallis
+West Africa	T	Africa/Lagos
+Western European	SUT	Atlantic/Canary
+Western Indonesia	T	Asia/Jakarta
+Whitehorse	DT	America/Whitehorse
+Windhoek	DT	Africa/Windhoek
+Yakutsk	SUT	Asia/Yakutsk
+Yangon	DT	Asia/Yangon
+Yekaterinburg	SUT	Asia/Yekaterinburg
+Yukon	T	America/Dawson
+Ürümqi	DST	Asia/Urumqi

@@ -8,7 +8,6 @@ use rdb_common::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::collections::HashMap;
 
 use crate::error::{EsError, EsResult};
-use regex::Regex;
 use serde_json::{json, Value as J};
 
 const LIBRARY: &[(&str, &str)] = &[
@@ -136,7 +135,7 @@ pub struct Grok {
 }
 
 /// The patterns with the names of fields of the Elastic Common Schema.
-pub const ECS_V1: [(&str, &str); 2] = [
+const ECS_V1: [(&str, &str); 2] = [
     ("SYSLOGPROG", r"%{PROG:process.name}(?:\[%{POSINT:process.pid:int}\])?"),
     (
         "SYSLOGFACILITY",
@@ -155,10 +154,190 @@ const MAX_CAPTURES: usize = 1_000;
 /// How deep patterns may stand inside one another.
 const MAX_DEPTH: usize = 100;
 
+/// The patterns that a processor defines itself.
+#[derive(Default)]
+pub struct Definitions<'a> {
+    all: Option<&'a serde_json::Map<String, J>>,
+    /// whether those of [`ECS_V1`] stand for the ones of the library
+    ecs: bool,
+    /// of them all: they may be megabytes, and every pattern of a processor is looked up with them
+    digest: std::cell::OnceCell<Vec<u8>>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// how often the definitions of a processor were read as a whole
+    pub static DIGESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl<'a> Definitions<'a> {
+    pub fn new(all: &'a serde_json::Map<String, J>) -> Self {
+        Definitions {
+            all: Some(all),
+            ..Default::default()
+        }
+    }
+    pub fn of(cfg: &'a J) -> Self {
+        Definitions {
+            all: cfg["pattern_definitions"].as_object(),
+            ecs: cfg["ecs_compatibility"] == "v1",
+            ..Default::default()
+        }
+    }
+    fn get(&self, name: &str) -> Option<std::borrow::Cow<'a, str>> {
+        let of_ecs = || Some(ECS_V1.iter().filter(|_| self.ecs).find(|e| e.0 == name)?.1.into());
+        match self.all.and_then(|a| a.get(name)) {
+            Some(J::String(s)) => Some(s.as_str().into()),
+            Some(v) => Some(crate::ingest::text(v).into()),
+            None => of_ecs(),
+        }
+    }
+    fn digest(&self) -> &[u8] {
+        self.digest.get_or_init(|| {
+            use sha2::Digest;
+            let Some(all) = self.all.filter(|a| !a.is_empty()) else {
+                return Vec::new();
+            };
+            #[cfg(test)]
+            DIGESTS.set(DIGESTS.get() + 1);
+            let mut h = sha2::Sha256::new();
+            let mut add = |s: &str| {
+                h.update((s.len() as u64).to_le_bytes());
+                h.update(s);
+            };
+            for (k, v) in all {
+                add(k);
+                match v {
+                    J::String(s) => add(s),
+                    v => add(&crate::ingest::text(v)),
+                }
+            }
+            h.finalize().to_vec()
+        })
+    }
+}
+
+/// An expression of Oniguruma with the syntax of Ruby, as Elasticsearch reads the patterns, as one of the `regex` crate.
+/// `^` and `$` are the ends of lines, `m` lets the dot take a line break, `\w`, `\d` and `\s` are of ASCII and a class
+/// like `[:alpha:]` is not; `(?<name>...)` captures into the field of that name.
+fn of_ruby(pattern: &str, captures: &mut Vec<Capture>) -> Result<String, String> {
+    let name = |s: &str| {
+        let end = s.find('>')?;
+        let of = |c: char| c.is_ascii_alphanumeric() || "_.[]@".contains(c);
+        let ok = s[..end].chars().all(of) && s.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_');
+        ok.then_some(end)
+    };
+    let mut out = String::with_capacity(pattern.len() + 64);
+    out.push_str("(?m)");
+    let (mut rest, mut class, mut named) = (pattern, 0usize, 0);
+    while let Some(c) = rest.chars().next() {
+        rest = &rest[c.len_utf8()..];
+        match c {
+            '\\' => {
+                let Some(e) = rest.chars().next() else {
+                    out.push(c);
+                    break;
+                };
+                rest = &rest[e.len_utf8()..];
+                let of = match e.to_ascii_lowercase() {
+                    'w' => "0-9A-Za-z_",
+                    'd' => "0-9",
+                    's' => r"\t-\r ",
+                    'h' => "0-9A-Fa-f",
+                    _ => "",
+                };
+                match e {
+                    'w' | 'd' | 's' | 'h' if class > 0 => out.push_str(of),
+                    'w' | 'd' | 's' | 'h' => out.extend(["[", of, "]"]),
+                    // (a class in a class is one in both)
+                    'W' | 'D' | 'S' | 'H' => out.extend(["[^", of, "]"]),
+                    'Z' if class == 0 => out.push_str(r"(?:\n?\z)"),
+                    e => out.extend([c, e]),
+                }
+            }
+            '[' if class > 0 && rest.starts_with(':') => {
+                let of = rest[1..].split_once(":]").map(|(name, after)| {
+                    let (not, name) = name.strip_prefix('^').map_or(("", name), |n| ("^", n));
+                    let of = match name {
+                        "alpha" => r"\p{Alphabetic}",
+                        "digit" => r"\p{Nd}",
+                        "alnum" => r"\p{Alphabetic}\p{Nd}",
+                        "upper" => r"\p{Uppercase}",
+                        "lower" => r"\p{Lowercase}",
+                        "space" => r"\s",
+                        "word" => r"\w",
+                        _ => "",
+                    };
+                    (not, of, after)
+                });
+                match of.filter(|o| !o.1.is_empty()) {
+                    Some((not, of, after)) => {
+                        out.extend(["[", not, of, "]"]);
+                        rest = after;
+                    }
+                    None => match rest.find(":]") {
+                        Some(end) => {
+                            out.push('[');
+                            out.push_str(&rest[..end + 2]);
+                            rest = &rest[end + 2..];
+                        }
+                        None => {
+                            class += 1;
+                            out.push('[');
+                        }
+                    },
+                }
+            }
+            '[' => {
+                class += 1;
+                out.push('[');
+                for first in ['^', ']'] {
+                    if let Some(r) = rest.strip_prefix(first) {
+                        out.push_str(if first == '^' { "^" } else { r"\]" });
+                        rest = r;
+                    }
+                }
+            }
+            ']' if class > 0 => {
+                class -= 1;
+                out.push(']');
+            }
+            '(' if class == 0 && rest.starts_with('?') => {
+                let after = &rest[1..];
+                if let Some(end) = after.strip_prefix('<').and_then(name) {
+                    let group = format!("n{named}");
+                    named += 1;
+                    out.push_str(&format!("(?P<{group}>"));
+                    captures.push(Capture {
+                        group,
+                        field: after[1..=end].to_string(),
+                        typ: None,
+                    });
+                    rest = &after[end + 2..];
+                    continue;
+                }
+                out.push('(');
+                let n = after.find([':', ')']).unwrap_or(0);
+                let flags = &after[..n];
+                if n > 0 && flags.bytes().all(|b| b.is_ascii_alphabetic() || b == b'-') {
+                    if !flags.bytes().all(|b| b"imx-".contains(&b)) {
+                        return Err("undefined group option".into());
+                    }
+                    out.push('?');
+                    out.push_str(&flags.replace('m', "s"));
+                    rest = &after[n..];
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    Ok(out)
+}
+
 /// Expands `%{...}` references into a regex; `stack` holds the patterns being expanded (to find cycles).
 fn expand(
     pattern: &str,
-    custom: &HashMap<String, String>,
+    custom: &Definitions,
     captures: &mut Vec<Capture>,
     stack: &mut Vec<String>,
 ) -> Result<String, String> {
@@ -185,10 +364,8 @@ fn expand(
         let name = parts.next().unwrap_or_default();
         let field = parts.next();
         let typ = parts.next();
-        let body = custom
-            .get(name)
-            .map(String::as_str)
-            .or_else(|| library().get(name).copied())
+        let body = (custom.get(name))
+            .or_else(|| library().get(name).map(|b| (*b).into()))
             .ok_or_else(|| format!("Unable to find pattern [{name}] in Grok's pattern dictionary"))?;
         if stack.iter().any(|s| s == name) {
             return Err(format!("circular reference detected: {}->{name}", stack.join("->")));
@@ -197,7 +374,7 @@ fn expand(
             return Err(too_deep());
         }
         stack.push(name.to_string());
-        let inner = expand(body, custom, captures, stack)?;
+        let inner = expand(&body, custom, captures, stack)?;
         stack.pop();
         if out.len() + inner.len() > MAX_EXPANDED_LEN || captures.len() >= MAX_CAPTURES {
             return Err(format!(
@@ -291,17 +468,13 @@ pub fn shrink(bytes: usize) -> usize {
 }
 
 impl Grok {
-    pub fn compile(pattern: &str, custom: &HashMap<String, String>) -> Result<Arc<Grok>, String> {
-        // (a digest: the definitions may be megabytes, and every pattern of a pipeline has them)
+    pub fn compile(pattern: &str, custom: &Definitions) -> Result<Arc<Grok>, String> {
         let key = {
             use sha2::Digest;
-            let mut c: Vec<_> = custom.iter().collect();
-            c.sort();
             let mut h = sha2::Sha256::new();
-            for s in std::iter::once(pattern).chain(c.iter().flat_map(|(k, v)| [k.as_str(), v.as_str()])) {
-                h.update((s.len() as u64).to_le_bytes());
-                h.update(s);
-            }
+            h.update([u8::from(custom.ecs)]);
+            h.update(custom.digest());
+            h.update(pattern);
             crate::s3::hex(&h.finalize())
         };
         let cache = &*COMPILED;
@@ -309,22 +482,8 @@ impl Grok {
             return Ok(g);
         }
         let mut captures = Vec::new();
-        let mut text = expand(pattern, custom, &mut captures, &mut Vec::new())?;
-        // Oniguruma's `(?<name>...)` is the regex crate's `(?P<name>...)`
-        let named = Regex::new(r"\(\?<([A-Za-z_][A-Za-z0-9_.\[\]@]*)>").map_err(|e| e.to_string())?;
-        let mut extra = Vec::new();
-        text = named
-            .replace_all(&text, |c: &regex::Captures| {
-                let group = format!("n{}", extra.len());
-                extra.push(Capture {
-                    group: group.clone(),
-                    field: c[1].to_string(),
-                    typ: None,
-                });
-                format!("(?P<{group}>")
-            })
-            .into_owned();
-        captures.extend(extra);
+        let text = expand(pattern, custom, &mut captures, &mut Vec::new())?;
+        let text = of_ruby(&text, &mut captures)?;
         if captures.len() > MAX_CAPTURES {
             return Err(format!(
                 "grok pattern has more than the limit of [{MAX_CAPTURES}] captures"
@@ -360,7 +519,7 @@ impl Grok {
         };
         let all = || {
             check_definitions(defs)?;
-            let custom = crate::ingest::grok_definitions(cfg);
+            let custom = Definitions::new(defs);
             let of = |p: &J| match p.as_str() {
                 Some(p) => Grok::compile(p, &custom),
                 None => Err(no_text(
@@ -451,7 +610,7 @@ impl Grok {
 
 #[cfg(test)]
 mod tests {
-    use super::Grok;
+    use super::{Definitions, Grok};
 
     #[test]
     fn patterns_with_large_tables_stay_compiled() {
@@ -472,23 +631,26 @@ mod tests {
 
     #[test]
     fn exponential_definitions_rejected() {
-        let mut custom = std::collections::HashMap::new();
+        let mut custom = serde_json::Map::new();
         for i in 0..40 {
-            custom.insert(format!("P{i}"), format!("%{{P{n}}}%{{P{n}}}", n = i + 1));
+            custom.insert(format!("P{i}"), format!("%{{P{n}}}%{{P{n}}}", n = i + 1).into());
         }
-        custom.insert("P40".to_string(), "a".to_string());
-        assert!(Grok::compile("%{P0}", &custom).is_err());
+        custom.insert("P40".to_string(), "a".into());
+        assert!(Grok::compile("%{P0}", &Definitions::new(&custom)).is_err());
     }
 
     #[test]
     fn a_long_chain_of_definitions_is_rejected() {
-        let mut custom = std::collections::HashMap::new();
+        let mut custom = serde_json::Map::new();
         for i in 0..100_000 {
-            custom.insert(format!("P{i}"), format!("%{{P{}}}", i + 1));
+            custom.insert(format!("P{i}"), format!("%{{P{}}}", i + 1).into());
         }
-        custom.insert("P100000".to_string(), "a".to_string());
-        assert!(Grok::compile("%{P0}", &custom).err().unwrap().contains("nested deeper"));
-        assert!(Grok::compile("%{P99950}", &custom).is_ok());
+        custom.insert("P100000".to_string(), "a".into());
+        assert!(Grok::compile("%{P0}", &Definitions::new(&custom))
+            .err()
+            .unwrap()
+            .contains("nested deeper"));
+        assert!(Grok::compile("%{P99950}", &Definitions::new(&custom)).is_ok());
     }
 
     #[test]

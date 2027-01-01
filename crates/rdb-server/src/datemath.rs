@@ -57,9 +57,25 @@ pub fn parse_zone(z: &str) -> Option<i64> {
 
 // ------------------------------------------------------------------ calendar
 
-/// Milliseconds since the epoch of midnight of a civil date.
+/// Milliseconds since the epoch of midnight of a civil date; past the ends of a long it goes on from the other one, as
+/// Elasticsearch does.
 pub fn civil_ms(y: i64, m: i64, d: i64) -> i64 {
-    days_from_civil(y, m, d) * DAY
+    days_from_civil(y, m, d).wrapping_mul(DAY)
+}
+
+/// How many whole months lie between two times of a clock, each a day (since 1970-01-01) and the time of that day, as
+/// java.time counts them: a last day that is not over is none, and a month is over on the day of the number it began on.
+pub fn months_between(from: (i64, i128), to: (i64, i128)) -> i64 {
+    let last = match to.0.cmp(&from.0) {
+        std::cmp::Ordering::Greater if to.1 < from.1 => to.0 - 1,
+        std::cmp::Ordering::Less if to.1 > from.1 => to.0 + 1,
+        _ => to.0,
+    };
+    let of = |day: i64| {
+        let (y, m, d) = civil_from_days(day);
+        (y * 12 + m) * 32 + d
+    };
+    (of(last) - of(from.0)) / 32
 }
 
 /// (year, month, day, milliseconds into the day) of a timestamp.
@@ -236,12 +252,20 @@ pub fn parse_default(s: &str) -> Option<i64> {
     Some(p.local - p.offset.unwrap_or(0))
 }
 
-/// As [`parse_default`], or with a blank in the place of the `T`: a date of SQL.
+/// A date of SQL: a whole day, with a `T` or a blank before a time of hours and minutes at least.
 pub fn parse_sql(s: &str) -> Option<i64> {
-    parse_default(s).or_else(|| {
-        let p = parse_iso_with(s, b' ')?;
-        Some(p.local - p.offset.unwrap_or(0))
-    })
+    let p = parse_iso(s).or_else(|| parse_iso_with(s, b' '))?;
+    let short = match p.unit {
+        Unit::Year | Unit::Month | Unit::Hour => true,
+        Unit::Day => s.ends_with(['T', ' ']),
+        // (an offset has its minutes)
+        _ => s
+            .len()
+            .checked_sub(3)
+            .and_then(|i| s.as_bytes().get(i))
+            .is_some_and(|c| b"+-".contains(c)),
+    };
+    (!short).then(|| p.local - p.offset.unwrap_or(0))
 }
 
 /// `epoch_millis`, or `epoch_second` (`scale` 1000): with a fraction, too.
@@ -362,8 +386,29 @@ pub fn zone_of(name: &str) -> Option<crate::tz::Zone> {
         "WET" | "WEST" => "Europe/Lisbon",
         "BST" => "Europe/London",
         "MSK" => "Europe/Moscow",
-        "JST" => "Asia/Tokyo",
+        "JST" | "JDT" | "JT" => "Asia/Tokyo",
         "HST" => "Pacific/Honolulu",
+        "HAST" | "HADT" | "HAT" => "America/Adak",
+        "AKST" | "AKDT" | "AKT" => "America/Anchorage",
+        "AST" | "ADT" | "AT" => "America/Halifax",
+        "NST" | "NDT" | "NT" => "America/St_Johns",
+        "ACST" | "ACDT" | "ACT" => "Australia/Adelaide",
+        "AEST" | "AEDT" | "AET" => "Australia/Sydney",
+        "AWST" | "AWDT" | "AWT" => "Australia/Perth",
+        "NZST" | "NZDT" | "NZT" => "Pacific/Auckland",
+        "SST" => "Pacific/Pago_Pago",
+        "ChST" => "Pacific/Guam",
+        "KST" | "KDT" | "KT" => "Asia/Seoul",
+        "HKT" | "HKST" => "Asia/Hong_Kong",
+        "PKT" | "PKST" => "Asia/Karachi",
+        "IDT" | "IT" => "Asia/Jerusalem",
+        "WIB" => "Asia/Jakarta",
+        "WITA" => "Asia/Makassar",
+        "WIT" => "Asia/Jayapura",
+        "CAT" => "Africa/Maputo",
+        "EAT" => "Africa/Nairobi",
+        "WAT" => "Africa/Lagos",
+        "SAST" => "Africa/Johannesburg",
         other => other,
     };
     crate::tz::Zone::parse(id)
@@ -1079,6 +1124,17 @@ mod tests {
         }
         assert_eq!(parse_default(s), None);
         assert_eq!(parse_sql(s), Some(ms("2026-01-01T10:00:00Z")));
+        assert_eq!(parse_sql("2026-01-01"), Some(ms("2026-01-01T00:00:00Z")));
+        for s in [
+            "2026",
+            "2026-01",
+            "2026-01-01T",
+            "2026-01-01T10",
+            "2026-01-01T10:00+02",
+            "1577934245678",
+        ] {
+            assert_eq!(parse_sql(s), None, "{s}");
+        }
         // (documents of older versions)
         assert_eq!(
             parse_as_before(s, "strict_date_optional_time"),

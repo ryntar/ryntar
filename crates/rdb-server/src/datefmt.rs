@@ -188,7 +188,12 @@ pub fn print_nanos(items: &[Item], utc: i64, rest: u32, zone: &Zone) -> String {
     let since_sunday = |day: i64| (of_week(day) + 1) % 7;
     let off = zone.offset_at(utc);
     let (sign, abs) = (if off < 0 { '-' } else { '+' }, off.abs());
-    let (oh, om) = (abs / 3_600_000, abs / 60_000 % 60);
+    let (oh, om, os) = (abs / 3_600_000, abs / 60_000 % 60, abs / 1000 % 60);
+    let seconds = |colon: bool, there: bool| match (there && os > 0, colon) {
+        (false, _) => String::new(),
+        (_, true) => format!(":{os:02}"),
+        _ => format!("{os:02}"),
+    };
     let mut out = String::new();
     for item in items {
         let (c, n, pad) = match item {
@@ -268,14 +273,14 @@ pub fn print_nanos(items: &[Item], utc: i64, rest: u32, zone: &Zone) -> String {
             'A' => num(in_day),
             'N' => num(in_day * 1_000_000 + rest),
             'X' if off == 0 => "Z".into(),
-            'X' | 'x' => offset(n == 3 || n == 5, n == 1),
+            'X' | 'x' => offset(n == 3 || n == 5, n == 1) + &seconds(n == 5, n > 3),
             'Z' if n < 4 => offset(false, false),
             'Z' if n == 5 && off == 0 => "Z".into(),
-            'Z' if n == 5 => offset(true, false),
+            'Z' if n == 5 => offset(true, false) + &seconds(true, true),
             'O' | 'Z' if off == 0 => "GMT".into(),
-            'O' if n == 1 && om == 0 => format!("GMT{sign}{oh}"),
-            'O' if n == 1 => format!("GMT{sign}{oh}:{om:02}"),
-            'O' | 'Z' => format!("GMT{}", offset(true, false)),
+            'O' if n == 1 && om == 0 && os == 0 => format!("GMT{sign}{oh}"),
+            'O' if n == 1 => format!("GMT{sign}{oh}:{om:02}{}", seconds(true, true)),
+            'O' | 'Z' => format!("GMT{}{}", offset(true, false), seconds(true, true)),
             'z' | 'v' | 'V' => zone_name(c, n, utc, zone),
             ISO_YEAR..=ISO_DAY => {
                 // (the year of a week is that of its Thursday)
@@ -511,6 +516,25 @@ fn offset(s: &str, c: char, n: usize) -> Option<(i64, usize)> {
     (m < 60 && sec < 60 && ms <= 18 * 3_600_000).then_some((sign * ms, at))
 }
 
+/// The zone whose whole English name a text begins with, and how long that name is.
+fn whole_name(s: &str) -> Option<(&'static str, usize)> {
+    const ENDS: [(char, &str); 4] = [
+        ('S', " Standard Time"),
+        ('D', " Daylight Time"),
+        ('U', " Summer Time"),
+        ('T', " Time"),
+    ];
+    let lines = include_str!("zonenames.txt").lines().filter(|l| !l.starts_with('#'));
+    let found = lines.filter_map(|l| {
+        let mut parts = l.split('\t');
+        let (place, kinds, id) = (parts.next()?, parts.next()?, parts.next()?);
+        let rest = s.strip_prefix(place)?;
+        let end = ENDS.iter().find(|(k, e)| kinds.contains(*k) && rest.starts_with(e))?;
+        Some((id, place.len() + end.1.len()))
+    });
+    found.max_by_key(|f| f.1)
+}
+
 /// A zone at the start of a text: the length of its name, too.
 fn zone_in(s: &str, c: char, n: usize, how: Widths) -> Option<(Zone, usize)> {
     if how != Widths::Exact {
@@ -523,6 +547,13 @@ fn zone_in(s: &str, c: char, n: usize, how: Widths) -> Option<(Zone, usize)> {
     if !matches!(c, 'z' | 'v' | 'V') {
         return offset(s, c, n).map(|(ms, len)| (Zone::Fixed(ms), len));
     }
+    // (four letters: the whole name, or that of the place)
+    let whole = n == 4 && c != 'V';
+    if whole {
+        if let Some((id, len)) = whole_name(s) {
+            return Some((Zone::parse(id)?, len));
+        }
+    }
     let part = |c: char| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '+' | '-' | ':');
     let len = s.find(|c| !part(c)).unwrap_or(s.len());
     let name = &s[..len];
@@ -530,6 +561,9 @@ fn zone_in(s: &str, c: char, n: usize, how: Widths) -> Option<(Zone, usize)> {
         // (Java has no short names here, and an offset has its colon)
         true if name.starts_with(['+', '-']) && !name.contains(':') => return None,
         true => Zone::written(name),
+        // (`EST` and the like are short ones)
+        false if whole && matches!(name, "EST" | "MST" | "HST") => None,
+        false if whole && !matches!(name, "UTC" | "GMT" | "UT" | "Z") => Zone::parse(name),
         false => crate::datemath::zone_of(name),
     }?;
     // (names are told by their case)
@@ -634,6 +668,10 @@ pub struct Moment {
     pub rest: u32,
     pub zone: Option<Zone>,
     pub unit: Unit,
+    /// how exactly the text says the day, with the year it is in
+    pub day: Option<Unit>,
+    /// whether it has a time of the day
+    pub clock: bool,
 }
 
 /// Reads a whole text; `year`: the one of a text that has none.
@@ -751,6 +789,13 @@ fn moment(r: &Read, default_year: i64) -> Option<Moment> {
     } else {
         None
     };
+    let whole = match (r.of('g'), r.of(ISO_YEAR), r.of('Y').filter(|_| year.is_none())) {
+        (Some(_), ..) => true,
+        (_, Some(_), _) => r.of(ISO_WEEK).is_some() && r.of(ISO_DAY).is_some(),
+        (.., Some(_)) => r.of('w').is_some() && r.of('e').is_some(),
+        _ => year.is_some(),
+    };
+    let exact = (day.is_some() && whole).then_some(unit);
     // the time of the day
     let half = r.of('a');
     let from_twelve = |h: i64| match (half, r.of('B')) {
@@ -809,6 +854,8 @@ fn moment(r: &Read, default_year: i64) -> Option<Moment> {
         },
         zone: r.zone.clone(),
         unit,
+        day: exact,
+        clock: time.is_some(),
     })
 }
 
@@ -873,6 +920,17 @@ mod tests {
         assert_eq!(
             there("X XX XXX XXXX XXXXX x Z ZZZZ ZZZZZ O OOOO z VV"),
             "-04 -0400 -04:00 -0400 -04:00 -04 -0400 GMT-04:00 -04:00 GMT-4 GMT-04:00 EDT America/New_York"
+        );
+        // (the seconds of an offset are only for the letters that have room for them)
+        let odd = Zone::Fixed(3_723_000);
+        let odd = print(
+            &items("X XX XXX XXXX XXXXX xxxx Z ZZZZ ZZZZZ O OOOO").unwrap(),
+            at[0],
+            &odd,
+        );
+        assert_eq!(
+            odd,
+            "+0102 +0102 +01:02 +010203 +01:02:03 +010203 +0102 GMT+01:02:03 +01:02:03 GMT+1:02:03 GMT+01:02:03"
         );
         let old = print(
             &items("yyyy uuuu y u G").unwrap(),

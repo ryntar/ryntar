@@ -372,7 +372,7 @@ pub fn check(kind: &str, cfg: &J) -> EsResult<()> {
         }
     }
     let both = |a: &str, b: &str| o.get(a).is_some_and(|v| !v.is_null()) && o.get(b).is_some_and(|v| !v.is_null());
-    let regex = |k: &str| match text(k).map(crate::ingest::cached_regex) {
+    let regex = |k: &str| match text(k).map(crate::ingest::cached_java) {
         Some(Err(e)) => Err(wrong(k, format!("Invalid regex pattern. {e}"))),
         _ => Ok(()),
     };
@@ -405,6 +405,9 @@ pub fn check(kind: &str, cfg: &J) -> EsResult<()> {
             }
             if !o.contains_key("field") && !o.contains_key("keep") {
                 return Err(wrong("keep", "or [field] must be specified"));
+            }
+            if ["field", "keep"].iter().all(|k| o.get(*k).is_none_or(|v| v.is_null())) {
+                return Err(wrong("field", "required property is missing"));
             }
         }
         "convert" => {
@@ -554,7 +557,7 @@ pub fn check(kind: &str, cfg: &J) -> EsResult<()> {
     let of: &[&str] = match kind {
         "set" | "append" => &["field", "value"],
         "remove" => &["field", "keep"],
-        "rename" | "enrich" => &["field", "target_field"],
+        "rename" | "enrich" | "kv" => &["field", "target_field"],
         "network_direction" => &["internal_networks"],
         "fail" => &["message"],
         "pipeline" => &["name"],
