@@ -84,7 +84,7 @@ fn call(s: &Server, method: &str, path_q: &str, body: J) -> (u16, J) {
 }
 
 #[track_caller]
-fn good(s: &Server, method: &str, path_q: &str, body: J) -> J {
+pub(crate) fn good(s: &Server, method: &str, path_q: &str, body: J) -> J {
     let (st, v) = call(s, method, path_q, body);
     assert!(st < 300, "{method} {path_q}: {st} {v}");
     v
@@ -101,7 +101,7 @@ fn bad(s: &Server, method: &str, path_q: &str, body: J) -> (u16, String, String)
     )
 }
 
-fn bulk(s: &Server, index: &str, ids: std::ops::Range<usize>, v: &str) {
+pub(crate) fn bulk(s: &Server, index: &str, ids: std::ops::Range<usize>, v: &str) {
     let mut b = String::new();
     for i in ids {
         b.push_str(&format!(
@@ -126,14 +126,14 @@ fn contents(s: &Server, index: &str) -> BTreeMap<String, J> {
 }
 
 /// A repository of type `test` over a store; unregistered on drop.
-struct Reg(String);
+pub(crate) struct Reg(String);
 impl Reg {
-    fn new(st: Arc<dyn ObjectStore>) -> Reg {
+    pub(crate) fn new(st: Arc<dyn ObjectStore>) -> Reg {
         let name = util::uuid();
         TEST_STORES.lock().unwrap().push((name.clone(), st));
         Reg(name)
     }
-    fn def(&self) -> J {
+    pub(crate) fn def(&self) -> J {
         json!({"type": "test", "settings": {"location": self.0, "max_snapshot_bytes_per_sec": "0"}})
     }
 }
@@ -143,7 +143,7 @@ impl Drop for Reg {
     }
 }
 
-fn fs(dir: &Path) -> Arc<dyn ObjectStore> {
+pub(crate) fn fs(dir: &Path) -> Arc<dyn ObjectStore> {
     Arc::new(FsStore::new(dir).unwrap())
 }
 

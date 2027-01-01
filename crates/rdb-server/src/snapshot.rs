@@ -258,8 +258,19 @@ struct Running {
     /// (name, uuid) of the indices
     indices: Vec<(String, String)>,
     abort: AtomicBool,
+    /// its description is being written: from some moment on it is done for whoever reads it
+    ending: AtomicBool,
     shards: Mutex<Vec<ShardStat>>,
     done: (Mutex<bool>, Condvar),
+}
+
+impl Running {
+    /// What the others are told of it.
+    fn note(&self) -> J {
+        let uuids: Vec<&String> = self.indices.iter().map(|x| &x.1).collect();
+        json!({"repository": self.repo, "snapshot": self.snap, "uuid": self.uuid, "indices": uuids,
+               "partial": self.partial})
+    }
 }
 
 /// The part of the server this module keeps.
@@ -598,9 +609,8 @@ fn check_values(def: &J) -> EsResult<()> {
 
 /// Refuses to change a repository that a snapshot or a restore is using.
 fn check_unused(srv: &Server, name: &str) -> EsResult<()> {
-    let used = locked(&srv.snaps.running).iter().any(|r| r.repo == name)
-        || locked(&srv.snaps.restores).iter().any(|r| r.repo == name)
-        || running_elsewhere(srv).iter().any(|r| r["repository"] == name);
+    let used = locked(&srv.snaps.restores).iter().any(|r| r.repo == name)
+        || being_made(srv, |r| r["repository"] == name).next().is_some();
     if used {
         return Err(EsError::new(
             409,
@@ -1975,13 +1985,37 @@ fn running_elsewhere(srv: &Server) -> Vec<J> {
     s.meta
         .get(RUNNING)
         .into_iter()
-        .flat_map(|m| m.values())
-        .filter(|r| {
+        .flat_map(|m| m.iter())
+        .filter(|(_, r)| {
             // (a node that died or was started again does not make it any more)
             r["run"] != mine && s.nodes.values().any(|x| x.alive && r["run"] == x.incarnation.as_str())
         })
-        .map(|r| (**r).clone())
+        .map(|(uuid, r)| {
+            let mut r = (**r).clone();
+            r["uuid"] = json!(uuid);
+            r
+        })
         .collect()
+}
+
+/// Those of the snapshots registered here and elsewhere that are `of` interest and are made still. One is registered until
+/// a moment after its description is written, and whoever reads there that it is done may go on: to delete its indices,
+/// for one. So the repository tells of each that stands in the way, unless it is known not to be that far.
+fn being_made(srv: &Server, of: impl Fn(&J) -> bool) -> impl Iterator<Item = J> + '_ {
+    let note = |r: &Arc<Running>| {
+        let mut note = r.note();
+        note["copies"] = json!(!r.ending.load(Ordering::SeqCst));
+        note
+    };
+    let mut all: Vec<J> = locked(&srv.snaps.running).iter().map(note).collect();
+    all.extend(running_elsewhere(srv));
+    all.retain(of);
+    all.into_iter().filter(|r| {
+        let name = |k: &str| r[k].as_str().unwrap_or_default();
+        let read = || repo::read_doc(&*open(srv, name("repository"))?.0, name("snapshot"));
+        let done = |v: &J| v["uuid"] == r["uuid"] && !in_progress(v);
+        r["copies"] == true || !matches!(read(), Ok(Some(Ok(doc))) if done(&doc.head))
+    })
 }
 
 /// Refuses to delete indices that a running snapshot (without `partial`) copies, as Elasticsearch does.
@@ -1992,19 +2026,13 @@ pub fn check_not_in_snapshot(srv: &Server, list: &[Arc<Index>]) -> EsResult<()> 
 
 /// The same for names with the ids of their indices.
 pub fn check_none_in_snapshot(srv: &Server, list: &[(&str, &str)]) -> EsResult<()> {
-    let mut busy: HashSet<String> = HashSet::new();
-    for r in locked(&srv.snaps.running).iter().filter(|r| !r.partial) {
-        busy.extend(r.indices.iter().map(|x| x.1.clone()));
-    }
-    for r in running_elsewhere(srv).iter().filter(|r| r["partial"] != true) {
-        busy.extend(
-            r["indices"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|x| x.as_str().map(String::from)),
-        );
-    }
+    let asked: HashSet<&str> = list.iter().map(|x| x.1).collect();
+    let of = |r: &J| -> Vec<String> {
+        let all = r["indices"].as_array().into_iter().flatten().filter_map(|x| x.as_str());
+        all.filter(|u| asked.contains(u)).map(String::from).collect()
+    };
+    let busy = being_made(srv, |r| r["partial"] != true && !of(r).is_empty());
+    let busy: HashSet<String> = busy.flat_map(|r| of(&r)).collect();
     let hit: Vec<String> = list
         .iter()
         .filter(|(_, uuid)| busy.contains(*uuid))
@@ -2043,9 +2071,8 @@ impl<'a> Registered<'a> {
                     crate::memgov::apart(|| srv.meta_delete(RUNNING, k))?;
                 }
             }
-            let uuids: Vec<&String> = r.run.indices.iter().map(|x| &x.1).collect();
-            let note = json!({"repository": r.run.repo, "snapshot": r.run.snap, "run": n.incarnation(),
-                              "indices": uuids, "partial": r.run.partial});
+            let mut note = r.run.note();
+            note["run"] = json!(n.incarnation());
             crate::memgov::apart(|| srv.meta_put(RUNNING, &r.run.uuid, note))?;
         }
         Ok(r)
@@ -2160,6 +2187,7 @@ fn create(srv: &Server, req: &Request, rname: &str, snap: &str) -> EsResult<Resp
                 })
                 .collect(),
         ),
+        ending: AtomicBool::new(false),
         done: Default::default(),
     });
     let mut reg = Registered::new(srv, run.clone())?;
@@ -2298,6 +2326,7 @@ fn finish(srv: &Server, st: &Store, def: &J, run: &Running, claim: Claim, taken:
     let info = done.head;
     drop(done.payload);
     crate::memgov::reserve(text.len());
+    run.ending.store(true, Ordering::SeqCst);
     crate::memgov::step(|| claim.finish(&text, &blobs)).map_err(|e| {
         snap_exc(
             &run.repo,
@@ -3207,6 +3236,51 @@ fn abort_and_wait(st: &Store, rname: &str, snap: &str, v: &J) -> EsResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A snapshot is registered until a moment after its description is written: whoever read that it is done deletes its
+    /// indices, and its repository.
+    #[test]
+    fn a_snapshot_that_is_written_to_its_end_holds_nothing() {
+        use crate::snaptests::{bulk, fs, good, Reg};
+        let (dir, at) = (
+            crate::snaptests::Dir::new("ended"),
+            crate::snaptests::Dir::new("ended-repo"),
+        );
+        let s = crate::snaptests::server(&dir.0);
+        let reg = Reg::new(fs(&at.0));
+        good(&s, "PUT", "/_snapshot/r", reg.def());
+        bulk(&s, "a", 0..10, "one");
+        let made = good(
+            &s,
+            "PUT",
+            "/_snapshot/r/one?wait_for_completion=true",
+            json!({"indices": "a"}),
+        );
+        let index = s.cat().indices["a"].clone();
+        let run = |uuid: &str, ending: bool| {
+            let run = Running {
+                repo: "r".into(),
+                snap: "one".into(),
+                uuid: uuid.into(),
+                start: 0,
+                partial: false,
+                global: false,
+                indices: vec![("a".into(), index.uuid.clone())],
+                abort: AtomicBool::new(false),
+                ending: AtomicBool::new(ending),
+                shards: Mutex::default(),
+                done: Default::default(),
+            };
+            *locked(&s.snaps.running) = vec![Arc::new(run)];
+            let list = [index.clone()];
+            (check_not_in_snapshot(&s, &list).is_ok(), check_unused(&s, "r").is_ok())
+        };
+        let uuid = made["snapshot"]["uuid"].as_str().unwrap();
+        assert_eq!(run(uuid, true), (true, true));
+        // (one that copies still, and one whose description is not there yet: what is there is of another)
+        assert_eq!(run(uuid, false), (false, false));
+        assert_eq!(run("another", true), (false, false));
+    }
 
     #[test]
     fn a_size_of_a_repository_has_a_unit() {
