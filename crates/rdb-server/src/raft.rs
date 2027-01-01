@@ -290,6 +290,8 @@ struct Inner {
     compact_after: Option<std::time::Instant>,
     role: Role,
     leader: Option<String>,
+    /// the leaders this node has known, one after the other, and when each began
+    leaders: std::collections::VecDeque<(Instant, String)>,
     /// a follower: it has all that its leader said was decided, in the last message of the leader
     has_all: bool,
     /// when a leader was last heard
@@ -309,6 +311,19 @@ struct Inner {
 }
 
 impl Inner {
+    /// Keeps in mind who leads by now.
+    fn note_leader(&mut self) {
+        const MOST: usize = 64;
+        let Some(l) = &self.leader else { return };
+        if self.leaders.back().is_some_and(|b| b.1 == *l) {
+            return;
+        }
+        if self.leaders.len() == MOST {
+            self.leaders.pop_front();
+        }
+        self.leaders.push_back((Instant::now(), l.clone()));
+    }
+
     fn last_index(&self) -> u64 {
         self.p.snap_index + self.p.log.len() as u64
     }
@@ -588,6 +603,7 @@ impl Raft {
                 compact_after: None,
                 role: Role::Follower,
                 leader: None,
+                leaders: Default::default(),
                 has_all: false,
                 led: None,
                 commit: applied,
@@ -803,6 +819,15 @@ impl Raft {
         self.peers.iter().find(|p| p.0 == l).cloned()
     }
 
+    /// The leaders of the last `window`, the one at its beginning with them.
+    pub(crate) fn recent_leaders(&self, window: Duration) -> Vec<String> {
+        let i = self.lock();
+        // (each was the leader until the next one began)
+        let past = |k: usize| i.leaders.get(k + 1).is_some_and(|next| next.0.elapsed() > window);
+        let all = i.leaders.iter().enumerate();
+        all.filter(|(k, _)| !past(*k)).map(|(_, l)| l.1.clone()).collect()
+    }
+
     pub fn is_leader(&self) -> bool {
         self.lock().role == Role::Leader
     }
@@ -984,6 +1009,7 @@ impl Raft {
             }
             i.role = Role::Leader;
             i.leader = Some(self.id.clone());
+            i.note_leader();
             let li = i.last_index();
             i.next.clear();
             i.matched.clear();
@@ -1494,6 +1520,7 @@ impl Raft {
         // same term: a candidate (or a deposed leader) recognises the leader; its vote of this term stays
         i.role = Role::Follower;
         i.leader = Some(req.leader);
+        i.note_leader();
         i.led = Some(Instant::now());
         i.deadline = Instant::now() + election_timeout();
         // "could not persist": nothing is acknowledged and the leader keeps its position for this node

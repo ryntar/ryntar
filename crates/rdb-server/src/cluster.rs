@@ -5485,6 +5485,7 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
         }
         ("GET", ["_internal", "node", "info"]) => ok(crate::layout::tell(&n.server, crate::layout::Ask::Info)),
         ("GET", ["_internal", "node", "dashboard"]) => ok(crate::dashboard::tell(&n.server, req)),
+        ("GET", ["_internal", "node", "health"]) => ok(crate::layout::tell(&n.server, crate::layout::Ask::Health)),
         ("GET", ["_internal", "node", "stats"]) => ok(crate::layout::tell(&n.server, crate::layout::Ask::Stats)),
         ("POST", ["_internal", "shard", "numbers"]) => n.shard_numbers(&body(req)).and_then(ok),
         ("POST", ["_internal", "shard", "segments"]) => n.shard_segments(&body(req)).and_then(ok),
@@ -5852,6 +5853,14 @@ fn over_shard_limit(s: &CState, add: u64, goes: u64, live: bool) -> Option<Strin
             "this action would add [{add}] shards, but this cluster currently has [{open}]/[{max}] maximum normal shards open"
         )
     })
+}
+
+/// The shard copies of the cluster, and how many it may have.
+pub(crate) fn shard_room(n: &Node) -> (u64, u64) {
+    let s = n.sm.get();
+    let data = s.nodes.values().filter(|x| x.data && x.alive).count().max(1) as u64;
+    let used = s.indices.values().map(|i| copies_of(i)).sum();
+    (used, MAX_SHARDS_PER_NODE * data)
 }
 
 /// Turns the state machine's answer to `create_index` into a result: `Ok(true)` — created,

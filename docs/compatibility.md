@@ -109,6 +109,7 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 | ingest pipelines | yes, see "Ingest pipelines" |
 | indices options: `ignore_unavailable`, `allow_no_indices`, `expand_wildcards` (`open`, `closed`, `hidden`, `none`, `all`) | yes, for every API that takes index names, each with Elasticsearch's own defaults (`ixopts.rs`); names that start with a point are hidden unless `index.hidden` says otherwise |
 | tasks: `GET /_tasks` (`actions`, `nodes`, `parent_task_id`, `group_by`), `GET /_tasks/{id}` (`wait_for_completion`, `timeout`), `POST /_tasks/_cancel`, `/_tasks/{id}/_cancel` (`actions`, `nodes`, `parent_task_id`, `wait_for_completion`), `_rethrottle` of `_reindex`, `_update_by_query` and `_delete_by_query` | yes, for what can run in the background with `wait_for_completion=false` (`_forcemerge`, the execution of an enrich policy) and for `_reindex`, `_update_by_query`, `_delete_by_query` whether their client waits or not. See [tasks](#tasks) below. The by-query requests show how far they are (`status`; in the list with `detailed`). Results of finished tasks are kept in memory (the last 1000) and are lost on restart; the documents that failed are shown whole only to who started the task; `_cat/tasks` answers an empty table |
+| `GET /_health_report`, `/_health_report/{indicator}` (`verbose`, `size`) | yes, see [health report](#health-report) below |
 | a search ends with its client | yes: when the client closes the connection, when an async search is deleted and when the server stops, with `task_cancelled_exception`. In a cluster the part another node works on goes on until the first node closes the connection, for 60 s at most. Searches are not listed as tasks, so `_tasks/_cancel` does not reach them |
 | `_async_search` (submit, get, status, delete) and `_query/async` | yes; the answers are kept in memory on the node that ran them until `keep_alive` ends (a second at least for `_async_search`, as in Elasticsearch), and are lost on restart; a search shows its result when it is done, not in parts; `POST _query/async/{id}/stop` is not there. One user takes at most three quarters of the room for kept answers and of the 256 searches that may run at once; who has the privilege `cancel_task` may delete those of others |
 | data stream lifecycle (`lifecycle` of a template, `_data_stream/{name}/_lifecycle`, `_lifecycle/explain`), `_rollover?lazy` | yes: rollover and `data_retention`; `downsampling` — no |
@@ -131,6 +132,29 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
   first, and the answer is `task_cancelled_exception`.
 * There are no slices that run side by side (`slices`), so no task has a parent: `parent_task_id` finds nothing.
 * A node of a version before 1.7 cannot cancel: it is listed in `node_failures`.
+
+### Health report
+
+All ten indicators that Elasticsearch 9.5.7 shows are there, in its order, with its texts, impacts and diagnoses. They
+were recorded from it, but for what one could not be brought to: a master that changes or is away, an index that
+stagnates in ILM, and a repository that is not allowed. Each is looked up when it is asked for (Elasticsearch takes some of them every half a minute or so).
+
+* `master_is_stable`: red without a master, yellow after four changes in 30 minutes, as far as the node that is asked saw
+  them. The other indicators are `unknown` while there is no master.
+* `repository_integrity`: a repository is `corrupted` when its own file could not be read the last time it was used, and
+  `invalid` when a node does not allow its place or endpoint. Clusters may share a repository here, so the reason that
+  Elasticsearch gives (another cluster writes to it) does not exist, and the diagnosis is another.
+* `disk`: by the default watermarks of Elasticsearch (90% and 95% full, unless 150 and 100 GB are free). The server itself
+  has no watermarks: it neither moves shards away nor blocks indices, so a disk over the last one is red without a blocked
+  index.
+* `shards_capacity`: the limit is 1000 copies for each data node and cannot be changed. There is no `frozen` part.
+* `file_settings` and `cluster_state_encryption`: there is neither here, and the answer is that of an Elasticsearch where
+  none is set up.
+* `data_stream_lifecycle`: a write index whose lifecycle failed ten times in a row.
+* `ilm`: an index stagnates when its action and its step are older than a day, or its step failed more than 100 times;
+  not one that waits for its rollover or a snapshot. The settings `health.*` cannot be set.
+* `shards_availability`: the copies of an index that was just made count as `creating` (a primary for 5 s, a replica for
+  25 s); `restarting` is always 0.
 
 ## Indexes and mappings
 
@@ -1040,7 +1064,7 @@ Not implemented (a pipeline that uses one is refused): `inference`, `circle`, `g
 ## Not served
 
 Checked on 2026-12-19 against `develop` (`f467dde`), one request each: these Elasticsearch APIs, all in its free
-Basic licence, have no endpoint here: `_mtermvectors`, `_rank_eval`, `_health_report`, `_script_context`, `_shrink`, `_split`, `_clone`, `_disk_usage` and
+Basic licence, have no endpoint here: `_mtermvectors`, `_rank_eval`, `_script_context`, `_shrink`, `_split`, `_clone`, `_disk_usage` and
 `_field_usage_stats` of an index, `_data_stream/_modify`, `_cluster/reroute`, `_nodes/hot_threads`, `_nodes/usage`,
 `_ingest/processor/grok`; the parts of `_security` not
 named in `security.md` (tokens, SAML, OIDC, role mappings, service accounts); `_ml/*` (this server runs no models; `_inference` calls services outside); `_synonyms`; cross-cluster search (`cluster:index` names are read as

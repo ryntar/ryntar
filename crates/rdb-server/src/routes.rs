@@ -32,6 +32,7 @@ const API_ROOTS: &[&str] = &[
     "_flush",
     "_forcemerge",
     "_health",
+    "_health_report",
     "_ilm",
     "_index_template",
     "_inference",

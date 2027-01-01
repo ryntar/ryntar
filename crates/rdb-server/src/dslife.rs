@@ -7,6 +7,7 @@ use std::time::Duration;
 use serde_json::{json, Map, Value as J};
 
 use crate::api::Server;
+use crate::btree::BTreeMap;
 use crate::datastream::{self, indices_of, SECTION};
 use crate::error::{EsError, EsResult};
 use crate::http::Request;
@@ -219,6 +220,32 @@ pub(crate) fn every(srv: &Server) -> Duration {
         .unwrap_or(Duration::from_secs(300))
 }
 
+/// The write index of a stream whose last round failed, since when, and how often one after another.
+pub(crate) type Failing = BTreeMap<String, (u64, u64)>;
+
+fn note(srv: &Server, ds: &J, failed: bool) {
+    let Some(index) = indices_of(ds).pop() else { return };
+    let mut all = srv.streams_failing.lock().unwrap_or_else(|p| p.into_inner());
+    match failed {
+        true => all.entry(index).or_insert((crate::util::now_ms() as u64, 0)).1 += 1,
+        false => drop(all.remove(&index)),
+    }
+}
+
+/// What [`run`] could not do on this node, of the indices that are still there.
+pub(crate) fn failing(srv: &Server) -> Vec<(String, u64, u64)> {
+    let mut all = srv.streams_failing.lock().unwrap_or_else(|p| p.into_inner());
+    // (another node does it now, and counts for itself)
+    if !srv.runs_cluster_work() {
+        all.clear();
+    }
+    let cat = srv.cat();
+    all.retain(|name, _| cat.indices.contains_key(name));
+    all.iter()
+        .map(|(name, (since, n))| (name.clone(), *since, *n))
+        .collect()
+}
+
 /// One round over all streams.
 pub(crate) fn run(srv: &Server) {
     for (name, ds) in datastream::all(srv) {
@@ -228,7 +255,9 @@ pub(crate) fn run(srv: &Server) {
         if !srv.runs_cluster_work() {
             return;
         }
-        if let Err(e) = step(srv, &name, &ds) {
+        let done = step(srv, &name, &ds);
+        note(srv, &ds, done.is_err());
+        if let Err(e) = done {
             rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Warn, "data stream lifecycle failed"; stream = name.as_str(), error = e.reason.as_str());
         }
     }

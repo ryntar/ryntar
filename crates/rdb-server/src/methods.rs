@@ -65,6 +65,7 @@ const METHODS: &[(&str, &[&str])] = &[
             "_enrich/policy",
             "_features",
             "_health_report",
+            "_health_report/*",
             "_ilm/policy",
             "_ilm/status",
             "_index_template",

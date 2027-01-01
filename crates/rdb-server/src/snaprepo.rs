@@ -53,7 +53,7 @@ const OLD_STALE_MS: u64 = 24 * 3600 * 1000;
 /// for a request that nobody waits for any more.)
 const GC_WAIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 600 });
 pub const GC_LOCK: &str = "gc.lock";
-const REPO_FILE: &str = "repository.json";
+pub(crate) const REPO_FILE: &str = "repository.json";
 /// Requests to the object store that are made side by side.
 const READERS: usize = 8;
 
@@ -813,6 +813,9 @@ pub fn delete_snapshots(
 
 // ------------------------------------------------------------------ the repository itself
 
+/// In the error about a repository whose own file cannot be read.
+pub const DAMAGED: &str = "of the repository is damaged";
+
 /// The uuid of the repository, if a snapshot was ever made in it.
 pub fn repo_uuid(st: &dyn ObjectStore) -> EsResult<Option<String>> {
     let Some(b) = st.get(REPO_FILE)? else { return Ok(None) };
@@ -823,7 +826,7 @@ pub fn repo_uuid(st: &dyn ObjectStore) -> EsResult<Option<String>> {
         None => Err(EsError::new(
             500,
             "repository_exception",
-            format!("[{REPO_FILE}] of the repository is damaged: it holds no uuid"),
+            format!("[{REPO_FILE}] {DAMAGED}: it holds no uuid"),
         )),
     }
 }

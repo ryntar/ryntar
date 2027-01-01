@@ -241,7 +241,7 @@ fn update(srv: &Server, i: &Arc<Index>, v: J) -> EsResult<()> {
     srv.update_settings_shared(i, &v)
 }
 
-fn created(i: &Index) -> u64 {
+pub(crate) fn created(i: &Index) -> u64 {
     i.settings.read().map(|s| s.creation.parse().unwrap_or(0)).unwrap_or(0)
 }
 

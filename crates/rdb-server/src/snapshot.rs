@@ -11,7 +11,7 @@
 //!
 //! `max_snapshots` in the repository settings (an extension) keeps the last N snapshots.
 use crate::api::{body_json, ok, Server};
-use crate::btree::BTreeMap;
+use crate::btree::{BTreeMap, BTreeSet};
 use crate::cluster::{IndexMeta, Node};
 use crate::embed::nap;
 use crate::error::{EsError, EsResult};
@@ -290,6 +290,8 @@ pub struct State {
     pub(crate) stop: OnceLock<Arc<AtomicBool>>,
     /// the retention of the lifecycle policies goes on
     pub(crate) retaining: AtomicBool,
+    /// repositories whose own file could not be read when they were used last
+    damaged: Mutex<BTreeSet<String>>,
     /// threads of [`in_background`]
     threads: AtomicUsize,
 }
@@ -848,6 +850,14 @@ fn check_writable(name: &str, def: &J) -> EsResult<()> {
 // ------------------------------------------------------------------ routes
 
 pub fn route(srv: &Server, req: &Request, parts: &[&str]) -> Option<EsResult<Response>> {
+    let done = route_to(srv, req, parts)?;
+    if let ["_snapshot", name, ..] = parts {
+        note(srv, name, matches!(req.method.as_str(), "PUT" | "POST"), &done);
+    }
+    Some(done)
+}
+
+fn route_to(srv: &Server, req: &Request, parts: &[&str]) -> Option<EsResult<Response>> {
     Some(match (req.method.as_str(), parts) {
         ("GET", ["_snapshot"]) => get_repos(srv, req, "_all"),
         ("GET", ["_snapshot", "_status"]) => status(srv, req, None, None),
@@ -2751,6 +2761,34 @@ pub(crate) fn holds(srv: &Server, rname: &str, snap: &str, uuid: &str, i: &Index
         name == i.name && of["meta"]["uuid"] == i.uuid.as_str()
     });
     Ok(same)
+}
+
+pub(crate) fn repo_names(srv: &Server) -> BTreeSet<String> {
+    repos(srv).into_keys().collect()
+}
+
+/// The repositories this node cannot use, and why: `corrupted`, or `invalid` where its settings do not allow them.
+pub(crate) fn unusable(srv: &Server) -> Vec<(String, &'static str)> {
+    let damaged = locked(&srv.snaps.damaged).clone();
+    let of = |name: String| match open(srv, &name) {
+        Err(_) => Some((name, "invalid")),
+        Ok(_) if damaged.contains(&name) => Some((name, "corrupted")),
+        Ok(_) => None,
+    };
+    repo_names(srv).into_iter().filter_map(of).collect()
+}
+
+/// Keeps in mind whether the repository was found damaged. `whole`: what was done needs all of it.
+pub(crate) fn note<T>(srv: &Server, name: &str, whole: bool, done: &EsResult<T>) {
+    match done {
+        Err(e) if e.reason.contains(repo::DAMAGED) => {
+            locked(&srv.snaps.damaged).insert(name.to_string());
+        }
+        Ok(_) if whole => {
+            locked(&srv.snaps.damaged).remove(name);
+        }
+        _ => {}
+    }
 }
 
 pub(crate) fn has_repo(srv: &Server, name: &str) -> bool {

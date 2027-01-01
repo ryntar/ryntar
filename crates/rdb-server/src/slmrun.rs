@@ -96,6 +96,10 @@ fn setting(srv: &Server, name: &str) -> String {
     set.unwrap_or_else(default)
 }
 
+pub(crate) fn setting_number(srv: &Server, name: &str) -> Option<u64> {
+    setting(srv, name).trim().parse().ok()
+}
+
 pub(crate) fn setting_ms(srv: &Server, name: &str) -> i64 {
     millis(&setting(srv, name))
 }
@@ -352,6 +356,7 @@ fn go(srv: &Server, run: Run) -> EsResult<()> {
         };
         let made =
             crate::embed::unpanicked(|| snapshot::make(srv, &run.config, &run.repository, &run.name, true, Some(&by)));
+        snapshot::note(srv, &run.repository, true, &made);
         let end = match made {
             Ok(Some(done)) => end_of(&run.repository, &done),
             Ok(None) => Err(EsError::new(500, "exception", "nobody waited for the snapshot")),

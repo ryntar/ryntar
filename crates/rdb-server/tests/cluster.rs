@@ -2002,6 +2002,86 @@ fn a_task_is_cancelled_through_any_node() {
     }
 }
 
+/// The health report says of every node what the cluster is like, with a node less and without a master.
+#[test]
+fn the_health_report_follows_the_nodes() {
+    let mut c = Cluster::start("healthrep");
+    c.call(
+        0,
+        "PUT",
+        "/i",
+        r#"{"settings":{"number_of_shards":2,"number_of_replicas":2}}"#,
+    );
+    c.call(0, "GET", "/_cluster/health?wait_for_status=green&timeout=30s", "");
+    for n in 0..3 {
+        let r = c.call(n, "GET", "/_health_report", "");
+        let i = &r["indicators"];
+        for name in [
+            "master_is_stable",
+            "shards_availability",
+            "shards_capacity",
+            "ilm",
+            "slm",
+        ] {
+            assert_eq!(i[name]["status"], "green", "{r}");
+        }
+        assert_eq!(i["shards_availability"]["details"]["started_replicas"], 4, "{r}");
+        assert_eq!(
+            i["shards_capacity"]["details"]["data"]["max_shards_in_cluster"], 3000,
+            "{r}"
+        );
+        // (whatever the disk of this computer is like, all three tell of it)
+        let d = i["disk"]["details"].as_object().expect("details");
+        assert_eq!(d["nodes_with_unknown_disk_status"], 0, "{r}");
+        assert_eq!(
+            d.iter()
+                .filter(|(k, _)| k.starts_with("nodes_"))
+                .filter_map(|(_, v)| v.as_u64())
+                .sum::<u64>(),
+            3,
+            "{r}"
+        );
+        let leads = c.call(n, "GET", "/_cluster/state/master_node", "")["master_node"].clone();
+        assert_eq!(
+            i["master_is_stable"]["details"]["current_master"]["node_id"], leads,
+            "{r}"
+        );
+    }
+    c.nodes[2].kill().expect("kill");
+    c.nodes[2].wait().expect("wait");
+    let until = |c: &Cluster, what: &str, f: &dyn Fn(&J) -> bool| {
+        let end = Instant::now() + Duration::from_secs(90);
+        loop {
+            let r = c.try_call(0, "GET", "/_health_report", "").map_or(J::Null, |r| r.1);
+            if f(&r["indicators"]) {
+                return r;
+            }
+            assert!(Instant::now() < end, "{what}: {r}");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    };
+    let r = until(&c, "a node less", &|i| {
+        i["master_is_stable"]["status"] == "green" && i["shards_availability"]["details"]["unassigned_replicas"] == 2
+    });
+    let shards = &r["indicators"]["shards_availability"];
+    assert_eq!(
+        (&r["indicators"]["disk"]["status"], &shards["status"]).1,
+        "yellow",
+        "{r}"
+    );
+    let id = shards["diagnosis"][0]["id"].as_str().unwrap_or("");
+    assert!(id.ends_with("tier:data_content"), "{r}");
+    c.nodes[1].kill().expect("kill");
+    c.nodes[1].wait().expect("wait");
+    let r = until(&c, "no master", &|i| i["master_is_stable"]["status"] == "red");
+    assert_eq!(r["status"], "red");
+    assert_eq!(r["indicators"]["slm"]["status"], "unknown", "{r}");
+    assert_eq!(
+        r["indicators"]["slm"]["details"]["reasons"]["master_is_stable"], "red",
+        "{r}"
+    );
+}
+
 /// A step that somebody asks for runs at once, whichever node was asked, and not when the policies are next looked at
 /// (after ten minutes by default).
 #[test]

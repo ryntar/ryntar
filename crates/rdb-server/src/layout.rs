@@ -644,6 +644,7 @@ pub(crate) fn allocation_explain(srv: &Server, req: &Request) -> EsResult<Respon
 pub(crate) enum Ask {
     Info,
     Stats,
+    Health,
 }
 
 /// (between the nodes only: the bytes of the data directory, for `_cat/allocation`)
@@ -653,6 +654,7 @@ const DISK: &str = "_disk";
 pub(crate) fn tell(srv: &Server, what: Ask) -> J {
     match what {
         Ask::Info => crate::admin::node_info(srv),
+        Ask::Health => crate::health::tell(srv),
         Ask::Stats => {
             let mut s = crate::admin::node_stats(srv);
             s[DISK] = json!(crate::obs::disk_used());
@@ -662,13 +664,14 @@ pub(crate) fn tell(srv: &Server, what: Ask) -> J {
 }
 
 /// Asks these nodes, all at once.
-fn ask<'a>(srv: &Server, nodes: impl IntoIterator<Item = &'a Member>, what: Ask) -> Vec<EsResult<J>> {
+pub(crate) fn ask<'a>(srv: &Server, nodes: impl IntoIterator<Item = &'a Member>, what: Ask) -> Vec<EsResult<J>> {
     let Some(n) = srv.node.get() else {
         return nodes.into_iter().map(|_| Ok(tell(srv, what))).collect();
     };
     let path = match what {
         Ask::Info => "/_internal/node/info",
         Ask::Stats => "/_internal/node/stats",
+        Ask::Health => "/_internal/node/health",
     };
     rdb_common::thread::scope(|sc| {
         let hs: Vec<_> = nodes

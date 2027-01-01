@@ -137,6 +137,7 @@ mod gix;
 mod graphquery;
 mod greekstem;
 mod grok;
+mod health;
 mod highlight;
 mod hitfields;
 mod hll;

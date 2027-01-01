@@ -184,6 +184,8 @@ pub struct Server {
     pub cluster_uuid: String,
     /// snapshots and restores under way
     pub snaps: crate::snapshot::State,
+    /// see [`crate::dslife::failing`]
+    pub(crate) streams_failing: rdb_common::sync::Mutex<crate::dslife::Failing>,
     /// the kv module, when it is on: snapshots with the global state include its keys
     pub kv: rdb_common::sync::OnceLock<Arc<rdb_kv::Kv>>,
     /// hash and length of the catalog as it was last written to the disk
@@ -1644,6 +1646,7 @@ impl Server {
             kv: rdb_common::sync::OnceLock::new(),
             cluster_uuid: util::uuid(),
             snaps: Default::default(),
+            streams_failing: Default::default(),
             saved: Mutex::default(),
             saved_changes: Default::default(),
             rollovers: Default::default(),
@@ -2336,6 +2339,8 @@ impl Server {
             }
             ("GET", ["_cluster", "stats"] | ["_cluster", "stats", "nodes", _]) => crate::admin::cluster_stats(self),
             ("GET", ["_cluster", "pending_tasks"]) => crate::admin::pending_tasks(),
+            ("GET", ["_health_report"]) => crate::health::route(self, req, None),
+            ("GET", ["_health_report", one]) => crate::health::route(self, req, Some(one)),
             ("GET", ["_tasks"]) => crate::tasks::list(self, req),
             ("GET", ["_tasks", id]) => crate::tasks::get(self, id, req),
             ("POST", ["_tasks", "_cancel"]) => crate::tasks::cancel(self, None, req),
