@@ -1357,6 +1357,71 @@ fn a_snapshot_has_the_keys_of_every_kv_shard() {
     assert_eq!(left, 0, "objects left in the store of the cluster");
 }
 
+/// Keys are restored while slots go to a new shard: every one of them is that of the snapshot, and none is lost.
+#[test]
+fn a_restore_of_kv_keys_holds_the_slots_in_their_places() {
+    let c = Cluster::start_kv("kvheld", true, &["--kv-shards", "2"]);
+    let t0 = Instant::now();
+    while !(0..3).all(|i| redis(c.kv[i], &["CLUSTER", "INFO"]).is_ok_and(|r| r == "cluster_state:ok")) {
+        assert!(t0.elapsed() < Duration::from_secs(60), "the kv shards did not start");
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    wait_writable(&c);
+    let set = |v: &str| {
+        for i in 0..300 {
+            let t0 = Instant::now();
+            loop {
+                let r = redis_routed(c.kv[0], &["SET", &format!("key{i}"), v]);
+                if r.as_ref().is_ok_and(|r| r == "+OK") {
+                    break;
+                }
+                assert!(t0.elapsed() < Duration::from_secs(30), "{r:?}");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    };
+    set("old");
+    let def = json!({"type": "fs", "settings": {"location": c.dir.join("repo")}});
+    c.call(0, "PUT", "/_snapshot/r", &def.to_string());
+    let state = r#"{"include_global_state":true}"#;
+    let r = c.call(2, "PUT", "/_snapshot/r/s?wait_for_completion=true", state);
+    assert_eq!(r["snapshot"]["state"], json!("SUCCESS"), "{r}");
+    set("new");
+    c.call(0, "PUT", "/_kv/_shards", r#"{"count":3}"#);
+    let moved = || {
+        c.call(0, "GET", "/_kv/_shards", "")["shards"][2]["slot_count"]
+            .as_u64()
+            .unwrap_or(0)
+    };
+    let t0 = Instant::now();
+    while moved() == 0 {
+        assert!(t0.elapsed() < Duration::from_secs(60), "no slot moves");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // (some slots are there, the others on their way)
+    for round in 0..3 {
+        c.call(1, "POST", "/_snapshot/r/s/_restore?wait_for_completion=true", state);
+        for i in 0..300 {
+            let r = redis_routed(c.kv[2], &["GET", &format!("key{i}")]).unwrap();
+            assert_eq!(r, "old", "key{i} in round {round}, {} slots moved", moved());
+        }
+        set("new");
+    }
+    // the slots go on to where they belong, with their keys
+    let t0 = Instant::now();
+    while c.call(0, "GET", "/_kv/_shards", "")["balanced"] != json!(true) {
+        assert!(
+            t0.elapsed() < Duration::from_secs(120),
+            "the slots stay where they were"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    for i in 0..300 {
+        let r = redis_routed(c.kv[1], &["GET", &format!("key{i}")]).unwrap();
+        assert_eq!(r, "new", "key{i}");
+    }
+}
+
 /// A data stream made by the first write, written and read through every node, rolled over and deleted.
 #[test]
 fn a_data_stream_works_through_every_node() {

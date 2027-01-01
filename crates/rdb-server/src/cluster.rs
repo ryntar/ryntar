@@ -1532,7 +1532,7 @@ impl Node {
         self.post_timeout(addr, path, body, Some(Duration::from_secs(6 * 3600)))
     }
 
-    fn post(&self, addr: &str, path: &str, body: &J) -> EsResult<J> {
+    pub(crate) fn post(&self, addr: &str, path: &str, body: &J) -> EsResult<J> {
         self.post_timeout(addr, path, body, None)
     }
 

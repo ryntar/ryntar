@@ -837,20 +837,21 @@ impl Kv {
         ]]);
     }
 
-    /// The hashes of the declared indices (of `only` one, if named) whose version is `since` or later (versions are
-    /// times in microseconds): what an index may lack. A few at a time, for the keys of all may be most of the memory:
+    /// The hashes of the declared indices whose version is what `since` gives for the index, or later (versions are
+    /// times in microseconds; `None`: not those of this index): what an index may lack. A few at a time, for the keys of all may be most of the memory:
     /// those of the shards from `at` on, until there are a thousand.
-    pub fn hashes(&self, only: Option<&str>, since: u64, mut at: usize) -> Hashes {
+    pub fn hashes(&self, since: &dyn Fn(&str) -> Option<u64>, mut at: usize) -> Hashes {
         const ENOUGH: usize = 1000;
         let mut out = Vec::new();
         let mut long = (0, Vec::new());
-        let indices = self.indices();
-        let is_in = |n: &str, p: &[u8], key: &[u8]| only.is_none_or(|one| *n == *one) && key.starts_with(p);
+        let indices = self.indices().into_iter();
+        let indices: Vec<_> = indices.filter_map(|(n, p)| Some((since(&n)?, n, p))).collect();
+        let first = indices.iter().map(|i| i.0).min().unwrap_or(0);
         let now = now_ms();
         while at < db::SHARDS && out.len() < ENOUGH && !indices.is_empty() {
             for e in self.db.shard(at).all() {
-                if e.ver >= since && !e.expired(now) && matches!(&*e.val, types::Value::Hash(_)) {
-                    for (name, _) in indices.iter().filter(|(n, p)| is_in(n, p, &e.key)) {
+                if e.ver >= first && !e.expired(now) && matches!(&*e.val, types::Value::Hash(_)) {
+                    for (_, name, _) in indices.iter().filter(|(s, _, p)| e.ver >= *s && e.key.starts_with(p)) {
                         if e.key.len() > LONGEST_ID {
                             long.0 += 1;
                             if long.1.len() < 10 {

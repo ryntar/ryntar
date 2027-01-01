@@ -61,7 +61,9 @@ In a cluster the primary of every kv shard writes its keys when the files of the
 (each shard at one moment of its own). A snapshot waits up to 30 seconds for a shard without a primary and for slots
 that move, then it fails; with `partial: true` it is made without that shard and names it. Such a snapshot is restored
 with its global state only with `partial: true`. A restore puts each key into the shard that has its slot now, however
-many shards there were.
+many shards there were. Slots stay where they are while it runs, and a second restore of kv keys waits up to 30 seconds
+for the first, then it fails. When slots or primaries change all the same (a failover), the keys are loaded again, and
+after three times the restore fails and says so.
 
 ## In a cluster
 
@@ -271,8 +273,9 @@ A key is the `_id` of its document, which may have 512 bytes: hashes with longer
 Changes wait in a queue until they are indexed. When too many wait, the module notes only that it is behind, and looks
 through the hashes and the documents once the queue is empty. Deleted hashes that nothing would find that way have to stay in
 the queue; while it is full of them, commands that take memory get `OOM command not allowed: too many deleted hashes still
-have to leave their indexes, try again later.` Once a minute the store notes up to when all changes are in the index, and
-the replicas get that: a new primary begins there, however long the index took nothing. When slots move to another shard,
+have to leave their indexes, try again later.` An index that is closed, blocked for writes or away waits alone, with at most half of that queue, and is
+tried again every 5 seconds or sooner; the others go on. Once a minute the store notes up to when all changes are in the indexes (of each index by itself, while one of them takes nothing), and
+the replicas get that: a new primary begins there, however long an index took nothing. When slots move to another shard,
 that shard is told of the changes that still waited here.
 
 **A stream into an index.** A sink reads a stream with a consumer group and bulk-indexes its entries; an

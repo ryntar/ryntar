@@ -850,6 +850,58 @@ fn snapshots_with_the_global_state_keep_the_kv_keys() {
     server.shutdown().unwrap();
 }
 
+/// A closed index waits with its hashes alone: those of another are indexed meanwhile, and its own once it is open.
+#[test]
+fn a_closed_index_keeps_no_other_hashes_waiting() {
+    let _one = alone();
+    let dir = Dir::new("kv-shut");
+    let mut cfg = Config {
+        credentials: vec![credential("root", Role::Admin)],
+        ..config(&dir.0)
+    };
+    cfg.kv = Some(rdb_server::KvConfig {
+        addr: "127.0.0.1:0".into(),
+        ..Default::default()
+    });
+    let server = Server::builder(cfg).start().unwrap();
+    let mut c = std::net::TcpStream::connect(server.kv_addr().unwrap()).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    assert_eq!(resp(&mut c, &["AUTH", "root", "secret"]), "+OK\r\n");
+    let ok = |method: &str, path: &str, body: &str| {
+        let r = call(&server, Some("root"), method, path, body);
+        assert_eq!(r.0, 200, "{path}: {}", r.1);
+        r.1
+    };
+    for i in ["a", "b"] {
+        resp(&mut c, &["HSET", &format!("{i}:0"), "n", "0"]);
+        ok("PUT", &format!("/_kv/_index/{i}"), &format!(r#"{{"prefix":"{i}:"}}"#));
+    }
+    ok("POST", "/a/_close", "");
+    resp(&mut c, &["DEL", "a:0"]);
+    // (more than the queue has room for)
+    let fill = "local k = string.rep('x', 400) for i = 1, 5000 do redis.call('HSET', 'a:' .. ARGV[1] .. ':' .. i .. k, 'n', i) end return 1";
+    for part in 0..30 {
+        assert_eq!(resp(&mut c, &["EVAL", fill, "0", &part.to_string()]), ":1\r\n");
+    }
+    resp(&mut c, &["HSET", "b:1", "n", "1"]);
+    let t0 = Instant::now();
+    while call(&server, Some("root"), "GET", "/b/_doc/b:1", "").0 != 200 {
+        assert!(t0.elapsed() < Duration::from_secs(10), "b waits for a");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    ok("POST", "/a/_open", "");
+    let t0 = Instant::now();
+    loop {
+        ok("POST", "/a/_refresh", "");
+        let n = ok("GET", "/a/_count", "")["count"].clone();
+        if n == json!(150_000) && call(&server, Some("root"), "GET", "/a/_doc/a:0", "").0 == 404 {
+            break;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(90), "{n}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
 #[test]
 fn the_kv_module_speaks_redis_and_feeds_the_search() {
     let _one = alone();
