@@ -322,8 +322,13 @@ impl Opts {
         match p.get("fields") {
             None => {}
             Some(J::Array(a)) => {
+                let mut named = std::collections::HashSet::new();
                 for f in a {
-                    fields.push(crate::query::field_spec(f)?);
+                    let (name, boost) = crate::query::field_spec(f)?;
+                    // (one named again without a boost has the one it was given: in a `multi_match` it has none then)
+                    if named.insert(name.clone()) || crate::query::json_text(f).contains('^') {
+                        fields.push((name, boost));
+                    }
                 }
                 fields = crate::query::each_once(fields);
             }

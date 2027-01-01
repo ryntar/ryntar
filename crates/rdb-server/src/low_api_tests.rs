@@ -344,7 +344,7 @@ fn a_scroll_counts_once_and_tells_it_on_every_page() {
         (
             r#"{"size":0,"search_after":[1],"sort":["v"],"from":3}"#,
             "",
-            "1: using [from] is not allowed in a scroll context;2: [size] cannot be [0] in a scroll context;3: [search_after] cannot be used in a scroll context;",
+            "1: using [from] is not allowed in a scroll context;2: [size] cannot be [0] in a scroll context;3: [search_after] cannot be used in a scroll context;4: [from] parameter must be set to 0 when [search_after] is used;",
         ),
         (r#"{"collapse":{"field":"v"}}"#, "", "1: cannot use `collapse` in a scroll context;"),
         ("{}", "&request_cache=true", "1: [request_cache] cannot be used in a scroll context;"),

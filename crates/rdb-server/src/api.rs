@@ -1084,6 +1084,10 @@ pub(crate) fn check_scroll(search: &SearchReq, body: &J, req: &Request) -> EsRes
             matches!(req.param("request_cache"), Some("" | "true")),
             "[request_cache] cannot be used in a scroll context",
         ),
+        (
+            search.from > 0 && body.get("search_after").is_some_and(|a| !a.is_null()),
+            "[from] parameter must be set to 0 when [search_after] is used",
+        ),
     ];
     let all: String = (wrong.iter().filter(|(is, _)| *is).enumerate())
         .map(|(i, (_, why))| format!("{}: {why};", i + 1))

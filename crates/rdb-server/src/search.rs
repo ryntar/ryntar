@@ -1238,7 +1238,9 @@ impl SearchReq {
             return Err(EsError::illegal("cannot use `collapse` in conjunction with `rescore`"));
         }
         let same = |c: &Collapse| matches!(&sort[..], [s] if matches!(&s.field, SortField::Field(f) if *f == c.field));
-        if from > 0 && o.contains_key("search_after") {
+        // (`check_scroll` says it beside what else is wrong with a scroll)
+        let scrolls = params.iter().any(|(k, _)| k == "scroll");
+        if from > 0 && o.contains_key("search_after") && !scrolls {
             return Err(EsError::new(
                 400,
                 "action_request_validation_exception",

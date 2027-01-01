@@ -8967,10 +8967,12 @@ fn search_all(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Response>
     let params: Vec<(String, String)> = req.query.iter().filter(|(k, _)| k != "scroll").cloned().collect();
     // (a page of a scroll tells how many there are in all)
     let scroll = req.param("scroll").map(util::parse_keep_alive).transpose()?;
-    let asked = scroll.map(|_| json!({"track_total_hits": b["track_total_hits"]}));
+    let asked = scroll.map(|_| json!({"track_total_hits": b["track_total_hits"], "search_after": b["search_after"]}));
     if scroll.is_some() {
         if let Some(o) = b.as_object_mut() {
             o.insert("track_total_hits".into(), true.into());
+            // (refused below, with all else that a scroll cannot have)
+            o.remove("search_after");
         }
     }
     let sreq = SearchReq::parse(&b, &params);
@@ -8998,8 +9000,6 @@ fn search_all(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Response>
     })?;
     drop(cat);
     if let Some(asked) = asked {
-        let mut asked = asked;
-        asked["search_after"] = b["search_after"].clone();
         crate::api::check_scroll(&sreq, &asked, req)?;
         // (the client keeps what the next page needs: the slots of all that was found are too much for that)
         if !rewritten.slots.is_empty() {
