@@ -869,15 +869,17 @@ impl Server {
                             .into(),
                     ));
                 }
+                crate::settings::check_roles(&c.roles)?;
+                let has = |role: &str| crate::settings::has_role(&c.roles, role);
                 let port = cfg.http_addr.rsplit(':').next().unwrap_or("9200").to_string();
                 obs::set_node_id(c.node_id.clone());
                 let conf = cluster::NodeConf {
                     id: c.node_id.clone(),
                     addr: c.advertise.clone().unwrap_or_else(|| format!("{}:{port}", hostname())),
                     zone: c.zone.clone(),
-                    master: c.roles.contains("master"),
-                    data: c.roles.contains("data"),
-                    coordinator: c.roles.contains("coordinator"),
+                    master: has("master"),
+                    data: has("data"),
+                    coordinator: has("coordinator"),
                     masters: c.masters.clone(),
                     store_url: c
                         .store

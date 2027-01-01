@@ -899,6 +899,36 @@ impl<'c, 'a> Explainer<'c, 'a> {
     }
 }
 
+/// Takes the numbers out of the explanations of a search that count documents the filter of an alias hides: how many
+/// have a term or the field, and how long they are on average.
+pub(crate) fn hide_counts(v: &mut J) {
+    match v {
+        J::Array(a) => a.iter_mut().for_each(hide_counts),
+        J::Object(o) => {
+            for (k, v) in o.iter_mut() {
+                match k.as_str() {
+                    // (whatever a document has in it is no explanation)
+                    "_source" | "fields" => {}
+                    "details" => {
+                        if let J::Array(a) = v {
+                            let counts = |d: &J| {
+                                let what = d["description"].as_str().unwrap_or("");
+                                ["n, number of", "N, total number of", "avgdl, "]
+                                    .iter()
+                                    .any(|p| what.starts_with(p))
+                            };
+                            a.retain(|d| !counts(d));
+                            a.iter_mut().for_each(hide_counts);
+                        }
+                    }
+                    _ => hide_counts(v),
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// A query in Lucene's `toString` spirit (`field:value`), for explanation descriptions.
 pub fn describe(q: &Q) -> String {
     let text = |v: &J| match v {

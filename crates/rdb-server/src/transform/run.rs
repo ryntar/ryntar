@@ -6,7 +6,7 @@
 //! computes these groups anew. How far a pass is, is written down from time to time, and whoever goes on with it does what
 //! followed again: a document of a group is always written whole, under the same id.
 use super::shape::{self, Doc, Group};
-use super::{now, paused, SECTION, STATE};
+use super::{meanwhile, now, paused, SECTION, STATE};
 use crate::api::Server;
 use crate::btree::{BTreeMap, BTreeSet};
 use crate::embed::{nap, unpanicked};
@@ -88,11 +88,9 @@ pub(crate) fn runner(srv: Arc<Server>, stop: Arc<AtomicBool>) {
         for id in ids.into_iter().take(free) {
             let (server, end, name) = (srv.clone(), stop.clone(), id.clone());
             srv.transforms.lock().entry(id.clone()).or_default().running = true;
-            let work = move || {
-                work(&server, &name, &end);
-                rested(&server, &name);
-            };
-            let thread = rdb_common::thread::Builder::new().name("transform".into()).spawn(work);
+            let thread = rdb_common::thread::Builder::new()
+                .name("transform".into())
+                .spawn(move || one(&server, &name, &end));
             match thread {
                 Ok(t) => threads.push(t),
                 Err(e) => {
@@ -107,6 +105,18 @@ pub(crate) fn runner(srv: Arc<Server>, stop: Arc<AtomicBool>) {
     }
 }
 
+/// Works on a transform; however this ends, nothing is at it any more.
+fn one(srv: &Server, id: &str, stop: &AtomicBool) {
+    struct Rest<'a>(&'a Server, &'a str);
+    impl Drop for Rest<'_> {
+        fn drop(&mut self) {
+            rested(self.0, self.1);
+        }
+    }
+    let _rest = Rest(srv, id);
+    work(srv, id, stop);
+}
+
 fn rested(srv: &Server, id: &str) {
     if let Some(l) = srv.transforms.lock().get_mut(id) {
         l.running = false;
@@ -119,8 +129,8 @@ fn rested(srv: &Server, id: &str) {
 #[cfg(test)]
 pub(super) fn once(srv: &Server) {
     for id in due(srv).unwrap() {
-        work(srv, &id, &AtomicBool::new(false));
-        rested(srv, &id);
+        srv.transforms.lock().entry(id.clone()).or_default().running = true;
+        one(srv, &id, &AtomicBool::new(false));
     }
 }
 
@@ -220,6 +230,8 @@ struct Pass<'a> {
     next: Map<String, J>,
     kept: Instant,
     size: usize,
+    /// there are failures of before, and nothing was done since
+    failed: bool,
 }
 
 fn work(srv: &Server, id: &str, stop: &AtomicBool) {
@@ -240,12 +252,17 @@ fn work(srv: &Server, id: &str, stop: &AtomicBool) {
         doc,
         kept: Instant::now(),
         size,
+        failed: state["failures"].is_u64(),
     };
-    let caller = crate::apikeys::kept_caller(srv, &pass.doc["as"]);
-    let r = during(During::Other, caller).and_then(|caller| {
-        let _as = crate::scope::enter(caller);
-        pass.go(&state)
+    // (a part of it that panics is a failure as another: it is told, and tried again later)
+    let r = unpanicked(|| {
+        let caller = crate::apikeys::kept_caller(srv, &pass.doc["as"]);
+        Ok(during(During::Other, caller).and_then(|caller| {
+            let _as = crate::scope::enter(caller);
+            pass.go(&state)
+        }))
     });
+    let r = r.unwrap_or_else(|e| Err(End::Failed(e, During::Other)));
     let ended = match r {
         Ok(()) => Ok(()),
         Err(End::Stopped) => pass.leave(),
@@ -314,6 +331,19 @@ impl Pass<'_> {
         })
     }
 
+    /// The pass has come further, and will not do this part again: the failures of before are not in a row with others.
+    fn progress(&mut self) -> Step<()> {
+        let heals = std::mem::take(&mut self.failed);
+        if heals || self.kept.elapsed() > KEEP {
+            during(During::Other, self.keep(true))?;
+        }
+        if heals {
+            during(During::Other, self.change(healed))?;
+        }
+        meanwhile("page", self.srv);
+        Ok(())
+    }
+
     /// The pass ends before its end.
     fn leave(&mut self) -> EsResult<()> {
         // (when the server stops, another node or the next start goes on)
@@ -332,18 +362,17 @@ impl Pass<'_> {
         let state = self.srv.meta_doc(STATE, self.id);
         let failures = state.and_then(|s| s["failures"].as_u64()).unwrap_or(0) + 1;
         let forever = unattended || retries < 0;
+        let told = told(&e);
         let why = if permanent && !unattended {
             Some(match what {
-                During::Index => format!(
-                    "Failed to index documents into destination index due to permanent error: [{}]",
-                    e.reason
-                ),
-                _ => format!("task encountered irrecoverable failure: {}", e.reason),
+                During::Index => {
+                    format!("Failed to index documents into destination index due to permanent error: [{told}]")
+                }
+                _ => format!("task encountered irrecoverable failure: {told}"),
             })
         } else if !forever && failures > retries as u64 {
             Some(format!(
-                "task encountered more than {retries} failures; latest failure: {}",
-                e.reason
+                "task encountered more than {retries} failures; latest failure: {told}"
             ))
         } else {
             None
@@ -353,7 +382,7 @@ impl Pass<'_> {
         if let Some(l) = self.srv.transforms.lock().get_mut(self.id) {
             l.wait = Some(Instant::now() + wait);
         }
-        rdb_common::log!(Module::Core, Level::Warn, "a transform failed"; id = self.id, error = e.reason.as_str(), failures = failures);
+        rdb_common::log!(Module::Core, Level::Warn, "a transform failed"; id = self.id, error = told.as_str(), failures = failures);
         self.keep(false)?;
         self.change(|s| match &why {
             Some(why) => {
@@ -363,7 +392,7 @@ impl Pass<'_> {
             }
             None => {
                 s.insert("failures".into(), failures.into());
-                s.insert("error".into(), e.reason.clone().into());
+                s.insert("error".into(), told.clone().into());
                 s.entry("error_at").or_insert_with(|| now().into());
             }
         })
@@ -406,6 +435,8 @@ impl Pass<'_> {
             }
         }
         during(During::Other, self.keep(true))?;
+        // (until then nobody who stops or deletes it knows that it writes)
+        self.wanted()?;
         let made = self.part(|| shape::make_dest(self.srv, &self.doc));
         during(During::Other, made)?;
         let types = during(During::Search, self.part(|| shape::types(self.srv, &self.doc)))?;
@@ -458,6 +489,7 @@ impl Pass<'_> {
         if let Some(l) = self.srv.transforms.lock().get_mut(self.id) {
             l.searched = Some(at);
         }
+        meanwhile("begin", self.srv);
         let total = match found {
             Ok(v) => v["hits"]["total"]["value"].as_u64().unwrap_or(0),
             Err(e) => {
@@ -572,8 +604,8 @@ impl Pass<'_> {
             }
             if limits.is_empty() {
                 self.next.insert("after".into(), after.clone());
-            }
-            if self.kept.elapsed() > KEEP {
+                self.progress()?;
+            } else if self.kept.elapsed() > KEEP {
                 during(During::Other, self.keep(true))?;
             }
             self.throttle(seen)?;
@@ -711,6 +743,7 @@ impl Pass<'_> {
                 return Ok(());
             }
             self.next.insert("changes_after".into(), after.clone());
+            self.progress()?;
         }
     }
 
@@ -797,10 +830,39 @@ fn healed(s: &mut Map<String, J>) {
     }
 }
 
+/// The type and reason of an error, and of those it comes from, the innermost last.
+fn causes(e: &EsError) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut next = Some(e);
+    while let Some(e) = next {
+        let mut all = J::Object(e.cause());
+        // (a failed search says in its shards what it was, if nowhere else)
+        while let J::Object(o) = all {
+            let text = |k: &str| o.get(k).and_then(J::as_str).unwrap_or_default().to_string();
+            out.push((text("type"), text("reason")));
+            let of_shard = || o.get("failed_shards").map(|s| &s[0]["reason"]);
+            all = (o.get("caused_by").or_else(of_shard)).cloned().unwrap_or(J::Null);
+        }
+        next = e.inner.as_deref();
+    }
+    out
+}
+
+/// What is told of an error: its reason, and the one it comes from in the end.
+fn told(e: &EsError) -> String {
+    match causes(e)
+        .pop()
+        .filter(|(_, last)| !last.is_empty() && !e.reason.contains(last))
+    {
+        Some((typ, last)) => format!("{}: {typ}: {last}", e.reason),
+        None => e.reason.clone(),
+    }
+}
+
 /// Whether a search was refused because its page makes too much.
 fn too_many(e: &EsError) -> bool {
     let is = |t: &str| matches!(t, "too_many_buckets_exception" | "circuit_breaking_exception");
-    is(&e.typ) || e.inner.as_deref().is_some_and(too_many)
+    causes(e).iter().any(|(t, _)| is(t))
 }
 
 /// The keys of a group that has changed.

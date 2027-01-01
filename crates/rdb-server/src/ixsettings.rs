@@ -267,6 +267,13 @@ fn known(name: &str) -> Option<Known> {
     })
 }
 
+/// Whether there are settings of an index whose name, after `index.`, begins with this part.
+pub(crate) fn is_group(part: &str) -> bool {
+    let first = |name: &'static str| name.split(['.', ' ']).next();
+    let all = KNOWN.split(';').chain(GROUPS.iter().map(|(g, _)| *g));
+    all.filter_map(first).any(|g| g == part)
+}
+
 /// Whether the setting of an index that is open can be changed; one that is not known can be removed.
 pub(crate) fn may_change(name: &str) -> bool {
     !name.starts_with("index.analysis") && known(name).is_none_or(|k| k.change == b'd')

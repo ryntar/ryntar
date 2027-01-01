@@ -267,6 +267,7 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 * `_routing.required: true`: a request for a document without a routing fails with `routing_missing_exception`, as in ES;
 * settings: `number_of_shards`, `number_of_replicas`, `refresh_interval` (including `-1` and `null`), `max_result_window`,
   `mapping.total_fields.limit`, `index.sort.*`, `analysis` (custom analyzers, tokenizers, filters);
+* a template with the pattern `*` does not apply to hidden indices, as in ES;
 * index settings are checked by the list of those ES 9.5.7 has, in `PUT /{index}`, templates and `PUT _settings`: unknown,
   private and ill-typed ones are 400, and so are those an open index cannot change (`?reopen=true` allows the static ones,
   and so does a closed index; but not `analysis` and `similarity`). A setting that is taken and has no effect here is still possible. Not
@@ -295,7 +296,7 @@ and their `_cleanup` and deletions leave them where they are. A snapshot is not 
 | `GET /_snapshot/{repo}/{snapshot}` | names, lists, wildcards, exclusions, `_all`, `_current`, several repositories; `verbose`, `ignore_unavailable`, `index_names`, `index_details`, `include_repository`, `sort`, `order`, `size`, `offset`, `after`, `from_sort_value`, `slm_policy_filter`, `state` | `index_details` counts ryntar's files and segments |
 | `_status` | `/_snapshot/_status`, `/_snapshot/{repo}/_status`, `/_snapshot/{repo}/{snapshot}/_status`, `ignore_unavailable` | files and sizes are those of ryntar's segments |
 | `DELETE /_snapshot/{repo}/{snapshot}` | names, lists, wildcards; a running snapshot is aborted | |
-| `_restore` | `wait_for_completion`, `indices`, `ignore_unavailable`, `rename_pattern`, `rename_replacement`, `include_aliases`, `include_global_state`, `partial`, `index_settings`, `ignore_index_settings` | `rename_pattern` with look-around or backreferences, changes of `index.sort.*` and `index.analysis.*`: refused. Data streams: refused in cluster mode. A closed index of the same number of shards is replaced, and is open then; it gets a new `uuid` |
+| `_restore` | `wait_for_completion`, `indices`, `ignore_unavailable`, `allow_no_indices`, `rename_pattern`, `rename_replacement`, `include_aliases`, `include_global_state`, `partial`, `index_settings`, `ignore_index_settings` | `rename_pattern` with look-around or backreferences, changes of `index.sort.*` and `index.analysis.*`: refused. Data streams: refused in cluster mode. A closed index of the same number of shards is replaced, and is open then; it gets a new `uuid` |
 | `_clone`, `_mount`, `_slm/*` | | refused |
 
 * A restored index appears when all of it is there. Without `wait_for_completion` the answer is `accepted` after the
@@ -314,7 +315,14 @@ and their `_cleanup` and deletions leave them where they are. A snapshot is not 
 * A snapshot that is being restored cannot be deleted (503); retention leaves it for the next run.
 * An index that is being copied cannot be deleted (`snapshot_in_progress_exception`) unless the snapshot has
   `partial: true`, as in Elasticsearch.
-* A shard whose files cannot be read makes the snapshot `PARTIAL` and is listed under `failures`.
+* A shard whose files cannot be read makes the snapshot `PARTIAL` and is listed under `failures`; one that cannot be captured at
+  all ends the snapshot, unless the request has `partial: true`.
+* A snapshot made in the background that fails before its end leaves no trace but a line in the server's log: it is not
+  listed as `FAILED`.
+* A node makes at most 100 snapshots at once; one more is refused (503 `concurrent_snapshot_execution_exception`).
+* A server knows of the restores of its own cluster only: another one that shares the repository can delete a snapshot while
+  it is being restored, and the restore fails then.
+* A snapshot whose segments have a format newer than the server reads is refused before anything is copied (told since 1.7).
 * A server that is shut down gives up the snapshots and restores it is making, without waiting for them.
 * Servers that share a repository need clocks that agree to within a few minutes.
 
@@ -939,6 +947,9 @@ What differs:
 * `use_point_in_time` is taken and has no effect: a pass reads what is there when each page is asked for.
 * An endpoint that changes something, and `_preview`, ask for the role `admin`; `manage_transform` and `monitor_transform`
   alone do not open them. Whoever may read may see the transforms there are.
+* While `set_upgrade_mode` is on, every request that changes a transform is refused (409); turning it on waits for what is being
+  written (`timeout`, 30 seconds) and answers 408 if that goes on.
+* `delete_dest_index` deletes an index, also the write index behind an alias; a data stream is refused.
 * `_schedule_now`, `_stop` and a change take effect within half a second. The counters of a pass that runs are written down every 10 seconds
   and at its end; those of `trigger_count` at the end of a checkpoint.
 * In errors, the positions of the outer parts of a definition can differ by a few characters; a `_preview` gives them in the text that

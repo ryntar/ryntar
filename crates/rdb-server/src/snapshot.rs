@@ -309,16 +309,20 @@ fn locked<T>(m: &Mutex<T>) -> rdb_common::sync::MutexGuard<'_, T> {
 /// Who this process is in the files of a repository. The first part lives as long as the data directory, so that
 /// a restarted server recognises what it left behind.
 pub(crate) fn identity(srv: &Server) -> Identity {
-    srv.snaps
+    let of_run = srv
+        .snaps
         .id
         .get_or_init(|| {
             const FILE: &str = "server.id";
-            let known = srv
-                .storage
-                .read_all(FILE)
-                .ok()
-                .and_then(|b| String::from_utf8(b).ok())
-                .filter(|s| !s.is_empty());
+            let known = match srv.storage.read_all(FILE) {
+                Ok(b) => String::from_utf8(b).ok().filter(|s| !s.is_empty()),
+                Err(rdb_common::Error::NotFound(_)) => None,
+                Err(e) => {
+                    // (it may be read again after the next start: nothing is written over it)
+                    rdb_common::log!(rdb_common::log::Module::Storage, rdb_common::log::Level::Warn, "server id not read, this run has one of its own"; error = e.to_string().as_str());
+                    Some(util::uuid())
+                }
+            };
             let server = known.unwrap_or_else(|| {
                 let id = util::uuid();
                 if let Err(e) = srv.storage.put_atomic(FILE, id.as_bytes()) {
@@ -328,9 +332,17 @@ pub(crate) fn identity(srv: &Server) -> Identity {
                 id
             });
             let run = srv.node.get().map_or_else(util::uuid, |n| n.incarnation().to_string());
-            Identity { server, run }
+            Identity {
+                server,
+                run,
+                stop: None,
+            }
         })
-        .clone()
+        .clone();
+    Identity {
+        stop: srv.snaps.stop.get().cloned(),
+        ..of_run
+    }
 }
 
 /// Runs `f` on a thread of its own; without a shared server (tests) at once, on this one.
@@ -601,16 +613,30 @@ fn check_values(def: &J) -> EsResult<()> {
     if text_of(def, "max_snapshots").is_some_and(|v| v.parse::<usize>().is_err()) {
         return Err(EsError::illegal("[max_snapshots] must be a whole number"));
     }
-    if let Some(v) = text_of(def, "compress") {
-        boolean(&v)?;
+    for k in ["compress", "readonly"] {
+        match text_of(def, k).as_deref() {
+            // (only a parameter of a URL may say yes by being there)
+            Some("") => {
+                return Err(EsError::illegal(
+                    "Failed to parse value [] as only [true] or [false] are allowed.",
+                ))
+            }
+            Some(v) => drop(boolean(v)?),
+            None => {}
+        }
     }
-    text_of(def, "readonly").map_or(Ok(true), |v| boolean(&v)).map(|_| ())
+    Ok(())
 }
 
 /// Refuses to change a repository that a snapshot or a restore is using.
 fn check_unused(srv: &Server, name: &str) -> EsResult<()> {
+    let restored = || match srv.node.get() {
+        Some(n) => crate::snaprestore::restored_elsewhere(n, &|r, _| r == name).map(|l| !l.is_empty()),
+        None => Ok(false),
+    };
     let used = locked(&srv.snaps.restores).iter().any(|r| r.repo == name)
-        || being_made(srv, |r| r["repository"] == name).next().is_some();
+        || being_made(srv, |r| r["repository"] == name).next().is_some()
+        || restored()?;
     if used {
         return Err(EsError::new(
             409,
@@ -796,7 +822,7 @@ fn delete_repos(srv: &Server, expr: &str) -> EsResult<Response> {
 fn cleanup(srv: &Server, name: &str) -> EsResult<Response> {
     let (st, def) = open(srv, name)?;
     check_writable(name, &def)?;
-    let c = repo::delete_snapshots(&st, name, &[], &identity(srv), &|_| Ok(false))?;
+    let c = repo::delete_snapshots(&st, name, &[], &identity(srv), &|_| Ok(HashSet::new()))?;
     if c.skipped {
         return Err(EsError::new(
             503,
@@ -1083,41 +1109,73 @@ struct Pins {
     st: Store,
     names: Arc<Mutex<Vec<(String, Arc<Manifest>)>>>,
     stop: Arc<(Mutex<bool>, Condvar)>,
+    /// they were not refreshed for so long that they may be taken for dead
+    lost: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
+/// Writes the pins anew; whether all of them were written.
+fn refresh(st: &dyn ObjectStore, pins: &[(String, Arc<Manifest>)]) -> bool {
+    let mut all = true;
+    for (name, v) in pins {
+        let mut v = Manifest::clone(v);
+        v.heartbeat_ms = Some(util::now_ms() as u64);
+        let Ok(b) = serde_json::to_vec(&v) else { continue };
+        if let Err(e) = st.put(name, &b) {
+            warn("a pin of a snapshot was not refreshed", &e);
+            all = false;
+        }
+    }
+    all
+}
+
 impl Pins {
-    fn new(st: Store) -> Pins {
+    fn new(st: Store) -> EsResult<Pins> {
         let names: Arc<Mutex<Vec<(String, Arc<Manifest>)>>> = Arc::default();
         let stop: Arc<(Mutex<bool>, Condvar)> = Arc::default();
-        let (st2, n2, s2) = (st.clone(), names.clone(), stop.clone());
+        let lost: Arc<AtomicBool> = Arc::default();
+        let (st2, n2, s2, l2) = (st.clone(), names.clone(), stop.clone(), lost.clone());
         let thread = rdb_common::thread::Builder::new()
             .name("snapshot-pins".into())
             .spawn(move || {
                 let mut g = locked(&s2.0);
+                let mut done = util::now_ms() as u64;
                 while !*g {
                     let (h, t) =
                         s2.1.wait_timeout(g, Duration::from_millis(PIN_STALE_MS / 4))
                             .unwrap_or_else(|p| p.into_inner());
                     g = h;
                     if t.timed_out() && !*g {
-                        let pins = locked(&n2).clone();
-                        for (name, v) in pins {
-                            let mut v = Manifest::clone(&v);
-                            v.heartbeat_ms = Some(util::now_ms() as u64);
-                            if let Ok(b) = serde_json::to_vec(&v) {
-                                let _ = st2.put(&name, &b);
-                            }
+                        let (pins, now) = (locked(&n2).clone(), util::now_ms() as u64);
+                        // (the next time would be too late)
+                        if now.saturating_sub(done) > PIN_STALE_MS / 4 * 3 {
+                            l2.store(true, Ordering::SeqCst);
+                        }
+                        if refresh(&*st2, &pins) {
+                            done = now;
                         }
                     }
                 }
             })
-            .ok();
-        Pins {
+            .map_err(|e| EsError::new(500, "exception", format!("cannot start a thread: {e}")))?;
+        Ok(Pins {
             st,
             names,
             stop,
-            thread,
+            lost,
+            thread: Some(thread),
+        })
+    }
+
+    /// An error when the files of the shards may have been collected meanwhile.
+    fn check(&self) -> EsResult<()> {
+        match self.lost.load(Ordering::SeqCst) {
+            false => Ok(()),
+            true => Err(EsError::new(
+                503,
+                "snapshot_exception",
+                "the object store could not be written for so long that files of the snapshot may be gone",
+            )),
         }
     }
 
@@ -1213,22 +1271,17 @@ fn resolve_indices(srv: &Server, b: &J) -> EsResult<(Vec<Arc<Index>>, Vec<String
     // (what follows is work for each pattern: the catalog is not held meanwhile)
     let (indices, aliases) = {
         let cat = srv.cat();
-        let names = cat
-            .aliases
-            .iter()
-            .map(|(a, m)| (a.clone(), m.keys().cloned().collect::<Vec<_>>()));
+        let names = cat.aliases.iter().map(|(a, m)| {
+            let hidden = m.values().any(|x| x.is_hidden(a));
+            (a.clone(), (hidden, m.keys().cloned().collect::<Vec<_>>()))
+        });
         let names = names.collect::<BTreeMap<_, _>>();
         let mut indices = cat.indices.clone();
         // (the index of a query that runs is gone in a moment, and a snapshot that has it holds it back)
         indices.retain(|n, _| !crate::percolate::is_live(n));
         (indices, names)
     };
-    let is_hidden = |i: &Index| {
-        i.name.starts_with(".ds-")
-            || i.settings.read().is_ok_and(|s| {
-                matches!(&s.raw["index.hidden"], J::Bool(true)) || s.raw["index.hidden"].as_str() == Some("true")
-            })
-    };
+
     let pats = body_indices(b)?.unwrap_or_else(|| vec!["*".into()]);
     let mut picked: BTreeMap<String, Arc<Index>> = BTreeMap::new();
     let mut ds: crate::btree::BTreeSet<String> = Default::default();
@@ -1273,12 +1326,12 @@ fn resolve_indices(srv: &Server, b: &J) -> EsResult<(Vec<Arc<Index>>, Vec<String
             }
             let state = |i: &Index| if i.is_closed() { closed } else { open };
             for (n, i) in &indices {
-                if util::named(p, n) && (hidden || !is_hidden(i)) && state(i) {
+                if util::named(p, n) && (hidden || !i.is_hidden()) && state(i) {
                     picked.insert(n.clone(), i.clone());
                 }
             }
-            for (a, m) in &aliases {
-                if util::named(p, a) {
+            for (a, (secret, m)) in &aliases {
+                if (hidden || !secret) && util::named(p, a) {
                     for i in m.iter().filter_map(|n| indices.get(n)).filter(|i| state(i)) {
                         picked.insert(i.name.clone(), i.clone());
                     }
@@ -1296,7 +1349,7 @@ fn resolve_indices(srv: &Server, b: &J) -> EsResult<(Vec<Arc<Index>>, Vec<String
         } else if streams.contains_key(&name) {
             picked.extend(backing(&name).into_iter().map(|i| (i.name.clone(), i)));
             ds.insert(name);
-        } else if let Some(m) = aliases.get(&name) {
+        } else if let Some((_, m)) = aliases.get(&name) {
             for i in m.iter().filter_map(|n| indices.get(n)) {
                 picked.insert(i.name.clone(), i.clone());
             }
@@ -1318,6 +1371,12 @@ fn capture(srv: &Server, run: &Running, list: &[Arc<Index>], pins: Option<&Pins>
     if let Some(n) = cluster {
         missing_primaries(n, run)?;
     }
+    let missing = |why: String| ShardCopy {
+        seq: 0,
+        src: Source::Missing(why),
+    };
+    // (one shard that cannot be had is no reason to leave the others; want of memory and the end of the server are)
+    let may_miss = |e: &EsError| run.partial && e.status != 429 && !closing(srv);
     // (an index deleted meanwhile, which only `partial` allows, is left out)
     for i in list {
         let mut shards = Vec::new();
@@ -1335,10 +1394,7 @@ fn capture(srv: &Server, run: &Running, list: &[Arc<Index>], pins: Option<&Pins>
                         Ok(manifest) => manifest,
                         // (what the store has of it is older than what was acknowledged)
                         Err(why) if run.partial => {
-                            shards.push(ShardCopy {
-                                seq: 0,
-                                src: Source::Missing(why),
-                            });
+                            shards.push(missing(why));
                             continue;
                         }
                         Err(why) => {
@@ -1346,15 +1402,19 @@ fn capture(srv: &Server, run: &Running, list: &[Arc<Index>], pins: Option<&Pins>
                             return Err(snap_exc(&run.repo, &run.snap, &run.uuid, why));
                         }
                     };
-                    let (seq, segs) = pins.pin(&i.uuid, sh, &run.uuid, since.as_deref())?;
-                    for f in &segs {
-                        for (ext, ..) in &f.files {
-                            validate_seg_file(&f.base, ext)?;
+                    let pinned = pins.pin(&i.uuid, sh, &run.uuid, since.as_deref());
+                    let pinned = pinned.and_then(|(seq, segs)| {
+                        for f in &segs {
+                            f.files
+                                .iter()
+                                .try_for_each(|(ext, ..)| validate_seg_file(&f.base, ext))?;
                         }
-                    }
-                    shards.push(ShardCopy {
-                        seq,
-                        src: Source::Shared(segs),
+                        let src = Source::Shared(segs);
+                        Ok(ShardCopy { seq, src })
+                    });
+                    shards.push(match pinned {
+                        Err(e) if may_miss(&e) => missing(e.reason),
+                        r => r?,
                     });
                 }
             }
@@ -1366,16 +1426,16 @@ fn capture(srv: &Server, run: &Running, list: &[Arc<Index>], pins: Option<&Pins>
                         if !run.partial {
                             return Err(snap_exc(&run.repo, &run.snap, &run.uuid, e.reason.clone()));
                         }
-                        shards.push(ShardCopy {
-                            seq: 0,
-                            src: Source::Missing(e.reason.clone()),
-                        });
+                        shards.push(missing(e.reason.clone()));
                         continue;
                     }
-                    let (segs, seq) = i.capture_shard(sh)?;
-                    shards.push(ShardCopy {
+                    let taken = i.capture_shard(sh).map(|(segs, seq)| ShardCopy {
                         seq,
                         src: Source::Local(i.clone(), segs),
+                    });
+                    shards.push(match taken {
+                        Err(e) if may_miss(&e) => missing(e.reason),
+                        r => r?,
                     });
                 }
             }
@@ -2134,6 +2194,9 @@ impl Drop for Registered<'_> {
     }
 }
 
+/// Snapshots a node makes at once: each has threads and holds on to the segments of its moment.
+const MOST_RUNNING: usize = 100;
+
 fn create(srv: &Server, req: &Request, rname: &str, snap: &str) -> EsResult<Response> {
     let wait = param_bool(req, "wait_for_completion", false)?;
     let b = body_json(req)?;
@@ -2179,6 +2242,11 @@ fn create(srv: &Server, req: &Request, rname: &str, snap: &str) -> EsResult<Resp
         None => {}
     }
     check_feature_states(&b)?;
+    let running = locked(&srv.snaps.running).len();
+    if running >= MOST_RUNNING {
+        let why = format!("Cannot start another operation, already running [{running}] operations and the current limit for concurrent snapshot operations is set to [{MOST_RUNNING}]");
+        return Err(concurrent(rname, snap, &why));
+    }
     let (list, streams) = resolve_indices(srv, &b)?;
 
     let uuid = util::uuid();
@@ -2188,6 +2256,8 @@ fn create(srv: &Server, req: &Request, rname: &str, snap: &str) -> EsResult<Resp
         "snapshot": snap, "uuid": uuid, "repository": rname,
         "version_id": crate::VERSION_ID.parse::<u64>().unwrap_or(0), "version": crate::SNAPSHOT_VERSION,
         "indices": names, "data_streams": streams, "include_global_state": global,
+        // (a server that does not read such files says so before it copies them)
+        "segment_format": rdb_format::segment::FORMAT_VERSION,
         "state": "IN_PROGRESS", "start_time_in_millis": start, "failures": [],
         "shards": {"total": list.iter().map(|i| i.shard_count()).sum::<u32>(), "failed": 0, "successful": 0},
     });
@@ -2230,7 +2300,7 @@ fn create(srv: &Server, req: &Request, rname: &str, snap: &str) -> EsResult<Resp
         done: Default::default(),
     });
     let mut reg = Registered::new(srv, run.clone())?;
-    repo::wait_no_gc(&*st, rname, snap)?;
+    repo::wait_no_gc(&*st, rname, snap, &identity(srv))?;
     let ruuid = repo::ensure_repo_uuid(&*st)?;
     // (since the snapshot is registered nobody changes the repository, but somebody may have before)
     let mut now = repos(srv).remove(rname).ok_or_else(|| repo_missing(rname))?;
@@ -2263,7 +2333,7 @@ fn create(srv: &Server, req: &Request, rname: &str, snap: &str) -> EsResult<Resp
         doc["streams"] = J::Object(defs);
     }
     // the moment of the snapshot is before the answer, whether or not the client waits for the end
-    let pins = srv.node.get().map(|n| Pins::new(n.store.clone()));
+    let pins = srv.node.get().map(|n| Pins::new(n.store.clone())).transpose()?;
     let copies = capture(srv, &run, &list, pins.as_ref())?;
     if copies.len() < list.len() {
         let taken: HashSet<&str> = copies.iter().map(|c| c.name.as_str()).collect();
@@ -2272,13 +2342,27 @@ fn create(srv: &Server, req: &Request, rname: &str, snap: &str) -> EsResult<Resp
     }
     drop(list);
     if wait {
-        let res = crate::memgov::guarded(|| finish(srv, &st, &def, &run, claim, Taken { copies, kv }, doc));
+        let res = crate::memgov::guarded(|| {
+            finish(
+                srv,
+                &st,
+                &def,
+                &run,
+                claim,
+                Taken {
+                    copies,
+                    kv,
+                    pins: pins.as_ref(),
+                },
+                doc,
+            )
+        });
         drop(pins);
         drop(reg);
         after(srv, rname, &st, &def, res.is_ok());
         let done = res?;
         crate::memgov::commit();
-        return ok(json!({"snapshot": render(&done, None, &View::default())}));
+        return ok(json!({"snapshot": render(&done, None, &View::default())?}));
     }
     crate::memgov::commit();
     reg.moved = true;
@@ -2291,7 +2375,21 @@ fn create(srv: &Server, req: &Request, rname: &str, snap: &str) -> EsResult<Resp
             run: run2.clone(),
             moved: false,
         };
-        let res = crate::memgov::job(|| finish(srv, &st, &def, &run2, claim, Taken { copies, kv }, doc));
+        let res = crate::memgov::job(|| {
+            finish(
+                srv,
+                &st,
+                &def,
+                &run2,
+                claim,
+                Taken {
+                    copies,
+                    kv,
+                    pins: pins.as_ref(),
+                },
+                doc,
+            )
+        });
         drop(pins);
         drop(reg);
         if let Err(e) = &res {
@@ -2307,14 +2405,15 @@ fn create(srv: &Server, req: &Request, rname: &str, snap: &str) -> EsResult<Resp
 }
 
 /// What a snapshot took at its moment: the copies of the shards and the keys of the kv module.
-struct Taken {
+struct Taken<'a> {
     copies: Vec<IndexCopy>,
     kv: Option<rdb_kv::Dump>,
+    pins: Option<&'a Pins>,
 }
 
 /// The copy and the write that makes the snapshot; its description without the indices. On an error the marker is
 /// removed.
-fn finish(srv: &Server, st: &Store, def: &J, run: &Running, claim: Claim, taken: Taken, doc: J) -> EsResult<J> {
+fn finish(srv: &Server, st: &Store, def: &J, run: &Running, claim: Claim, taken: Taken<'_>, doc: J) -> EsResult<J> {
     if let Some(n) = srv.node.get().filter(|_| doc["global"].is_object() && !run.partial) {
         // (before the copy: without the keys there will be no snapshot)
         crate::kvglue::wait_shards(n)?;
@@ -2323,7 +2422,17 @@ fn finish(srv: &Server, st: &Store, def: &J, run: &Running, claim: Claim, taken:
     let mut keys = None;
     if let (Some(d), Some(kv), true) = (taken.kv, srv.kv.get(), doc["global"].is_object()) {
         let blob = repo::kv_name(&run.uuid, 0);
-        let (n, len, crc) = put_kv(st, kv, &blob, &d)?;
+        let stop = || run.abort.load(Ordering::Relaxed) || closing(srv) || claim.aborted() || claim.check().is_err();
+        let limit = limiter(
+            srv,
+            format!("snapshot/{}", run.repo),
+            rate(def, "max_snapshot_bytes_per_sec", Some(DEFAULT_RATE)),
+        );
+        let pace = Pace {
+            limiter: &limit,
+            stop: &stop,
+        };
+        let (n, len, crc) = put_kv(st, kv, &blob, &d, Some(&pace))?;
         keys = Some(json!({"blob": blob, "keys": n, "size_in_bytes": len, "crc32": crc}));
     }
     let done = upload(srv, st, def, run, &claim, taken.copies, doc);
@@ -2365,6 +2474,7 @@ fn finish(srv: &Server, st: &Store, def: &J, run: &Running, claim: Claim, taken:
     let info = done.head;
     drop(done.payload);
     crate::memgov::reserve(text.len());
+    taken.pins.map_or(Ok(()), Pins::check)?;
     run.ending.store(true, Ordering::SeqCst);
     crate::memgov::step(|| claim.finish(&text, &blobs)).map_err(|e| {
         snap_exc(
@@ -2399,8 +2509,14 @@ impl Drop for TempFile {
 }
 
 /// Writes the keys of a kv module as one object: the commands that make them again; their number, its size and
-/// its CRC-32.
-pub(crate) fn put_kv(st: &Store, kv: &rdb_kv::Kv, name: &str, d: &rdb_kv::Dump) -> EsResult<(usize, u64, u32)> {
+/// its CRC-32. `pace`: as the other files of the snapshot, or at full speed.
+pub(crate) fn put_kv(
+    st: &Store,
+    kv: &rdb_kv::Kv,
+    name: &str,
+    d: &rdb_kv::Dump,
+    pace: Option<&Pace<'_>>,
+) -> EsResult<(usize, u64, u32)> {
     let fail = |e: std::io::Error| EsError::new(500, "snapshot_exception", format!("writing the kv keys failed: {e}"));
     let tmp = TempFile::new(kv, "kv-snapshot");
     let mut f = std::fs::OpenOptions::new()
@@ -2420,7 +2536,10 @@ pub(crate) fn put_kv(st: &Store, kv: &rdb_kv::Kv, name: &str, d: &rdb_kv::Dump) 
         let f = std::fs::File::open(&tmp.0).map_err(fail)?;
         Ok((len, Box::new(f) as Box<dyn Read + Send>))
     };
-    let (_, crc) = copy_all(&from, st, name)?;
+    let (_, crc) = match pace {
+        Some(pace) => copy(&from, &**st, name, pace).map_err(|(CopyFail::Source(e) | CopyFail::Dest(e))| e)?,
+        None => copy_all(&from, st, name)?,
+    };
     Ok((d.keys(), len, crc))
 }
 
@@ -2442,7 +2561,7 @@ pub(crate) fn copy_all(
 }
 
 fn collect_now(srv: &Server, rname: &str, st: &Store) {
-    match repo::delete_snapshots(st, rname, &[], &identity(srv), &|_| Ok(false)) {
+    match repo::delete_snapshots(st, rname, &[], &identity(srv), &|_| Ok(HashSet::new())) {
         Ok(c) if c.skipped => {
             locked(&srv.snaps.uncollected).insert(rname.into());
         }
@@ -2492,13 +2611,17 @@ fn clear_away(srv: &Server, rname: &str, st: &Store, def: &J, created: bool) {
                 if !old.is_empty() {
                     collect = false;
                     // (one that is being restored goes after the next snapshot)
-                    let stays = |s: &str| being_restored(srv, rname, s);
+                    let stays = |_: &[&str]| being_restored(srv, rname, st);
                     match repo::delete_snapshots(st, rname, old, &identity(srv), &stays) {
                         Ok(c) if c.skipped => {
                             locked(&srv.snaps.uncollected).insert(rname.into());
                         }
                         Ok(_) => {}
-                        Err(e) => warn("snapshot retention failed", &e),
+                        Err(e) => {
+                            // (with the files that an earlier deletion had to leave)
+                            locked(&srv.snaps.uncollected).insert(rname.into());
+                            warn("snapshot retention failed", &e)
+                        }
                     }
                 }
             }
@@ -2546,7 +2669,7 @@ fn human_bytes(b: u64) -> String {
 }
 
 /// The head of a description as Elasticsearch prints it; `doc`: the whole, for the details of the indices.
-fn render(v: &J, doc: Option<&Doc>, view: &View) -> J {
+fn render(v: &J, doc: Option<&Doc>, view: &View) -> EsResult<J> {
     let mut o = Map::new();
     let mut put = |k: &str, x: J| {
         o.insert(k.into(), x);
@@ -2566,7 +2689,7 @@ fn render(v: &J, doc: Option<&Doc>, view: &View) -> J {
     if view.details && !in_progress(v) {
         let mut d = Map::new();
         for (name, i) in doc.into_iter().flat_map(Doc::indices) {
-            let shards = Doc::shards(i).unwrap_or_default();
+            let shards = Doc::shards(i).ok_or_else(|| unread(v, name))?;
             let size: u64 = shards.iter().map(|s| s.size().1).sum();
             let segs = shards.iter().map(|s| s.segs.len()).max().unwrap_or(0);
             let mut x = Map::new();
@@ -2583,7 +2706,7 @@ fn render(v: &J, doc: Option<&Doc>, view: &View) -> J {
     put("data_streams", v["data_streams"].clone());
     if !view.verbose {
         put("state", v["state"].clone());
-        return J::Object(o);
+        return Ok(J::Object(o));
     }
     put("include_global_state", v["include_global_state"].clone());
     if !v["metadata"].is_null() {
@@ -2603,7 +2726,14 @@ fn render(v: &J, doc: Option<&Doc>, view: &View) -> J {
     put("failures", v["failures"].clone());
     put("shards", v["shards"].clone());
     put("feature_states", json!([]));
-    J::Object(o)
+    Ok(J::Object(o))
+}
+
+/// A part of a description that is not what a server writes.
+fn unread(v: &J, index: &str) -> EsError {
+    let of = |k: &str| v[k].as_str().unwrap_or("_na_");
+    let why = format!("the description of the index [{index}] cannot be read");
+    snap_exc(of("repository"), of("snapshot"), of("uuid"), why)
 }
 
 /// Whether a name matches a list of names, wildcards and `-exclusions` (a dash first excludes from everything).
@@ -2850,9 +2980,10 @@ fn list(srv: &Server, req: &Request, rexpr: &str, expr: &str) -> EsResult<Respon
             let policy = v["metadata"]["policy"].as_str().map(String::from);
             let state = v["state"].as_str().unwrap_or("").to_string();
             let k = (key.of(v), v["snapshot"].as_str().unwrap_or("").to_string(), r.clone());
-            (policy, state, (k, render(v, Some(&doc), &view)))
+            (policy, state, render(v, Some(&doc), &view).map(|shown| (k, shown)))
         })?;
         for (policy, state, row) in found {
+            let row = row?;
             let by_policy = policies.as_ref().is_none_or(|p| match &policy {
                 Some(x) => name_matches(p, x),
                 None => p.contains(&"_none"),
@@ -2904,6 +3035,7 @@ pub fn cat_repositories(srv: &Server) -> Vec<Vec<String>> {
 /// Rows of `_cat/snapshots`.
 pub fn cat_snapshots(srv: &Server, req: &Request, rexpr: &str) -> EsResult<Vec<Vec<crate::cat::Cell>>> {
     let ignore = param_bool(req, "ignore_unavailable", false)?;
+    // (by the time of their start, whichever repository they are in)
     let mut rows = Vec::new();
     for r in match_repos(srv, rexpr)? {
         let found = open(srv, &r).and_then(|(st, _)| {
@@ -2918,8 +3050,9 @@ pub fn cat_snapshots(srv: &Server, req: &Request, rexpr: &str) -> EsResult<Vec<V
                 let now = util::now_ms() as u64;
                 let end = if in_progress(&v) { now } else { e };
                 let took = end.saturating_sub(s);
+                let name = v["snapshot"].as_str().unwrap_or("").to_string();
                 let texts = [
-                    v["snapshot"].as_str().unwrap_or("").to_string(),
+                    name.clone(),
                     r.clone(),
                     v["state"].as_str().unwrap_or("").to_string(),
                     (s / 1000).to_string(),
@@ -2933,16 +3066,18 @@ pub fn cat_snapshots(srv: &Server, req: &Request, rexpr: &str) -> EsResult<Vec<V
                 ];
                 let mut row: Vec<crate::cat::Cell> = texts.into_iter().map(Into::into).collect();
                 row.insert(7, crate::cat::took(took, crate::ilmrun::human(took)));
-                row
+                ((s, name), row)
             })
         });
         match found {
             Ok(f) => rows.extend(f),
-            Err(_) if ignore => {}
+            // (want of memory says nothing of the repository)
+            Err(e) if ignore && e.status != 429 => warn("a repository is left out of the list of snapshots", &e),
             Err(e) => return Err(e),
         }
     }
-    Ok(rows)
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(rows.into_iter().map(|(_, row)| row).collect())
 }
 
 // ------------------------------------------------------------------ status
@@ -3012,7 +3147,7 @@ fn status_of(rname: &str, snap: &J, uuid: &J, state: &str, global: &J, shards: &
 }
 
 /// The counters of a snapshot from its description.
-fn stats_of_doc(srv: &Server, doc: &Doc) -> Vec<ShardStat> {
+fn stats_of_doc(srv: &Server, doc: &Doc) -> EsResult<Vec<ShardStat>> {
     let v = &doc.head;
     let mut out = Vec::new();
     // (how far another node is with one is not known here, but what it is about is)
@@ -3032,10 +3167,11 @@ fn stats_of_doc(srv: &Server, doc: &Doc) -> Vec<ShardStat> {
                 end: 0,
             }));
         }
-        return out;
+        return Ok(out);
     }
     for (name, i) in doc.indices() {
-        for (sh, s) in Doc::shards(i).unwrap_or_default().iter().enumerate() {
+        let shards = Doc::shards(i).ok_or_else(|| unread(v, name))?;
+        for (sh, s) in shards.iter().enumerate() {
             let (files, bytes) = s.size();
             out.push(ShardStat {
                 index: name.into(),
@@ -3050,7 +3186,7 @@ fn stats_of_doc(srv: &Server, doc: &Doc) -> Vec<ShardStat> {
             });
         }
     }
-    out
+    Ok(out)
 }
 
 fn status(srv: &Server, req: &Request, rexpr: Option<&str>, snaps: Option<&str>) -> EsResult<Response> {
@@ -3069,26 +3205,27 @@ fn status(srv: &Server, req: &Request, rexpr: Option<&str>, snaps: Option<&str>)
             let name = v["snapshot"].as_str().unwrap_or("").to_string();
             // (one that is written to its end is no longer running)
             let live = live(&r, &name).filter(|_| in_progress(v));
-            live.unwrap_or_else(|| {
+            live.map(Ok).unwrap_or_else(|| {
                 let state = match v["state"].as_str().unwrap_or("") {
                     "IN_PROGRESS" => "STARTED",
                     "PARTIAL" => "SUCCESS",
                     s => s,
                 };
-                status_of(
+                Ok(status_of(
                     &r,
                     &v["snapshot"],
                     &v["uuid"],
                     state,
                     &v["include_global_state"],
-                    &stats_of_doc(srv, &doc),
-                )
+                    &stats_of_doc(srv, &doc)?,
+                ))
             })
         };
+        let all = |found: Vec<EsResult<J>>| found.into_iter().collect::<EsResult<Vec<J>>>();
         match snaps {
             Some(s) => {
                 let (st, _) = open(srv, &r)?;
-                out.extend(find(&*st, &r, s, ignore, of_doc)?);
+                out.extend(all(find(&*st, &r, s, ignore, of_doc)?)?);
             }
             // without names: the running ones. Those of this server are known; the repository is asked only when
             // it is named, or other nodes may be making some
@@ -3103,12 +3240,12 @@ fn status(srv: &Server, req: &Request, rexpr: Option<&str>, snaps: Option<&str>)
                 let names: Vec<&str> = of.filter_map(|x| x["snapshot"].as_str()).collect();
                 if !names.is_empty() {
                     let (st, _) = open(srv, &r)?;
-                    out.extend(find(&*st, &r, &names.join(","), true, of_doc)?);
+                    out.extend(all(find(&*st, &r, &names.join(","), true, of_doc)?)?);
                 }
             }
             None => {
                 let (st, _) = open(srv, &r)?;
-                out.extend(find(&*st, &r, "_current", true, of_doc)?);
+                out.extend(all(find(&*st, &r, "_current", true, of_doc)?)?);
             }
         }
     }
@@ -3117,38 +3254,53 @@ fn status(srv: &Server, req: &Request, rexpr: Option<&str>, snaps: Option<&str>)
 
 // ------------------------------------------------------------------ delete
 
-/// Waits until a snapshot of this server has ended; `false` — not within the time.
-fn wait_end(run: &Running, limit: Duration) -> bool {
-    let g = locked(&run.done.0);
-    let (g, _) = run
-        .done
-        .1
-        .wait_timeout_while(g, limit, |done| !*done)
-        .unwrap_or_else(|p| p.into_inner());
-    *g
+/// Whether nobody needs what a deletion waits for.
+fn is_over(srv: &Server) -> bool {
+    closing(srv) || rdb_common::holders::is_over()
 }
 
-/// Whether a restore reads the snapshot now, on this node or another of the cluster.
-fn being_restored(srv: &Server, rname: &str, snap: &str) -> EsResult<bool> {
-    if locked(&srv.snaps.restores)
+/// Waits until a snapshot of this server has ended; `false` — not within the time, or not while `over` was false.
+fn wait_end(run: &Running, limit: Duration, over: &dyn Fn() -> bool) -> bool {
+    let end = Instant::now() + limit;
+    let mut g = locked(&run.done.0);
+    while !*g {
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() || over() {
+            return false;
+        }
+        let wait = left.min(Duration::from_millis(200));
+        g = (run.done.1.wait_timeout(g, wait)).unwrap_or_else(|p| p.into_inner()).0;
+    }
+    true
+}
+
+/// The snapshots of the repository that are read by a restore now, on this node or another of the cluster. (It may be known
+/// by another name as well.)
+fn being_restored(srv: &Server, rname: &str, st: &Store) -> EsResult<HashSet<String>> {
+    let uuid = repo::repo_uuid(&**st).ok().flatten();
+    let of = |name: &str, id: Option<&str>| name == rname || id.is_some() && id == uuid.as_deref();
+    let here = |r: &&crate::snaprestore::Restoring| of(&r.repo, r.repo_uuid.as_deref());
+    let mut all: HashSet<String> = locked(&srv.snaps.restores)
         .iter()
-        .any(|r| r.repo == rname && r.snap == snap)
-    {
-        return Ok(true);
+        .filter(here)
+        .map(|r| r.snap.clone())
+        .collect();
+    if let Some(n) = srv.node.get() {
+        all.extend(crate::snaprestore::restored_elsewhere(n, &of)?);
     }
-    match srv.node.get() {
-        Some(n) => crate::snaprestore::restored_elsewhere(n, rname, snap),
-        None => Ok(false),
-    }
+    Ok(all)
 }
 
-/// A snapshot that is being restored cannot be deleted.
-fn not_restored(srv: &Server, rname: &str, snap: &str) -> EsResult<bool> {
-    if being_restored(srv, rname, snap)? {
-        let why = "cannot delete snapshot during a restore in progress";
-        return Err(concurrent(rname, snap, why));
+/// Snapshots that are being restored cannot be deleted.
+fn not_restored(srv: &Server, rname: &str, st: &Store, snaps: &[&str]) -> EsResult<HashSet<String>> {
+    let busy = being_restored(srv, rname, st)?;
+    match snaps.iter().find(|s| busy.contains(**s)) {
+        Some(s) => {
+            let why = "cannot delete snapshot during a restore in progress";
+            Err(concurrent(rname, s, why))
+        }
+        None => Ok(HashSet::new()),
     }
-    Ok(false)
 }
 
 fn delete(srv: &Server, req: &Request, rname: &str, expr: &str) -> EsResult<Response> {
@@ -3178,8 +3330,9 @@ fn delete(srv: &Server, req: &Request, rname: &str, expr: &str) -> EsResult<Resp
         check_writable(rname, &def)?;
     }
     // (before one that is being made is aborted)
-    for n in &names {
-        not_restored(srv, rname, n)?;
+    if !names.is_empty() {
+        let all: Vec<&str> = names.iter().map(String::as_str).collect();
+        not_restored(srv, rname, &st, &all)?;
     }
     // snapshots being made are aborted first
     let mut finished = Vec::new();
@@ -3197,7 +3350,7 @@ fn delete(srv: &Server, req: &Request, rname: &str, expr: &str) -> EsResult<Resp
         match repo::read_doc(&*st, n)? {
             Some(Ok(Doc { head: v, .. })) => {
                 if in_progress(&v) && !is_stale(&v) {
-                    abort_elsewhere(&st, rname, n, &v)?;
+                    abort_elsewhere(&|| is_over(srv), &st, rname, n, &v)?;
                 }
                 finished.push((n.clone(), v["uuid"].as_str().map(String::from)));
             }
@@ -3208,7 +3361,7 @@ fn delete(srv: &Server, req: &Request, rname: &str, expr: &str) -> EsResult<Resp
     let rname2 = rname.to_string();
     let mut job = move |srv: &Server| -> EsResult<()> {
         for r in &busy {
-            if !wait_end(r, Duration::from_secs(600)) {
+            if !wait_end(r, Duration::from_secs(600), &|| is_over(srv)) {
                 return Err(concurrent(&rname2, &r.snap, "the snapshot being aborted does not end"));
             }
             // (it was finished before it saw the abort)
@@ -3219,7 +3372,7 @@ fn delete(srv: &Server, req: &Request, rname: &str, expr: &str) -> EsResult<Resp
         if finished.is_empty() {
             return Ok(());
         }
-        let stays = |s: &str| not_restored(srv, &rname2, s);
+        let stays = |s: &[&str]| not_restored(srv, &rname2, &st, s);
         let c = repo::delete_snapshots(&st, &rname2, &finished, &identity(srv), &stays)?;
         if c.skipped {
             locked(&srv.snaps.uncollected).insert(rname2.clone());
@@ -3241,11 +3394,11 @@ fn delete(srv: &Server, req: &Request, rname: &str, expr: &str) -> EsResult<Resp
 
 /// Asks the server that makes a snapshot to abort it, and waits until it did. The maker removes the request, unless
 /// it ended before the request was written: then it is removed here.
-fn abort_elsewhere(st: &Store, rname: &str, snap: &str, v: &J) -> EsResult<()> {
-    crate::memgov::step(|| abort_and_wait(st, rname, snap, v))
+fn abort_elsewhere(over: &dyn Fn() -> bool, st: &Store, rname: &str, snap: &str, v: &J) -> EsResult<()> {
+    crate::memgov::step(|| abort_and_wait(over, st, rname, snap, v))
 }
 
-fn abort_and_wait(st: &Store, rname: &str, snap: &str, v: &J) -> EsResult<()> {
+fn abort_and_wait(over: &dyn Fn() -> bool, st: &Store, rname: &str, snap: &str, v: &J) -> EsResult<()> {
     let uuid = v["uuid"].as_str().unwrap_or("");
     let key = format!("abort-{uuid}");
     if uuid.is_empty() || objstore::validate_name(&key).is_err() {
@@ -3260,7 +3413,7 @@ fn abort_and_wait(st: &Store, rname: &str, snap: &str, v: &J) -> EsResult<()> {
         json!({"heartbeat_ms": util::now_ms() as u64}).to_string().as_bytes(),
     )?;
     let end = Instant::now() + repo::HEARTBEAT * 6;
-    while Instant::now() < end {
+    while Instant::now() < end && !over() {
         std::thread::sleep(repo::HEARTBEAT / 10);
         match repo::read_doc(&**st, snap)? {
             Some(Ok(v)) if in_progress(&v.head) && v.head["uuid"] == uuid => {}
@@ -3277,6 +3430,57 @@ fn abort_and_wait(st: &Store, rname: &str, snap: &str, v: &J) -> EsResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_node_makes_so_many_snapshots_at_once() {
+        use crate::snaptests::{bulk, fs, server, Dir, Reg};
+        let (dir, at) = (Dir::new("many"), Dir::new("many-repo"));
+        let s = server(&dir.0);
+        bulk(&s, "a", 0..3, "x");
+        let reg = Reg::new(fs(&at.0));
+        crate::snaptests::good(&s, "PUT", "/_snapshot/r", reg.def());
+        let one = |n: usize| {
+            Arc::new(Running {
+                repo: "q".into(),
+                snap: n.to_string(),
+                uuid: n.to_string(),
+                start: 0,
+                partial: true,
+                global: false,
+                indices: vec![],
+                abort: AtomicBool::new(false),
+                ending: AtomicBool::new(false),
+                shards: Mutex::default(),
+                done: Default::default(),
+            })
+        };
+        *locked(&s.snaps.running) = (0..MOST_RUNNING).map(one).collect();
+        let (status, v) = s.call("PUT", "/_snapshot/r/s", vec![], &J::Null);
+        assert_eq!(
+            (status, v["error"]["type"].as_str()),
+            (503, Some("concurrent_snapshot_execution_exception")),
+            "{v}"
+        );
+        locked(&s.snaps.running).clear();
+        let wait = vec![("wait_for_completion".to_string(), "true".to_string())];
+        assert_eq!(s.call("PUT", "/_snapshot/r/s", wait, &J::Null).0, 200);
+    }
+
+    /// Pins that could not be written for a while may have been collected with what they name.
+    #[test]
+    fn pins_that_were_not_refreshed_end_the_snapshot() {
+        let (dir, _) = (crate::snaptests::Dir::new("pins"), ());
+        let pins = Pins::new(crate::snaptests::fs(&dir.0)).unwrap();
+        pins.check().unwrap();
+        pins.lost.store(true, Ordering::SeqCst);
+        assert_eq!(pins.check().unwrap_err().status, 503);
+        let all = [("x/pin/1".to_string(), Arc::new(Manifest::default()))];
+        assert!(refresh(&*pins.st, &all));
+        // (a name that is a directory cannot be written)
+        std::fs::create_dir_all(dir.0.join("y/pin/2/z")).unwrap();
+        let all = [("y/pin/2".to_string(), Arc::new(Manifest::default()))];
+        assert!(!refresh(&*pins.st, &all));
+    }
 
     /// A snapshot is registered until a moment after its description is written: whoever read that it is done deletes its
     /// indices, and its repository.
@@ -3392,7 +3596,7 @@ mod tests {
             maker: Mutex::new(Some(claim(&inner))),
             request: None,
         });
-        abort_elsewhere(&st, "r", "s", &v).unwrap();
+        abort_elsewhere(&|| false, &st, "r", "s", &v).unwrap();
         assert_eq!(inner.list("").unwrap(), Vec::<String>::new());
 
         // the request is written while the maker ends, and its writer does not come back
@@ -3470,7 +3674,7 @@ mod tests {
             segs: Vec::new(),
             heartbeat_ms: None,
         };
-        let pins = Pins::new(st.clone());
+        let pins = Pins::new(st.clone()).unwrap();
         assert!(pins.pin("u", 0, "s", Some(&name(1))).is_err(), "there is none");
         assert!(matches!(pins.pin("u", 0, "s", None), Ok((0, _))));
         st.put(&name(1), &serde_json::to_vec(&m).unwrap()).unwrap();

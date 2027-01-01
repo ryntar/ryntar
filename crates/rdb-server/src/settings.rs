@@ -456,6 +456,23 @@ fn flag(rest: &[String], name: &str, env: &str, default: &str) -> String {
     std::env::var(env).unwrap_or_else(|_| default.to_string())
 }
 
+/// The roles of a node of a cluster, by their names.
+pub(crate) fn has_role(roles: &str, role: &str) -> bool {
+    roles.split(',').any(|r| r.trim() == role)
+}
+
+/// Refuses roles there are not: a node without the one that was meant would do nothing, and say nothing.
+pub(crate) fn check_roles(roles: &str) -> Result<(), Error> {
+    const ALL: [&str; 3] = ["master", "data", "coordinator"];
+    match roles.split(',').map(str::trim).find(|r| !ALL.contains(r)) {
+        None => Ok(()),
+        Some(r) => Err(Error::Config(format!(
+            "--roles / RYNTAR_ROLES: [{r}] is no role; there are {}",
+            ALL.join(", ")
+        ))),
+    }
+}
+
 /// Refuses a variable that is there but says nothing (`RYNTAR_PASSWORD=${DB_PASSWORD}` with the other one not set): the
 /// server was meant to be closed, and must not start open.
 fn not_blank(env: &str) -> Result<(), String> {
@@ -687,13 +704,21 @@ impl Config {
             min_body_rate: size("http-min-body-rate", "RYNTAR_HTTP_MIN_BODY_RATE", d.http.min_body_rate),
             write_timeout: Duration::from_secs(some("http-write-timeout-s", "RYNTAR_HTTP_WRITE_TIMEOUT_S", 60) as u64),
         };
-        let masters = get("masters", "RYNTAR_MASTERS", "");
+        let masters = get("masters", "RYNTAR_MASTERS", "\0");
+        // (a server of a cluster that is not told its masters must not start as one of its own)
+        if masters.split(',').all(|m| m.trim().is_empty()) {
+            return Err(Error::Config(
+                "--masters / RYNTAR_MASTERS is given but names no node: name=host:port, or do not set it".into(),
+            ));
+        }
+        let masters = masters.trim_matches('\0');
         let cluster_secret = secret(args, "cluster-secret", "RYNTAR_CLUSTER_SECRET").map_err(Error::Config)?;
         check_cluster_secret(cluster_secret.as_deref(), !masters.is_empty())?;
         let cluster = if masters.is_empty() {
             None
         } else {
             let c = ClusterConfig::default();
+            check_roles(&get("roles", "RYNTAR_ROLES", &c.roles))?;
             let given = |name: &str, env: &str| {
                 let unset = "\0";
                 Some(get(name, env, unset)).filter(|v| v != unset)
@@ -754,7 +779,12 @@ impl Config {
                 .filter(|p| !p.is_empty())
                 .map(PathBuf::from),
             inference_hosts: match list("inference-hosts", "RYNTAR_INFERENCE_HOSTS") {
-                l if l.is_empty() => d.inference_hosts.clone(),
+                _ if get("inference-hosts", "RYNTAR_INFERENCE_HOSTS", "\0") == "\0" => d.inference_hosts.clone(),
+                l if l.is_empty() => {
+                    return Err(Error::Config(
+                        "--inference-hosts / RYNTAR_INFERENCE_HOSTS is given but empty: name hosts, or [none]".into(),
+                    ))
+                }
                 l if l == ["none"] => Vec::new(),
                 l => l,
             },
@@ -781,7 +811,9 @@ impl Config {
                 share(&get("trace-sample", "RYNTAR_TRACE_SAMPLE", &otel_ratio)).unwrap_or(0.0)
             },
             service_name: get("service-name", "RYNTAR_SERVICE_NAME", &d.service_name),
-            drain_timeout: Duration::from_secs(num("drain-timeout-s", "RYNTAR_DRAIN_TIMEOUT_S", 120) as u64),
+            drain_timeout: Duration::from_secs(
+                (num("drain-timeout-s", "RYNTAR_DRAIN_TIMEOUT_S", 120) as u64).min(MOST),
+            ),
             cluster,
             allowed_origins: get("allowed-origins", "RYNTAR_ALLOWED_ORIGINS", "")
                 .split(',')
@@ -810,7 +842,10 @@ impl Config {
                     appendfsync: get("kv-appendfsync", "RYNTAR_KV_APPENDFSYNC", &k.appendfsync),
                     persist: on("kv-persist", "RYNTAR_KV_PERSIST", true),
                     maxclients: num("kv-maxclients", "RYNTAR_KV_MAXCLIENTS", k.maxclients as u64),
-                    shards: num("kv-shards", "RYNTAR_KV_SHARDS", 1).clamp(1, 1024),
+                    shards: read("kv-shards", "RYNTAR_KV_SHARDS", "an integer from 1 to 1024", &|v| {
+                        v.parse().ok().filter(|n| (1..=1024).contains(n))
+                    })
+                    .unwrap_or(1),
                     sentinel_name: get("kv-sentinel-name", "RYNTAR_KV_SENTINEL_NAME", &k.sentinel_name),
                 })
             },
@@ -966,6 +1001,24 @@ mod tests {
         assert_eq!(c.s3_endpoints, ["http://minio:9000"]);
         assert_eq!(c.reindex_remote_whitelist, ["es:9200", "*.example.org:9200"]);
         assert_eq!(c.inference_hosts, ["ollama:11434"]);
+        for (given, why) in [
+            ("--masters=", "names no node"),
+            ("--masters= , ", "names no node"),
+            ("--inference-hosts=", "is given but empty"),
+            ("--inference-hosts=,", "is given but empty"),
+            ("--kv-shards=0", "from 1 to 1024"),
+            ("--kv-shards=5000", "from 1 to 1024"),
+        ] {
+            match Config::from_args(&args(&["--kv-addr=x:1", given])) {
+                Err(Error::Config(m)) => assert!(m.contains(why), "{given}: {m}"),
+                _ => panic!("{given} is taken"),
+            }
+        }
+        for bad in ["dta", "metadata", "", "master,,data"] {
+            assert!(check_roles(bad).is_err(), "{bad}");
+        }
+        assert!(check_roles("master, data").is_ok());
+        assert!(has_role("master, data", "data") && !has_role("metadata", "data"));
         let hosts = |a: &[&str]| Config::from_args(&args(a)).unwrap().inference_hosts;
         assert_eq!(hosts(&[]), [OPENAI]);
         assert!(hosts(&["--inference-hosts=none"]).is_empty());

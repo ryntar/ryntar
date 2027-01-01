@@ -5686,7 +5686,7 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
         ("POST", [idx, "_pit"]) => open_pit(n, req, idx),
         ("DELETE", ["_pit"]) => close_pit(n, req),
         ("POST" | "GET", ["_search", "scroll"]) | ("POST" | "GET", ["_search", "scroll", _]) => {
-            scroll(n, req, parts.get(2).copied())
+            scroll(n, req, parts.get(2).copied()).and_then(|r| crate::scope::explained(&n.server, None, r))
         }
         ("DELETE", ["_search", "scroll"]) | ("DELETE", ["_search", "scroll", _]) => {
             clear_scroll(n, req, parts.get(2).copied())
@@ -8808,6 +8808,11 @@ fn forcemerge(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
 // ---- search
 
 pub(crate) fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
+    let r = search_all(n, req, idx)?;
+    crate::scope::explained(&n.server, idx.copied(), r)
+}
+
+fn search_all(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
     let t0 = Instant::now();
     let mut b = n.server.search_body(req)?;
     // (where the searches inside this one look)

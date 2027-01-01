@@ -2478,7 +2478,7 @@ pub(crate) fn shard_snapshot(node: &crate::cluster::Node, what: &str, b: &J) -> 
         let name = b["name"].as_str().unwrap_or("");
         wait_slots(kv, &b["slots"])?;
         let all = kv.dump().map_err(no_capture)?;
-        let (keys, _, crc) = crate::snapshot::put_kv(&node.store, kv, name, &all)?;
+        let (keys, _, crc) = crate::snapshot::put_kv(&node.store, kv, name, &all, None)?;
         return Ok(json!({"keys": keys, "crc32": crc}));
     }
     let crc = |i: usize| b["crc32"][i].as_u64().and_then(|c| u32::try_from(c).ok());

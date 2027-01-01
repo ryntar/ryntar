@@ -124,6 +124,17 @@ fn is_name(col: &str) -> bool {
 
 /// A table; the columns from `right` on are aligned to the right.
 pub fn table<C: Into<Cell>>(req: &Request, cols: &[&str], right: usize, rows: Vec<Vec<C>>) -> EsResult<Response> {
+    table_of(req, cols, cols.len(), right, rows)
+}
+
+/// A [`table`] that shows only the first `usual` columns when none are asked for.
+pub fn table_of<C: Into<Cell>>(
+    req: &Request,
+    cols: &[&str],
+    usual: usize,
+    right: usize,
+    rows: Vec<Vec<C>>,
+) -> EsResult<Response> {
     let segments = req.segments();
     let name = segments.get(1).map_or("", String::as_str);
     let of = |col: &str, asked: &str| col == asked || aliases(name, col).split(',').any(|a| a == asked);
@@ -174,7 +185,7 @@ pub fn table<C: Into<Cell>>(req: &Request, cols: &[&str], right: usize, rows: Ve
     // the columns to show, each under the name it was asked by; once
     let mut shown: Vec<(usize, &str)> = Vec::new();
     match req.param("h") {
-        None => shown.extend(cols.iter().copied().enumerate()),
+        None => shown.extend(cols.iter().copied().enumerate().take(usual)),
         Some(h) => {
             for asked in h.split(',') {
                 for (i, col) in cols.iter().enumerate() {

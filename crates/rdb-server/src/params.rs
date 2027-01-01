@@ -59,8 +59,12 @@ pub(crate) fn check(req: &Request, parts: &[&str]) -> EsResult<()> {
     {
         return Ok(());
     }
+    // (what `_security` keeps are documents, too: its changes take the same)
     let writes = !matches!(req.method.as_str(), "GET" | "HEAD")
-        && matches!(parts, ["_bulk"] | [_, "_bulk" | "_doc" | "_create" | "_update", ..]);
+        && matches!(
+            parts,
+            ["_bulk" | "_security", ..] | [_, "_bulk" | "_doc" | "_create" | "_update", ..]
+        );
     for (k, v) in &req.query {
         match k.as_str() {
             "refresh" if writes => {
@@ -191,6 +195,40 @@ pub(crate) fn shards_of_preference(req: &Request) -> EsResult<Option<Vec<u32>>> 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_refresh_may_be_waited_for_where_documents_are_written() {
+        let of = |method: &str, path: &str, refresh: &str| {
+            let req = crate::http::Request {
+                method: method.into(),
+                path: path.into(),
+                query: vec![("refresh".into(), refresh.into())],
+                headers: vec![],
+                body: vec![],
+            };
+            let parts: Vec<&str> = path.split('/').skip(1).collect();
+            super::check(&req, &parts).is_ok()
+        };
+        for (method, path) in [
+            ("POST", "/_bulk"),
+            ("PUT", "/x/_doc/1"),
+            ("POST", "/_security/api_key"),
+            ("PUT", "/_security/role/r"),
+            ("DELETE", "/_security/user/u"),
+            ("POST", "/_security/profile/p/_data"),
+            ("PUT", "/_security/privilege"),
+        ] {
+            assert!(of(method, path, "wait_for") && of(method, path, ""), "{path}");
+            assert!(!of(method, path, "later"), "{path}");
+        }
+        for (method, path) in [
+            ("POST", "/x/_update_by_query"),
+            ("POST", "/_reindex"),
+            ("GET", "/x/_doc/1"),
+        ] {
+            assert!(of(method, path, "true") && !of(method, path, "wait_for"), "{path}");
+        }
+    }
+
     #[test]
     fn times_are_read_as_elasticsearch_reads_them() {
         let of = |t: &str| crate::util::time_value("timeout", t).map_err(|e| e.reason);

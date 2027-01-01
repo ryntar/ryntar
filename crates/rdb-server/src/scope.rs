@@ -22,7 +22,7 @@ use crate::api::Server;
 use crate::auth::Credential;
 use crate::auth::{required_role, Caller, Role};
 use crate::error::{EsError, EsResult};
-use crate::http::Request;
+use crate::http::{Request, Response};
 use crate::index::{Catalog, Index};
 use crate::util;
 use rdb_common::sync::Arc;
@@ -675,6 +675,21 @@ pub(crate) fn check_aggs(srv: &Server, target: &str, body: &J, filtered: bool) -
     behind_a_filter(srv, target, filtered)
 }
 
+/// The answer of a search as the caller may see it: its explanations do not count what the filter of an alias hides.
+/// `target`: what was searched; `None`: a context that was opened before.
+pub(crate) fn explained(srv: &Server, target: Option<&str>, mut r: Response) -> EsResult<Response> {
+    const EXPLAINED: &[u8] = b"\"_explanation\"";
+    if !is_limited() || target.is_some_and(|t| behind_a_filter(srv, t, false).is_ok()) {
+        return Ok(r);
+    }
+    if r.body.windows(EXPLAINED.len()).any(|w| w == EXPLAINED) {
+        let mut v = r.tree()?;
+        crate::hitfields::hide_counts(&mut v);
+        r.body = crate::util_fmt::to_vec(&v);
+    }
+    Ok(r)
+}
+
 /// Refuses a caller who reaches an index of `target` only through a filter.
 fn behind_a_filter(srv: &Server, target: &str, filtered: bool) -> EsResult<()> {
     let Some(cred) = limited() else { return Ok(()) };
@@ -1192,6 +1207,31 @@ mod tests {
             .collect();
         n.sort();
         n
+    }
+
+    /// The explanation of a hit counts documents, also those that the filter of an alias hides.
+    #[test]
+    fn an_explanation_does_not_count_what_is_hidden() {
+        let s = seeded();
+        let body = r#"{"explain": true, "query": {"match": {"t": "words"}}}"#;
+        let counts = |t: &str| ["n, number of", "N, total number", "avgdl, "].map(|w| t.contains(w));
+        let of = |who, line: &str| {
+            let v = good(&s, who, line, body);
+            assert!(v.to_string().contains("idf"), "{line}: {v}");
+            counts(&v.to_string())
+        };
+        assert_eq!(of(None, "POST /openalias/_search"), [true; 3]);
+        assert_eq!(of(reader(), "POST /openalias/_search"), [false; 3]);
+        let whole = cred(Credential::new("w", "x", Role::None).on(Role::Read, ["open*", "secret"]));
+        assert_eq!(of(whole, "POST /openalias/_search"), [true; 3]);
+        let one = r#"{"query": {"match": {"t": "words"}}}"#;
+        let v = good(&s, reader(), "POST /openalias/_explain/2", one).to_string();
+        assert!(v.contains("idf") && counts(&v) == [false; 3], "{v}");
+        // (a page that comes later is as the first)
+        let v = good(&s, reader(), "POST /openalias/_search?scroll=1m&size=1", body);
+        let next = json!({"scroll_id": v["_scroll_id"]}).to_string();
+        let v2 = good(&s, reader(), "POST /_search/scroll", &next).to_string();
+        assert!(counts(&v.to_string()) == [false; 3] && counts(&v2) == [false; 3]);
     }
 
     /// A policy of enrichment is for administrators; what it holds goes to who may write through a pipeline, and to
@@ -1948,6 +1988,8 @@ mod tests {
         Admin GET /_security
         Admin GET /_security/_query/role
         Admin GET /_security/_query/user
+        None GET /_security/api_key
+        Admin GET /_security/cross_cluster/api_key
         Admin GET /_security/privilege
         Admin GET /_security/privilege/_builtin
         Admin GET /_security/profile/_has_privileges
@@ -1963,6 +2005,8 @@ mod tests {
         Write GET /x/_refresh
         Admin GET /x/_reload_search_analyzers
         Admin HEAD /_security
+        Admin HEAD /_security/cross_cluster/api_key
+        None DELETE /_security/api_key
         Read POST /_async_search
         Read POST /_analyze
         Read POST /_application/search_application/x/_render_query
@@ -1988,6 +2032,12 @@ mod tests {
         Read POST /_search/scroll/x
         Read POST /_search/template
         Read POST /_search_shards
+        Read POST /_security/_query/api_key
+        None POST /_security/api_key
+        None POST /_security/api_key/_bulk_update
+        None POST /_security/api_key/clone
+        None POST /_security/api_key/grant
+        None POST /_security/api_key/x/_clear_cache
         None POST /_security/user/_has_privileges
         None POST /_security/user/_password
         Read POST /_sql
@@ -2024,6 +2074,9 @@ mod tests {
         Write PUT /_kv/x
         Read PUT /_mget
         Write PUT /_queue/x
+        None PUT /_security/api_key
+        None PUT /_security/api_key/grant
+        None PUT /_security/api_key/x
         None PUT /_security/user/_password
         Read PUT /_sql/x
         Read PUT /_validate/query
@@ -2047,21 +2100,41 @@ mod tests {
         let word = regex::Regex::new(r#""([^"]+)""#).unwrap();
         let mut all = crate::btree::BTreeSet::new();
         // (the arms of a part of the API begin after what leads to it)
-        for (front, source) in [
-            (&[][..], include_str!("api.rs")),
-            (&[], include_str!("cluster.rs")),
-            (&[], include_str!("snapshot.rs")),
-            (&[], include_str!("kvglue.rs")),
-            (&["_ingest", "pipeline"], include_str!("ingest.rs")),
-            (&["_enrich"], include_str!("enrich.rs")),
-            (&["_transform"], include_str!("transform.rs")),
-            (&["_query_rules"], include_str!("qrules.rs")),
-            (&["_application", "search_application"], include_str!("searchapp.rs")),
-            (&["_security"], include_str!("rights.rs")),
-        ] {
+        let routers = [
+            (&[][..], "api.rs"),
+            (&[], "cluster.rs"),
+            (&[], "snapshot.rs"),
+            (&[], "kvglue.rs"),
+            (&[], "absent.rs"),
+            (&["_ingest", "pipeline"], "ingest.rs"),
+            (&["_enrich"], "enrich.rs"),
+            (&["_inference"], "inference.rs"),
+            (&["_transform"], "transform.rs"),
+            (&["_query_rules"], "qrules.rs"),
+            (&["_application", "search_application"], "searchapp.rs"),
+            (&["_security"], "rights.rs"),
+            (&["_security"], "apikeys.rs"),
+        ];
+        // (these look at the path of a request, and do not answer it)
+        let others = ["auth.rs", "ixopts.rs"];
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let text = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+        for file in std::fs::read_dir(&dir).unwrap() {
+            let name = file.unwrap().file_name().into_string().unwrap();
+            if !name.ends_with(".rs") || others.contains(&name.as_str()) || routers.iter().any(|(_, f)| *f == name) {
+                continue;
+            }
+            let source = text(&name);
             let source = source.split("\nmod tests {").next().unwrap();
-            let before = all.len();
+            let routes = arm.captures_iter(source).any(|c| c[2].contains('"'));
+            assert!(!routes, "{name} answers requests: say here under which path");
+        }
+        for (front, file) in routers {
+            let source = text(file);
+            let source = source.split("\nmod tests {").next().unwrap();
+            let mut found = 0;
             for c in arm.captures_iter(source) {
+                found += 1;
                 let methods: Vec<&str> = match &c[1] {
                     "_" => vec!["GET", "HEAD", "POST", "PUT", "DELETE"],
                     some => word.captures_iter(some).map(|m| m.get(1).unwrap().as_str()).collect(),
@@ -2092,10 +2165,7 @@ mod tests {
                     }
                 }
             }
-            assert!(
-                all.len() > before + 5,
-                "the pattern does not find the routes of {front:?}"
-            );
+            assert!(found > 5, "the pattern does not find the routes of {file}");
         }
         all
     }

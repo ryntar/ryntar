@@ -46,7 +46,20 @@ struct Active {
     server: Arc<ServerConfig>,
     /// for connections to the other nodes
     client: Option<Arc<ClientConfig>>,
+    /// the end of the certificate, in seconds since 1970
+    until: i64,
 }
+
+/// The end of the certificate that is in use; 0: there is none.
+static EXPIRES: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+pub(crate) fn expires() -> Option<i64> {
+    Some(EXPIRES.load(std::sync::atomic::Ordering::Relaxed)).filter(|t| *t != 0)
+}
+
+const DAY: i64 = 86_400;
+/// So long before the end of a certificate it is told each day.
+const WARNED: i64 = 14 * DAY;
 
 /// The TLS side of a server.
 pub struct Tls {
@@ -237,6 +250,7 @@ fn build(conf: &TlsConfig, f: &Files) -> Result<Active, Unusable> {
     Ok(Active {
         server: Arc::new(server),
         client,
+        until: to,
     })
 }
 
@@ -254,6 +268,20 @@ impl Tls {
 
     fn client(&self) -> Option<Arc<ClientConfig>> {
         self.active.read().unwrap_or_else(|p| p.into_inner()).client.clone()
+    }
+
+    /// What is to be said of the end of the certificate; `told`: when it was said last.
+    fn ending(&self, told: &mut i64, now: i64) -> Option<String> {
+        let until = self.active.read().unwrap_or_else(|p| p.into_inner()).until;
+        EXPIRES.store(until, std::sync::atomic::Ordering::Relaxed);
+        if until - now > WARNED || now - *told < DAY {
+            return None;
+        }
+        *told = now;
+        Some(match until - now {
+            left if left < 0 => "the TLS certificate has expired: clients refuse it".into(),
+            left => format!("the TLS certificate expires in {} days", left / DAY),
+        })
     }
 
     /// Looks at the files once: `seen` is what they held the last time. New connections use the new files; what
@@ -303,7 +331,14 @@ pub struct Follower {
 
 impl Follower {
     pub fn run(mut self, stop: &AtomicBool) {
-        while !crate::embed::nap(RELOAD_EVERY, stop) {
+        let mut told = 0;
+        loop {
+            if let Some(what) = self.tls.ending(&mut told, now()) {
+                rdb_common::log!(Module::Core, Level::Warn, what.as_str(); cert = self.tls.conf.cert.display().to_string().as_str());
+            }
+            if crate::embed::nap(RELOAD_EVERY, stop) {
+                return;
+            }
             self.tls.refresh(&mut self.seen);
         }
     }
@@ -758,6 +793,22 @@ mod tests {
         d.pair(&new);
         tls.refresh(&mut seen);
         assert!(!ok(&first) && ok(&second));
+    }
+
+    #[test]
+    fn the_end_of_a_certificate_is_told_once_a_day() {
+        let (ca, d) = (ca(), Dir::new("ends"));
+        let (tls, _) = Tls::load(d.pair(&leaf(&ca, (2020, 2090)))).unwrap();
+        let (end, mut told) = (tls.active.read().unwrap().until, 0);
+        assert!(end > now());
+        assert_eq!(tls.ending(&mut told, end - 15 * DAY), None);
+        assert!(expires().is_some());
+        let said = tls.ending(&mut told, end - 3 * DAY - 5);
+        assert_eq!(said.as_deref(), Some("the TLS certificate expires in 3 days"));
+        assert_eq!(tls.ending(&mut told, end - 2 * DAY - 10), None);
+        assert!(tls
+            .ending(&mut told, end + DAY)
+            .is_some_and(|t| t.contains("has expired")));
     }
 
     /// A certificate that was not of the time when it came is taken when it is, though the files stay as they are.

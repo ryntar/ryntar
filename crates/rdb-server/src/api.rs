@@ -1851,6 +1851,9 @@ impl Server {
             g.push(("disk_size_bytes", vec![], all as f64));
             g.push(("disk_free_bytes", vec![], free as f64));
         }
+        if let Some(at) = crate::tls::expires() {
+            g.push(("tls_certificate_expires_seconds", vec![], at as f64));
+        }
         if let Some(n) = self.node.get() {
             g.extend(n.metric_gauges());
         }
@@ -1887,11 +1890,16 @@ impl Server {
     fn unless_error(status: u16, v: J) -> EsResult<J> {
         if status >= 400 {
             let e = &v["error"];
-            return Err(EsError::new(
+            let mut out = EsError::new(
                 status,
                 e["type"].as_str().unwrap_or("exception"),
                 e["reason"].as_str().unwrap_or("internal request failed").to_string(),
-            ));
+            );
+            // (what it comes from, and the shards it is of)
+            let more = e.as_object().into_iter().flatten();
+            let more = more.filter(|(k, _)| !matches!(k.as_str(), "type" | "reason" | "root_cause"));
+            out.extra.extend(more.map(|(k, v)| (k.clone(), v.clone())));
+            return Err(out);
         }
         Ok(v)
     }
@@ -2376,8 +2384,10 @@ impl Server {
             ("POST" | "GET", [idx, "_count"]) => self.count(req, Some(idx)),
             ("POST" | "GET", ["_msearch"]) => self.msearch(req, None),
             ("POST" | "GET", [idx, "_msearch"]) => self.msearch(req, Some(idx)),
-            ("POST" | "GET", ["_search", "scroll"]) => self.scroll(req, None),
-            ("POST" | "GET", ["_search", "scroll", id]) => self.scroll(req, Some(id)),
+            ("POST" | "GET", ["_search", "scroll"]) => crate::scope::explained(self, None, self.scroll(req, None)?),
+            ("POST" | "GET", ["_search", "scroll", id]) => {
+                crate::scope::explained(self, None, self.scroll(req, Some(id))?)
+            }
             ("DELETE", ["_search", "scroll"]) => self.clear_scroll(req, None),
             ("POST" | "GET", ["_search", "template"] | [_, "_search", "template"]) => {
                 self.route(&crate::mustache::search_request(self, req)?)
@@ -5888,6 +5898,11 @@ impl Server {
     }
 
     fn search(&self, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
+        let r = self.search_all(req, idx)?;
+        crate::scope::explained(self, idx.copied(), r)
+    }
+
+    fn search_all(&self, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
         let t0 = Instant::now();
         // stages of the request (obs): parse — the body into JSON and into the request; plan — rewrites, targets,
         // cache keys; the query, merge and fetch stages are those of `search::search_with`; post — what is filled

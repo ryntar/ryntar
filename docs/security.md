@@ -60,7 +60,8 @@ A program that embeds the server sets `Config.tls`.
   contents.
 * The files are looked at every 10 seconds. A changed certificate is used for new connections, without a restart;
   what cannot be used is logged once and the old one stays. Renew by replacing the files (rename over them, or a
-  mounted Kubernetes secret).
+  mounted Kubernetes secret). From 14 days before the end of a certificate on, and after it, the log says so once a day;
+  the metric `ryntar_tls_certificate_expires_seconds` is its end as Unix time.
 * A handshake has 10 seconds (or `--http-header-timeout-s`, if that is less), runs on the thread of its connection,
   and the connection counts towards the limit of connections from its first byte: a client that stalls does not keep
   others waiting. Failures are counted in `ryntar_tls_handshake_failures_total` and logged at `debug`.
@@ -332,7 +333,7 @@ encryption by ryntar (`server_side_encryption` asks S3 to encrypt them).
 ## Inference services
 
 An endpoint of `_inference` makes the server call an address that a request named, and send it the texts of documents. It calls only
-hosts the operator names: `--inference-hosts` / `RYNTAR_INFERENCE_HOSTS` (`host:port`, comma-separated, `*` for any characters);
+hosts the operator names: `--inference-hosts` / `RYNTAR_INFERENCE_HOSTS` (`host:port`, comma-separated, `*` for any characters; `none` for no host, an empty value is an error);
 `api.openai.com:443` by default, `none` for none. No redirect is followed, the answer is limited in size and checked, and at most half of
 the requests the server works on may wait for services (the others get 429).
 

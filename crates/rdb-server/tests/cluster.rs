@@ -4642,6 +4642,27 @@ fn a_cluster_answers_a_client_as_one_node_does() {
         let r = c.call(n, "GET", "/d,nope/_search?ignore_unavailable=true&size=0", "");
         assert_eq!(r["hits"]["total"]["value"], 12, "{r}");
         assert_eq!(status("/no*/_count?allow_no_indices=false"), 404);
+        let forced = |refresh: &str| {
+            c.call(n, "PUT", &format!("/auto/_doc/w?refresh={refresh}"), "{}")["forced_refresh"].clone()
+        };
+        assert_eq!((forced("wait_for"), forced("true")), (J::Null, json!(true)));
+        let child = r#"{"query":{"has_child":{"type":"x","query":{"match_all":{}}}}}"#;
+        for path in ["/d/_count", "/d/_search"] {
+            let (status, r) = c.try_call(n, "POST", path, child).expect("an answer");
+            let (error, of) = (&r["error"]["type"], &r["error"]["failed_shards"][0]["reason"]["type"]);
+            assert_eq!(
+                (status, error, of),
+                (
+                    400,
+                    &json!("search_phase_execution_exception"),
+                    &json!("query_shard_exception")
+                ),
+                "{path} {r}"
+            );
+        }
+        let r = c.call(n, "GET", "/d/_segments", "");
+        assert_eq!(r["indices"]["d"]["shards"].as_object().map(|s| s.len()), Some(3), "{r}");
+        assert_eq!(r["_shards"]["failed"], 0, "{r}");
         // (a name that is not there keeps the others from being deleted, unless it may be missing)
         c.call(n, "PUT", "/gone", "");
         let delete = |path: &str| c.try_call(n, "DELETE", path, "").expect("an answer").0;

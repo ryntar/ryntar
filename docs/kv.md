@@ -96,7 +96,7 @@ for the name `--kv-sentinel-name`, and publishes `+switch-master` on a failover.
 
 ### Shards
 
-With `--kv-shards N` (N > 1, the same on every node) the 16384 hash slots of Redis Cluster are split in N
+With `--kv-shards N` (from 2 to 1024, the same on every node) the 16384 hash slots of Redis Cluster are split in N
 even ranges, and each data node with kv holds the keys of one shard: the cluster puts a new node in the
 shard with the fewest nodes, and chooses a primary per shard, as above. Each shard fails over on its own;
 with `always` an acknowledged write is on its primary and one replica of its shard, so give each shard two

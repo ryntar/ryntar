@@ -82,7 +82,7 @@ pub fn spawn(
         // a panic of the operation must not leave the task running forever
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::memgov::job(work)))
             .unwrap_or_else(|_| Err(EsError::new(500, "exception", "the operation panicked")))
-            .map_err(|e| json!({"type": e.typ, "reason": e.reason}));
+            .map_err(|e| J::Object(e.cause()));
         if let Ok(mut tasks) = TASKS.lock() {
             if let Some(t) = tasks.get_mut(&id) {
                 t.state = State::Done(result, t.started.elapsed().as_nanos() as u64);
@@ -379,7 +379,10 @@ mod tests {
         assert_eq!(finished["task"]["action"], json!("indices:admin/forcemerge"));
         // a failed operation is a completed task with an error
         let failed = spawn(&srv, "indices:admin/forcemerge", "test".into(), || {
-            Err(EsError::illegal("no"))
+            let mut e = EsError::illegal("no");
+            e.extra
+                .push(("caused_by".into(), json!({"type": "x", "reason": "why"})));
+            Err(e)
         })
         .unwrap();
         let error = loop {
@@ -389,7 +392,10 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         };
-        assert_eq!(error["error"]["reason"], json!("no"));
+        assert_eq!(
+            error["error"],
+            json!({"type": "illegal_argument_exception", "reason": "no", "caused_by": {"type": "x", "reason": "why"}})
+        );
         assert_eq!(get(&srv, "abc", &bare).err().map(|e| e.status), Some(400));
         assert_eq!(get(&srv, "other:1", &bare).err().map(|e| e.status), Some(404));
         assert!(action_matches("indices:admin/*,x", "indices:admin/forcemerge"));

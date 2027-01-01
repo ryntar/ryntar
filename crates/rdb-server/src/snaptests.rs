@@ -1625,6 +1625,10 @@ struct FakeS3 {
     cut: AtomicU64,
     /// so many writes are done, but the connection closes without an answer
     lose: AtomicU64,
+    /// so many completions are done, but the connection closes without an answer
+    lose_complete: AtomicU64,
+    /// so many requests were answered with `SlowDown`
+    throttled: AtomicU64,
     /// so many completions fail inside a 200 answer
     fail_complete: AtomicU64,
     /// so many requests are refused as signed with a key that is not known (any more)
@@ -1788,6 +1792,7 @@ impl FakeS3 {
         }
         let every = self.throttle.load(Ordering::SeqCst);
         if every > 0 && n.is_multiple_of(every) {
+            self.throttled.fetch_add(1, Ordering::SeqCst);
             return answer("503 Slow Down", "", &error("SlowDown"), all);
         }
 
@@ -1929,7 +1934,7 @@ impl FakeS3 {
                     return answer("400 Bad Request", "", &error("InvalidPart"), all);
                 }
                 objects.insert(key, parts.into_values().flatten().collect());
-                if lost(true) {
+                if take(&self.lose_complete) {
                     return drop_connection();
                 }
                 answer(
@@ -2057,10 +2062,20 @@ fn s3_store_survives_a_bad_service() {
     assert!(!st.put_if_absent("lock", b"yours").unwrap());
     fake.fail_complete.store(1, Ordering::SeqCst);
     st.put_stream("big2", &mut &big[..], big.len() as u64).unwrap();
-    // the answer to the completion is lost (the third write: two parts before it)
-    fake.lose.store(3, Ordering::SeqCst);
+    // the answers to two parts are lost, then the one to the completion: it is asked for again, and is done already
+    fake.lose.store(2, Ordering::SeqCst);
+    fake.lose_complete.store(1, Ordering::SeqCst);
+    fake.log.lock().unwrap().clear();
     st.put_stream("big3", &mut &big[..], big.len() as u64).unwrap();
     assert!(st.get("big3").unwrap().unwrap() == big);
+    let log = fake.log.lock().unwrap().clone();
+    let asked = |what: &str| {
+        log.iter()
+            .filter(|l| l.starts_with(what) && l.contains("uploadId="))
+            .count()
+    };
+    assert_eq!((asked("PUT "), asked("POST ")), (4, 2), "{log:?}");
+    assert_eq!(fake.lose_complete.load(Ordering::SeqCst), 0);
     // the pair of keys is refused once: they are read again
     fake.stale_keys.store(1, Ordering::SeqCst);
     assert_eq!(st.head("lock").unwrap(), Some(4));
@@ -2102,6 +2117,11 @@ fn snapshots_in_s3() {
     let two = contents(&s, "a");
     fake.cut.store(5, Ordering::SeqCst);
     assert_eq!(restored(&s, "r", "s1", "a"), one);
+    assert_eq!(fake.cut.load(Ordering::SeqCst), 0, "the downloads were not cut");
+    assert!(
+        fake.throttled.load(Ordering::SeqCst) > 0,
+        "no request was told to slow down"
+    );
     good(&s, "DELETE", "/_snapshot/r/s1", J::Null);
     assert_eq!(restored(&s, "r", "s2", "a"), two);
     good(&s, "DELETE", "/_snapshot/r/s2", J::Null);
@@ -2561,7 +2581,7 @@ fn a_snapshot_made_again_under_a_name_is_not_deleted_for_the_old_one() {
     good(&s, "PUT", "/_snapshot/r", reg.def());
     good(&s, "PUT", "/_snapshot/r/s?wait_for_completion=true", J::Null);
     let old = [("s".to_string(), Some("another".to_string()))];
-    snaprepo::delete_snapshots(&st, "r", &old, &Default::default(), &|_| Ok(false)).unwrap();
+    snaprepo::delete_snapshots(&st, "r", &old, &Default::default(), &|_| Ok(HashSet::new())).unwrap();
     assert_eq!(restored(&s, "r", "s", "a").len(), 5);
     good(&s, "DELETE", "/_snapshot/r/s", J::Null);
     assert_eq!(bad(&s, "GET", "/_snapshot/r/s", J::Null).0, 404);
@@ -2589,15 +2609,155 @@ fn a_snapshot_being_restored_stays() {
     let doc = snaprepo::read_doc(&*st, "s").unwrap().unwrap().unwrap();
     let snaps = [("s".to_string(), doc.head["uuid"].as_str().map(String::from))];
     let files = st.list("").unwrap();
-    let c = snaprepo::delete_snapshots(&st, "r", &snaps, &Default::default(), &|_| Ok(true));
+    let all = |l: &[&str]| Ok(l.iter().map(|s| s.to_string()).collect());
+    let c = snaprepo::delete_snapshots(&st, "r", &snaps, &Default::default(), &all);
     assert!(c.is_ok());
     let c = snaprepo::delete_snapshots(&st, "r", &snaps, &Default::default(), &|_| {
         Err(crate::error::EsError::illegal("the notes cannot be read"))
     });
     assert!(c.is_err());
     assert_eq!(st.list("").unwrap(), files);
+    // the same repository by another name
+    let mut r = crate::snaprestore::Restoring::for_test("q", "s");
+    r.repo_uuid = snaprepo::repo_uuid(&*st).unwrap();
+    *s.snaps.restores.lock().unwrap() = vec![r];
+    assert!(bad(&s, "DELETE", "/_snapshot/r/s", J::Null)
+        .2
+        .contains("during a restore"));
     s.snaps.restores.lock().unwrap().clear();
     good(&s, "DELETE", "/_snapshot/r/s", J::Null);
+}
+
+#[test]
+fn what_is_told_of_several_repositories() {
+    let (d, one, two) = (Dir::new("cat"), Dir::new("cat-1"), Dir::new("cat-2"));
+    let s = server(&d.0);
+    bulk(&s, "a", 0..5, "x");
+    good(
+        &s,
+        "PUT",
+        "/hid",
+        json!({"aliases": {"secret": {"is_hidden": true}, "seen": {}}}),
+    );
+    let (z, a) = (Reg::new(fs(&one.0)), Reg::new(fs(&two.0)));
+    good(&s, "PUT", "/_snapshot/z", z.def());
+    good(&s, "PUT", "/_snapshot/a", a.def());
+    // an empty value is no value
+    for k in ["readonly", "compress"] {
+        let mut def = a.def();
+        def["settings"][k] = "".into();
+        let (st, r) = call(&s, "PUT", "/_snapshot/x", def);
+        let why = r["error"]["caused_by"]["reason"].as_str().unwrap_or("");
+        assert_eq!((st, why.contains("only [true] or [false]")), (500, true), "{r}");
+    }
+    let make = |to: &str, body: J| {
+        let r = good(&s, "PUT", &format!("/_snapshot/{to}?wait_for_completion=true"), body);
+        std::thread::sleep(Duration::from_millis(3));
+        r["snapshot"]["indices"].clone()
+    };
+    // a pattern finds a hidden alias only if it may
+    let open = |p: &str| json!({"indices": p, "expand_wildcards": "open"});
+    assert_eq!(make("z/s1", open("secre*,a")), json!(["a"]));
+    assert_eq!(make("a/s2", open("see*")), json!(["hid"]));
+    assert_eq!(make("z/s3", json!({"indices": "secre*"})), json!(["hid"]));
+    // (by their time, not by repository)
+    let rows = |q: &str| -> Vec<String> {
+        let t = good(&s, "GET", &format!("/_cat/snapshots?format=json{q}"), J::Null);
+        t.as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(rows(""), ["s1", "s2", "s3"]);
+    drop(a);
+    bad(&s, "GET", "/_cat/snapshots?format=json", J::Null);
+    assert_eq!(rows("&ignore_unavailable=true"), ["s1", "s3"]);
+}
+
+/// A part of a description that is not what a server writes is an error, and not a snapshot of nothing.
+#[test]
+fn a_description_with_a_damaged_part_is_told() {
+    let (d, rd) = (Dir::new("torn"), Dir::new("torn-repo"));
+    let s = server(&d.0);
+    bulk(&s, "a", 0..5, "x");
+    let st = fs(&rd.0);
+    let reg = Reg::new(st.clone());
+    good(&s, "PUT", "/_snapshot/r", reg.def());
+    good(&s, "PUT", "/_snapshot/r/s?wait_for_completion=true", J::Null);
+    let whole: J = crate::jsonin::from_slice(&st.get("snap-s.json").unwrap().unwrap()).unwrap();
+    let put = |v: &J| st.put("snap-s.json", v.to_string().as_bytes()).unwrap();
+    let mut torn = whole.clone();
+    assert!(torn["payload"]["a"]["shards"].is_array());
+    torn["payload"]["a"]["shards"] = "x".into();
+    put(&torn);
+    for path in ["/_snapshot/r/s?index_details=true", "/_snapshot/r/s/_status"] {
+        let (st, typ, why) = bad(&s, "GET", path, J::Null);
+        assert_eq!((st, typ.as_str()), (500, "snapshot_exception"), "{path}: {why}");
+    }
+    // files of a version to come are refused before they are copied
+    let mut newer = whole.clone();
+    assert!(newer["segment_format"].is_u64());
+    newer["segment_format"] = 1_000_000.into();
+    put(&newer);
+    let body = json!({"rename_pattern": "a", "rename_replacement": "b"});
+    let (_, typ, why) = bad(&s, "POST", "/_snapshot/r/s/_restore", body);
+    assert_eq!(
+        (typ.as_str(), why.contains("newer version")),
+        ("snapshot_restore_exception", true),
+        "{why}"
+    );
+    put(&whole);
+    assert_eq!(restored(&s, "r", "s", "a").len(), 5);
+}
+
+/// What cannot be captured of one index is no reason to have nothing of the others, if the request says so.
+#[test]
+fn a_partial_snapshot_goes_on_after_an_index_that_cannot_be_written() {
+    let (d, rd) = (Dir::new("part2"), Dir::new("part2-repo"));
+    let fs2: Arc<dyn rdb_format::Storage> = Arc::new(rdb_format::LocalFs::with_options(&d.0, false, false).unwrap());
+    let faulty = Arc::new(rdb_format::FaultyStorage::new(fs2, i64::MAX));
+    let s = server_on(faulty.clone(), 256 << 20);
+    let reg = Reg::new(fs(&rd.0));
+    good(&s, "PUT", "/_snapshot/r", reg.def());
+    good(&s, "PUT", "/a", json!({"settings": {"index.refresh_interval": "-1"}}));
+    bulk(&s, "b", 0..5, "x");
+    good(&s, "POST", "/b/_refresh", J::Null);
+    bulk(&s, "a", 0..5, "x");
+    faulty.set_disk_full_mode(true, 0);
+    let (_, whole) = call(&s, "PUT", "/_snapshot/r/s1?wait_for_completion=true", J::Null);
+    assert!(whole["error"].is_object(), "{whole}");
+    let body = json!({"partial": true});
+    // (the catalog cannot be written either, which the answer says: the snapshot is looked at later)
+    call(&s, "PUT", "/_snapshot/r/s2?wait_for_completion=true", body);
+    faulty.set_disk_full_mode(false, i64::MAX);
+    let r = good(&s, "GET", "/_snapshot/r/s2", J::Null)["snapshots"][0].clone();
+    assert_eq!(
+        (&r["state"], &r["shards"]["failed"]),
+        (&json!("PARTIAL"), &json!(1)),
+        "{r}"
+    );
+    assert_eq!(r["failures"][0]["index"], "a");
+    assert_eq!(restored(&s, "r", "s2", "b").len(), 5);
+}
+
+/// The id of a server that cannot be read now may be read after the next start: it is not written over.
+#[test]
+fn an_id_that_cannot_be_read_stays() {
+    let d = Dir::new("id");
+    let id = {
+        let s = server(&d.0);
+        crate::snapshot::identity(&s).server
+    };
+    let fs2: Arc<dyn rdb_format::Storage> = Arc::new(rdb_format::LocalFs::with_options(&d.0, false, false).unwrap());
+    let faulty = Arc::new(rdb_format::FaultyStorage::new(fs2, i64::MAX));
+    let s = server_on(faulty.clone(), 256 << 20);
+    faulty.fail_reads_after(0);
+    let other = crate::snapshot::identity(&s).server;
+    faulty.fail_reads_after(-1);
+    assert!(other != id && other == crate::snapshot::identity(&s).server);
+    drop(s);
+    assert_eq!(crate::snapshot::identity(&server(&d.0)).server, id);
 }
 
 /// A deletion that did not see the restore removes the snapshot while the restore waits for its lock.
