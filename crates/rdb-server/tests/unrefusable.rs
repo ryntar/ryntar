@@ -208,8 +208,8 @@ const THREADS: &[(&str, usize, &str)] = &[
     ("rdb-server/src/painless/hold.rs", 1, "a test"),
     (
         "rdb-server/src/raft.rs",
-        3,
-        "messages of the masters, which have a limit",
+        4,
+        "messages of the masters, which have a limit; the state, which is there already, is written to the disk",
     ),
     ("rdb-server/src/snaprepo.rs", 1, "a marker is written again and again"),
     (

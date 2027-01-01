@@ -5070,3 +5070,169 @@ fn kept_results_of_shards_are_never_stale() {
     c.call(0, "POST", "/kr/_forcemerge?max_num_segments=1", "");
     sums("kr", 29);
 }
+
+/// Waits until every copy of the index has started.
+fn wait_green(c: &Cluster, node: usize, index: &str) {
+    let end = Instant::now() + Duration::from_secs(90);
+    let path = format!("/_cluster/health/{index}?wait_for_status=green&timeout=10s");
+    while !c
+        .try_call(node, "GET", &path, "")
+        .is_some_and(|h| h.1["status"] == "green")
+    {
+        assert!(Instant::now() < end, "[{index}] is not green");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// The node a name of the cluster state stands for.
+fn number(name: &J) -> usize {
+    name.as_str().and_then(|n| n[1..].parse().ok()).expect("a node")
+}
+
+/// A node that is there and says nothing, as one whose power is gone, is waited for until the masters do not see it any
+/// more, and no longer.
+#[test]
+fn a_node_that_falls_silent_is_not_waited_for() {
+    let c = Cluster::start("silent");
+    let m = r#"{"settings":{"number_of_shards":6,"number_of_replicas":1,"refresh_interval":"-1"}}"#;
+    c.call(0, "PUT", "/s", m);
+    wait_green(&c, 0, "s");
+    let bulk = |n: usize| -> String {
+        (0..24)
+            .map(|i| format!("{{\"index\":{{\"_id\":\"{i}\"}}}}\n{{\"n\":{n}}}\n"))
+            .collect()
+    };
+    let r = c.call(0, "POST", "/s/_bulk", &bulk(1));
+    assert_eq!(r["errors"], json!(false), "{r}");
+    let routing = c.call(0, "GET", "/_cluster/state", "")["indices"]["s"]["routing"].clone();
+    let routing = routing.as_array().expect("routing");
+    // (one that has primaries and replicas)
+    let silent = (0..3)
+        .find(|n| {
+            let has = |k: &dyn Fn(&J) -> bool| routing.iter().any(k);
+            has(&|r| number(&r["primary"]) == *n) && has(&|r| number(&r["replicas"][0]) == *n)
+        })
+        .expect("a node with both");
+    let kill = |s: &str| {
+        let ok = Command::new("sh")
+            .args(["-c", &format!("kill {s} {}", c.nodes[silent].id())])
+            .status();
+        assert!(ok.is_ok_and(|s| s.success()), "kill {s}");
+    };
+    kill("-STOP");
+    let t = Instant::now();
+    let took = rdb_common::thread::scope(|sc| {
+        let c = &c;
+        let bulk = bulk(2);
+        let write = sc.spawn(move || {
+            let r = c
+                .try_call((silent + 1) % 3, "POST", "/s/_bulk", &bulk)
+                .expect("an answer");
+            assert_eq!(r.1["errors"], json!(false), "{}", r.1);
+            t.elapsed()
+        });
+        let read = sc.spawn(move || {
+            for i in 0..24 {
+                let path = format!("/s/_doc/{i}");
+                let end = Instant::now() + Duration::from_secs(30);
+                // (a shard may be between two primaries)
+                while c.try_call((silent + 2) % 3, "GET", &path, "").expect("an answer").0 != 200 {
+                    assert!(Instant::now() < end, "{path}");
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+            t.elapsed()
+        });
+        [write.join().expect("the writer"), read.join().expect("the reader")]
+    });
+    kill("-CONT");
+    assert!(took.iter().all(|t| *t < Duration::from_secs(25)), "{took:?}");
+}
+
+/// A replica that answers but does not get on with the segments it is to take is given up: until then it holds up the
+/// writes of the shard.
+#[test]
+fn a_replica_that_stands_still_does_not_hold_up_the_writes() {
+    let c = Cluster::start("still");
+    let m = r#"{"settings":{"number_of_shards":1,"number_of_replicas":1,"refresh_interval":"-1"}}"#;
+    c.call(0, "PUT", "/s", m);
+    wait_green(&c, 0, "s");
+    c.call(0, "PUT", "/s/_doc/1?refresh=true", "{}");
+    let im = c.call(0, "GET", "/_cluster/state", "")["indices"]["s"].clone();
+    let (uuid, r) = (im["uuid"].as_str().expect("uuid"), &im["routing"][0]);
+    let (primary, replica) = (number(&r["primary"]), number(&r["replicas"][0]));
+    // (whoever opens it for writing waits for a reader, as for a disk that does not answer)
+    let found = Command::new("find")
+        .arg(c.dir.join(format!("n{replica}")))
+        .args(["-path", &format!("*{uuid}/0/manifest.json")])
+        .output()
+        .expect("find");
+    let at = String::from_utf8(found.stdout).expect("a path");
+    assert_eq!(at.lines().count(), 1, "{at}");
+    let made = Command::new("mkfifo").arg(format!("{}.tmp", at.trim())).status();
+    assert!(made.is_ok_and(|s| s.success()));
+    c.call(primary, "PUT", "/s/_doc/2", "{}");
+    let t = Instant::now();
+    rdb_common::thread::scope(|sc| {
+        let c = &c;
+        sc.spawn(move || c.try_call(primary, "POST", "/s/_refresh", ""));
+        std::thread::sleep(Duration::from_secs(1));
+        let r = c.try_call(primary, "PUT", "/s/_doc/3", "{}").expect("an answer");
+        assert!(r.0 < 300, "{}", r.1);
+    });
+    assert!(t.elapsed() < Duration::from_secs(40), "{:?}", t.elapsed());
+    c.call(primary, "POST", "/s/_refresh", "");
+    assert_eq!(c.call(primary, "GET", "/s/_count", "")["count"], 3);
+}
+
+/// `_mget` asks each node once for all the documents it has of them.
+#[test]
+fn many_documents_are_asked_of_each_node_at_once() {
+    let c = Cluster::start("mget");
+    let m = r#"{"settings":{"number_of_shards":6,"number_of_replicas":0,"refresh_interval":"-1"}}"#;
+    c.call(0, "PUT", "/m", m);
+    wait_green(&c, 0, "m");
+    let mut docs: String = (0..300)
+        .map(|i| format!("{{\"index\":{{\"_id\":\"{i}\"}}}}\n{{\"n\":{i}}}\n"))
+        .collect();
+    docs += "{\"index\":{\"_id\":\"routed\",\"routing\":\"a\"}}\n{\"n\":-1}\n";
+    let r = c.call(0, "POST", "/m/_bulk", &docs);
+    assert_eq!(r["errors"], json!(false), "{r}");
+    let asked = || -> f64 {
+        let of = |n: usize| {
+            let r = ureq::get(&format!("http://127.0.0.1:{}/_prometheus/metrics", c.ports[n])).call();
+            let text = r.expect("metrics").into_string().expect("a text");
+            let of_shards = |l: &&str| l.contains("http_requests_total") && l.contains("\"internal_shard\"");
+            let lines = text.lines().filter(of_shards);
+            lines
+                .filter_map(|l| l.rsplit(' ').next()?.parse::<f64>().ok())
+                .sum::<f64>()
+        };
+        (0..3).map(of).sum()
+    };
+    let mut want: Vec<J> = (0..300).map(|i| json!({"_id": i.to_string()})).collect();
+    want.push(json!({"_id": "none"}));
+    want.push(json!({"_id": "7"}));
+    want.push(json!({"_id": "routed", "routing": "a"}));
+    want.push(json!({"_index": "nowhere", "_id": "1"}));
+    let before = asked();
+    let r = c.call(1, "POST", "/m/_mget", &json!({ "docs": want }).to_string());
+    let took = asked() - before;
+    assert!(took <= 3.0, "{took} requests");
+    let got = r["docs"].as_array().expect("docs");
+    assert_eq!(got.len(), 304);
+    for (i, d) in got[..300].iter().enumerate() {
+        assert_eq!(
+            (&d["_id"], &d["_source"]["n"]),
+            (&json!(i.to_string()), &json!(i)),
+            "{d}"
+        );
+    }
+    assert_eq!(got[300]["found"], json!(false), "{}", got[300]);
+    assert_eq!(got[301], got[7]);
+    assert_eq!(
+        (&got[302]["_source"]["n"], &got[302]["_routing"]),
+        (&json!(-1), &json!("a"))
+    );
+    assert_eq!(got[303]["error"]["type"], "index_not_found_exception", "{}", got[303]);
+}

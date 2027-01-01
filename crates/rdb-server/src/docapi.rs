@@ -225,16 +225,8 @@ pub fn mget(srv: &Server, req: &Request, default_index: Option<&str>) -> EsResul
     // the bytes of the documents so far, and of the largest: all of them are written once more as the answer, and one
     // is there as an answer of its own, as a value and as its text while it is read
     let (mut held, mut largest) = (0usize, 0usize);
-    for MgetEntry { index, id, given } in entries {
-        crate::util::in_time();
-        crate::memgov::check_room(held.saturating_add(largest.saturating_mul(3)), "<mget>")?;
-        let source = given.and_then(|g| g.get("_source"));
-        let path = format!(
-            "/{}/_doc/{}",
-            crate::util::url_encode(&index),
-            crate::util::url_encode(&id)
-        );
-        let mut params = source_params(source, req)?;
+    let params_of = |given: Option<&Map<String, J>>| -> EsResult<Vec<(String, String)>> {
+        let mut params = source_params(given.and_then(|g| g.get("_source")), req)?;
         for (key, param) in [
             ("routing", "routing"),
             ("stored_fields", "stored_fields"),
@@ -246,6 +238,28 @@ pub fn mget(srv: &Server, req: &Request, default_index: Option<&str>) -> EsResul
                 params.push((param.to_string(), listed(v)));
             }
         }
+        Ok(params)
+    };
+    let what = |i: usize| {
+        let e: &MgetEntry = entries.get(i)?;
+        let params = params_of(e.given).ok()?;
+        let routing = params.into_iter().find(|(k, _)| k == "routing").map(|x| x.1);
+        Some((e.index.to_string(), e.id.to_string(), routing))
+    };
+    let node = srv.node.get().filter(|_| req.param("realtime") != Some("false"));
+    let mut together = node.map(|n| crate::cluster::Together::new(n, entries.len()));
+    for (i, MgetEntry { index, id, given }) in entries.iter().enumerate() {
+        crate::util::in_time();
+        crate::memgov::check_room(held.saturating_add(largest.saturating_mul(3)), "<mget>")?;
+        if let Some(t) = &mut together {
+            t.reach(i, &what);
+        }
+        let path = format!(
+            "/{}/_doc/{}",
+            crate::util::url_encode(index),
+            crate::util::url_encode(id)
+        );
+        let params = params_of(*given)?;
         let whole = !params.iter().any(|(k, _)| k.starts_with("_source"));
         let (status, body, v) = srv.call_text("GET", &path, params, &J::Null);
         held = held.saturating_add(body.len());
