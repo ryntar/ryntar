@@ -65,14 +65,39 @@ pub fn shard_searches() -> Vec<(String, String, u64, f64)> {
     let Ok(m) = reg().hists.read() else { return Vec::new() };
     let mut out = Vec::new();
     for ((name, l), h) in m.iter() {
-        if let ("search_shard_seconds", [(_, "query"), (_, index), (_, shard)]) =
-            (*name, &l.iter().map(|(k, v)| (*k, v.as_str())).collect::<Vec<_>>()[..])
-        {
+        let ("search_shard_seconds", [(_, phase), (_, index), (_, shard)]) = (*name, &l[..]) else {
+            continue;
+        };
+        if phase == "query" {
             let (_, seconds, times) = h.snapshot();
             out.push((index.to_string(), shard.to_string(), times, seconds));
         }
     }
     out
+}
+
+/// Writes down why a request failed with a status of the server's own fault: the client got the reason, and whoever looks
+/// after the server has to find it too. At most one in a second: a broken disk fails every request.
+pub fn failed_request(endpoint: &str, req: &crate::http::Request, r: &crate::http::Response) {
+    use rdb_common::log::{Level, Module};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
+    if r.status < 500 || endpoint.starts_with("internal") {
+        return;
+    }
+    let now = (crate::util::now_ms() / 1000) as u64;
+    if LAST.swap(now, Ordering::Relaxed) == now {
+        LEFT_OUT.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let (left_out, body) = (LEFT_OUT.swap(0, Ordering::Relaxed), r.tree().unwrap_or_default());
+    let of = |k: &str| body["error"][k].as_str().unwrap_or("").to_string();
+    // (of a search the reason is that of its shards)
+    let cause = body.pointer("/error/root_cause/0/reason").and_then(|c| c.as_str());
+    let cause = crate::util::shortened(cause.unwrap_or(&of("reason"))).to_string();
+    rdb_common::log!(Module::Core, Level::Warn, "a request failed";
+        status = r.status, method = req.method.as_str(), path = crate::util::shortened(&req.path).to_string().as_str(),
+        error = of("type").as_str(), reason = cause.as_str(), others_not_told = left_out);
 }
 
 /// Drops the series of an index that is gone.
@@ -886,6 +911,41 @@ pub fn set_node_id(id: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_request_that_fails_is_in_the_log() {
+        struct To(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for To {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let req = crate::http::Request {
+            method: "GET".into(),
+            path: "/of-the-log-test".into(),
+            query: vec![],
+            headers: vec![],
+            body: vec![],
+        };
+        let of = |status: u16| {
+            let e = json!({"error": {"type": "exception", "reason": "the disk is gone"}, "status": status});
+            crate::http::Response::json(status, e.to_string().into_bytes())
+        };
+        let kept = Arc::new(Mutex::new(Vec::new()));
+        rdb_common::log::set_sink(Some(Box::new(To(kept.clone()))));
+        failed_request("search", &req, &of(404));
+        (0..500).for_each(|_| failed_request("search", &req, &of(500)));
+        rdb_common::log::set_sink(None);
+        let log = String::from_utf8(kept.lock().unwrap().clone()).unwrap();
+        let ours: Vec<&str> = log.lines().filter(|l| l.contains("/of-the-log-test")).collect();
+        // (one in a second, and the second may have changed meanwhile)
+        assert!((1..=3).contains(&ours.len()), "{log}");
+        assert!(ours[0].contains("500") && ours[0].contains("the disk is gone"), "{log}");
+    }
 
     #[test]
     fn the_requests_of_a_node_are_no_strangers() {

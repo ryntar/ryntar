@@ -583,13 +583,18 @@ fn security_error(status: u16, reason: &str) -> Response {
     Response::json(status, error_body(status, "security_exception", reason))
 }
 
+/// What makes a browser ask for a name and a password.
+pub(crate) fn ask_for_password() -> (String, String) {
+    (
+        "WWW-Authenticate".into(),
+        "Basic realm=\"security\", charset=\"UTF-8\"".into(),
+    )
+}
+
 fn unauthorized(reason: &str, why: Option<&str>) -> Response {
     let e = refused_credentials(reason, why);
     let mut r = Response::json(401, crate::util_fmt::to_vec(&e.to_json()));
-    r.headers.push((
-        "WWW-Authenticate".into(),
-        "Basic realm=\"security\", charset=\"UTF-8\"".into(),
-    ));
+    r.headers.push(ask_for_password());
     r.headers.push(("WWW-Authenticate".into(), "ApiKey".into()));
     r
 }

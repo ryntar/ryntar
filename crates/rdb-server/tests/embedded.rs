@@ -372,6 +372,35 @@ fn the_dashboard_is_for_those_who_may_look() {
         "{head}"
     );
     assert_eq!(raw(&server, looker, "GET", "/_dashboard/", "").0, 301);
+    // a browser gets words where the page is refused, and a way to give another name
+    let browse = |user: &str, path: &str| {
+        use base64::Engine;
+        let token = base64::engine::general_purpose::STANDARD.encode(format!("{user}:secret"));
+        let mut c = std::net::TcpStream::connect(server.addr()).expect("connect");
+        c.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+        let head = format!(
+            "GET {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic {token}\r\nAccept: text/html,*/*\r\nConnection: close\r\n\r\n"
+        );
+        c.write_all(head.as_bytes()).unwrap();
+        let mut out = String::new();
+        c.read_to_string(&mut out).expect("response");
+        out.to_lowercase()
+    };
+    let no = browse("shop", "/_dashboard");
+    assert!(
+        no.starts_with("http/1.1 403") && no.contains("href=\"_dashboard/sign-in\""),
+        "{no}"
+    );
+    let no = browse("shop", "/_dashboard/sign-in");
+    assert!(
+        no.starts_with("http/1.1 401") && no.contains("www-authenticate: basic") && no.contains("href=\"sign-in\""),
+        "{no}"
+    );
+    let yes = browse("looker", "/_dashboard/sign-in");
+    assert!(
+        yes.starts_with("http/1.1 303") && yes.contains("location: ../_dashboard"),
+        "{yes}"
+    );
     assert_eq!(call(&server, looker, "GET", "/_dashboard/zzz", "").0, 404);
     assert_eq!(call(&server, looker, "GET", "/_dashboard/nodes?since=x", "").0, 400);
 
@@ -383,6 +412,16 @@ fn the_dashboard_is_for_those_who_may_look() {
         "{v}"
     );
     assert_eq!(i["shards"][0]["written"], 21, "{v}");
+    // (one that is closed counts for the colour as it does for the health, so it is there, and named)
+    let root = Some("root");
+    let more = r#"{"settings":{"number_of_replicas":1}}"#;
+    assert_eq!(call(&server, root, "PUT", "/shut", more).0, 200);
+    assert_eq!(call(&server, root, "POST", "/shut/_close", "").0, 200);
+    let (_, v) = call(&server, looker, "GET", "/_dashboard/indices?find=SHUT", "");
+    assert_eq!((&v["count"], &v["found"]), (&json!(2), &json!(1)), "{v}");
+    assert_eq!(v["indices"][0]["closed"], true, "{v}");
+    let names = v["trouble"]["yellow"]["names"].as_array().expect("the names");
+    assert!(names.contains(&json!("shut")), "{v}");
 
     let (_, v) = call(&server, looker, "GET", "/_dashboard/nodes", "");
     let n = &v["nodes"][0];
@@ -727,6 +766,7 @@ fn acknowledged_documents_outlive_a_kill_of_the_program() {
 fn memory_is_governed_while_a_server_runs() {
     let _one = alone();
     let dir = Dir::new("memory");
+    let mut buffers = Vec::new();
     for limit in [64 << 20, 1500 << 20, 64 << 20] {
         let mut c = config(&dir.0);
         c.memory_limit = Some(limit);
@@ -740,17 +780,20 @@ fn memory_is_governed_while_a_server_runs() {
         assert_eq!(r["items"].as_array().unwrap().len(), 5000);
         assert_eq!(r["items"][4999]["index"]["_id"], json!("4999"));
         assert_eq!(count(&server, "m"), json!(5000));
+        let (_, _, text) = raw(&server, None, "GET", "/_prometheus/metrics", "");
+        let gauge = |name: &str| -> f64 {
+            let l = text.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix(' '));
+            l.unwrap_or_else(|| panic!("no {name}")).parse().unwrap()
+        };
+        buffers.push(gauge("ryntar_memory_indexing_limit_bytes"));
+        assert!(gauge("ryntar_disk_size_bytes") > gauge("ryntar_disk_free_bytes"));
         if cfg!(target_os = "linux") {
-            let (_, _, text) = raw(&server, None, "GET", "/_prometheus/metrics", "");
-            let gauge = |name: &str| -> f64 {
-                let l = text.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix(' '));
-                l.unwrap_or_else(|| panic!("no {name}")).parse().unwrap()
-            };
             assert!(gauge("ryntar_memory_process_bytes") > 0.0);
             assert!(gauge("ryntar_memory_ceiling_bytes") > gauge("ryntar_memory_process_bytes"));
         }
         server.shutdown().unwrap();
     }
+    assert!(buffers[0] < buffers[1] && buffers[0] == buffers[2], "{buffers:?}");
 }
 
 /// A RESP command on a connection; the raw reply (one line, or a bulk string with its line).
@@ -1320,7 +1363,7 @@ fn mcp_scripts_combine_search_redis_and_writes_within_limits_and_permissions() {
     let every = |of: &str| {
         format!(
             "const names = Object.getOwnPropertyNames(Array.prototype).filter(k => k !== 'constructor' && \
-             typeof Array.prototype[k] === 'function'); const k = names[N]; if (k === undefined) return 'no more'; \
+             typeof Array.prototype[k] === 'function'); const k = names[NUMBER]; if (k === undefined) return 'no more'; \
              let turn = 0; const long = {of}; let r = Array.prototype[k].call(long, (a) => a, 0); \
              if (r && r.next) for (const x of r) {{}} return k;"
         )
@@ -1348,21 +1391,36 @@ fn mcp_scripts_combine_search_redis_and_writes_within_limits_and_permissions() {
          return new RegExp('[' + s + ']', 'u').test('b')"
             .into(),
     ];
+    let fixed = codes.len();
     for i in 0..45 {
         for of in [
             "{get length() { return turn++ ? 2**53-1 : 0 }}",
             "{length: 2**53-1}",
             "[]; long.length = 4e9",
         ] {
-            codes.push(every(of).replace('N', &i.to_string()));
+            codes.push(every(of).replace("NUMBER", &i.to_string()));
         }
     }
-    for code in codes {
+    let (mut ran, mut last) = (Vec::new(), String::new());
+    for (i, code) in codes.iter().enumerate() {
         let t = Instant::now();
-        let (_, text) = mcp_run(&server, root, &code);
+        let (err, text) = mcp_run(&server, root, code);
         let took = t.elapsed();
         assert!(took < Duration::from_secs(4), "{code}: {took:?}: {text}");
+        assert!(
+            !text.contains("not a function") && !text.contains("SyntaxError"),
+            "{code}: {text}"
+        );
+        if i >= fixed && !err {
+            ran.push(text.clone());
+        }
+        last = text;
     }
+    // (every function of arrays was called: there are none behind the last)
+    assert_eq!(last, "\"no more\"");
+    ran.sort();
+    ran.dedup();
+    assert!(ran.len() > 20 && ran.contains(&"\"fill\"".to_string()), "{ran:?}");
     // (the marks of a letter in their order, those of one class as they came; what is blocked is not composed)
     for (code, want) in [
         (
@@ -1609,12 +1667,20 @@ fn files_are_read_by_another_process() {
     let (_, d) = call(&s, None, "GET", "/f/_source/1", "");
     let want = json!({"attachment": {
         "content": "Some words about lions.", "content_length": 24, "content_type": "application/rtf",
-        "title": "A title", "author": "Ann", "keywords": "what", "language": d["attachment"]["language"],
+        "title": "A title", "author": "Ann", "keywords": "what",
     }});
     assert_eq!(d["attachment"]["content"], want["attachment"]["content"]);
     for (k, v) in want["attachment"].as_object().unwrap() {
         assert_eq!(&d["attachment"][k], v, "{k}");
     }
+    // (too few words to tell their language; enough of them)
+    assert!(d["attachment"].get("language").is_none(), "{d}");
+    let story =
+        "The old fisherman walked slowly along the shore every morning, and he thought about the years when the \
+                 harbour had been full of boats and the children had waited there for their fathers to come home. ";
+    assert_eq!(put("story", story.repeat(3).as_bytes()).0, 201);
+    let (_, d) = call(&s, None, "GET", "/f/_source/story", "");
+    assert_eq!(d["attachment"]["language"], "en", "{d}");
     let (_, found) = call(&s, None, "GET", "/f/_search?q=attachment.content:lions", "");
     assert_eq!(found["hits"]["total"]["value"], 1);
 
@@ -1625,7 +1691,7 @@ fn files_are_read_by_another_process() {
     let cells = "\\cell".repeat(9 << 20);
     let (code, e) = put("3", format!("{{\\rtf1 {cells}\\row}}").as_bytes());
     let why = e["error"]["caused_by"]["reason"].as_str().unwrap_or("").to_string();
-    assert!(code == 201 || (code == 400 && why.contains("memory")), "{code} {e}");
+    assert!(code == 400 && why.contains("memory"), "{code} {e}");
 
     // many at once, good and bad, and each gets its own answer
     let mut bulk = String::new();

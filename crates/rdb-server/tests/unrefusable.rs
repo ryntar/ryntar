@@ -7,7 +7,7 @@
 //!
 //! Two more kinds of work are not refused: what a request does after it began to change something (`commit`), which
 //! `accounted.rs` holds against what was asked for, and the threads that serve no request and run no `memgov::job`. Those
-//! are in [`THREADS`].
+//! are in [`THREADS`], and those that do a part of other work in [`PARTS`].
 use rdb_common::btree::BTreeMap;
 use std::path::Path;
 
@@ -223,6 +223,28 @@ const THREADS: &[(&str, usize, &str)] = &[
     ("rdb-server/src/main.rs", 1, "a signal"),
 ];
 
+/// File, how many times it starts threads for a part of its work (`scope`, `side_by_side`, `at_most`) or a pool, and why
+/// these take little or may be refused: a thread is not stoppable because the one that started it is.
+const PARTS: &[(&str, usize, &str)] = &[
+    ("rdb-kv/src/pubsub.rs", 1, "a message that is made already goes into queues that have a limit"),
+    ("rdb-kv/src/replica.rs", 1, "the copy for a replica is written to a file, through one buffer"),
+    ("rdb-server/src/api.rs", 1, "refreshes of indices: they write out what was accepted"),
+    ("rdb-server/src/attachment.rs", 1, "`along`, `guarded`"),
+    ("rdb-server/src/cluster.rs", 10, "searches and numbers of shards: `along`; pings; messages that are made once for all who get them; operations that `send_ops` asked for; short questions to each shard"),
+    ("rdb-server/src/dashboard.rs", 1, "`along`"),
+    ("rdb-server/src/embed.rs", 2, "the pool of the searches, whose threads may always be refused; merges, which ask for their memory"),
+    ("rdb-server/src/esql_rows.rs", 1, "pages of shards, which have a limit in bytes; they are taken apart in `guarded_reading`"),
+    ("rdb-server/src/hnsw.rs", 1, "`along`, `guarded`"),
+    ("rdb-server/src/http.rs", 1, "parts of an answer are compressed, each in a buffer of its size"),
+    ("rdb-server/src/index.rs", 6, "`off_pool`: `along`, and its pool as the caller; builds and refreshes of what was accepted; merges, which ask for their memory"),
+    ("rdb-server/src/layout.rs", 1, "`along`"),
+    ("rdb-server/src/pools.rs", 1, "pools whose threads may always be refused"),
+    ("rdb-server/src/raft.rs", 1, "short messages while a long one is on its way"),
+    ("rdb-server/src/snaprepo.rs", 1, "as the caller: `stoppable`, `guarded`"),
+    ("rdb-server/src/snaprestore.rs", 1, "files are copied piece by piece, by as many threads as `copiers` has memory for"),
+    ("rdb-server/src/snapshot.rs", 1, "files are copied piece by piece, by as many threads as `copiers` has memory for"),
+];
+
 const MARKS: [&str; 8] = [
     "Firm::new(",
     "firm(",
@@ -327,6 +349,32 @@ fn every_thread_that_serves_no_request_is_known() {
     assert_eq!(
         found, known,
         "look at what the new thread may take outside of a job, then write it down in THREADS"
+    );
+}
+
+#[test]
+fn every_thread_that_does_a_part_is_known() {
+    const STARTS: [&str; 4] = [
+        "thread::scope(",
+        "thread::side_by_side(",
+        "thread::at_most(",
+        "ThreadPoolBuilder::new()",
+    ];
+    let mut found = BTreeMap::new();
+    sources(&mut |name, text| {
+        let n: usize = code(text)
+            .map(|l| STARTS.iter().map(|s| l.matches(s).count()).sum::<usize>())
+            .sum();
+        let last = name.rsplit('/').next().unwrap_or("");
+        let tests = last.ends_with("tests.rs") || matches!(last, "oracle.rs" | "regress.rs");
+        if n > 0 && !tests && name != "rdb-common/src/thread.rs" {
+            found.insert(name.to_string(), n);
+        }
+    });
+    let known: BTreeMap<_, _> = PARTS.iter().map(|(f, n, _)| (f.to_string(), *n)).collect();
+    assert_eq!(
+        found, known,
+        "give the new threads `memgov::along` where a request starts them, then write them down in PARTS"
     );
 }
 

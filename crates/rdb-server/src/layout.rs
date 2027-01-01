@@ -661,15 +661,18 @@ fn ask<'a>(srv: &Server, nodes: impl IntoIterator<Item = &'a Member>, what: Ask)
         let hs: Vec<_> = nodes
             .into_iter()
             .map(|m| {
-                sc.spawn(move || match m.id == n.conf.id {
+                sc.spawn(crate::memgov::along(move || match m.id == n.conf.id {
                     true => Ok(tell(srv, what)),
                     false => crate::cluster::ask_node(n, &m.addr, path),
-                })
+                }))
             })
             .collect();
         let lost = || EsError::new(503, "failed_node_exception", "the node was not asked");
         hs.into_iter()
-            .map(|h| h.join().unwrap_or_else(|_| Err(lost())))
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|p| Err(crate::memgov::raised(p).unwrap_or_else(|_| lost())))
+            })
             .collect()
     })
 }

@@ -227,6 +227,9 @@ the same of the hits of a search. An empty index expression, `.` and
 
 ## Trying it on a local Kubernetes
 
+The chart is a file of each release as well, `ryntar-VERSION.tgz`: give its path or address to `helm install` in place of
+`deploy/helm/ryntar`, and no copy of the repository is needed.
+
 A one-node cluster (OrbStack, Docker Desktop) runs the chart with one master, because the chart never puts two
 masters on one Kubernetes node:
 

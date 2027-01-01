@@ -248,7 +248,7 @@ impl Core {
         }
         let caller = match self.caller(req, &own, mcp) {
             Ok(c) => c,
-            Err(denied) => return denied,
+            Err(denied) => return crate::dashboard::denied(req, denied),
         };
         if matches!(own, Found::Nothing) {
             if let Some(r) = crate::kvglue::http(self, req, caller.as_ref().map_or(Role::Admin, |c| c.role)) {
@@ -292,7 +292,7 @@ impl Core {
         let traced = Untraced;
         let _scope = crate::scope::enter(caller.clone());
         let mut resp = match own {
-            Found::Nothing => self.api.handle(req),
+            Found::Nothing => crate::dashboard::denied(req, self.api.handle(req)),
             Found::Route(route, path) => {
                 // without authentication every client may do everything, as over HTTP
                 let role = caller.as_ref().map_or(Role::Admin, |c| c.role);
@@ -309,6 +309,7 @@ impl Core {
             1,
         );
         obs::observe("http_request_seconds", &[("endpoint", ep)], took);
+        obs::failed_request(ep, req, &resp);
         if let Some(t) = trace {
             // the slow log line and the trace are finished once the response is written (or its write failed:
             // `http.write` then has `ok` false): compression and the socket write are stages too, and the total

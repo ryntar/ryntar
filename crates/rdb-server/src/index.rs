@@ -9166,6 +9166,23 @@ impl<'a> ColRows<'a> {
     }
 }
 
+thread_local! {
+    static MORE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Runs the first change of a request that changes the catalog `n` times more after it. Those changes cannot be refused
+/// any more, and each makes a copy of the catalog: [`CatalogWrite::put`] asks for their memory before the first is done.
+pub fn more_changes<T>(n: usize, f: impl FnOnce() -> T) -> T {
+    struct Back(usize);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            MORE.set(self.0);
+        }
+    }
+    let _back = Back(MORE.replace(n));
+    f()
+}
+
 /// A copy of the catalog that is changed, one request at a time; [`CatalogWrite::put`] puts it in place. Until then
 /// nothing has happened: the work on it may be ended, and an error on the way leaves the catalog as it was.
 #[must_use]
@@ -9187,6 +9204,9 @@ impl<'a> CatalogWrite<'a> {
     pub fn put(mut self) {
         self.new.changes += 1;
         let names = self.new.new_names();
+        if MORE.get() > 0 {
+            crate::memgov::reserve(MORE.get() * self.new.change_size());
+        }
         let new = Arc::new(self.new);
         crate::memgov::commit();
         let mut now = self.at.write().unwrap_or_else(|p| p.into_inner());
@@ -9231,6 +9251,30 @@ fn behind(ds: &J) -> usize {
 }
 
 impl Catalog {
+    /// About the bytes that a change takes: a copy of the catalog, another one of the aliases, which their new ones are
+    /// made from, and the names of the indices.
+    pub fn change_size(&self) -> usize {
+        // (the nodes of a map have room for eleven entries, and about half of it is used)
+        fn nodes<V>(n: usize) -> usize {
+            n.div_ceil(6) * 11 * std::mem::size_of::<(String, V)>()
+        }
+        let of = |(a, m): (&String, &BTreeMap<String, AliasMeta>)| {
+            a.len() + nodes::<AliasMeta>(m.len()) + m.keys().map(String::len).sum::<usize>()
+        };
+        let aliases =
+            nodes::<BTreeMap<String, AliasMeta>>(self.aliases.len()) + self.aliases.iter().map(of).sum::<usize>();
+        let docs = |d: &Docs| nodes::<Arc<J>>(d.len()) + d.keys().map(String::len).sum::<usize>();
+        let t = &self.templates;
+        let docs: usize = self
+            .meta
+            .values()
+            .chain([&t.index, &t.component, &t.legacy])
+            .map(docs)
+            .sum();
+        let indices = nodes::<Arc<Index>>(self.indices.len()) + self.indices.keys().map(String::len).sum::<usize>();
+        3 * aliases + docs + 2 * indices
+    }
+
     /// The indices that go by other names now, with these.
     fn new_names(&self) -> Vec<(Arc<Index>, Arc<Vec<String>>)> {
         let mut out = Vec::new();
@@ -11734,6 +11778,11 @@ impl Index {
     /// Why the index cannot be used, if so: see [`Self::load_local`].
     pub fn broken(&self) -> Option<&str> {
         self.broken.get().map(String::as_str)
+    }
+
+    /// Whether its journal takes nothing, and the index therefore no writes.
+    pub(crate) fn journal_failed(&self) -> bool {
+        self.journal.get().is_some_and(|j| j.has_failed())
     }
 
     /// Whether wildcards leave the index out: `index.hidden` says so, or its name begins with a dot and the setting does

@@ -1400,6 +1400,7 @@ pub fn gauges() -> Vec<(&'static str, Vec<(&'static str, String)>, f64)> {
             LIVE.load(Ordering::Relaxed).max(0) as f64,
         ),
         ("memory_ceiling_bytes", vec![], GOV.ceiling() as f64),
+        ("memory_indexing_limit_bytes", vec![], sizes().pending as f64),
         ("memory_refused_writes", vec![], n(&GOV.refused_writes)),
         ("memory_refused_searches", vec![], n(&GOV.refused_searches)),
         ("memory_pressure_evictions", vec![], n(&GOV.evictions)),

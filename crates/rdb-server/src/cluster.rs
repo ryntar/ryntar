@@ -4922,7 +4922,8 @@ impl Node {
         };
         let (i, k) = (
             b["idx"].as_u64().unwrap_or(0) as usize,
-            b["k"].as_u64().unwrap_or(10) as usize,
+            // (no shard has more rows)
+            b["k"].as_u64().unwrap_or(10).min(u64::from(u32::MAX)) as usize,
         );
         let r = match self.cache_key(b, &req, &params, &t) {
             Some(base) if k == 0 => search::cached(&t, i, &base, (&req, &specs, k, after.as_ref()))?,
@@ -8617,7 +8618,10 @@ fn numbers_within<'a>(
         }
     };
     let got: Vec<Numbers> = rdb_common::thread::scope(|sc| {
-        let hs: Vec<_> = asked.iter().map(|(p, l)| sc.spawn(|| ask(p, l))).collect();
+        let hs: Vec<_> = asked
+            .iter()
+            .map(|(p, l)| sc.spawn(crate::memgov::along(|| ask(p, l))))
+            .collect();
         hs.into_iter().map(|h| h.join().unwrap_or_default()).collect()
     });
     for (shards, got) in asked.values().zip(got) {

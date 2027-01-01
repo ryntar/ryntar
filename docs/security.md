@@ -12,6 +12,18 @@ empty) and from those of `networkPolicy.metrics` (the namespace `monitoring`; th
 `auth.disabled` these pods can do everything). The chart does not install without `auth.existingSecret` or
 `auth.disabled=true`. The client `Service` is `ClusterIP` by default.
 
+## What a release is made of
+
+The release workflow signs who built its files and its image, from 1.7 on. To check one that was downloaded, or the image:
+
+```bash
+gh attestation verify ryntar-server-1.7.0-linux-x86_64-musl.tar.gz -R ryntar/ryntar
+gh attestation verify oci://docker.io/ryntar/ryntar:1.7.0 -R ryntar/ryntar
+```
+
+The attestation is not a condition of a release: if GitHub could not make it, the release is there without one, and the
+command says that it finds none. `SHA256SUMS` is always there; it shows that a download is whole, not who made it.
+
 ## Node-to-node traffic
 
 Raft, cluster state, replication and shard-level search run under `/_internal/` on the same port as the client
@@ -213,7 +225,15 @@ A Prometheus that finds the pods by their annotations sends no credentials: give
 or, with the Prometheus Operator, `metrics.serviceMonitor=true` and `metrics.existingSecret` of the Helm chart.
 
 `/_dashboard` requires the `monitor` role as well. The browser asks for the name and the password by itself. The page shows
-the names of the indices and nodes, numbers and what is running, no documents and no queries, and it changes nothing.
+the names of the indices and nodes, numbers and what is running, no documents and no queries, and it changes nothing. To
+whoever may not see it the browser shows a page that says so, with a link to `/_dashboard/sign-in`, where it asks for another
+name.
+
+### Failed requests in the log
+
+A request that fails with a 5xx status leaves a warning in the log: method, path (shortened), status, type and reason of the
+error, at most one line in a second with the number of those left out. Names of indices and ids of documents may be in the
+path, and the reason may name them; the body of the request is not written down.
 
 ### Calls from web pages
 
