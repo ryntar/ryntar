@@ -2798,7 +2798,13 @@ const ATTACKS: &[Attack] = &[
                 let two = format!("def o = 1; for (int i = 0; i < {n}; i++) {{ {m} }} def q = o; o = 1; for (int i = 0; i < {n}; i++) {{ {m} }} {d}");
                 shown(&t.of(&format!("{m}:{d}")), two);
             }
-            let test = format!("def o = 1; for (int i = 0; i < {n}; i++) {{ {m} }} return o.equals(ctx.a)");
+            // (an array has no methods)
+            let same = if m.contains("new def[") {
+                "o == ctx.a"
+            } else {
+                "o.equals(ctx.a)"
+            };
+            let test = format!("def o = 1; for (int i = 0; i < {n}; i++) {{ {m} }} return {same}");
             simulate(
                 &t.of(m),
                 vec![json!({"set": {"if": test, "field": "q", "value": 1}})],
@@ -2959,7 +2965,8 @@ const ATTACKS: &[Attack] = &[
             format!("{long} return /[a-c]/.matcher(s).replaceAll('$0$0$0$0$0$0$0$0').length()"),
             format!("{long} def l = []; Matcher m = /./.matcher(s); while (m.find()) {{ l.add(m.group()) }} return l.size()"),
             format!("{long} def l = []; for (c in s.toCharArray()) {{ l.add(String.valueOf(c)) }} return String.join(s, l).length()"),
-            format!("Function f = x -> x; for (int i = 0; i < {n}; i++) {{ Function g = f; f = x -> g }} return 1"),
+            // (a lambda stands only where an argument does)
+            format!("Function f = Function.identity(); for (int i = 0; i < {n}; i++) {{ f = f.andThen(x -> x) }} return 1"),
             format!("BigInteger b = BigInteger.valueOf(3).pow({n}); return b.toString().length()"),
             format!("{long} return s.toUpperCase().equalsIgnoreCase(s) ? s.encodeBase64() : ''"),
         ]
@@ -3986,7 +3993,10 @@ const ATTACKS: &[Attack] = &[
         let of = json!({"name": format!("one-{i}"), "role_descriptors": {"r": {"index": some}}});
         t.json("POST", "/_security/api_key", of);
         for k in 0..8 {
-            let meta = json!({"m": "x".repeat(t.n(4_000_000))});
+            // (a text of them has a limit of its own, which would refuse it in every size)
+            let meta: serde_json::Map<_, _> = (0..t.n(200).max(1))
+                .map(|n| (format!("m{n}"), json!("x".repeat(t.n(4_000_000).min(20_000)))))
+                .collect();
             let of = json!({"name": format!("{i}-{k}"), "metadata": meta, "role_descriptors": {}});
             t.json("POST", "/_security/api_key", of);
         }

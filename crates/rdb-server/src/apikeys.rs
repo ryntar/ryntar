@@ -1352,8 +1352,9 @@ fn searched(srv: &Server, keys: &[(String, Arc<J>)]) -> EsResult<Vec<crate::sear
             auto_id: false,
         });
     }
-    index.index_docs(docs).into_iter().collect::<EsResult<Vec<_>>>()?;
-    index.refresh()?;
+    // (nobody else has the index: the request still only reads)
+    crate::memgov::apart(|| index.index_docs(docs).into_iter().collect::<EsResult<Vec<_>>>())?;
+    crate::memgov::apart(|| index.refresh())?;
     let targets = index.shards.iter().map(|s| crate::search::Target {
         index: index.clone(),
         shard: s.id,

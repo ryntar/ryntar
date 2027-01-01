@@ -53,6 +53,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg_attr(miri, ignore = "Miri syncs no directories")]
     fn what_was_made_goes_where_the_rest_fails() {
         let root = std::env::temp_dir().join(format!("ryntar-dirs-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);

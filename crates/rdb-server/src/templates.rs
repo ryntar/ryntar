@@ -1158,12 +1158,7 @@ impl Templates {
         self.resolve_by(index, None, add).0.settings
     }
 
-    fn resolve_by(
-        &self,
-        index: &str,
-        hidden: Option<bool>,
-        add: impl Fn(&mut Layers, &J),
-    ) -> (Layers, Option<String>) {
+    fn resolve_by(&self, index: &str, hidden: Option<bool>, add: impl Fn(&mut Layers, &J)) -> (Layers, Option<String>) {
         if let Some((name, t)) = self.winner(index, hidden == Some(true)) {
             return (self.composed_by(t, add), Some(name.clone()));
         }

@@ -237,6 +237,7 @@ const PARTS: &[(&str, usize, &str)] = &[
     ("rdb-server/src/hnsw.rs", 1, "`along`, `guarded`"),
     ("rdb-server/src/http.rs", 1, "parts of an answer are compressed, each in a buffer of its size"),
     ("rdb-server/src/index.rs", 6, "`off_pool`: `along`, and its pool as the caller; builds and refreshes of what was accepted; merges, which ask for their memory"),
+    ("rdb-server/src/journal.rs", 1, "syncs of journals, which wait for the disk and take nothing: `step`"),
     ("rdb-server/src/layout.rs", 1, "`along`"),
     ("rdb-server/src/pools.rs", 1, "pools whose threads may always be refused"),
     ("rdb-server/src/raft.rs", 1, "short messages while a long one is on its way"),

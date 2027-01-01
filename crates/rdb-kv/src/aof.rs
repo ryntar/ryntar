@@ -1221,7 +1221,10 @@ impl Rotated<'_> {
     /// Puts the old file on disk (the keys need not be locked for this). An error leaves the journal refused: what
     /// the old file lost of its end cannot be written again.
     pub fn settle(mut self) -> io::Result<u64> {
-        let synced = self.old.sync_data().and_then(|()| rdb_common::dirs::sync(&self.aof.dir));
+        let synced = self
+            .old
+            .sync_data()
+            .and_then(|()| rdb_common::dirs::sync(&self.aof.dir));
         // (a sync that succeeds after one that failed says nothing of what that one lost)
         if synced.is_err() || self.w.sync_failed_in == self.gen - 1 {
             let doubt = private()
@@ -1229,7 +1232,9 @@ impl Rotated<'_> {
                 .truncate(true)
                 .write(true)
                 .open(doubt_path(&self.aof.dir, self.gen));
-            let _ = doubt.and_then(|f| f.sync_all()).and_then(|()| rdb_common::dirs::sync(&self.aof.dir));
+            let _ = doubt
+                .and_then(|f| f.sync_all())
+                .and_then(|()| rdb_common::dirs::sync(&self.aof.dir));
         }
         if let Err(e) = synced {
             self.w.sync_failed_in = self.gen - 1;

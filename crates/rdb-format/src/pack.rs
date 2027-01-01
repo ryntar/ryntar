@@ -246,6 +246,7 @@ impl<S: Storage> PackFs<S> {
         if let Some((base, ext)) = split(path) {
             // (a segment goes with its meta file: what is known of its base goes too)
             if ext == EXT || ext == "pack.tmp" || ext == "meta" {
+                crate::faults::forget(std::path::Path::new(&format!("{base}.{EXT}")));
                 let mut packs = self.packs.write().unwrap_or_else(|p| p.into_inner());
                 packs.of.remove(base);
                 packs.forgotten += 1;
@@ -284,7 +285,8 @@ impl<S: Storage> PackFs<S> {
                 let pp = format!("{base}.{EXT}");
                 let p = if self.inner.exists(&pp)? {
                     let m = self.inner.map(&pp)?;
-                    let dir = parse_dir(&pp, m.bytes())?;
+                    let dir =
+                        parse_dir(&pp, m.bytes()).inspect_err(|_| crate::faults::note(std::path::Path::new(&pp)))?;
                     Some(Arc::new((m, dir)))
                 } else {
                     None

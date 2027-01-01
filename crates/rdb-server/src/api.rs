@@ -1905,15 +1905,18 @@ impl Server {
     }
 
     /// Whether a mapped file could not be read since there were `before` such pages, or since anybody looked: threads of
-    /// the server's own read too, and whoever comes after them finds zeros. The indices of the files are closed.
+    /// the server's own read too, and whoever comes after them finds zeros. The indices of the files are closed, also of
+    /// those that were found damaged as they were opened: who did that has an error already, and others have read nothing.
     pub(crate) fn has_unread(&self, before: u64) -> bool {
         use std::sync::atomic::{
             AtomicU64,
             Ordering::{AcqRel, Acquire},
         };
         static SEEN: AtomicU64 = AtomicU64::new(0);
-        let now = rdb_format::faults::count();
-        if now == before && now == SEEN.load(Acquire) {
+        static NOTES: AtomicU64 = AtomicU64::new(0);
+        let (now, notes) = (rdb_format::faults::count(), rdb_format::faults::notes());
+        let unread = now != before || now != SEEN.load(Acquire);
+        if !unread && notes == NOTES.load(Acquire) {
             return false;
         }
         let list: Vec<Arc<Index>> = self.cat().indices.values().cloned().collect();
@@ -1924,7 +1927,8 @@ impl Server {
             }
         }
         SEEN.fetch_max(now, AcqRel);
-        true
+        NOTES.fetch_max(notes, AcqRel);
+        unread
     }
 
     /// A request of the server to itself: one that only reads may end alone, whatever the request it belongs to has

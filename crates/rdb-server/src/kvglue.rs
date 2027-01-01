@@ -3439,7 +3439,6 @@ pub fn is_kv_path(path: &str) -> bool {
     first == "_kv" || first == "_queue"
 }
 
-/// The sink `name` beside those there are.
 /// Held from reading what is declared to the declaration that was checked against it.
 static DECLARING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -3453,6 +3452,7 @@ fn same_prefix(name: &str, was: Option<&str>, prefix: &str) -> EsResult<()> {
     }
 }
 
+/// The sink `name` beside those there are.
 fn new_sink(name: &str, stream: &str, index: &str, there: &[Sink]) -> EsResult<Sink> {
     crate::api::valid_index_name(index)?;
     declared(name, "stream", stream, there.iter().map(|s| s.name.as_str()))?;
