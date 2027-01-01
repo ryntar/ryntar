@@ -4036,6 +4036,7 @@ const ATTACKS: &[Attack] = &[
             ("PUT", "/_query_rules/w10"),
             ("PUT", "/_synonyms/w16"),
             ("PUT", "/_synonyms/w16/r1"),
+            ("POST", "/few/_rank_eval"),
             ("PUT", "/_application/search_application/w12"),
             ("PUT", "/_security/role/w13"),
             ("PUT", "/_security/user/w14"),
@@ -5006,6 +5007,26 @@ const ATTACKS: &[Attack] = &[
         t.send("GET", &format!("/_synonyms/{id}?size=10000"), "");
         t.wipe(&id);
         t.send("DELETE", &format!("/_synonyms/{id}"), "");
+    }),
+    ("many searches that are rated", |t| {
+        let ratings: Vec<_> = (0..t.n(200_000))
+            .map(|d| json!({"_index": "few", "_id": d.to_string(), "rating": 1}))
+            .collect();
+        let one = |i: usize| json!({"id": i.to_string(), "request": {"query": {"match_all": {}}}, "ratings": ratings});
+        let metric = json!({"dcg": {"k": 10_000, "normalize": true}});
+        let requests: Vec<_> = (0..2).map(one).collect();
+        t.json(
+            "POST",
+            "/few/_rank_eval",
+            json!({"requests": requests, "metric": metric}),
+        );
+        let few = |i: usize| json!({"id": i.to_string(), "request": {"size": 10_000}, "ratings": []});
+        let requests: Vec<_> = (0..t.n(20_000)).map(few).collect();
+        t.json(
+            "POST",
+            "/few/_rank_eval",
+            json!({"requests": requests, "metric": metric}),
+        );
     }),
     ("rules in many searches of one request", |t| {
         let id = t.ix();

@@ -539,7 +539,16 @@ impl EsError {
         let roots = match groups {
             [] if self.extra.iter().any(no_shard) => Vec::new(),
             [] => vec![J::Object(root)],
-            _ => groups.iter().map(|g| g["reason"].clone()).collect(),
+            _ => {
+                let root = |g: &J| {
+                    let mut r = g["reason"].clone();
+                    if let Some(r) = r.as_object_mut() {
+                        r.remove("caused_by");
+                    }
+                    r
+                };
+                groups.iter().map(root).collect()
+            }
         };
         top.insert("root_cause".into(), J::Array(roots));
         top.extend(cause);

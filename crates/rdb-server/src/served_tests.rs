@@ -213,3 +213,11 @@ fn synonyms() {
     let refused = [48, 49, 54, 69, 70, 104, 156, 175, 176, 186, 187, 189];
     replay(include_str!("testdata/es_recorded_synonyms.jsonl"), &refused);
 }
+
+#[test]
+fn rank_eval() {
+    // (a template that is not there; the words and places of errors of a parser; a template in painless; `collapse` with
+    // `rescore`; text behind the body)
+    let known = [65, 67, 74, 106, 126, 138, 143, 145, 146];
+    replay(include_str!("testdata/es_recorded_rank_eval.jsonl"), &known);
+}

@@ -687,7 +687,7 @@ const NO_REQUEST: &[(&str, &str)] = &[
     ("_create", "as `_doc`"),
     (
         "_all _analyze _cache _cat _count _dashboard _field_caps _flush _health _health_report _license _mget _msearch \
-         _nodes _prometheus _recovery _remote _render _resolve _ryntar _script_context _script_language _search \
+         _nodes _prometheus _rank_eval _recovery _remote _render _resolve _ryntar _script_context _script_language _search \
          _search_shards _segments _sql _ssl _stats _streams _tasks _validate _xpack",
         "they read, or change nothing that grows with the request",
     ),

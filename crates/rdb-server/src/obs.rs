@@ -221,7 +221,7 @@ pub fn endpoint(method: &str, path: &str) -> &'static str {
             _ => "internal_other",
         },
         [] => "root",
-        [.., "_search"] | [.., "_search", "template"] | [.., "_msearch"] => "search",
+        [.., "_search"] | [.., "_search", "template"] | [.., "_msearch"] | [.., "_rank_eval"] => "search",
         [.., "_eql", "search"] | [.., "_async_search"] | [.., "_knn_search"] | ["_sql"] | ["_query"] => "search",
         ["_sql", "translate"] => "search",
         [.., "_doc"] => "index_doc",
@@ -255,9 +255,9 @@ pub fn is_query(method: &str, path: &str) -> bool {
     }
     let mut last = path.trim_end_matches('/').rsplit('/');
     match last.next() {
-        Some("_search" | "_msearch" | "_count" | "_async_search" | "_knn_search" | "_sql" | "_query") => {
-            !path.starts_with("/_internal/")
-        }
+        Some(
+            "_search" | "_msearch" | "_count" | "_async_search" | "_knn_search" | "_sql" | "_query" | "_rank_eval",
+        ) => !path.starts_with("/_internal/"),
         // (`_eql` is `<index>/_eql/search`)
         Some("template" | "scroll") => last.next() == Some("_search"),
         Some("search") => last.next() == Some("_eql"),

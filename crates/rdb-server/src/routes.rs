@@ -52,6 +52,7 @@ const API_ROOTS: &[&str] = &[
     "_query",
     "_query_rules",
     "_queue",
+    "_rank_eval",
     "_recovery",
     "_refresh",
     "_reindex",

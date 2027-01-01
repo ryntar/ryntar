@@ -897,7 +897,7 @@ fn ends_with_its_client(req: &Request) -> bool {
         }
         ["_count" | "_query" | "_sql" | "_knn_search" | "_terms_enum" | "_field_caps"] | ["_sql", "translate"] => true,
         // (these change nothing either, and may take long)
-        ["_mget"] => true,
+        ["_mget" | "_rank_eval"] => true,
         [name, ..] if matches!(*name, "_termvectors" | "_explain" | "_validate") => true,
         [.., "_eql", "search"] => true,
         // (a part of a search of another node)
@@ -2407,6 +2407,8 @@ impl Server {
             (_, ["_field_caps"]) => crate::docapi::field_caps(self, req, None),
             (_, [idx, "_field_caps"]) => crate::docapi::field_caps(self, req, Some(idx)),
             (_, [idx, "_terms_enum"]) => crate::docapi::terms_enum(self, req, idx),
+            ("POST" | "GET", ["_rank_eval"]) => crate::rank_eval::route(self, req, None),
+            ("POST" | "GET", [idx, "_rank_eval"]) => crate::rank_eval::route(self, req, Some(idx)),
             (_, [idx, "_termvectors"]) => crate::docapi::termvectors(self, req, idx, None),
             (_, [idx, "_termvectors", id]) => crate::docapi::termvectors(self, req, idx, Some(id)),
             ("GET", ["_alias"]) | ("GET", ["_aliases"]) => self.get_aliases(None, None),
@@ -6624,6 +6626,16 @@ impl Server {
         let (out, _) = search::search(&targets, &sreq, &self.pool).map_err(|e| shard_error(e, &targets))?;
         let shards = out["_shards"].clone();
         counted(&out, shards, ends)
+    }
+
+    /// `sub` as a search of its own inside another request, in the indices `index`.
+    pub(crate) fn search_within(&self, sub: &Request, index: Option<&str>) -> EsResult<Response> {
+        // (each search is as much as a request)
+        crate::util::names_anew(|| match self.node.get() {
+            // (in a cluster the shards of a search may be on any node)
+            Some(n) => guarded_reading(|| crate::cluster::search(n, sub, index.as_ref())),
+            None => guarded_reading(|| self.search(sub, index.as_ref())),
+        })
     }
 
     fn msearch(&self, req: &Request, idx: Option<&&str>) -> EsResult<Response> {

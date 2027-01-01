@@ -95,6 +95,7 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 | `_cluster/health` (`wait_for_status`, per index) | yes; in cluster mode `_cluster/state` prints the cluster's own routing state. `_cat/*`, `_nodes` (by names, roles, `_local`, `_master`; with the metrics asked for), `_recovery`, `_search_shards` and `_cluster/allocation/explain` describe every node and copy, whichever node is asked |
 | snapshots: `_snapshot/{repo}` (`fs` under `path.repo`, `gcs`, `s3`), `_verify`, `_cleanup`, create / list / `_status` / delete / `_restore` | yes, on a single node and in cluster mode; see "Snapshots" |
 | `_search` GET/POST, `_count`, `_msearch` | yes |
+| `_rank_eval` (`precision`, `recall`, `mean_reciprocal_rank`, `dcg`, `expected_reciprocal_rank`; `templates`, `metric_details`, `unrated_docs`, `failures`) | yes; a `template_id` that is not among `templates` is an error of the request (Elasticsearch: a null pointer, status 500) |
 | PIT: `POST /{index}/_pit?keep_alive`, search with `pit`, `DELETE /_pit` | yes |
 | scroll: `?scroll=`, `POST /_search/scroll`, `DELETE /_search/scroll` (including `_all`) | yes; pages are continued by cursor, so a deep scroll costs the same per page as a shallow one; the total is exact, and `size: 0`, `search_after`, `request_cache` and `track_total_hits: false` are refused, as in Elasticsearch |
 | `_analyze` (analyzer, field, tokenizer + filter) | yes, up to `index.analyze.max_token_count` tokens (10,000) |
@@ -1077,7 +1078,7 @@ Not implemented (a pipeline that uses one is refused): `inference`, `circle`, `g
 ## Not served
 
 Checked on 2026-12-19 against `develop` (`f467dde`), one request each: these Elasticsearch APIs, all in its free
-Basic licence, have no endpoint here: `_mtermvectors`, `_rank_eval`, `_disk_usage` and
+Basic licence, have no endpoint here: `_mtermvectors`, `_disk_usage` and
 `_field_usage_stats` of an index, `_data_stream/_modify`, `_cluster/reroute`, `_nodes/hot_threads`, `_nodes/usage`,
 the parts of `_security` not
 named in `security.md` (tokens, SAML, OIDC, role mappings, service accounts); `_ml/*` (this server runs no models; `_inference` calls services outside); cross-cluster search (`cluster:index` names are read as

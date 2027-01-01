@@ -41,6 +41,22 @@ fn invalid(why: String) -> EsError {
     e
 }
 
+/// The parts of a whole template; an error names it.
+fn parts_of(template: &str) -> EsResult<Vec<Part<'_>>> {
+    let (parts, _) = parse(template, None, 0).map_err(|mut e| {
+        if e.typ == "script_exception" {
+            let of = [
+                ("script_stack", json!([])),
+                ("script", crate::util::shortened(template).into()),
+                ("lang", json!("mustache")),
+            ];
+            e.extra.splice(0..0, of.map(|(k, v)| (k.to_string(), v)));
+        }
+        e
+    })?;
+    Ok(parts)
+}
+
 /// Parses up to the end of the section `open` (or of the text) and returns the rest.
 fn parse<'t>(mut text: &'t str, open: Option<&str>, depth: usize) -> EsResult<(Vec<Part<'t>>, &'t str)> {
     if depth > MAX_DEPTH {
@@ -463,13 +479,13 @@ fn fits(template: &str, kind: &str) -> EsResult<()> {
 /// Whether the text is a template.
 pub fn check(template: &str) -> EsResult<()> {
     fits(template, "stored")?;
-    parse(template, None, 0).map(|_| ())
+    parts_of(template).map(|_| ())
 }
 
 /// As [`check`], for a template that is not stored on its own.
 pub fn check_inline(template: &str) -> EsResult<()> {
     fits(template, "inline")?;
-    parse(template, None, 0).map(|_| ())
+    parts_of(template).map(|_| ())
 }
 
 /// The text a template gives with these parameters.
@@ -480,7 +496,7 @@ pub fn render(template: &str, params: &J) -> EsResult<String> {
 /// The text of a template, of at most `most` bytes. A name is looked for in the last of `scopes` first.
 pub fn render_in(template: &str, mut scopes: Vec<&J>, escape: Escape, most: usize) -> EsResult<String> {
     fits(template, "inline")?;
-    let (parts, _) = parse(template, None, 0)?;
+    let parts = parts_of(template)?;
     let mut out = String::with_capacity(template.len());
     let mut left = Budget {
         steps: MAX_STEPS,
@@ -496,13 +512,30 @@ pub fn render_in(template: &str, mut scopes: Vec<&J>, escape: Escape, most: usiz
     Ok(out)
 }
 
-/// The search body a template (a string, or the body itself with tags in its strings) gives.
-pub fn render_body(source: &J, params: &J) -> EsResult<J> {
-    let text = match source {
+/// A template is a string, or an object with tags in its strings.
+pub(crate) fn text_of_source(source: &J) -> String {
+    match source {
         J::String(s) => s.clone(),
         other => other.to_string(),
-    };
-    let text = render(&text, params)?;
+    }
+}
+
+/// The source of a stored template.
+pub(crate) fn stored(srv: &Server, id: &str) -> EsResult<J> {
+    let script = srv.meta_doc("scripts", id);
+    let source = script
+        .as_ref()
+        .filter(|s| s["lang"] == "mustache")
+        .and_then(|s| s.get("source"));
+    source.cloned().ok_or_else(|| {
+        let why = format!("unable to find script [{id}] in cluster state");
+        EsError::new(404, "resource_not_found_exception", why)
+    })
+}
+
+/// The search body a template (a string, or the body itself with tags in its strings) gives.
+pub fn render_body(source: &J, params: &J) -> EsResult<J> {
+    let text = render(&text_of_source(source), params)?;
     // (as the body of any other search is read: with the memory it takes, whatever the text is)
     crate::memgov::stoppable(|| crate::jsonin::from_str(&text)).map_err(|e| {
         EsError::x_content(format!(
@@ -546,15 +579,7 @@ fn body_of(srv: &Server, body: &J, id: Option<&str>) -> EsResult<J> {
     }
     match (id.or_else(|| o.get("id").and_then(|i| i.as_str())), o.get("source")) {
         (Some(id), _) => {
-            let script = srv.meta_doc("scripts", id).filter(|s| s["lang"] == "mustache");
-            let source = script.as_deref().and_then(|s| s.get("source")).ok_or_else(|| {
-                EsError::new(
-                    404,
-                    "resource_not_found_exception",
-                    format!("unable to find script [{id}] in cluster state"),
-                )
-            })?;
-            render_body(source, params)
+            render_body(&stored(srv, id)?, params)
         }
         (None, Some(source)) => render_body(source, params),
         (None, None) => Err(EsError::new(
@@ -563,6 +588,70 @@ fn body_of(srv: &Server, body: &J, id: Option<&str>) -> EsResult<J> {
             "Validation Failed: 1: template is missing;2: template's script type is missing;",
         )),
     }
+}
+
+/// Refuses a body of `_msearch/template` that is none.
+pub(crate) fn check_request(body: &[u8]) -> EsResult<()> {
+    use crate::bodyin::{token, Body, Fault};
+    const NAME: &str = "search_template";
+    let text = String::from_utf8_lossy(body);
+    let b = Body(&text);
+    let whole = b.object(NAME).map_err(crate::bodyin::refused)?;
+    let (mut named, mut empty) = (false, false);
+    let read = b.each(NAME, whole, |k, v| match (k, token(v)) {
+        ("id", "VALUE_STRING") => {
+            named = true;
+            Ok(())
+        }
+        ("source", "VALUE_STRING" | "START_OBJECT") => {
+            named = true;
+            empty = v == "\"\"";
+            Ok(())
+        }
+        ("params", "START_OBJECT") | ("explain" | "profile", "VALUE_BOOLEAN") => Ok(()),
+        ("explain" | "profile", "VALUE_STRING") => b.flag(v).map(|_| ()),
+        ("id" | "source" | "params" | "explain" | "profile", _) => Err(Fault::Type),
+        _ => Err(Fault::Unknown),
+    });
+    read.map_err(|e| crate::bodyin::refused(e.1))?;
+    if !named {
+        return Err(EsError::illegal("Malformed search template"));
+    }
+    if empty {
+        return Err(EsError::new(
+            400,
+            "action_request_validation_exception",
+            "Validation Failed: 1: template is missing;",
+        ));
+    }
+    Ok(())
+}
+
+/// The search that a body of `_msearch/template` stands for.
+pub(crate) fn search_text(srv: &Server, body: &[u8]) -> EsResult<Vec<u8>> {
+    let body: J = crate::jsonin::from_slice(body).map_err(|e| EsError::x_content(e.to_string()))?;
+    let none = J::Object(Map::new());
+    let params = body.get("params").unwrap_or(&none);
+    let source = match (body.get("id").and_then(J::as_str), body.get("source")) {
+        (Some(id), _) => stored(srv, id)?,
+        (None, source) => source.cloned().unwrap_or(J::Null),
+    };
+    let mut text = render(&text_of_source(&source), params)?;
+    let more: Vec<(&str, &J)> = ["explain", "profile"]
+        .into_iter()
+        .filter_map(|k| Some((k, body.get(k)?)))
+        .collect();
+    if !more.is_empty() {
+        // (a rendered text that is no object is refused as the body of a search)
+        if let Ok(J::Object(mut o)) = crate::memgov::stoppable(|| crate::jsonin::from_str(&text)) {
+            o.extend(more.iter().map(|(k, v)| (k.to_string(), (*v).clone())));
+            text = J::Object(o).to_string();
+        }
+    }
+    if text.is_empty() {
+        text.push(' ');
+    }
+    Ok(text.into_bytes())
 }
 
 /// `POST /_render/template[/{id}]`.
