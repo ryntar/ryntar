@@ -1665,6 +1665,8 @@ pub struct Seg {
     /// bytes on disk of all files of the segment (its tables included), with the [`STORE_EPOCH`] they were
     /// counted at (`Seg::store_bytes`)
     store_bytes: Mutex<Option<(u64, u64)>>,
+    /// the columns with long values ([`Seg::long_values`])
+    long_values: rdb_common::sync::OnceLock<Vec<(u32, LongValues)>>,
     /// what its files were when they were written (none of a segment of a version that did not note it)
     sums: Sums,
     /// the files stay when the segment is dropped ([`Index::keep_files`])
@@ -1672,6 +1674,13 @@ pub struct Seg {
     storage: Arc<dyn Storage>,
     cache: Arc<BlockCache>,
     mapping: SharedMapping,
+}
+
+/// What the long values of a column take: the widest chunk of its dictionary as it is read, and all of them as stored.
+#[derive(Clone, Copy, Default, Debug)]
+struct LongValues {
+    widest: u64,
+    stored: u64,
 }
 
 /// Raised when a file is added to a segment that is already published (a text index built on first use), so
@@ -2217,6 +2226,10 @@ impl Seg {
 
     /// The source of a row as it was written (raw JSON bytes), for the index itself.
     pub fn source(&self, row: u32) -> EsResult<Arc<[u8]>> {
+        #[cfg(test)]
+        for (base, n) in TEST_SOURCES.lock().unwrap_or_else(|p| p.into_inner()).iter_mut() {
+            *n += self.base.starts_with(&**base) as u64;
+        }
         let mut memo = None;
         let raw = self.source_in(row, &mut memo)?;
         // vectors kept in the vector file only are put back
@@ -2334,6 +2347,28 @@ impl Seg {
         Ok(if out.is_empty() { None } else { Some(out) })
     }
 
+    /// The keyword columns whose dictionary has chunks of a mebibyte and more: as many values make a chunk, however long
+    /// they are.
+    fn long_values(&self, mapping: &Mapping) -> &[(u32, LongValues)] {
+        const LONG: u64 = 1 << 20;
+        self.long_values.get_or_init(|| {
+            // (what is cut off at a kilobyte does not come to that)
+            let may = |f: &&FieldDef| f.ty.is_keyword_column() && f.longest() > 1024;
+            let mut out = Vec::new();
+            for f in mapping.fields.values().filter(may) {
+                let Ok(Some(meta)) = self.reader.column(f.col) else {
+                    continue;
+                };
+                let widest = self.reader.dict_widest(&meta).unwrap_or(0) as u64;
+                if widest >= LONG && !out.iter().any(|(c, _)| *c == f.col) {
+                    let stored = self.reader.dict_bytes(&meta).unwrap_or(0) as u64;
+                    out.push((f.col, LongValues { widest, stored }));
+                }
+            }
+            out
+        })
+    }
+
     /// Text index of a field (built on first access).
     pub fn text_field(&self, f: &FieldDef, reg: &Registry) -> EsResult<Arc<TextField>> {
         let key = (self.reader.file_id(), 11, f.col);
@@ -2421,15 +2456,29 @@ impl Seg {
         r
     }
 
-    /// Build and save field text indices ahead of time (without putting them into the cache).
+    /// Build and save the text indexes of fields of this level that are not there (without putting them into the cache).
     pub fn prebuild_text(&self, fields: &[FieldDef], reg: &Registry) -> EsResult<()> {
+        let mut missing = Vec::new();
         for f in fields {
-            if self.storage.size(&self.text_path(f.col)).is_err() {
-                self.load_text(f.col)?;
-                self.build_text(f, reg)?;
+            // (one that cannot be read is an error where its texts are gone)
+            if self.load_text(f.col)?.is_none() {
+                missing.push(f.clone());
             }
         }
-        Ok(())
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let r = crate::text::build_fields(
+            self.child.as_deref(),
+            &missing,
+            reg,
+            self.rows,
+            &|r| self.source(r),
+            &self.storage,
+            &|f| self.text_path(f.col),
+        );
+        STORE_EPOCH.fetch_add(1, Ordering::Relaxed);
+        r
     }
 }
 
@@ -2452,6 +2501,10 @@ fn block_rows(storage: &Arc<dyn Storage>) -> u32 {
 #[cfg(test)]
 pub(crate) static TEST_BLOCK_ROWS: rdb_common::sync::Mutex<Vec<(usize, u32)>> =
     rdb_common::sync::Mutex::new(Vec::new());
+
+/// The sources read of segments whose files begin so, counted for tests.
+#[cfg(test)]
+pub(crate) static TEST_SOURCES: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
 
 #[derive(Clone)]
 pub struct SegState {
@@ -2655,8 +2708,6 @@ fn inflight_bytes_room(inflight: usize, budget: usize) -> bool {
 const SEARCH_IDLE_MS: u64 = 30_000;
 /// How long a write on a single node is in the memory only, whatever `refresh_interval` says.
 pub const WRITTEN_OUT: std::time::Duration = std::time::Duration::from_secs(30);
-/// A refresh writes a buffer of less than this under the shard lock (see `refresh_shard`).
-const REFRESH_LOCKED_BYTES: usize = 4 << 20;
 
 /// Indexing buffers of all shards of the process (estimate) and the node-wide budget for them: above the budget a
 /// shard flushes its buffer once it holds at least 4 MiB (many shards × 48 MiB used to exceed the container limit).
@@ -2945,6 +2996,9 @@ pub struct ShardWrite {
     flush_bytes: usize,
     /// repository snapshots waiting for the batches in flight: no new batch is started (`capture_shard`)
     holds: usize,
+    /// A manifest of the shard is being written without the lock ([`Index::publish`]). Operations and batches go on; what
+    /// changes the published segments, or the lists of what waits to be published other than by adding to them, waits.
+    publishing: bool,
 }
 
 impl ShardWrite {
@@ -3034,14 +3088,21 @@ const MERGE_ALWAYS: u64 = crate::merge_policy::MERGE_FACTOR as u64 * crate::merg
 const MERGE_ALWAYS_BYTES: f64 = (32 << 20) as f64;
 
 impl Shard {
-    /// The write state once no batch is being written out: what a refresh, a recovery or a replica operation
-    /// changes must not race an install.
+    /// The write state once no manifest is being written out without the lock.
+    fn lock_unpublishing(&self) -> EsResult<rdb_common::sync::MutexGuard<'_, ShardWrite>> {
+        let poisoned = |_| EsError::new(500, "exception", "shard lock");
+        let w = self.write.lock().map_err(poisoned)?;
+        self.settled.wait_while(w, |w| w.publishing).map_err(poisoned)
+    }
+
+    /// The write state once no batch is being written out, and no manifest: what a refresh, a recovery or a replica
+    /// operation changes must not race an install.
     fn lock_settled(&self) -> EsResult<rdb_common::sync::MutexGuard<'_, ShardWrite>> {
         let mut w = self
             .write
             .lock()
             .map_err(|_| EsError::new(500, "exception", "shard lock"))?;
-        while !w.inflight.is_empty() {
+        while !w.inflight.is_empty() || w.publishing {
             w = self
                 .settled
                 .wait(w)
@@ -4082,6 +4143,7 @@ impl Index {
                     failing: None,
                     flush_bytes: crate::memgov::sizes().flush,
                     holds: 0,
+                    publishing: false,
                     ids: HashMap::new(),
                     next_seq: 0,
                     dirty: false,
@@ -6725,12 +6787,9 @@ impl Index {
             return self.refresh();
         }
         for shard in &self.shards {
-            let mut w = shard
-                .write
-                .lock()
-                .map_err(|_| EsError::new(500, "exception", "shard lock"))?;
+            let w = shard.lock_unpublishing()?;
             if !w.flushed.is_empty() {
-                self.publish_locked(shard, &mut w)?;
+                self.publish(shard, w)?;
             }
         }
         Ok(())
@@ -7070,7 +7129,8 @@ impl Index {
                 .map_err(|_| EsError::new(500, "exception", "shard lock"))
         };
         for _ in 0..3 {
-            let mut w = lock()?;
+            // (what was done before this call may be in the manifest that is being written: it is waited for)
+            let mut w = shard.lock_unpublishing()?;
             if !w.dirty {
                 w.forget_tombs();
                 return Ok(());
@@ -7078,11 +7138,6 @@ impl Index {
             if w.base >= u32::MAX / 2 {
                 drop(w);
                 return self.refresh_shard_settled(shard);
-            }
-            if w.inflight.is_empty() && w.pending_bytes < REFRESH_LOCKED_BYTES {
-                // a small buffer and nothing in flight: written under the lock
-                self.flush_locked(&mut w, shard.id)?;
-                return self.publish_locked(shard, &mut w);
             }
             while w.holds > 0 {
                 // a repository snapshot waits for the batches in flight: no further one is started meanwhile
@@ -7110,7 +7165,7 @@ impl Index {
                 // a batch taken before the call went back into the buffer: once more
                 continue;
             }
-            return self.publish_locked(shard, &mut w);
+            return self.publish(shard, w);
         }
         Err(EsError::new(
             500,
@@ -7129,11 +7184,11 @@ impl Index {
         // the buffer is built into a segment without the shard lock (bulk requests go on meanwhile); what arrives
         // during the build is written under the lock below, so everything acknowledged before the refresh is in
         // the published segments
-        // what arrived during a build is built without the lock too while it is large: only a small rest is
-        // written under the lock, which holds up the writers of the shard
+        // what arrived during a build is built without the lock too: only a rest is written under the lock, which holds
+        // up the writers of the shard, and those who read by `_id`
         let mut w = w;
         for _ in 0..2 {
-            if w.pending.is_empty() || w.pending_bytes < REFRESH_LOCKED_BYTES || w.base >= u32::MAX / 2 {
+            if w.pending.is_empty() || w.base >= u32::MAX / 2 {
                 break;
             }
             self.flush_unlocked(shard, w)?;
@@ -7141,7 +7196,7 @@ impl Index {
         }
         let mut w = w;
         self.flush_locked(&mut w, shard.id)?;
-        self.publish_locked(shard, &mut w)
+        self.publish(shard, w)
     }
 
     /// What a publication of the shard would make of it now: the segments of the snapshot and those written out so
@@ -7256,9 +7311,9 @@ impl Index {
         shard.write.lock().map_err(|_| poisoned())?.holds += 1;
         let _hold = Hold(shard);
         let mut w = shard.lock_settled()?;
-        // the large part of the buffer is written out without the lock, only the rest under it
+        // the buffer is written out without the lock, only what came meanwhile under it
         for _ in 0..2 {
-            if w.pending_bytes < REFRESH_LOCKED_BYTES || w.base >= u32::MAX / 2 {
+            if w.pending.is_empty() || w.base >= u32::MAX / 2 {
                 break;
             }
             self.flush_unlocked(shard, w)?;
@@ -7278,10 +7333,7 @@ impl Index {
         let Some(j) = self.journal.get().filter(|j| j.size().1 >= KEEP_FROM) else {
             return Ok(());
         };
-        let mut w = shard
-            .write
-            .lock()
-            .map_err(|_| EsError::new(500, "exception", "shard lock"))?;
+        let mut w = shard.lock_unpublishing()?;
         let next = w.first_waiting();
         if w.flushed.is_empty() || next <= w.settled {
             return Ok(());
@@ -7296,35 +7348,61 @@ impl Index {
 
     /// Publishes the segments written out so far (`flushed`) and the queued deletes. Documents still buffered or
     /// in a batch being written out stay unpublished, and so do the deletes of the rows they replace.
-    fn publish_locked(&self, shard: &Shard, w: &mut ShardWrite) -> EsResult<()> {
+    ///
+    /// The manifest goes to the disk without the lock of the shard: whoever reads a document by its `_id`, or writes one,
+    /// does not wait for the disk. What is published is what there was when the lock went, and so is the number up to
+    /// which the journal is not needed; what came meanwhile is left to the next refresh.
+    fn publish(&self, shard: &Shard, w: rdb_common::sync::MutexGuard<'_, ShardWrite>) -> EsResult<()> {
+        /// However it ends, the others do not wait for ever.
+        struct Publishing<'a>(&'a Shard);
+        impl Drop for Publishing<'_> {
+            fn drop(&mut self) {
+                self.0.write.lock().unwrap_or_else(|p| p.into_inner()).publishing = false;
+                self.0.settled.notify_all();
+            }
+        }
+        let poisoned = |_| EsError::new(500, "exception", "shard lock");
+        let mut w = shard.settled.wait_while(w, |w| w.publishing).map_err(poisoned)?;
         // (the rows that go are noted a few times until it is done, in a part of what the operations on them took)
         crate::memgov::granted(w.staging());
         // (the buffered state is cleared only once the manifest is written: a storage error keeps it)
-        let (segs, published, kept) = self.staged(shard, w);
+        let (segs, published, kept) = self.staged(shard, &w);
         let version = shard.snapshot().version;
-        // manifest — before swapping the snapshot: deleting old files (segment Drop) does not get ahead of it
         let next = w.first_waiting();
+        // (both lists only grow until this is done)
+        let (queued, flushed) = (w.pending_deletes.len(), w.flushed.len());
+        w.publishing = true;
+        let publishing = Publishing(shard);
+        drop(w);
+        // manifest — before swapping the snapshot: deleting old files (segment Drop) does not get ahead of it
         self.write_local_manifest(shard.id, &segs, published, next)?;
+        let snap = Arc::new(ShardSnapshot::new(segs, version + 1));
+        let mut w = shard.write.lock().map_err(poisoned)?;
         w.published_seq = published;
         w.settled = next;
         if let Some(j) = self.journal.get() {
             j.settle(shard.id, next);
         }
-        if kept.is_empty() {
+        let later = w.pending_deletes.split_off(queued);
+        w.pending_deletes = kept;
+        w.pending_deletes.extend(later);
+        if w.pending_deletes.is_empty() {
             w.replaced_by.clear();
         } else {
-            let k: std::collections::HashSet<(u64, u32)> = kept.iter().copied().collect();
-            w.replaced_by.retain(|d, _| k.contains(d));
+            let wr = &mut *w;
+            let k: std::collections::HashSet<(u64, u32)> = wr.pending_deletes.iter().copied().collect();
+            wr.replaced_by.retain(|d, _| k.contains(d));
         }
-        w.pending_deletes = kept;
-        w.flushed.clear();
+        w.flushed.drain(..flushed);
         w.forget_tombs();
-        w.dirty = !(w.inflight.is_empty() && w.pending.is_empty() && w.pending_deletes.is_empty());
-        let snap = Arc::new(ShardSnapshot::new(segs, version + 1));
+        let waits = !(w.inflight.is_empty() && w.pending.is_empty() && w.flushed.is_empty());
+        w.dirty = waits || !w.pending_deletes.is_empty() || w.next_seq > published + 1;
         *shard
             .snap
             .write()
             .map_err(|_| EsError::new(500, "exception", "snapshot lock"))? = snap;
+        drop(w);
+        drop(publishing);
         Ok(())
     }
 
@@ -7502,14 +7580,7 @@ impl Index {
                 for seg in std::iter::once(&*st.seg).chain(st.seg.nested.iter().map(|t| &*t.seg)) {
                     let scope = seg.child.as_ref().map(|c| c.path.as_str());
                     let texts = mapping.fields.values().filter(|f| f.ty.is_text() && f.in_scope(scope));
-                    let missing = |f: &&FieldDef| !matches!(seg.load_text(f.col), Ok(Some(_)));
-                    let missing: Vec<FieldDef> = texts.filter(missing).cloned().collect();
-                    for f in &missing {
-                        // (one that cannot be read is an error where its texts are gone)
-                        if seg.load_text(f.col)?.is_none() {
-                            seg.build_text(f, &self.analyzers)?;
-                        }
-                    }
+                    seg.prebuild_text(&texts.cloned().collect::<Vec<_>>(), &self.analyzers)?;
                 }
             }
         }
@@ -7843,6 +7914,7 @@ impl Index {
             vix_cache: Default::default(),
             keep: Default::default(),
             store_bytes: Default::default(),
+            long_values: Default::default(),
             sums,
             storage: self.storage.clone(),
             cache: self.cache.clone(),
@@ -8149,6 +8221,7 @@ impl Index {
             vix_cache: Default::default(),
             keep: Default::default(),
             store_bytes: Default::default(),
+            long_values: Default::default(),
             sums,
             storage: self.storage.clone(),
             cache: self.cache.clone(),
@@ -8249,7 +8322,8 @@ impl Index {
     }
 
     /// About how many bytes a merge of these segments holds per row: its gather list, row map and id table
-    /// ([`MERGE_ROW_BYTES`]), one column ([`MERGE_COL_BYTES`]), and the vectors of a field with their graph.
+    /// ([`MERGE_ROW_BYTES`]), one column ([`MERGE_COL_BYTES`]), and the vectors of a field with their graph, or the long
+    /// values of one.
     fn merge_bytes_per_row(&self, segs: &[SegState]) -> f64 {
         let rows: u64 = segs.iter().map(|s| s.seg.rows as u64).sum();
         let nested: u64 = segs
@@ -8270,7 +8344,21 @@ impl Index {
             *vectors.entry(d.col).or_default() += d.count as u64 * (d.width as u64 * elem + links);
         }
         let all = (rows + nested) * (MERGE_ROW_BYTES + MERGE_COL_BYTES) as u64;
-        let widest = vectors.values().copied().max().unwrap_or(0);
+        let mut long: HashMap<u32, LongValues> = HashMap::new();
+        let tables = segs.iter().flat_map(|s| s.seg.nested.iter()).map(|t| &*t.seg);
+        for (col, v) in segs
+            .iter()
+            .map(|s| &*s.seg)
+            .chain(tables)
+            .flat_map(|s| s.long_values(&mapping))
+        {
+            let of = long.entry(*col).or_default();
+            of.widest += v.widest;
+            of.stored += v.stored;
+        }
+        // (a chunk of each source, which a chunk of the new dictionary may be made of all, and that dictionary)
+        let long = long.values().map(|v| 2 * v.widest + v.stored);
+        let widest = vectors.values().copied().chain(long).max().unwrap_or(0);
         (all + widest) as f64 / rows.max(1) as f64
     }
 
@@ -8375,10 +8463,7 @@ impl Index {
                 drop(segs);
                 let seg_id = self.seg_ids.next();
                 let merged = self.merge_segments(shard.id, seg_id, &sources)?;
-                let mut w = shard
-                    .write
-                    .lock()
-                    .map_err(|_| EsError::new(500, "exception", "shard lock"))?;
+                let mut w = shard.lock_unpublishing()?;
                 let done = self.commit_merge(shard, &mut w, &sources, merged, seg_id);
                 drop(w);
                 crate::segparts::shared_listing(|| drop(sources));
@@ -8607,10 +8692,7 @@ impl Index {
         let seg_id = self.seg_ids.next();
         let merged = self.merge_segments(shard.id, seg_id, &sources)?;
         between();
-        let mut w = shard
-            .write
-            .lock()
-            .map_err(|_| EsError::new(500, "exception", "shard lock"))?;
+        let mut w = shard.lock_unpublishing()?;
         self.commit_merge(shard, &mut w, &sources, merged, seg_id)
     }
 
@@ -8712,10 +8794,7 @@ impl Index {
             if !allowed() {
                 continue;
             }
-            let mut w = shard
-                .write
-                .lock()
-                .map_err(|_| EsError::new(500, "exception", "shard lock"))?;
+            let mut w = shard.lock_unpublishing()?;
             let done = self.commit_merge(shard, &mut w, &sources, merged, seg_id);
             drop(w);
             // (the replaced sources are deleted here, with one listing of the shard directory for all of them)
@@ -10064,6 +10143,107 @@ mod tests {
         Some(v["k"].as_str().unwrap_or_default().to_string())
     }
 
+    /// An index of one shard over local files, for tests of merges.
+    fn typed_index(name: &str, set: J, mapping: J) -> (Arc<Index>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("ryntar-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let storage: Arc<dyn Storage> = Arc::new(LocalFs::new(&dir).expect("fs"));
+        let budget = rdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, 256 << 20);
+        let cache = BlockCache::new(16 << 20, budget);
+        let mapping = Mapping::from_json(&mapping).expect("mapping");
+        let settings = Settings::parse(&set, name.to_string(), 0).expect("settings");
+        let index = Index::new(name, settings, mapping, storage, cache).expect("index");
+        (index.into_shared(), dir)
+    }
+
+    fn put_doc(index: &Index, id: String, doc: &J) {
+        let parsed = index.parse_doc(doc).expect("parse");
+        let src = Arc::from(doc.to_string().into_bytes());
+        index.index_doc(id, src, parsed, false, None).expect("index");
+    }
+
+    /// Text fields that came after a segment are indexed in one walk over its sources, however many they are, and find
+    /// what they would if each had been built alone.
+    #[test]
+    fn late_text_fields_are_built_in_one_walk_over_the_sources() {
+        const FIELDS: usize = 40;
+        for sorted in [false, true] {
+            let mut set = serde_json::json!({"index": {"number_of_shards": 1}});
+            if sorted {
+                set["index"]["sort.field"] = "n".into();
+                set["index"]["sort.order"] = "desc".into();
+            }
+            let name = format!("latetexts{sorted}");
+            let (index, dir) = typed_index(&name, set, serde_json::json!({"properties": {"n": {"type": "long"}}}));
+            let put = |id: String, doc: J| put_doc(&index, id, &doc);
+            for i in 0..600 {
+                put(
+                    format!("a{i}"),
+                    serde_json::json!({"n": i, "old": format!("word{} shared", i % 7)}),
+                );
+            }
+            index.refresh().expect("refresh");
+            let mut doc = serde_json::json!({"n": -1});
+            for f in 0..FIELDS {
+                doc[format!("t{f}")] = format!("late{f} shared").into();
+            }
+            put("b".into(), doc);
+            index.refresh().expect("refresh");
+            let mine = |l: &(String, u64)| l.0 == index.uuid;
+            TEST_SOURCES.lock().expect("lock").push((index.uuid.clone(), 0));
+            index.force_merge(1).expect("merge");
+            let read = {
+                let mut l = TEST_SOURCES.lock().expect("lock");
+                let read = l.iter().find(|x| mine(x)).expect("counted").1;
+                l.retain(|x| !mine(x));
+                read
+            };
+            assert!(read <= 2 * 601, "{read} sources read");
+            let snap = index.shards[0].snapshot();
+            assert_eq!(snap.segs.len(), 1);
+            let (seg, mapping) = (&snap.segs[0].seg, index.mapping());
+            let docs = |field: &str, term: &str| -> usize {
+                let f = mapping.get(field).expect("field");
+                assert!(seg.storage.size(&seg.text_path(f.col)).is_ok(), "{field}");
+                let t = seg.text_field(f, &index.analyzers).expect("text index");
+                t.find(term).expect("find").map_or(0, |i| t.posting(i).docs.len())
+            };
+            for f in 0..FIELDS {
+                let of = format!("t{f}");
+                assert_eq!((docs(&of, &format!("late{f}")), docs(&of, "shared")), (1, 1));
+            }
+            assert_eq!((docs("old", "shared"), docs("old", "word3")), (600, 86));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A merge is reckoned with the long values of its columns: a chunk of a dictionary holds as many of them as of
+    /// short ones.
+    #[test]
+    fn long_values_count_in_the_size_of_a_merge() {
+        let m = serde_json::json!({"properties": {"w": {"type": "wildcard"}, "k": {"type": "keyword"}}});
+        let (index, dir) = typed_index("longvalues", serde_json::json!({"index": {"number_of_shards": 1}}), m);
+        for seg in 0..2 {
+            for i in 0..1024 {
+                let doc = serde_json::json!({"w": format!("{seg}{i}{}", "x".repeat(2000)), "k": format!("k{i}")});
+                put_doc(&index, format!("{seg}-{i}"), &doc);
+            }
+            index.refresh().expect("refresh");
+        }
+        let segs = index.shards[0].snapshot().segs.clone();
+        let bytes = index.merge_bytes_per_row(&segs) * 2048.0;
+        // (twice the 2000 bytes of each value: as they are read, and in the new dictionary)
+        assert!(bytes > 2.0 * 2048.0 * 2000.0, "{bytes}");
+        index.force_merge(1).expect("merge");
+        let snap = index.shards[0].snapshot();
+        let seg = &snap.segs[0].seg;
+        let col = index.mapping().get("w").expect("w").col;
+        let meta = seg.reader.column(col).expect("column").expect("there");
+        let all = seg.reader.dict_all(&meta).expect("dictionary");
+        assert_eq!((snap.segs.len(), all.len()), (1, 2048));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Keyword columns merged from the codes of the sources are, byte for byte, those encoded from the strings:
     /// single and multi-valued fields, rows without a value, a column some sources lack, deleted rows, with and
     /// without an index sort.
@@ -10430,6 +10610,153 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Local files that take long: each `.seg` and each manifest waits at its beginning until the test lets it go on.
+    struct Waiting {
+        inner: LocalFs,
+        /// how many may go on, and how many wait
+        gate: Mutex<(usize, usize)>,
+        moved: rdb_common::sync::Condvar,
+    }
+
+    impl Waiting {
+        /// Waits until a file has come to its beginning.
+        fn reached(&self) {
+            let g = self.gate.lock().unwrap();
+            let long = std::time::Duration::from_secs(20);
+            let (g, _) = self.moved.wait_timeout_while(g, long, |g| g.1 == 0).unwrap();
+            assert_eq!(g.1, 1, "no file is being written");
+        }
+        fn go_on(&self, files: usize) {
+            let mut g = self.gate.lock().unwrap();
+            g.0 += files;
+            self.moved.notify_all();
+            drop(self.moved.wait_while(g, |g| g.1 > 0).unwrap());
+        }
+    }
+
+    impl Storage for Waiting {
+        fn read_at(&self, path: &str, offset: u64, len: usize) -> rdb_common::Result<Vec<u8>> {
+            self.inner.read_at(path, offset, len)
+        }
+        fn map(&self, path: &str) -> rdb_common::Result<Arc<dyn rdb_format::storage::Mapped>> {
+            self.inner.map(path)
+        }
+        fn size(&self, path: &str) -> rdb_common::Result<u64> {
+            self.inner.size(path)
+        }
+        fn exists(&self, path: &str) -> rdb_common::Result<bool> {
+            self.inner.exists(path)
+        }
+        fn create(&self, path: &str) -> rdb_common::Result<Box<dyn StorageWrite>> {
+            if path.ends_with(".seg") || path.contains("manifest.json") {
+                let mut g = self.gate.lock().unwrap();
+                g.1 += 1;
+                self.moved.notify_all();
+                g = self.moved.wait_while(g, |g| g.0 == 0).unwrap();
+                *g = (g.0 - 1, g.1 - 1);
+                self.moved.notify_all();
+            }
+            self.inner.create(path)
+        }
+        fn rename(&self, from: &str, to: &str) -> rdb_common::Result<()> {
+            self.inner.rename(from, to)
+        }
+        fn delete(&self, path: &str) -> rdb_common::Result<()> {
+            self.inner.delete(path)
+        }
+        fn list(&self, dir: &str) -> rdb_common::Result<Vec<String>> {
+            self.inner.list(dir)
+        }
+    }
+
+    /// While a refresh writes its files, documents are read and written; what came meanwhile is published by the next one,
+    /// and a start from the files of any moment has what the manifest says.
+    #[test]
+    fn a_refresh_holds_up_neither_reads_nor_writes() {
+        let dir = std::env::temp_dir().join(format!("ryntar-waiting-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let files = Arc::new(Waiting {
+            inner: LocalFs::new(&dir).expect("fs"),
+            gate: Mutex::new((0, 0)),
+            moved: Default::default(),
+        });
+        let budget = rdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, 256 << 20);
+        let open = |storage: Arc<dyn Storage>| {
+            let mapping =
+                Mapping::from_json(&serde_json::json!({"properties": {"k": {"type": "keyword"}}})).expect("mapping");
+            let settings = Settings::parse(&serde_json::json!({"index": {"number_of_shards": 1}}), "w".into(), 0)
+                .expect("settings");
+            let mut i = Index::new(
+                "w",
+                settings,
+                mapping,
+                storage,
+                BlockCache::new(16 << 20, budget.clone()),
+            )
+            .expect("index");
+            i.uuid = "waiting".into();
+            i.into_shared()
+        };
+        let index = open(files.clone());
+        let k = |id: &str| -> Option<String> {
+            let (src, _, _) = index.get_doc(id, None, true).expect("get")?;
+            let v: J = crate::jsonin::from_slice(&src).expect("json");
+            v["k"].as_str().map(String::from)
+        };
+        for id in ["a", "b", "c"] {
+            put_k(&index, id, "1");
+        }
+        let i2 = index.clone();
+        let refresh = rdb_common::thread::spawn(move || i2.refresh());
+        // the segment, then the manifest
+        for step in ["2", "3"] {
+            files.reached();
+            assert_eq!(k("a").as_deref(), Some(if step == "2" { "1" } else { "2" }));
+            put_k(&index, "a", step);
+            assert_eq!(k("a").as_deref(), Some(step));
+            if step == "3" {
+                index.delete_doc_cas("b", None, None).expect("delete");
+                put_k(&index, "d", "1");
+                assert_eq!(
+                    (k("b"), k("c").as_deref(), k("d").as_deref()),
+                    (None, Some("1"), Some("1"))
+                );
+                assert_eq!(index.doc_count(), 0);
+            }
+            files.go_on(1);
+        }
+        refresh.join().expect("join").expect("refresh");
+        // (as of the moment the manifest was made)
+        assert_eq!(published_k(&index, "b").as_deref(), Some("1"));
+        assert_eq!(published_k(&index, "d"), None);
+        assert_eq!(
+            (k("a").as_deref(), k("b"), k("d").as_deref()),
+            (Some("3"), None, Some("1"))
+        );
+        assert!(index.shards[0].write.lock().unwrap().dirty);
+        // (a second start from the files as they are now, which deletes none of them)
+        let copy = dir.with_extension("copy");
+        let _ = std::fs::remove_dir_all(&copy);
+        let copied = std::process::Command::new("cp").arg("-R").args([&dir, &copy]).status();
+        assert!(copied.is_ok_and(|s| s.success()));
+        let again = open(Arc::new(LocalFs::new(&copy).expect("fs")));
+        again.load_local().expect("load");
+        assert_eq!(again.doc_count(), 3);
+        drop(again);
+        files.go_on(usize::MAX / 2);
+        index.refresh().expect("refresh");
+        let now = ["a", "b", "c", "d"].map(|id| published_k(&index, id));
+        assert_eq!(
+            now.each_ref().map(Option::as_deref),
+            [Some("3"), None, Some("1"), Some("1")]
+        );
+        assert_eq!(index.doc_count(), 3);
+        assert!(!index.shards[0].write.lock().unwrap().dirty);
+        drop(index);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&copy);
+    }
+
     /// A publication while a batch is still being written out keeps back the delete of a row whose new version
     /// is in that batch: the document is found in its old version meanwhile, not missing and not twice.
     #[test]
@@ -10443,11 +10770,8 @@ mod tests {
         index.delete_doc_cas("b", None, None).expect("delete");
         let batch = Index::take_batch(shard.write.lock().unwrap());
         put_k(&index, "c", "c1");
-        {
-            let mut w = shard.write.lock().unwrap();
-            index.publish_locked(shard, &mut w).expect("publish");
-            assert!(w.dirty);
-        }
+        index.publish(shard, shard.write.lock().unwrap()).expect("publish");
+        assert!(shard.write.lock().unwrap().dirty);
         assert_eq!(published_k(&index, "a").as_deref(), Some("a1"));
         assert_eq!(published_k(&index, "b"), None, "a delete is published at once");
         assert_eq!(index.doc_count(), 1);
@@ -10455,10 +10779,7 @@ mod tests {
         // written again while its batch was written out: the row of `a2` goes when `a3` is published
         put_k(&index, "a", "a3");
         let batch = Index::take_batch(shard.write.lock().unwrap());
-        {
-            let mut w = shard.write.lock().unwrap();
-            index.publish_locked(shard, &mut w).expect("publish");
-        }
+        index.publish(shard, shard.write.lock().unwrap()).expect("publish");
         assert_eq!(published_k(&index, "a").as_deref(), Some("a2"));
         assert_eq!(index.doc_count(), 1);
         index.write_batch(shard, batch).expect("write");
@@ -10856,6 +11177,7 @@ impl Index {
     }
 
     /// Open a segment from files in local storage (after download).
+    #[cfg(test)]
     pub fn open_segment(&self, id: u64, base: &str) -> EsResult<Seg> {
         self.open_rows(id, base, None, Sums::new())
     }
@@ -10927,6 +11249,7 @@ impl Index {
             vix_cache: Default::default(),
             keep: self.opening.load(Ordering::SeqCst).into(),
             store_bytes: Default::default(),
+            long_values: Default::default(),
             sums,
             storage: self.storage.clone(),
             cache: self.cache.clone(),

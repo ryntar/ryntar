@@ -644,9 +644,66 @@ fn parse_dict_chunk(stored: &[u8]) -> Result<StrVec> {
     let lens: Vec<usize> = (0..n).map(|_| r.u32().map(|v| v as usize)).collect::<Result<_>>()?;
     let mut sv = StrVec::with_capacity(n, r.remaining());
     for l in lens {
-        sv.push(r.take(l)?);
+        sv.try_push(r.take(l)?)?;
     }
     Ok(sv)
+}
+
+/// A dictionary chunk being filled, in the form [`dict_chunk_bytes`] gives it: its values may be long, and there is one
+/// copy of them.
+struct OpenChunk {
+    /// the head (the number of values and their lengths, as a full chunk has them) and the values
+    raw: Vec<u8>,
+    n: usize,
+    /// where the last value begins
+    last: usize,
+}
+
+impl OpenChunk {
+    const HEAD: usize = 4 + 4 * DICT_CHUNK;
+
+    fn new() -> OpenChunk {
+        OpenChunk {
+            raw: vec![0; Self::HEAD],
+            n: 0,
+            last: Self::HEAD,
+        }
+    }
+
+    fn last(&self) -> Option<&[u8]> {
+        (self.n > 0).then(|| &self.raw[self.last..])
+    }
+
+    /// Adds a value to a chunk that is not full. (More than a chunk can be read back with is an error.)
+    fn push(&mut self, v: &[u8]) -> Result<()> {
+        if self.raw.len() - Self::HEAD + v.len() > u32::MAX as usize {
+            return Err(Error::Unsupported(
+                "more than 4 GiB of values in a dictionary chunk".into(),
+            ));
+        }
+        self.last = self.raw.len();
+        self.raw.extend_from_slice(v);
+        let at = 4 + 4 * self.n;
+        self.raw[at..at + 4].copy_from_slice(&(v.len() as u32).to_le_bytes());
+        self.n += 1;
+        Ok(())
+    }
+
+    /// The chunk as it is stored and its first value; the next one begins empty.
+    fn close(&mut self, opts: &WriteOpts) -> (Vec<u8>, Vec<u8>) {
+        self.raw[..4].copy_from_slice(&(self.n as u32).to_le_bytes());
+        let first = u32::from_le_bytes([self.raw[4], self.raw[5], self.raw[6], self.raw[7]]) as usize;
+        let first = self.raw[Self::HEAD..Self::HEAD + first].to_vec();
+        self.raw.drain(4 + 4 * self.n..Self::HEAD);
+        let mut stored = Vec::new();
+        compress::wrap(opts.compression, &self.raw, &mut stored);
+        stored.shrink_to_fit();
+        self.raw.clear();
+        self.raw.shrink_to(1 << 20);
+        self.raw.resize(Self::HEAD, 0);
+        (self.n, self.last) = (0, Self::HEAD);
+        (stored, first)
+    }
 }
 
 /// The chunks of a dictionary: the encoded bytes and the first value of each.
@@ -767,22 +824,16 @@ pub fn merge_dicts(opts: &WriteOpts, inputs: &[DictInput<'_>]) -> Result<(Merged
     }
     let mut card = 0usize;
     let mut chunks: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-    let mut pending = StrVec::with_capacity(DICT_CHUNK, DICT_CHUNK * 16);
-    let mut raw = Vec::new();
-    let mut close = |pending: &mut StrVec| {
-        let vals: Vec<&[u8]> = pending.iter().collect();
-        chunks.push((dict_chunk_bytes(opts, &vals, &mut raw), vals[0].to_vec()));
-        *pending = StrVec::with_capacity(DICT_CHUNK, pending.data_len());
-    };
+    let mut open = OpenChunk::new();
     while let Some(&k) = heap.first() {
         let Some(cur) = curs[k].as_mut() else { break };
         let v = cur.value();
         // the same value may be at the top several times: once per input that has it
-        if pending.is_empty() || pending.get(pending.len() - 1) != v {
-            if pending.len() == DICT_CHUNK {
-                close(&mut pending);
+        if open.last() != Some(v) {
+            if open.n == DICT_CHUNK {
+                chunks.push(open.close(opts));
             }
-            pending.push(v);
+            open.push(v)?;
             card += 1;
         }
         remaps[k][cur.code()] = (card - 1) as u32;
@@ -793,8 +844,8 @@ pub fn merge_dicts(opts: &WriteOpts, inputs: &[DictInput<'_>]) -> Result<(Merged
         }
         down(&curs, &mut heap, 0);
     }
-    if !pending.is_empty() {
-        close(&mut pending);
+    if open.n > 0 {
+        chunks.push(open.close(opts));
     }
     Ok((MergedDict { card, chunks }, remaps))
 }
@@ -1400,6 +1451,28 @@ impl SegmentReader {
             return Ok(0);
         }
         Ok(self.dict_index(meta)?.chunks.iter().map(|c| c.1 as usize).sum())
+    }
+
+    /// The bytes of the largest chunk of the dictionary of a keyword column once it is read: what a walk over the
+    /// dictionary holds at a time, 0 for other columns. (By those that are the longest as they are stored.)
+    pub fn dict_widest(&self, meta: &ColumnMeta) -> Result<usize> {
+        const LOOK: usize = 8;
+        if meta.kw.is_none() {
+            return Ok(0);
+        }
+        let idx = self.dict_index(meta)?;
+        let mut longest: Vec<(u32, u64)> = idx.chunks.iter().map(|c| (c.1, c.0)).collect();
+        longest.sort_unstable_by(|a, b| b.cmp(a));
+        let mut widest = 0;
+        for (len, off) in longest.into_iter().take(LOOK) {
+            let head = self.read_raw(off, len.min(5) as usize)?;
+            let raw = match head[..] {
+                [0, ..] => len as usize - 1,
+                _ => compress::unwrapped_len(&head),
+            };
+            widest = widest.max(raw);
+        }
+        Ok(widest)
     }
 
     /// The whole column dictionary in code order, in one list: an error for one of more than 4 GiB, which the

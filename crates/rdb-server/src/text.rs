@@ -560,91 +560,280 @@ impl TextField {
         run_bytes: usize,
         window: u32,
     ) -> EsResult<()> {
-        use rayon::prelude::*;
-        let an = analyzer_of(f, reg)?;
-        let gap = reg.gap(f);
-        let freqs = Rule::of(f).freqs;
-        let n = rows as usize;
-        let mut st = Stats::new(n);
-        let mut maps = new_maps();
-        let mut held = 0usize;
-        let mut runs: Vec<String> = Vec::new();
-        // every run file of the build, also of one that fails
-        let written: rdb_common::sync::Mutex<Vec<String>> = Default::default();
-        let write = |name: String, list: Vec<(String, Acc)>| -> EsResult<String> {
-            let p = format!("{path}.{name}.tmp");
-            written.lock().unwrap_or_else(|p| p.into_inner()).push(p.clone());
-            write_run(&**storage, p, list)
-        };
-        let threads = rayon::current_num_threads().max(1) as u32;
-        let room = run_bytes.saturating_mul(2) / threads as usize;
+        let mut b = Build::new(f, reg, rows, storage, path.to_string(), run_bytes)?;
         let mut a = 0u32;
-        let res = (|| -> EsResult<()> {
-            while a < rows {
-                let b = rows.min(a + window);
-                let step = (b - a).div_ceil(threads).max(1);
-                let ranges: Vec<(u32, u32)> = (a..b).step_by(step as usize).map(|x| (x, (x + step).min(b))).collect();
-                let parts: Vec<Part> = ranges
-                    .par_iter()
-                    .map(|&(x, y)| {
-                        // (sorted on this thread: a wait for others here would start more ranges on top of this one)
-                        analyze_range(&an, f.shingle, freqs, gap, x, y, room, get, &|k, mut list| {
-                            list.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-                            write(format!("r{x}-{k}"), list)
-                        })
-                    })
-                    .collect::<EsResult<_>>()?;
-                let mut parts = parts.into_iter().peekable();
-                while parts.peek().is_some() {
-                    // the partitions side by side, each taking the parts in row order; the runs of a part come before
-                    // its other rows and after all earlier ones
-                    let mut by_part: Vec<Vec<Vec<(String, Acc)>>> = (0..PARTS).map(|_| Vec::new()).collect();
-                    if let Some(p) = parts.peek_mut().filter(|p| !p.runs.is_empty()) {
-                        if maps.iter().any(|m| !m.is_empty()) {
-                            runs.push(write(format!("r{}", runs.len()), sorted_terms(&mut maps))?);
-                            held = 0;
-                        }
-                        runs.append(&mut p.runs);
-                    }
-                    while let Some(mut part) = parts.next_if(|p| p.runs.is_empty()) {
-                        st.add(&part);
-                        for (p, m) in part.maps.drain(..).enumerate() {
-                            by_part[p].push(m);
-                        }
-                    }
-                    held += maps
-                        .par_iter_mut()
-                        .zip(by_part)
-                        .map(|(map, srcs)| {
-                            let mut h = 0;
-                            for src in srcs {
-                                for (t, acc) in src {
-                                    h += join(map, t, acc);
-                                }
-                            }
-                            h
-                        })
-                        .sum::<usize>();
-                }
-                // (after the last window a run would not lower the peak, which is already held: the postings in
-                // memory go to the file as they are, unless earlier runs have to be merged with them)
-                if held > run_bytes && b < rows {
-                    runs.push(write(format!("r{}", runs.len()), sorted_terms(&mut maps))?);
-                    held = 0;
-                }
-                a = b;
+        while a < rows {
+            let to = rows.min(a + window);
+            b.add(a, to, get)?;
+            // (after the last window a run would not lower the peak, which is already held: the postings in
+            // memory go to the file as they are, unless earlier runs have to be merged with them)
+            if b.held > run_bytes && to < rows {
+                b.spill()?;
             }
-            if !runs.is_empty() && maps.iter().any(|m| !m.is_empty()) {
-                runs.push(write(format!("r{}", runs.len()), sorted_terms(&mut maps))?);
-            }
-            Ok(())
-        })();
-        let out = res.and_then(|_| write_index(storage, path, an.approximate, st, maps, &runs));
-        for r in written.into_inner().unwrap_or_else(|p| p.into_inner()) {
-            let _ = storage.delete(&r);
+            a = to;
         }
-        out
+        b.finish()
     }
+}
+
+/// The index of a field being built from its rows in order ([`TextField::build_to`]).
+struct Build<'a> {
+    f: &'a FieldDef,
+    an: rdb_common::sync::Arc<crate::analysis::Analyzer>,
+    gap: u32,
+    storage: &'a rdb_common::sync::Arc<dyn rdb_format::storage::Storage>,
+    path: String,
+    /// bytes of postings one thread collects before it writes them out
+    room: usize,
+    st: Stats,
+    maps: Vec<TermMap<Acc>>,
+    /// bytes of the postings in `maps`
+    held: usize,
+    /// the runs in row order
+    runs: Vec<String>,
+    /// every run file of the build, also of one that fails
+    written: rdb_common::sync::Mutex<Vec<String>>,
+}
+
+impl Drop for Build<'_> {
+    fn drop(&mut self) {
+        for r in self.written.get_mut().unwrap_or_else(|p| p.into_inner()).drain(..) {
+            let _ = self.storage.delete(&r);
+        }
+    }
+}
+
+impl<'a> Build<'a> {
+    fn new(
+        f: &'a FieldDef,
+        reg: &Registry,
+        rows: u32,
+        storage: &'a rdb_common::sync::Arc<dyn rdb_format::storage::Storage>,
+        path: String,
+        run_bytes: usize,
+    ) -> EsResult<Build<'a>> {
+        Ok(Build {
+            f,
+            an: analyzer_of(f, reg)?,
+            gap: reg.gap(f),
+            storage,
+            path,
+            room: run_bytes.saturating_mul(2) / rayon::current_num_threads().max(1),
+            st: Stats::new(rows as usize),
+            maps: new_maps(),
+            held: 0,
+            runs: Vec::new(),
+            written: Default::default(),
+        })
+    }
+
+    fn write(&self, name: String, list: Vec<(String, Acc)>) -> EsResult<String> {
+        let p = format!("{}.{name}.tmp", self.path);
+        self.written.lock().unwrap_or_else(|p| p.into_inner()).push(p.clone());
+        write_run(&**self.storage, p, list)
+    }
+
+    /// The postings in memory become a run.
+    fn spill(&mut self) -> EsResult<()> {
+        let list = sorted_terms(&mut self.maps);
+        let run = self.write(format!("r{}", self.runs.len()), list)?;
+        self.runs.push(run);
+        self.held = 0;
+        Ok(())
+    }
+
+    /// The rows `a..b`, which follow those before.
+    fn add(&mut self, a: u32, b: u32, get: &(dyn Fn(u32) -> EsResult<Option<Vec<Arc<str>>>> + Sync)) -> EsResult<()> {
+        use rayon::prelude::*;
+        let threads = rayon::current_num_threads().max(1) as u32;
+        let step = (b - a).div_ceil(threads).max(1);
+        let ranges: Vec<(u32, u32)> = (a..b).step_by(step as usize).map(|x| (x, (x + step).min(b))).collect();
+        let freqs = Rule::of(self.f).freqs;
+        let this = &*self;
+        let parts: Vec<Part> = ranges
+            .par_iter()
+            .map(|&(x, y)| {
+                // (sorted on this thread: a wait for others here would start more ranges on top of this one)
+                let spill = |k: usize, mut list: Vec<(String, Acc)>| {
+                    list.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+                    this.write(format!("r{x}-{k}"), list)
+                };
+                analyze_range(&this.an, this.f.shingle, freqs, this.gap, x, y, this.room, get, &spill)
+            })
+            .collect::<EsResult<_>>()?;
+        let mut parts = parts.into_iter().peekable();
+        while parts.peek().is_some() {
+            // the partitions side by side, each taking the parts in row order; the runs of a part come before
+            // its other rows and after all earlier ones
+            let mut by_part: Vec<Vec<Vec<(String, Acc)>>> = (0..PARTS).map(|_| Vec::new()).collect();
+            if let Some(p) = parts.peek_mut().filter(|p| !p.runs.is_empty()) {
+                if self.maps.iter().any(|m| !m.is_empty()) {
+                    self.spill()?;
+                }
+                self.runs.append(&mut p.runs);
+            }
+            while let Some(mut part) = parts.next_if(|p| p.runs.is_empty()) {
+                self.st.add(&part);
+                for (p, m) in part.maps.drain(..).enumerate() {
+                    by_part[p].push(m);
+                }
+            }
+            self.held += self
+                .maps
+                .par_iter_mut()
+                .zip(by_part)
+                .map(|(map, srcs)| {
+                    let mut h = 0;
+                    for src in srcs {
+                        for (t, acc) in src {
+                            h += join(map, t, acc);
+                        }
+                    }
+                    h
+                })
+                .sum::<usize>();
+        }
+        Ok(())
+    }
+
+    /// Writes the index file.
+    fn finish(mut self) -> EsResult<()> {
+        if !self.runs.is_empty() && self.maps.iter().any(|m| !m.is_empty()) {
+            self.spill()?;
+        }
+        let st = std::mem::replace(&mut self.st, Stats::new(0));
+        let maps = std::mem::take(&mut self.maps);
+        write_index(self.storage, &self.path, self.an.approximate, st, maps, &self.runs)
+    }
+}
+
+/// The values of a row in some fields: the number of the field, and its values.
+type RowVals = Vec<(u32, Vec<Arc<str>>)>;
+
+/// The values of several text fields in documents, each read once for all of them.
+struct RowPicker<'a> {
+    child: Option<&'a crate::index::ChildOf>,
+    fields: &'a [FieldDef],
+    picker: Option<TextPicker>,
+}
+
+impl<'a> RowPicker<'a> {
+    fn new(child: Option<&'a crate::index::ChildOf>, fields: &'a [FieldDef]) -> RowPicker<'a> {
+        RowPicker {
+            child,
+            fields,
+            picker: TextPicker::new(child, fields),
+        }
+    }
+
+    fn of(&self, src: &[u8]) -> EsResult<RowVals> {
+        let there = |vals: Vec<Option<Vec<Arc<str>>>>| -> RowVals {
+            let n = vals.iter().flatten().count();
+            let mut out = Vec::with_capacity(n);
+            out.extend(vals.into_iter().zip(0u32..).filter_map(|(v, k)| Some((k, v?))));
+            out
+        };
+        if let Some(vals) = self.picker.as_ref().and_then(|p| p.pick(src)) {
+            return Ok(there(vals));
+        }
+        let v: serde_json::Value =
+            crate::jsonin::from_slice(src).map_err(|e| crate::error::EsError::new(500, "exception", e.to_string()))?;
+        let mut one: HashMap<Arc<str>, ()> = HashMap::new();
+        let vals = self
+            .fields
+            .iter()
+            .map(|f| {
+                let mut values = crate::index::text_values_in(self.child, f, &v);
+                for t in values.iter_mut().flatten() {
+                    match one.get_key_value(t) {
+                        Some((had, _)) => *t = had.clone(),
+                        None => {
+                            one.insert(t.clone(), ());
+                        }
+                    }
+                }
+                values
+            })
+            .collect();
+        Ok(there(vals))
+    }
+}
+
+/// Builds the indexes of several fields of a segment from its sources into files of these names, many fields in one
+/// walk over the rows: a document is read and parsed once for them, not once for each.
+pub(crate) fn build_fields(
+    child: Option<&crate::index::ChildOf>,
+    fields: &[FieldDef],
+    reg: &Registry,
+    rows: u32,
+    source: &(dyn Fn(u32) -> EsResult<Arc<[u8]>> + Sync),
+    storage: &rdb_common::sync::Arc<dyn rdb_format::storage::Storage>,
+    path: &(dyn Fn(&FieldDef) -> String + Sync),
+) -> EsResult<()> {
+    use rayon::prelude::*;
+    /// Rows whose values are taken before it is looked how many bytes they are.
+    const STEP: u32 = 256;
+    let run_bytes = crate::memgov::sizes().text_run;
+    // (each field has a byte per row all the time, and its postings share the memory of one)
+    let most = (run_bytes / 2 / (rows as usize).max(1)).clamp(1, 256);
+    for fields in fields.chunks(most) {
+        let picker = RowPicker::new(child, fields);
+        let mut builds = Vec::with_capacity(fields.len());
+        for f in fields {
+            builds.push(Build::new(f, reg, rows, storage, path(f), run_bytes)?);
+        }
+        let mut a = 0u32;
+        while a < rows {
+            // the values of the next rows by field
+            let mut of: Vec<Vec<(u32, rdb_common::sync::Mutex<Vec<Arc<str>>>)>> = vec_of(fields.len());
+            let (mut to, mut bytes) = (a, 0usize);
+            while to < rows && to - a < WINDOW_ROWS && bytes < run_bytes / 4 {
+                let end = rows.min(to + STEP);
+                let picked: Vec<RowVals> = (to..end)
+                    .into_par_iter()
+                    .map(|r| picker.of(&source(r)?))
+                    .collect::<EsResult<_>>()?;
+                for (r, vals) in (to..end).zip(picked) {
+                    for (k, v) in vals {
+                        bytes += v.iter().map(|t| t.len()).sum::<usize>();
+                        of[k as usize].push((r, v.into()));
+                    }
+                }
+                to = end;
+            }
+            for (b, vals) in builds.iter_mut().zip(of) {
+                if vals.is_empty() {
+                    continue;
+                }
+                // (each row is asked for once)
+                let get = |r: u32| -> EsResult<Option<Vec<Arc<str>>>> {
+                    let Ok(i) = vals.binary_search_by_key(&r, |v| v.0) else {
+                        return Ok(None);
+                    };
+                    Ok(Some(std::mem::take(
+                        &mut *vals[i].1.lock().unwrap_or_else(|p| p.into_inner()),
+                    )))
+                };
+                b.add(a, to, &get)?;
+            }
+            a = to;
+            // the largest become runs until the rest fits
+            while a < rows && builds.iter().map(|b| b.held).sum::<usize>() > run_bytes {
+                let Some(b) = builds.iter_mut().max_by_key(|b| b.held) else {
+                    break;
+                };
+                b.spill()?;
+            }
+        }
+        for b in builds {
+            b.finish()?;
+        }
+    }
+    Ok(())
+}
+
+fn vec_of<T>(n: usize) -> Vec<Vec<T>> {
+    (0..n).map(|_| Vec::new()).collect()
 }
 
 /// Writes the index file from the postings in memory (`map`) or, when there are runs, by merging the runs.
@@ -1032,41 +1221,11 @@ pub(crate) fn build_at_flush(cx: &crate::segparts::BuildCx<'_>) -> EsResult<()> 
     const CHUNK: usize = 64;
     type Vals = Vec<Arc<str>>;
     type Chunk = (u32, rdb_common::sync::Mutex<Vec<(u32, Vals)>>);
-    let there = |vals: Vec<Option<Vals>>| -> Vec<(u32, Vals)> {
-        let n = vals.iter().flatten().count();
-        let mut out = Vec::with_capacity(n);
-        out.extend(vals.into_iter().zip(0u32..).filter_map(|(v, k)| Some((k, v?))));
-        out
-    };
-    let picker = TextPicker::new(cx.child, &fields);
-    let rows: Vec<Vec<(u32, Vals)>> = (0..n)
+    let picker = RowPicker::new(cx.child, &fields);
+    let rows: Vec<RowVals> = (0..n)
         .into_par_iter()
         .with_min_len(256)
-        .map(|r| -> EsResult<Vec<(u32, Vals)>> {
-            let src = &cx.docs[cx.order[r]].source;
-            if let Some(vals) = picker.as_ref().and_then(|p| p.pick(src)) {
-                return Ok(there(vals));
-            }
-            let v: serde_json::Value = crate::jsonin::from_slice(src)
-                .map_err(|e| crate::error::EsError::new(500, "exception", e.to_string()))?;
-            let mut one: HashMap<Arc<str>, ()> = HashMap::new();
-            let vals = fields
-                .iter()
-                .map(|f| {
-                    let mut values = crate::index::text_values_in(cx.child, f, &v);
-                    for t in values.iter_mut().flatten() {
-                        match one.get_key_value(t) {
-                            Some((had, _)) => *t = had.clone(),
-                            None => {
-                                one.insert(t.clone(), ());
-                            }
-                        }
-                    }
-                    values
-                })
-                .collect();
-            Ok(there(vals))
-        })
+        .map(|r| picker.of(&cx.docs[cx.order[r]].source))
         .collect::<EsResult<_>>()?;
     let mut values: Vec<Vec<Chunk>> = fields.iter().map(|_| Vec::new()).collect();
     for (row, r) in rows.into_iter().zip(0u32..) {

@@ -740,7 +740,6 @@ impl SegPart for TextPart {
             .filter(|f| f.ty.is_text() && f.in_scope(scope))
             .cloned()
             .collect();
-        // one field at a time: each build is parallel inside and holds a bounded amount of postings
         cx.seg.prebuild_text(&fields, &cx.index.analyzers)
     }
 

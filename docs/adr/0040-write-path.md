@@ -22,8 +22,11 @@ because it waited for a moment with no batch in flight.
   its text fields. Inside a build the registered segment parts (value, text and geo indexes among them) run side
   by side and `_source` blocks are compressed in parallel.
 * **Refresh.** `refresh_shard` publishes everything acknowledged before the call: the buffer is taken as a batch,
-  the batches taken up to then are waited for, later ones are left to the next refresh. A buffer under 4 MB with
-  nothing in flight is written under the lock. Deletes of rows whose new version is still buffered or in flight are
+  the batches taken up to then are waited for, later ones are left to the next refresh. Neither the segment of a
+  small buffer nor the manifest is written under the lock (both were, up to 1.6): a GET by `_id` and a write take
+  that lock, and would wait for the disk. While a manifest is written the lists of what is unpublished only grow;
+  merges, recoveries and other refreshes of the shard wait for it, and the journal is let go only up to the operation
+  the manifest was made at. Deletes of rows whose new version is still buffered or in flight are
   kept back, so no document disappears between two refreshes. Shards refresh side by side.
 * **Search-idle.** An index with the default `refresh_interval` that no search has read for 30 s is not cut by the
   1 s timer: the timer only publishes the segments its shards wrote out by themselves, a full refresh still runs
@@ -47,7 +50,7 @@ because it waited for a moment with no batch in flight.
 * Build slots trade load time for memory: text builds are mostly sequential per field, and pmc total load is 221 s
   against 178 s for ES. This is open.
 * `parse_known` still receives a parsed JSON map; the plan's single pass over the bytes was not done.
-* The thresholds (4 batches, 3 threads, 3/5 of the cores, 4 MB, 30 s) are constants tuned on one 10-core machine.
+* The thresholds (4 batches, 3 threads, 3/5 of the cores, 30 s) are constants tuned on one 10-core machine.
 
 **Measurement** (opbench on the Mac mini, quiet machine unless noted, not the final Rally run): `index-append` pmc
 340.9 → 136.7 s (ES 178), nested 84.5 → 26.5 s (ES 52.8), geonames 43.2 → 33.9 s (ES 43.3); geopoint load 40 s
