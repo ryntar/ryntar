@@ -116,7 +116,8 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 | `index.auto_expand_replicas` | yes |
 | parts this server does not have, asked what there is of them: `_remote/info`, `_xpack/usage`, `_streams/status`, `/{index}/_ccr/info`, `/{index}/_rollup/data`; `_monitoring/bulk` | an empty answer, as Elasticsearch has with none made; making one is refused |
 | ILM: policies, `index.lifecycle.*` settings, `_ilm/explain`, `retry`, `remove`, `move`, `start` / `stop` / `status` | yes on a single node (`ilmrun.rs`, `scripts/compat/ilm-run.txt`): phases by `min_age`, actions `rollover` (alias or data stream), `set_priority`, `readonly`, `forcemerge`, `allocate`, `migrate` (waits while replicas have nowhere to go, as on a one-node Elasticsearch), `delete`, `wait_for_snapshot`, `unfollow` / `freeze` (nothing to do); `shrink`, `downsample`, `searchable_snapshot` put the index in the `ERROR` step; a step that failed is done again at every poll; `forcemerge` runs beside the loop, two indices at a time, and is seen in `_tasks`, and its `index_codec` is taken and changes nothing. In cluster mode the leader runs the policies; `migrate` does not wait, the cluster places replicas. A new version of a policy reaches the indices that are in a phase already when the phase has the same steps in it, `_ilm/move` takes only steps the policy has, and a client that rolls over at the same moment does not make a second rollover |
-| `_sql`, `_eql` | in part, see the stopped-tasks list |
+| `_sql` with pages, `_sql/close`, `_sql/async`, `_sql/translate` | yes, for the statements this server knows; see "SQL and field presentation: differences" |
+| `_eql` | in part, see the stopped-tasks list |
 | ES\|QL (`_query`, `_query/async`, `_query/view`) | most of it, see "ES\|QL"; the rest is refused with 400 |
 
 ### Tasks
@@ -1282,8 +1283,22 @@ BM25 with Lucene arithmetic (float, SmallFloat norms, k1 + 1 in the weight) — 
 ## SQL and field presentation: differences
 
 * `_sql`: a chain of more than 1,000 operators, `MIN` / `MAX` of a text or keyword and `SELECT` without `FROM` are
-  refused; there are no cursors (`fetch_size` above the rows there are is taken, up to `index.max_result_window`, 10,000);
-  `date_nanos` have milliseconds.
+  refused; `date_nanos` have milliseconds. `params` with values, `runtime_mappings`, `catalog`, `project_routing`, a
+  `time_zone` other than UTC, `index_include_frozen` and `allow_partial_search_results` that are true, and the formats
+  `yaml`, `cbor` and `smile` (also the binary answers the JDBC, ODBC and CLI clients ask for) are refused, too.
+* `_sql` with `fetch_size`: the rows come in pages, each with a `cursor` (the header `Cursor` for `csv`, `tsv` and `txt`)
+  until there are no more, as they were when the first page was read, whatever is written meanwhile. A cursor lives for
+  `page_timeout` after each page, is that of the credential that asked (for another one it is not there) and can be read
+  at any node. It keeps a point in time open and counts among them; `_sql/close` frees it. The rights are looked at again
+  for every page. What is ordered by an aggregate is computed once, and its rows are kept like an asynchronous answer, on
+  one node: they are gone when that node is.
+* `_sql` with `wait_for_completion_timeout`: asynchronous, with `keep_on_completion` and `keep_alive`, under the limits of
+  asynchronous searches. `GET _sql/async/{id}` and `_sql/async/status/{id}`; it is deleted with
+  `DELETE _sql/async/delete/{id}`, the path Elasticsearch has.
+* `_sql/translate`: the search Elasticsearch gives for the same statement; the names of aggregations are numbers made by
+  this server. It may nest or order conditions that mean the same in another way, and translates `NOT` of a boolean
+  column, where Elasticsearch fails. Conditions on computed values or between columns, `NULL` in a comparison, `HAVING`
+  with arithmetic, `ORDER BY` a computed column, `NULLS FIRST / LAST` and the options of `MATCH` and `QUERY` are refused.
 * `fields`: values that `copy_to` brings from several fields may come in another order; `docvalue_fields: ["*"]` leaves out the fields without doc values.
 * `_termvectors`: text fields only; `filter` and `per_field_analyzer` are refused; the statistics are those of the
   index (Elasticsearch: of one shard) and left out for an alias with a filter.
