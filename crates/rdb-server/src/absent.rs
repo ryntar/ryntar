@@ -61,6 +61,7 @@ pub fn features() -> J {
     };
     add(
         &[
+            "aggregate_metric",
             "data_streams",
             "enrich",
             "eql",
@@ -75,7 +76,6 @@ pub fn features() -> J {
         true,
     );
     let without = [
-        "aggregate_metric",
         "analytics",
         "archive",
         "ccr",

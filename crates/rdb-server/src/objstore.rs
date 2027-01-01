@@ -65,6 +65,9 @@ pub trait ObjectStore: Send + Sync {
     }
 }
 
+/// What a file that is open for reading holds. (Who copies one reads more at once, past it.)
+pub(crate) const OPEN_BUFFER: usize = 64 << 10;
+
 /// Longest accepted object name (GCS allows 1024 bytes).
 const MAX_NAME: usize = 1024;
 
@@ -458,7 +461,7 @@ impl ObjectStore for FsStore {
         let Some(f) = self.file(name)? else { return Ok(None) };
         let len = f.metadata().map_err(io_err)?.len();
         STATS.gets.fetch_add(1, Ordering::Relaxed);
-        Ok(Some((len, Box::new(std::io::BufReader::with_capacity(1 << 20, f)))))
+        Ok(Some((len, Box::new(std::io::BufReader::with_capacity(OPEN_BUFFER, f)))))
     }
     /// The temporary files of writers that died (a live one touches its file all the time).
     fn sweep_abandoned(&self, older: Duration) -> EsResult<u64> {

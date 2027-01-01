@@ -53,6 +53,9 @@ fn one_of(name: &str, v: &J, known: &[&str]) -> EsResult<()> {
 
 /// `name`: of the field. The error is the cause of the one that is answered.
 pub(crate) fn check(name: &str, path: &str, ty: &str, o: &Map<String, J>) -> EsResult<()> {
+    if ty == crate::aggmetric::TYPE {
+        crate::aggmetric::check(name, path, o)?;
+    }
     for (k, v) in o {
         let k = k.as_str();
         // (those of vectors are objects, and are looked at with them)
@@ -71,6 +74,7 @@ pub(crate) fn check(name: &str, path: &str, ty: &str, o: &Map<String, J>) -> EsR
             ],
             ("geo_point", "time_series_metric") => &["position"],
             ("histogram", "time_series_metric") => &["histogram"],
+            (crate::aggmetric::TYPE, "time_series_metric") => &["gauge"],
             (_, "time_series_metric") => &["gauge", "counter"],
             _ => &[],
         };

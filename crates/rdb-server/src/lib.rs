@@ -74,6 +74,7 @@ mod agg_shape_tests;
 #[cfg(test)]
 mod agg_tests;
 mod aggmath;
+mod aggmetric;
 mod aggs;
 mod analysis;
 mod analysis_files;
@@ -109,6 +110,7 @@ mod dictseg;
 mod dissect;
 mod dmname;
 mod docapi;
+mod doccount;
 mod docpos;
 mod dslife;
 #[cfg(test)]

@@ -462,8 +462,8 @@ impl AutoSt {
             }
             previous = rounded;
             let count = self.counts.entry(rounded).or_default();
-            *count += 1;
-            let new = *count == 1;
+            let new = *count == 0;
+            *count += crate::doccount::here();
             if let Some(doc) = doc {
                 self.docs.push(doc);
                 self.keys.push(rounded);

@@ -1261,10 +1261,10 @@ pub(super) fn collect(
                 }
                 one_more(map, &k)?;
                 let b = map.entry(k).or_insert_with(|| new_bucket(d));
-                b.count += 1;
+                b.count += crate::doccount::here();
                 // (a term that is not rare any more is in no answer: only its number is kept)
                 if b.count > *max_doc_count {
-                    if b.count == max_doc_count + 1 && !d.subs.is_empty() {
+                    if b.count - crate::doccount::here() <= *max_doc_count && !d.subs.is_empty() {
                         b.subs = new_bucket(d).subs;
                     }
                     continue;
@@ -1326,7 +1326,7 @@ pub(super) fn collect(
                     continue;
                 }
                 let b = map.entry(TKey::I(i as i64)).or_insert_with(|| new_bucket(d));
-                b.count += 1;
+                b.count += crate::doccount::here();
                 for (i, sd) in d.subs.iter().enumerate() {
                     collect_one(sd, &mut subs[i], &mut b.subs[i], row, score, ctx, st)?;
                 }
@@ -1352,7 +1352,7 @@ pub(super) fn collect(
             for cell in cells {
                 one_more(map, &TKey::I(cell))?;
                 let b = map.entry(TKey::I(cell)).or_insert_with(|| new_bucket(d));
-                b.count += 1;
+                b.count += crate::doccount::here();
                 for (i, sd) in d.subs.iter().enumerate() {
                     collect_one(sd, &mut subs[i], &mut b.subs[i], row, score, ctx, st)?;
                 }
@@ -1403,7 +1403,7 @@ pub(super) fn collect(
             if xp.noop || xp.sample.as_ref().is_some_and(|s| !s.contains(row)) {
                 return Ok(());
             }
-            b.count += 1;
+            b.count += crate::doccount::here();
             for (i, sd) in d.subs.iter().enumerate() {
                 collect_one(sd, &mut subs[i], &mut b.subs[i], row, score, ctx, st)?;
             }
@@ -1753,7 +1753,13 @@ fn replay(d: &AggDef, docs: &[SDoc], ctx: &ShardCtx<'_>, hops: &[&AggDef], targe
                 .iter()
                 .map(|s| super::prep(s, lctx, lst))
                 .collect::<EsResult<_>>()?;
+            let counts = match lctx.scope.is_none() {
+                true => crate::doccount::of(lctx, lst)?,
+                false => None,
+            };
+            let here = crate::doccount::Scope::new();
             for (n, doc) in group.iter().enumerate() {
+                here.at(&counts, doc.1);
                 if n % 1024 == 0 {
                     crate::memgov::check_search("<agg>")?;
                 }

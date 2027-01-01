@@ -4768,6 +4768,9 @@ impl Index {
         while let Some(next) = stack.pop() {
             let prefix = next.path();
             for (k, v) in next.obj {
+                if k == crate::doccount::FIELD && prefix.is_empty() {
+                    return Ok(false);
+                }
                 out.dotted |= k.contains('.');
                 let path: &str = if prefix.is_empty() {
                     k
@@ -4905,6 +4908,12 @@ impl Index {
                     (has_disabled, has_flattened, has_nested) = has();
                 }
                 if k == crate::semantic::KEY && prefix.is_empty() && !self.mapping_brief().semantic.is_empty() {
+                    continue;
+                }
+                if k == crate::doccount::FIELD && prefix.is_empty() {
+                    if !out.copying {
+                        self.index_count(v, out)?;
+                    }
                     continue;
                 }
                 path_length(prefix.len() + 1 + k.len())?;
@@ -5510,6 +5519,7 @@ impl Index {
                 }
                 return Ok(());
             }
+            Some(crate::aggmetric::TYPE) => return self.index_aggmetric(root, v, out),
             Some(crate::sparse::TYPE) => {
                 crate::sparse::check_value(root, v)?;
                 self.has_vectors.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -5787,6 +5797,62 @@ impl Index {
             .2
             .fetch_add(self.mapping.generation() - before, Ordering::AcqRel);
         done
+    }
+
+    /// An `aggregate_metric_double`: a column for each of its metrics, and its own one.
+    fn index_aggmetric(&self, root: &str, v: &J, out: &mut ParsedDoc) -> EsResult<()> {
+        let m = self.mapping();
+        let Some(def) = m.get(root) else { return Ok(()) };
+        for v in each_of(v).into_iter().filter(|v| !v.is_null()) {
+            if !def.copy_to.is_empty() && v.is_object() && !crate::memgov::is_acknowledged() {
+                return Err(no_copy(def, v));
+            }
+            let value = match crate::aggmetric::read(def, v) {
+                Err(_) if def.ignore_malformed || crate::memgov::is_acknowledged() => {
+                    out.ignore(root)?;
+                    continue;
+                }
+                value => value?,
+            };
+            if !out.held_once.insert(def.col) {
+                if crate::memgov::is_acknowledged() {
+                    continue;
+                }
+                return Err(second_value(def, v));
+            }
+            out.hold((1 + value.parts.len()) * std::mem::size_of::<(u32, Val)>())?;
+            for (metric, n) in value.parts {
+                let Some(part) = m.get(&crate::aggmetric::part(root, metric)) else {
+                    continue;
+                };
+                let n = match n.as_i64().filter(|_| matches!(part.ty, FType::Long)) {
+                    Some(n) => Val::I(n),
+                    None => Val::F(n.as_f64().unwrap_or(0.0)),
+                };
+                out.vals.push((part.col, n));
+            }
+            out.vals.push((def.col, Val::F(value.own)));
+        }
+        Ok(())
+    }
+
+    /// How many documents this one stands for ([`crate::doccount`]).
+    fn index_count(&self, v: &J, out: &mut ParsedDoc) -> EsResult<()> {
+        let n = match crate::doccount::read(v) {
+            Err(_) if crate::memgov::is_acknowledged() => return Ok(()),
+            n => n?,
+        };
+        let name = crate::doccount::FIELD;
+        if self.mapping_brief().get(name).is_none() {
+            if !self.learns {
+                return Err(crate::mapping::not_agreed(name));
+            }
+            self.change_own(|m| m.hidden_part(name, FType::Long, name))?;
+        }
+        if let Some(f) = self.mapping_brief().get(name).filter(|f| matches!(f.ty, FType::Long)) {
+            out.vals.push((f.col, Val::I(n)));
+        }
+        Ok(())
     }
 
     /// A `binary` field has nothing in the index, the fields within it have its text.
@@ -12526,12 +12592,19 @@ pub(crate) fn make_meta_legacy(seg: &Seg) -> EsResult<()> {
 
 /// The refusal of a second value of a field that takes one in a document.
 fn second_value(def: &FieldDef, v: &J) -> EsError {
+    let shown = match crate::aggmetric::is(def) {
+        true => "null".to_string(),
+        false => crate::docpos::preview(v),
+    };
     let path = &def.path;
     let typ = def.declared.as_deref().unwrap_or_default();
     let of_all = path.rsplit_once('.').filter(|_| def.hidden);
     let why = match typ {
         "histogram" => format!(
             "Field [{path}] of type [histogram] doesn't support indexing multiple values for the same field in the same document"
+        ),
+        crate::aggmetric::TYPE => format!(
+            "Field [{path}] of type [{typ}] does not support indexing multiple values for the same field in the same document"
         ),
         _ if of_all.is_some() => format!(
             "[rank_features] fields do not support indexing multiple values for the same rank feature [{path}] in the same document"
@@ -12540,7 +12613,7 @@ fn second_value(def: &FieldDef, v: &J) -> EsError {
             "[rank_feature] fields do not support indexing multiple values for the same field [{path}] in the same document"
         ),
     };
-    EsError::doc_field(path, typ, v, EsError::illegal(why))
+    EsError::doc_field_shown(path, typ, v, &shown, EsError::illegal(why))
 }
 
 /// Why Lucene takes no such value for a feature.

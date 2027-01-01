@@ -1015,7 +1015,7 @@ pub(crate) fn copy<'s>(
 
 /// Reserves the buffers of the copy threads in the memory budget; with little room there are fewer threads.
 pub(crate) fn copiers(srv: &Server, dst: &dyn ObjectStore) -> EsResult<(usize, rdb_common::mem::Reservation)> {
-    let each = dst.buffer_bytes() + CHUNK;
+    let each = dst.buffer_bytes() + CHUNK + objstore::OPEN_BUFFER;
     // (fewer with little memory: each holds an upload part)
     let mut n = COPIERS.min(crate::memgov::sizes().merges);
     loop {
@@ -1605,7 +1605,8 @@ pub(crate) fn open_local(i: &Index, path: &str) -> EsResult<(u64, Box<dyn Read +
     }
     impl Read for Local {
         fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            let n = (buf.len() as u64).min(self.size - self.pos) as usize;
+            // (each piece is made anew beside `buf`)
+            let n = (buf.len().min(128 << 10) as u64).min(self.size - self.pos) as usize;
             if n == 0 {
                 return Ok(0);
             }

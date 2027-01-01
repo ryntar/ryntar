@@ -3347,7 +3347,8 @@ impl Node {
             };
             let tmp = format!("{path}.dl");
             let mut copy = || -> EsResult<()> {
-                let mut w = st.create(&tmp).map_err(EsError::from)?;
+                // (it comes in large pieces: they need not be gathered)
+                let mut w = st.create_small(&tmp).map_err(EsError::from)?;
                 let mut buf = vec![0u8; 1 << 20];
                 loop {
                     there()?;
@@ -6017,6 +6018,7 @@ fn create_index_cmd(n: &Node, name: &str, b: &J, how: Making) -> EsResult<J> {
     // (a bulk may have written into other indices before this one: what is made of the templates may end even then)
     let (meta, moves) = crate::api::guarded_reading(|| {
         let meta = new_index_meta(n, name, b, how.composed)?;
+        check_types(n, &meta.mapping)?;
         let moves = with_aliases_of(name, &meta.body, how.moves)?;
         Ok((meta, moves))
     })?;
@@ -6356,6 +6358,17 @@ fn put_mapping(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
 
 /// Gives these indices the mappings of a request, through the masters; `false`: one of them has another mapping by now
 /// than the one it was made of. (Done again, the request changes nothing where it was taken.)
+/// A node of an older version takes the metrics of an `aggregate_metric_double` for plain numbers.
+pub(crate) fn check_types(n: &Node, m: &Mapping) -> EsResult<()> {
+    match m.fields.values().find(|f| crate::aggmetric::is(f)) {
+        Some(f) => {
+            let what = format!("the type [{}] of the field [{}]", crate::aggmetric::TYPE, f.path);
+            n.server.masters_know(6, &what)
+        }
+        None => Ok(()),
+    }
+}
+
 fn merge_mappings(n: &Node, list: &[Arc<Index>], b: &J) -> EsResult<bool> {
     #[derive(Serialize)]
     struct Merge<'a> {
@@ -6399,6 +6412,7 @@ fn merge_mappings(n: &Node, list: &[Arc<Index>], b: &J) -> EsResult<bool> {
             uuid: named.then_some(i.uuid.as_str()),
         })
         .collect();
+    made.iter().try_for_each(|m| check_types(n, &m.1))?;
     // (in memory, and as text)
     let tree = |m: &Mapping| serde_json::to_vec(m).map_or((0, 0), |t| (util::tree_bytes(&t), t.len()));
     let sizes: Vec<(usize, usize)> = match cmds.len() {
@@ -7867,6 +7881,7 @@ impl NewFields {
     fn agree(self, n: &Node, index: &Index) -> EsResult<()> {
         let learned = self.probe.mapping();
         if self.has_learned() && learned.learned_over(&self.known) {
+            check_types(n, &learned)?;
             let name = &index.name;
             let all = n.masters_know(2);
             // (see `mapping::fix_columns` for those without columns)

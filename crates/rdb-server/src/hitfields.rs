@@ -473,6 +473,19 @@ pub fn source_fields_at(
             if doc_values && crate::semantic::is_semantic(f) {
                 return Err(crate::search::rank_feature_no_values(crate::semantic::TYPE));
             }
+            if doc_values && f.path == crate::doccount::FIELD {
+                return Err(crate::doccount::no_values());
+            }
+            if crate::aggmetric::is(f) {
+                if doc_values {
+                    return Err(crate::aggmetric::no_doc_values());
+                }
+                let all = crate::aggmetric::shown(f, src);
+                if !all.is_empty() {
+                    out.insert(f.path.clone(), J::Array(all));
+                }
+                continue;
+            }
             if crate::sparse::is_sparse(f) {
                 if doc_values {
                     return Err(crate::search::rank_feature_no_values(crate::sparse::TYPE));

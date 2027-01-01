@@ -2271,6 +2271,20 @@ pub(crate) fn key_plan(s: &SortSpec, ctx: &ShardCtx<'_>, st: &SegState) -> EsRes
                 {
                     return Err(rank_feature_no_values(t));
                 }
+                if crate::aggmetric::is(f) && !crate::aggmetric::has_value(f) {
+                    return Err(crate::aggmetric::no_sort(f));
+                }
+                let zero;
+                let s = match crate::aggmetric::sorts_as_zero(f) {
+                    true => {
+                        zero = SortSpec {
+                            missing_value: Some(0.into()),
+                            ..s.clone()
+                        };
+                        &zero
+                    }
+                    false => s,
+                };
                 if let Some(double) = cast {
                     let (dv, none) = (st.seg.dv(f.col)?, SK::S(None));
                     let of = match (double, mv) {
@@ -2708,7 +2722,11 @@ fn collapse_field<'m>(c: &Collapse, mapping: &'m crate::mapping::Mapping) -> EsR
         return Err(EsError::illegal(format!(
             "collapse is not supported for the field [{}] of the type [{}]",
             c.field,
-            if fits { "flattened" } else { f.type_name() }
+            if fits && !crate::aggmetric::is(f) {
+                "flattened"
+            } else {
+                f.type_name()
+            }
         )));
     }
     if crate::ip::disabled(f, "doc_values") {

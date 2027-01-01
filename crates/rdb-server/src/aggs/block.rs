@@ -361,7 +361,14 @@ fn field<'a>(ctx: &'a ShardCtx<'_>, st: &SegState, name: &str) -> EsResult<Optio
     if f.ty.is_text()
         || matches!(
             f.declared.as_deref(),
-            Some("histogram" | "rank_feature" | "rank_features" | crate::sparse::TYPE | crate::semantic::TYPE)
+            Some(
+                "histogram"
+                    | "rank_feature"
+                    | "rank_features"
+                    | crate::sparse::TYPE
+                    | crate::semantic::TYPE
+                    | crate::aggmetric::TYPE
+            )
         )
         || matches!(
             f.ty,

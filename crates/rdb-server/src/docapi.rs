@@ -511,6 +511,7 @@ fn caps_of(f: &crate::mapping::FieldDef) -> (&'static str, bool, bool) {
     let searchable = !crate::fielddata::unsearchable(f);
     match f.declared.as_deref() {
         Some("histogram") => return ("histogram", false, true),
+        Some(crate::aggmetric::TYPE) => return (crate::aggmetric::TYPE, true, true),
         Some("rank_feature") => return ("rank_feature", true, false),
         Some("rank_features") => return ("rank_features", true, false),
         Some("completion") => return ("completion", true, false),

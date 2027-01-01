@@ -1154,10 +1154,14 @@ impl ObjectStore for LocalStore<'_> {
     fn head(&self, name: &str) -> EsResult<Option<u64>> {
         Ok(self.0.size(name).ok())
     }
+    fn buffer_bytes(&self) -> usize {
+        PIECE
+    }
     /// Into the final name: the file is reachable only through a manifest written after it.
     fn put_stream(&self, name: &str, r: &mut dyn Read, _len: u64) -> EsResult<()> {
-        let mut w = self.0.create(name)?;
-        let mut buf = vec![0u8; 256 << 10];
+        // (it comes in large pieces: they need not be gathered)
+        let mut w = self.0.create_small(name)?;
+        let mut buf = vec![0u8; PIECE];
         loop {
             let n = r
                 .read(&mut buf)
@@ -1171,6 +1175,9 @@ impl ObjectStore for LocalStore<'_> {
         Ok(())
     }
 }
+
+/// What [`LocalStore`] reads at once.
+const PIECE: usize = 256 << 10;
 
 /// Gives the sums of the files nobody had noted one of, by their paths.
 fn copy_files(
@@ -1514,6 +1521,9 @@ pub(crate) fn run_cluster(
         #[serde(skip_serializing_if = "Option::is_none")]
         keeps: Option<bool>,
     }
+    for p in &plan.indices {
+        crate::cluster::check_types(n, &p.meta.mapping)?;
+    }
     let whole = n.masters_know(1);
     let unique = n.masters_know(3).then_some(true);
     let views = n.masters_know(4).then_some(true);
@@ -1535,18 +1545,27 @@ pub(crate) fn run_cluster(
     };
     let res = crate::memgov::guarded(|| {
         fits()?;
-        copy_files(srv, from, def, plan, jobs, &*n.store, &|| {
+        let found = copy_files(srv, from, def, plan, jobs, &*n.store, &|| {
             closing(srv) || claim.check().is_err()
         })?;
         plan.last.as_ref().map_or(Ok(()), |last| last(srv))?;
         for p in &plan.indices {
             for (sh, (seq, segs)) in p.shards.iter().enumerate() {
+                let mut segs = segs.clone();
+                // (a file whose sum nobody had noted)
+                for f in &mut segs {
+                    for (ext, size, crc) in f.files.iter_mut().filter(|f| f.2 == 0) {
+                        if let Some(sum) = found.get(&format!("{}.{ext}", f.base)) {
+                            (*size, *crc) = *sum;
+                        }
+                    }
+                }
                 let manifest = Manifest {
                     next: None,
                     term: Some(0),
                     gen: Some(0),
                     seq: *seq,
-                    segs: segs.clone(),
+                    segs,
                     heartbeat_ms: None,
                 };
                 let text = serde_json::to_vec(&manifest).map_err(|e| restore_err(e.to_string()))?;

@@ -77,6 +77,9 @@ pub(crate) fn failed(cause: EsError) -> EsError {
     }
     let mut e = EsError::mapper_parsing(why);
     e.extra.push(("caused_by".into(), J::Object(cause.cause())));
+    if cause.typ == "mapper_parsing_exception" {
+        e.inner = Some(Box::new(cause));
+    }
     e
 }
 
@@ -271,6 +274,12 @@ fn fields(all: Option<&J>, within: &str, multi: Option<&str>) -> EsResult<()> {
                 return Err(EsError::mapper_parsing(format!(
                     "no type specified for property [{sub}]"
                 )));
+            }
+            if s.get("type").is_some_and(|t| t == crate::aggmetric::TYPE) {
+                return Err(failed(EsError::mapper_parsing(format!(
+                    "Field [{sub}] of type [{}] can't be used in multifields",
+                    crate::aggmetric::TYPE
+                ))));
             }
             if s.contains_key("fields") {
                 return Err(illegal(format!(

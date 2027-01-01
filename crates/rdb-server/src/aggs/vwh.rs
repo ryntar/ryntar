@@ -372,8 +372,8 @@ pub struct VBucket {
 /// The state of a `variable_width_histogram`.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
 pub struct VwhSt {
-    /// the buffer phase: the values so far
-    buffer: Vec<f64>,
+    /// the buffer phase: the values so far, and for how many documents each stands (empty once it is sent)
+    buffer: Vec<(f64, u64)>,
     /// the merge phase has started (the buffer was clustered)
     merging: bool,
     /// the clusters, ordered by centroid
@@ -400,7 +400,7 @@ impl VwhSt {
                     self.docs.push(doc);
                     self.ords.push(self.buffer.len() as u32);
                 }
-                self.buffer.push(val);
+                self.buffer.push((val, crate::doccount::here()));
             }
             if self.buffer.len() == def.initial_buffer {
                 self.cluster_buffer(def);
@@ -428,7 +428,7 @@ impl VwhSt {
                 max: val,
                 centroid: val,
                 size: 1.0,
-                count: 1,
+                count: crate::doccount::here(),
                 id,
             };
             self.clusters.insert(ord, c);
@@ -458,7 +458,7 @@ impl VwhSt {
         c.min = java_min(c.min, val);
         c.centroid = ((c.centroid * c.size) + val) / (c.size + 1.0);
         c.size += 1.0;
-        c.count += 1;
+        c.count += crate::doccount::here();
     }
 
     /// `getNearestBucket`: `BigArrays.DoubleBinarySearcher` over the centroids (there is always a cluster).
@@ -507,14 +507,14 @@ impl VwhSt {
         let mut sorted: Vec<usize> = (0..n).collect();
         sorted.sort_by(|&a, &b| {
             crate::util::paced(1);
-            java_cmp(buffer[a], buffer[b])
+            java_cmp(buffer[a].0, buffer[b].0)
         });
         let per_bucket = (n as f64 / num_buckets as f64).ceil() as i32 as usize;
         let per_bucket = per_bucket.max(1);
         let mut ord = 0usize;
         for (i, &slot) in sorted.iter().enumerate() {
             crate::util::paced(1);
-            let val = buffer[slot];
+            let val = buffer[slot].0;
             if ord == self.clusters.len() {
                 self.clusters.push(Cluster {
                     min: val,
@@ -532,6 +532,13 @@ impl VwhSt {
             }
         }
         // the merge map Elasticsearch applies to the buffered documents: slot `b` → `sorted[b] / per_bucket`
+        // (their weights go that way, too; where each is 1 that is the length of the run)
+        for k in 0..self.clusters.len() {
+            self.clusters[k].count = 0;
+        }
+        for (b, (_, weight)) in buffer.iter().enumerate() {
+            self.clusters[sorted[b] / per_bucket].count += weight;
+        }
         for o in self.ords.iter_mut() {
             *o = (sorted[*o as usize] / per_bucket) as u32;
         }

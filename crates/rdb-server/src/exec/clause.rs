@@ -237,7 +237,7 @@ pub fn compile(ctx: &ShardCtx, q: &Q, st: &SegState, scored: bool) -> EsResult<B
         | Q::Terms { field, .. }
         | Q::Exists { field, .. }
         | Q::Prefix { field, .. }
-            if field == "_ignored" =>
+            if field == "_ignored" || field == crate::doccount::FIELD =>
         {
             return legacy()
         }

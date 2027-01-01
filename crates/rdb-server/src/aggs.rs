@@ -4521,6 +4521,8 @@ enum Special {
     Bad,
     /// an aggregation over a `histogram` field: its (value, count) pairs, see [`collect_hist`]
     HistField,
+    /// a metric over an `aggregate_metric_double`: the columns of its metrics, see [`collect_aggmetric`]
+    AggMetric,
 }
 
 /// The (value, count) pairs of a row of a `histogram` field's hidden column.
@@ -5064,6 +5066,9 @@ fn check_values(defs: &[AggDef], ctx: &ShardCtx<'_>) -> EsResult<()> {
                     )));
                 }
                 crate::fielddata::check_doc_values(ctx.mapping, f)?;
+                if crate::aggmetric::is(f) {
+                    check_aggmetric(d, f)?;
+                }
             }
         }
         // (points and shapes have no order, and are the key of nothing)
@@ -5079,6 +5084,51 @@ fn check_values(defs: &[AggDef], ctx: &ShardCtx<'_>) -> EsResult<()> {
         check_values(&d.subs, ctx)?;
     }
     Ok(())
+}
+
+/// What can be asked of an `aggregate_metric_double`.
+fn check_aggmetric(d: &AggDef, f: &FieldDef) -> EsResult<()> {
+    use MetricKind::{Avg, Max, Min, Sum, ValueCount};
+    match &d.kind {
+        Kind::Metric {
+            kind: Min | Max | Sum | Avg | ValueCount,
+            missing,
+            ..
+        } => match missing {
+            None => Ok(()),
+            Some(_) => Err(EsError::illegal(
+                "Can't apply missing values on a class org.elasticsearch.xpack.aggregatemetric.aggregations.support.AggregateMetricsValuesSource$AggregateMetricDouble$Fielddata",
+            )),
+        },
+        Kind::Nums {
+            op: NumsOp::WeightedAvg,
+            ..
+        } => Err(EsError::illegal(format!(
+            "Expected numeric type on field [{}], but got [{}]",
+            f.path,
+            crate::aggmetric::TYPE
+        ))),
+        _ => Err(EsError::new(
+            400,
+            "unsupported_aggregation_on_downsampled_index",
+            format!(
+                "Field [{}] of type [{}] is not supported for aggregation [{}]",
+                f.path,
+                crate::aggmetric::TYPE,
+                match &d.kind {
+                    Kind::X(x) => x.type_name(),
+                    Kind::Percentiles { shape: PctShape::Mad, .. } => "median_absolute_deviation",
+                    Kind::Percentiles { shape: PctShape::Boxplot, .. } => "boxplot",
+                    Kind::Percentiles { ranks: true, .. } => "percentile_ranks",
+                    Kind::Composite { sources, .. } => sources
+                        .iter()
+                        .find(|s| s.field == f.path)
+                        .map_or("composite", |s| source_name(d, s)),
+                    _ => agg_name(d),
+                }
+            ),
+        )),
+    }
 }
 
 fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>> {
@@ -5137,6 +5187,9 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
     if let Some(f) = &field {
         if f.ty.is_text() {
             return Err(ext::fielddata_error(f, ctx));
+        }
+        if let (true, Kind::Metric { kind, .. }) = (crate::aggmetric::is(f), &d.kind) {
+            return aggmetric_prep(f.clone(), *kind, ctx, st);
         }
         if f.declared.as_deref() == Some("histogram") {
             let ok = d.subs.is_empty()
@@ -5606,6 +5659,59 @@ fn hist_prep<'a>(hidden: FieldDef, st: &SegState) -> EsResult<Prep<'a>> {
     })
 }
 
+/// A metric over an `aggregate_metric_double`: the columns of the metrics it needs. One the field does not have has
+/// no values.
+#[cold]
+#[inline(never)]
+fn aggmetric_prep<'a>(f: FieldDef, kind: MetricKind, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Prep<'a>> {
+    let needs: &[&str] = match kind {
+        MetricKind::Min => &["min"],
+        MetricKind::Max => &["max"],
+        MetricKind::Sum => &["sum"],
+        MetricKind::Avg => &["sum", "value_count"],
+        _ => &["value_count"],
+    };
+    let parts: Vec<&FieldDef> = (needs.iter())
+        .filter_map(|m| ctx.mapping.get(&crate::aggmetric::part(&f.path, m)))
+        .collect();
+    let mut comp = Vec::new();
+    if parts.len() == needs.len() {
+        for p in parts {
+            comp.push(st.seg.dv(p.col)?);
+        }
+    }
+    Ok(Prep {
+        skip: comp.is_empty(),
+        idle: false,
+        comp,
+        special: Special::AggMetric,
+        multi: Some(no_multi()),
+        field: Some(f),
+        ..Prep::idle()
+    })
+}
+
+fn collect_aggmetric(d: &AggDef, p: &Prep, s: &mut St, row: u32) {
+    let (Kind::Metric { kind, .. }, St::Met(m)) = (&d.kind, s) else {
+        return;
+    };
+    let at = |i: usize| p.comp.get(i).and_then(|dv| dv.f64(row as usize));
+    let Some(v) = at(0) else { return };
+    match kind {
+        MetricKind::ValueCount => m.count += v as u64,
+        MetricKind::Avg => {
+            m.sum.add(v);
+            m.count += at(1).unwrap_or(0.0) as u64;
+        }
+        _ => {
+            m.count += 1;
+            m.sum.add(v);
+            m.min = lower(m.min, v);
+            m.max = higher(m.max, v);
+        }
+    }
+}
+
 /// `nested` and `reverse_nested`: the sub-aggregations are prepared at the level they are collected at.
 #[cold]
 #[inline(never)]
@@ -5979,7 +6085,7 @@ fn fast_inner<I: Iterator<Item = u32> + Clone>(d: &AggDef, p: &mut Prep, s: &mut
                 let Some((_, b)) = buckets.get_index_mut(idx) else {
                     continue;
                 };
-                b.count += 1;
+                b.count += crate::doccount::here();
                 pace.step(subs.len());
                 for (j, (kind, col)) in subs.iter().enumerate() {
                     match (&mut b.subs[j], kind) {
@@ -6015,7 +6121,7 @@ fn collect_rare(
     let r = row as usize;
     match (&d.kind, s) {
         (Kind::Global(_), St::One(b)) => {
-            b.count += 1;
+            b.count += crate::doccount::here();
             for (i, sd) in d.subs.iter().enumerate() {
                 collect_one(sd, &mut p.subs[i], &mut b.subs[i], row, score, ctx, st)?;
             }
@@ -6023,8 +6129,10 @@ fn collect_rare(
         (Kind::Nested { .. }, St::One(b)) => {
             let Prep { nest, subs, .. } = p;
             let Some(level) = nest else { return Ok(()) };
+            // (only whole documents stand for several)
+            let _one = crate::doccount::Scope::new();
             for c in crate::nested::children(&level.join, row) {
-                b.count += 1;
+                b.count += crate::doccount::here();
                 for (i, sd) in d.subs.iter().enumerate() {
                     collect_one(sd, &mut subs[i], &mut b.subs[i], c as u32, score, &level.ctx, &level.st)?;
                 }
@@ -6039,7 +6147,11 @@ fn collect_rare(
                 return Ok(());
             }
             *last = (seg, up + 1);
-            b.count += 1;
+            let _above = match level.ctx.scope.is_none() {
+                true => crate::doccount::above(&level.ctx, &level.st, up)?,
+                false => None,
+            };
+            b.count += crate::doccount::here();
             for (i, sd) in d.subs.iter().enumerate() {
                 collect_one(sd, &mut subs[i], &mut b.subs[i], up, score, &level.ctx, &level.st)?;
             }
@@ -6152,7 +6264,7 @@ fn collect_rare(
                 }
             }
             for j in hit {
-                bs[j].count += 1;
+                bs[j].count += crate::doccount::here();
                 for (i, sd) in d.subs.iter().enumerate() {
                     collect_one(sd, &mut p.subs[i], &mut bs[j].subs[i], row, score, ctx, st)?;
                 }
@@ -6189,7 +6301,7 @@ fn collect_rare(
                     count: 0,
                     subs: d.subs.iter().map(new_state).collect(),
                 });
-                b.count += 1;
+                b.count += crate::doccount::here();
                 for (i, sd) in d.subs.iter().enumerate() {
                     collect_one(sd, &mut p.subs[i], &mut b.subs[i], row, score, ctx, st)?;
                 }
@@ -6260,7 +6372,7 @@ fn collect_combos(
             crate::memgov::tick("<agg>");
         }
         if let Some(b) = comp_bucket(d, sources, (size, after), (map, cut), &key)? {
-            b.count += 1;
+            b.count += crate::doccount::here();
             for (i, sd) in d.subs.iter().enumerate() {
                 collect_one(sd, &mut p.subs[i], &mut b.subs[i], row, score, ctx, st)?;
             }
@@ -6429,7 +6541,7 @@ fn collect_special(
                     count: 0,
                     subs: d.subs.iter().map(new_state).collect(),
                 });
-                b.count += 1;
+                b.count += crate::doccount::here();
                 for (i, sd) in d.subs.iter().enumerate() {
                     collect_one(sd, &mut p.subs[i], &mut b.subs[i], row, score, ctx, st)?;
                 }
@@ -6823,6 +6935,10 @@ fn collect_multi(
     if p.special == Special::HistField {
         return collect_hist(d, p, s, row);
     }
+    if p.special == Special::AggMetric {
+        collect_aggmetric(d, p, s, row);
+        return Ok(());
+    }
     let special = match &p.bad {
         Some(b) if b.0.has(row) => return Err(b.0.error(ctx, st, row)),
         Some(b) => b.1,
@@ -7076,7 +7192,7 @@ fn collect_range(
                     count: 0,
                     subs: d.subs.iter().map(new_state).collect(),
                 });
-                b.count += 1;
+                b.count += crate::doccount::here();
                 for (i, sd) in d.subs.iter().enumerate() {
                     collect_one(sd, &mut p.subs[i], &mut b.subs[i], row, score, ctx, st)?;
                 }
@@ -7169,7 +7285,7 @@ fn collect_extra(
                     count: 0,
                     subs: d.subs.iter().map(new_state).collect(),
                 });
-                b.count += 1;
+                b.count += crate::doccount::here();
                 for (j, sd) in d.subs.iter().enumerate() {
                     collect_one(sd, &mut p.subs[j], &mut b.subs[j], row, score, ctx, st)?;
                 }
@@ -7201,7 +7317,7 @@ fn collect_extra(
                     }
                 };
                 if new {
-                    bs[j].count += 1;
+                    bs[j].count += crate::doccount::here();
                     for (i, sd) in d.subs.iter().enumerate() {
                         collect_one(sd, &mut p.subs[i], &mut bs[j].subs[i], row, score, ctx, st)?;
                     }
@@ -7239,7 +7355,7 @@ fn collect_extra(
                     count: 0,
                     subs: d.subs.iter().map(new_state).collect(),
                 });
-                b.count += 1;
+                b.count += crate::doccount::here();
                 for (i, sd) in d.subs.iter().enumerate() {
                     collect_one(sd, &mut p.subs[i], &mut b.subs[i], row, score, ctx, st)?;
                 }
@@ -7301,7 +7417,7 @@ fn collect_primary(
             let b = comp_bucket(d, sources, (*size, after.as_ref()), (map, cut), &key)?;
             p.key = key;
             if let Some(b) = b {
-                b.count += 1;
+                b.count += crate::doccount::here();
                 for (i, sd) in d.subs.iter().enumerate() {
                     collect_one(sd, &mut p.subs[i], &mut b.subs[i], row, score, ctx, st)?;
                 }
@@ -7319,7 +7435,7 @@ fn collect_primary(
                 count: 0,
                 subs: d.subs.iter().map(new_state).collect(),
             });
-            b.count += 1;
+            b.count += crate::doccount::here();
             for (i, sd) in d.subs.iter().enumerate() {
                 collect_one(sd, &mut p.subs[i], &mut b.subs[i], row, score, ctx, st)?;
             }
@@ -7421,7 +7537,7 @@ fn collect_primary(
                             i
                         };
                         if let Some((_, b)) = buckets.get_index_mut(idx) {
-                            b.count += 1;
+                            b.count += crate::doccount::here();
                             for (i, sd) in d.subs.iter().enumerate() {
                                 collect_one(sd, &mut subs[i], &mut b.subs[i], row, score, ctx, st)?;
                             }
@@ -7441,7 +7557,7 @@ fn collect_primary(
                     count: 0,
                     subs: d.subs.iter().map(new_state).collect(),
                 });
-                b.count += 1;
+                b.count += crate::doccount::here();
                 for (i, sd) in d.subs.iter().enumerate() {
                     collect_one(sd, &mut p.subs[i], &mut b.subs[i], row, score, ctx, st)?;
                 }
@@ -7449,7 +7565,7 @@ fn collect_primary(
         }
         (Kind::Missing { .. }, St::One(b)) => {
             if p.const_key.is_none() && !p.dv.as_ref().is_some_and(|dv| dv.has(r)) {
-                b.count += 1;
+                b.count += crate::doccount::here();
                 for (i, sd) in d.subs.iter().enumerate() {
                     collect_one(sd, &mut p.subs[i], &mut b.subs[i], row, score, ctx, st)?;
                 }
@@ -7457,7 +7573,7 @@ fn collect_primary(
         }
         (Kind::Filter(_), St::One(b)) => {
             if p.docs[0].contains(row) {
-                b.count += 1;
+                b.count += crate::doccount::here();
                 for (i, sd) in d.subs.iter().enumerate() {
                     collect_one(sd, &mut p.subs[i], &mut b.subs[i], row, score, ctx, st)?;
                 }
@@ -7467,7 +7583,7 @@ fn collect_primary(
             crate::util::paced(bs.len());
             for (j, b) in bs.iter_mut().enumerate() {
                 if p.docs[j].contains(row) {
-                    b.count += 1;
+                    b.count += crate::doccount::here();
                     for (i, sd) in d.subs.iter().enumerate() {
                         collect_one(sd, &mut p.subs[i], &mut b.subs[i], row, score, ctx, st)?;
                     }
@@ -7484,7 +7600,7 @@ fn collect_primary(
                         None => from.is_none_or(|f| v >= f) && to.is_none_or(|t| v < t),
                     };
                     if within {
-                        bs[j].count += 1;
+                        bs[j].count += crate::doccount::here();
                         for (i, sd) in d.subs.iter().enumerate() {
                             collect_one(sd, &mut p.subs[i], &mut bs[j].subs[i], row, score, ctx, st)?;
                         }
@@ -7519,7 +7635,7 @@ fn collect_primary(
                     count: 0,
                     subs: d.subs.iter().map(new_state).collect(),
                 });
-                b.count += 1;
+                b.count += crate::doccount::here();
                 for (i, sd) in d.subs.iter().enumerate() {
                     collect_one(sd, &mut p.subs[i], &mut b.subs[i], row, score, ctx, st)?;
                 }
@@ -7661,7 +7777,7 @@ impl ShardAggs {
         st: &SegState,
         c: &dyn crate::exec::Clause,
     ) -> EsResult<Option<u64>> {
-        if self.wants_zero || !ctx.new_exec {
+        if self.wants_zero || !ctx.new_exec || crate::doccount::is_used(ctx.mapping) {
             return Ok(None);
         }
         crate::memgov::check_search("<agg>")?;
@@ -7679,7 +7795,7 @@ impl ShardAggs {
         kr: crate::exec::KeyRange,
         n: u64,
     ) -> EsResult<bool> {
-        if self.wants_zero || !ctx.new_exec {
+        if self.wants_zero || !ctx.new_exec || crate::doccount::is_used(ctx.mapping) {
             return Ok(false);
         }
         if self.deferred {
@@ -7737,6 +7853,7 @@ impl ShardAggs {
         let mixed = self.defs.iter().any(beyond) && self.defs.iter().any(filters_by_script);
         if ctx.mapping.computed.is_none() && !mixed {
             let wide = ctx.new_exec && !self.deferred && !self.wants_zero && scores.is_none();
+            let wide = wide && !crate::doccount::is_used(ctx.mapping);
             if self.later.is_none() {
                 self.later = Some(match wide {
                     true => wide::choose(&self.defs, ctx, st, docs)?,
@@ -7863,9 +7980,13 @@ impl ShardAggs {
         // first and the legacy preparations of the others next, so that an error reaches the response as the
         // row-by-row path gives it; terms with `min_doc_count: 0` read the dictionaries of every segment
         // through the preparations and keep the whole request there.
+        // (documents that count for several are counted row by row)
+        let counts = crate::doccount::of(ctx, st)?;
+        let _one = crate::doccount::Scope::new();
+        let blocks = ctx.new_exec && !self.wants_zero && counts.is_none();
         let mut plans: Vec<Option<block::Planned>> = Vec::with_capacity(self.defs.len());
         for d in &self.defs {
-            plans.push(match ctx.new_exec && !self.wants_zero {
+            plans.push(match blocks {
                 true => {
                     let sel = match d.kind {
                         Kind::Global(_) => u64::MAX,
@@ -7879,7 +8000,7 @@ impl ShardAggs {
         // (root aggregations over a `geo_point` field the block plans leave: `geoblock`)
         let mut geo: Vec<Option<geoblock::Planned>> = Vec::with_capacity(self.defs.len());
         for (d, b) in self.defs.iter().zip(&plans) {
-            geo.push(match b.is_none() && ctx.new_exec && !self.wants_zero {
+            geo.push(match b.is_none() && blocks {
                 true => geoblock::plan(d, ctx, st)?,
                 false => None,
             });
@@ -7887,7 +8008,7 @@ impl ShardAggs {
         let mut paged = vec![false; self.defs.len()];
         let _leaving = scripts::leaving();
         let _reached = (ctx.mapping.computed.is_some() && self.defs.len() == 1).then(|| scripts::reached(docs));
-        if ctx.new_exec && !self.wants_zero && !self.deferred {
+        if blocks && !self.deferred {
             for ((d, s), p) in self.defs.iter().zip(self.states.iter_mut()).zip(&mut paged) {
                 *p = comp::run(d, s, ctx, st, docs, scores)?;
             }
@@ -7931,7 +8052,10 @@ impl ShardAggs {
             let done: Vec<EsResult<()>> = work
                 .into_par_iter()
                 .with_min_len(each)
-                .map(|(b, d, s)| mode.run(|| block::run_root(b, d, s, ctx, st, &picked, kr)))
+                .map(|(b, d, s)| {
+                    let _one = crate::doccount::Scope::new();
+                    mode.run(|| block::run_root(b, d, s, ctx, st, &picked, kr))
+                })
                 .collect();
             done.into_iter().collect::<EsResult<()>>()?;
         }
@@ -7963,7 +8087,7 @@ impl ShardAggs {
         }
         // (the codes root cardinalities saw are no part of their states yet: those of the rows that were read count also
         // when the time is over)
-        let read = std::panic::AssertUnwindSafe(|| self.collect_rows(ctx, st, docs, scores, &mut preps, live));
+        let read = std::panic::AssertUnwindSafe(|| self.collect_rows(ctx, st, docs, scores, &mut preps, live, &counts));
         let read = std::panic::catch_unwind(read);
         // codes seen by root cardinalities → values
         // (hashed now: the estimate needs only the hashes, ES too hashes the values of a segment's ordinals)
@@ -7985,6 +8109,7 @@ impl ShardAggs {
     }
 
     /// The part of [`ShardAggs::collect_all`] that goes row by row.
+    #[allow(clippy::too_many_arguments)]
     fn collect_rows(
         &mut self,
         ctx: &ShardCtx<'_>,
@@ -7993,7 +8118,9 @@ impl ShardAggs {
         scores: Option<&[f32]>,
         preps: &mut [Prep],
         mut live: Option<RoaringBitmap>,
+        counts: &Option<Arc<Dv>>,
     ) -> EsResult<()> {
+        let here = crate::doccount::Scope::new();
         // columnar collectors for frequent root shapes (terms over keyword with metrics, metrics, cardinality):
         // one dense loop over rows per aggregation, without matching on variants for every row
         let mut generic: Vec<usize> = Vec::new();
@@ -8012,11 +8139,12 @@ impl ShardAggs {
                         crate::memgov::check_search("<agg>")?;
                     }
                     crate::util::paced(1);
+                    here.at(counts, row);
                     collect_one(d, &mut preps[i], &mut self.states[i], row, 1.0, ctx, st)?;
                 }
                 continue;
             }
-            if !fast_collect(d, &mut preps[i], &mut self.states[i], docs, st.seg.rows) {
+            if counts.is_some() || !fast_collect(d, &mut preps[i], &mut self.states[i], docs, st.seg.rows) {
                 generic.push(i);
             }
         }
@@ -8038,6 +8166,7 @@ impl ShardAggs {
                     }
                     let score = scores.map_or(0.0, |s| s[row as usize]);
                     crate::util::paced(generic.len());
+                    here.at(counts, row);
                     for &i in &generic {
                         collect_one(&self.defs[i], &mut preps[i], &mut self.states[i], row, score, ctx, st)?;
                     }

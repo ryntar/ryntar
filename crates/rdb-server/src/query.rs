@@ -4324,7 +4324,7 @@ impl<'a> ShardCtx<'a> {
         }
         if let Some(f) = q.searched_field().and_then(|f| self.field(f)) {
             self.searchable(f, q)?;
-            if let Some(e) = crate::sparse::refused(f, q) {
+            if let Some(e) = crate::sparse::refused(f, q).or_else(|| crate::aggmetric::refused(f, q)) {
                 return Err(e);
             }
             if f.declared.as_deref() == Some("histogram") {
@@ -4476,6 +4476,9 @@ impl<'a> ShardCtx<'a> {
                 }
                 let docs = self.pred(st, f, |f| range_pred(f, gt, gte, lt, lte, date))?;
                 filt(docs, *boost)
+            }
+            Q::Exists { field, .. } if field == crate::doccount::FIELD && crate::doccount::is_used(self.mapping) => {
+                return Err(crate::doccount::refused(q).unwrap_or_else(crate::doccount::no_values))
             }
             Q::Exists { field, boost } => {
                 let mut docs = RoaringBitmap::new();
@@ -6696,6 +6699,9 @@ impl<'a> ShardCtx<'a> {
     }
     /// Refuses a query that no index of the field can answer.
     fn searchable(&self, f: &FieldDef, q: &Q) -> EsResult<()> {
+        if f.path == crate::doccount::FIELD {
+            return crate::doccount::refused(q).map_or(Ok(()), Err);
+        }
         if let Some(e) = crate::semantic::refused(f, q) {
             return Err(e);
         }

@@ -187,7 +187,9 @@ impl Given {
             "geo_point" => Given::Geohash {
                 null: null.and_then(crate::geo::parse_point),
             },
-            "geo_shape" | "shape" | "dense_vector" | "histogram" | crate::sparse::TYPE => Given::Nothing,
+            "geo_shape" | "shape" | "dense_vector" | "histogram" | crate::sparse::TYPE | crate::aggmetric::TYPE => {
+                Given::Nothing
+            }
             _ => Given::Value,
         }
     }
@@ -313,7 +315,7 @@ impl FieldDef {
         matches!(
             self.declared.as_deref(),
             Some("histogram" | crate::sparse::TYPE | crate::semantic::TYPE)
-        )
+        ) || crate::aggmetric::is(self) && !crate::aggmetric::has_value(self)
     }
 
     /// The analyzer a text of the field goes through when it is indexed; `None`: the field has none.
@@ -1122,7 +1124,7 @@ impl Mapping {
             "integer" => FType::Integer,
             "short" => FType::Short,
             "byte" => FType::Byte,
-            "double" | "scaled_float" | "histogram" => FType::Double,
+            "double" | "scaled_float" | "histogram" | crate::aggmetric::TYPE => FType::Double,
             "float" | "rank_feature" | "rank_features" => FType::Float,
             "half_float" => FType::HalfFloat,
             "date" | "date_nanos" => FType::Date {
@@ -1143,7 +1145,7 @@ impl Mapping {
             other => match crate::ranges::RangeKind::of_type(other, String::new) {
                 Some(kind) => FType::Range(kind),
                 None => {
-                    if let "point" | "counted_keyword" | "aggregate_metric_double" | "passthrough" = other {
+                    if let "point" | "counted_keyword" | "passthrough" = other {
                         return Err(EsError::mapper_parsing(format!(
                             "not supported by this server: the type [{other}] of the field [{path}]"
                         )));
@@ -1732,13 +1734,28 @@ impl Mapping {
                     self.apply_options(&path, v)?;
                     if matches!(
                         declared_type,
-                        "flattened" | "rank_features" | "histogram" | "join" | "percolator" | crate::sparse::TYPE
+                        "flattened"
+                            | "rank_features"
+                            | "histogram"
+                            | "join"
+                            | "percolator"
+                            | crate::sparse::TYPE
+                            | crate::aggmetric::TYPE
                     ) {
                         self.flattened.insert(path.clone());
                     }
                     if declared_type == "histogram" {
                         // the (value, count) pairs, for aggregations (see `aggs::hist_pairs`)
                         self.flattened_key(&format!("{path}#hist"), &path)?;
+                    }
+                    if declared_type == crate::aggmetric::TYPE {
+                        for m in crate::aggmetric::metrics_of(v.get("metrics")) {
+                            let ty = crate::aggmetric::part_type(m);
+                            self.hidden_part(&crate::aggmetric::part(&path, m), ty, &path)?;
+                        }
+                        if let Some(m) = self.fields.get_mut(&path).and_then(|f| f.extra.get_mut("metrics")) {
+                            *m = serde_json::json!(crate::aggmetric::metrics_of(Some(m)));
+                        }
                     }
                     if declared_type == "join" {
                         crate::join::check_mapping(&path, v)?;
@@ -1837,6 +1854,20 @@ impl Mapping {
         self.add_field(path, ty, path, 0)?;
         if let Some(f) = self.fields.get_mut(path).filter(|f| !f.hidden) {
             f.hidden = true;
+            self.hidden_bytes += path.len();
+        }
+        Ok(())
+    }
+
+    /// A field that is not shown, with a part of the value of `root`.
+    pub(crate) fn hidden_part(&mut self, path: &str, ty: FType, root: &str) -> EsResult<()> {
+        if self.fields.contains_key(path) {
+            return Ok(());
+        }
+        self.add_field(path, ty, root, 0)?;
+        if let Some(f) = self.fields.get_mut(path) {
+            f.hidden = true;
+            self.weight += def_bytes(f);
             self.hidden_bytes += path.len();
         }
         Ok(())
@@ -3036,6 +3067,13 @@ fn check_fixed(path: &str, old: &FieldDef, ty: &FType, v: &J) -> EsResult<()> {
     }
     let script = crate::fieldscript::printed;
     differs("script", &script(old.extra.get("script")), &script(v.get("script")));
+    if crate::aggmetric::is(old) {
+        let list = |v: Option<&J>| format!("[{}]", crate::aggmetric::metrics_of(v).join(", "));
+        differs("metrics", &list(old.extra.get("metrics")), &list(v.get("metrics")));
+        let one = |v: Option<&J>| v.map_or_else(|| "null".to_string(), json_word);
+        let (was, now) = (old.extra.get("default_metric"), v.get("default_metric"));
+        differs("default_metric", &one(was), &one(now));
+    }
     use crate::ranges::RangeKind::Date as Dates;
     if let (FType::Date { format: was }, FType::Date { format: now })
     | (FType::Range(Dates { format: was }), FType::Range(Dates { format: now })) = (&old.ty, ty)
