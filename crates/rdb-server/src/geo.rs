@@ -1160,29 +1160,6 @@ pub fn haversine_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     2.0 * EARTH_MEAN_RADIUS_M * a.sqrt().min(1.0).asin()
 }
 
-/// [`haversine_m`] from one point: what depends on it alone computed once (the same operations, the same bits).
-#[derive(Clone, Copy)]
-pub struct HaversineFrom {
-    lat: f64,
-    lon: f64,
-    cos: f64,
-}
-
-impl HaversineFrom {
-    pub fn new(lat: f64, lon: f64) -> HaversineFrom {
-        let cos = lat.to_radians().cos();
-        HaversineFrom { lat, lon, cos }
-    }
-
-    #[inline]
-    pub fn m(&self, lat: f64, lon: f64) -> f64 {
-        let dp = (lat - self.lat).to_radians();
-        let dl = (lon - self.lon).to_radians();
-        let a = (dp / 2.0).sin().powi(2) + self.cos * lat.to_radians().cos() * (dl / 2.0).sin().powi(2);
-        2.0 * EARTH_MEAN_RADIUS_M * a.sqrt().min(1.0).asin()
-    }
-}
-
 /// Lucene's `SloppyMath.haversinMeters`: the `arc` distance Elasticsearch sorts, scores and aggregates by. Its
 /// cosine and arcsine come from tables (built with fdlibm, as Java's `StrictMath`), so the results match to the bit.
 pub fn sloppy_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {

@@ -49,7 +49,7 @@ pub fn hash(v: &V) -> EsResult<i32> {
     Ok(match v {
         V::List(l) if matches!(l.kind(), Kind::ArrayDeque | Kind::Heap) => v.identity() as i32,
         V::List(l) => list(&l.borrow())?,
-        V::Vals(d) if d.2 == Read::Doc => list(&d.list())?,
+        V::Vals(d) if d.2 == Read::Doc => list(&d.list()?)?,
         V::Map(m) | V::View(m, Part::Entries) => {
             let m = m.borrow();
             let mut h = 0i32;
@@ -779,13 +779,13 @@ fn sql_call(run: &mut Run, name: &str, a: &[V]) -> EsResult<V> {
             }
             match call::doc_field(d, &f)? {
                 V::Vals(l) if l.len() == 0 => Ok(V::Null),
-                V::Vals(l) => Ok(l.at(0)),
+                V::Vals(l) => l.at(0),
                 v => Ok(v),
             }
         }
         ("multiValueDocValues", [V::Doc(d), f, test]) => {
             if let V::Vals(l) = call::doc_field(d, &f.text()?)? {
-                for v in l.list() {
+                for v in l.list()? {
                     if run.test(test, &[v])? {
                         return Ok(V::Bool(true));
                     }
@@ -891,7 +891,7 @@ pub fn kept(run: &mut Run, v: &V, name: &str, a: &[V]) -> EsResult<Option<V>> {
             return coll::method(run, &l, "get", &[num::to(Prim::Int, i)], false);
         }
         (V::Vals(d), "get", [i, or]) => match num::int(i).and_then(|i| usize::try_from(i).ok()) {
-            Some(i) if i < d.len() => d.at(i),
+            Some(i) if i < d.len() => d.at(i)?,
             _ => or.clone(),
         },
         (V::Str(s), "strip", []) => V::str(s.trim_matches(text::java_space)),

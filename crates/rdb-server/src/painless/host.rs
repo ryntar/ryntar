@@ -54,7 +54,7 @@ pub fn call(run: &mut Run, name: &str, a: &[V]) -> EsResult<V> {
         "field" => return field(run, &a[0]),
         "$" => match field(run, &a[0])? {
             V::Vals(d) if d.len() == 0 => a[1].clone(),
-            V::Vals(d) => d.at(0),
+            V::Vals(d) => d.at(0)?,
             v => {
                 let get = coll::Iter::over(run, &path_values(&v)?)?.next(run)?;
                 get.unwrap_or_else(|| a[1].clone())
@@ -238,7 +238,7 @@ fn random(run: &mut Run, a: &[V]) -> EsResult<V> {
     let seed = crate::util::murmur3_mix(seed as u32 ^ salt);
     let h = match d.len() {
         0 => seed,
-        _ => crate::util::murmur3_x86_32(d.at(0).text()?.as_bytes(), seed) as u32,
+        _ => crate::util::murmur3_x86_32(d.at(0)?.text()?.as_bytes(), seed) as u32,
     };
     Ok(V::Num(((h & 0x00FF_FFFF) as f32 / (1u32 << 24) as f32) as f64))
 }
@@ -355,7 +355,7 @@ impl Vals {
     pub fn first_vector(&self) -> EsResult<V> {
         match self.len() {
             0 => Err(no_vector()),
-            _ => Ok(self.at(0)),
+            _ => self.at(0),
         }
     }
 }

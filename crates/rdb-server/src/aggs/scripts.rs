@@ -910,7 +910,7 @@ fn spread(v: V, text: bool, out: &mut Vec<V>) -> EsResult<()> {
         V::Null => return Ok(()),
         V::List(l) | V::Arr(l, _) => out.extend(l.borrow().iter().cloned()),
         V::Set(s) => out.extend(s.borrow().keys().map(V::from_key)),
-        V::Vals(d) => out.extend(d.list()),
+        V::Vals(d) => out.extend(d.list()?),
         _ => {
             out.push(v);
             return Ok(());

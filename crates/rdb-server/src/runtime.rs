@@ -170,7 +170,7 @@ impl RuntimeField {
         }
         let script = o.get("script").cloned();
         if let Some(s) = &script {
-            crate::painless::shape_in_map(s)?;
+            crate::painless::shape_in_map(s, true)?;
             crate::painless::parsed_for(s, emits(typ))?;
         }
         Ok(RuntimeField {

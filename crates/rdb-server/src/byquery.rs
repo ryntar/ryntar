@@ -675,7 +675,7 @@ fn script_of(
             match of {
                 Some(of) => crate::painless::shape(def)
                     .map_err(|e| EsError::wrapped(e, &format!("[{of}] failed to parse field [script]")))?,
-                None => crate::painless::shape_in_map(def)?,
+                None => crate::painless::shape_in_map(def, true)?,
             }
             crate::painless::Updates::new(&srv.script_def(def)?, context).map(Some)
         }

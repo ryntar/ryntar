@@ -1282,6 +1282,9 @@ impl Checker<'_> {
     fn elvis(&mut self, at: u32, a: &E, b: &E, want: Want) -> R<Got> {
         let bad = |what: &str| Fault::illegal(format!("Extraneous elvis operator. {what}"), at);
         if !self.free {
+            if want.ty.is_some_and(|t| t.prim().is_some()) {
+                return Err(Fault::illegal("Elvis operator cannot return primitives", at));
+            }
             match &a.k {
                 Ek::Null => return Err(bad("LHS is null.")),
                 Ek::Bool(_) | Ek::Int(_) | Ek::Dec(_) | Ek::Str(_) => return Err(bad("LHS is a constant.")),

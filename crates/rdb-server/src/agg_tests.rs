@@ -1812,6 +1812,27 @@ fn a_client_says_nothing_of_a_script_but_what_there_is_to_say() {
     assert!(open.is_empty(), "{} are taken:\n{}", open.len(), open.join("\n"));
     let (status, r) = call(&s, "GET /m/_doc/1", "");
     assert_eq!((status, &r["_source"]), (200, &json!({"n": 1})));
+    // (of a field that has the name of the parameters of a script)
+    good(
+        &s,
+        "PUT /_scripts/one",
+        r#"{"script":{"lang":"painless","source":"1"}}"#,
+    );
+    let named = |script: J| json!({"script_fields": {"params": {"script": script}}}).to_string();
+    let r = good(&s, "POST /m/_search", &named(json!({"id": "one"})));
+    assert_eq!(r["hits"]["hits"][0]["fields"]["params"], json!([1]), "{r}");
+    for key in ["__stored", "__own"] {
+        let mut of = json!({"source": "1"});
+        of[key] = json!(true);
+        let (status, r) = call(&s, "POST /m/_search", &named(of.clone()));
+        assert_eq!(status, 400, "{r}");
+        assert!(r.to_string().contains(&format!("unknown field [{key}]")), "{r}");
+        of["source"] = json!("emit(1)");
+        let field = json!({"mappings": {"properties": {"a": {"type": "long", "script": of}}}});
+        let (status, r) = call(&s, "PUT /mm", &field.to_string());
+        assert_eq!(status, 400, "{r}");
+        assert!(r.to_string().contains(&format!("Unsupported field [{key}]")), "{r}");
+    }
     // (of a stored one ES passes over what it does not know: nothing of it is kept)
     for key in ["__stored", "foo"] {
         let mut of = json!({"lang": "painless", "source": "1"});
@@ -1819,6 +1840,67 @@ fn a_client_says_nothing_of_a_script_but_what_there_is_to_say() {
         good(&s, "PUT /_scripts/s", &json!({ "script": of }).to_string());
         let kept = good(&s, "GET /_scripts/s", "");
         assert_eq!(kept["script"], json!({"lang": "painless", "source": "1"}));
+    }
+}
+
+/// A script measures small distances as `function_score` does, and as Elasticsearch: these are its scores.
+#[test]
+fn a_script_measures_as_the_functions_do() {
+    let s = crate::oracle::server();
+    good(
+        &s,
+        "PUT /near",
+        r#"{"mappings":{"properties":{"g":{"type":"geo_point"}}}}"#,
+    );
+    good(&s, "PUT /near/_doc/0?refresh=true", r#"{"g":{"lat":0,"lon":0}}"#);
+    let script = |src: &str| json!({"script_score": {"query": {"match_all": {}}, "script": {"source": src}}});
+    let decay = "decayGeoLinear('0,0.000117', '20m', '0m', 0.5, doc['g'].value)";
+    for query in [
+        script(decay),
+        // (not the short way of a single expression)
+        script(&format!("def d = {decay}; return d")),
+        json!({"function_score": {"linear": {"g": {"origin": "0,0.000117", "scale": "20m", "offset": "0m", "decay": 0.5}}}}),
+    ] {
+        let r = good(&s, "POST /near/_search", &json!({ "query": query }).to_string());
+        assert_eq!(r["hits"]["hits"][0]["_score"], json!(0.67475086), "{query}");
+    }
+}
+
+/// Whichever way a script goes to the values of a range field, it is told that they cannot be given.
+#[test]
+fn the_values_of_a_range_field_are_refused_everywhere() {
+    let s = crate::oracle::server();
+    good(
+        &s,
+        "PUT /rg",
+        r#"{"mappings":{"properties":{"r":{"type":"integer_range"}}}}"#,
+    );
+    good(&s, "PUT /rg/_doc/1?refresh=true", r#"{"r":{"gte":1,"lte":5}}"#);
+    let ask = |src: &str| {
+        let body = json!({"script_fields": {"x": {"script": src}}});
+        call(&s, "POST /rg/_search", &body.to_string())
+    };
+    for src in [
+        "doc['r'].value",
+        "doc['r'].get(0)",
+        "doc['r'][0]",
+        "doc['r']",
+        "doc['r'].toString()",
+        "def l = []; for (x in doc['r']) { l.add(x) } return l",
+        "doc['r'].contains(1)",
+        "doc['r'].stream().count()",
+        "new ArrayList(doc['r'])",
+        "doc['r'] == [1]",
+        "doc['r'].hashCode()",
+        "field('r').get(null)",
+        "$('r', null)",
+    ] {
+        let (status, r) = ask(src);
+        let said = r.to_string().contains("the values of the range field [r] in a script");
+        assert!(status == 400 && said, "{src}: {status} {r}");
+    }
+    for (src, want) in [("doc['r'].size()", json!([1])), ("doc['r'].isEmpty()", json!([false]))] {
+        assert_eq!(ask(src).1["hits"]["hits"][0]["fields"]["x"], want, "{src}");
     }
 }
 

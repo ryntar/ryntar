@@ -2116,10 +2116,13 @@ impl<'a> Ctx<'a> {
             typed.push((x, t, a));
         }
         let mut agg = self.aggregate(n, name, typed, made.cols)?;
-        agg.filter = made.filter.borrow().clone();
+        // (every aggregate has a copy of it)
+        let filter = made.filter.borrow();
+        crate::memgov::made(filter.as_ref().map_or(0, held), "esql");
+        agg.filter = filter.clone();
         let mut all = made.aggs.borrow_mut();
         crate::memgov::made(
-            std::mem::size_of::<Agg>() + agg.args.iter().chain(&agg.filter).map(held).sum::<usize>(),
+            std::mem::size_of::<Agg>() + agg.args.iter().map(held).sum::<usize>(),
             "esql",
         );
         let ty = agg.ty;

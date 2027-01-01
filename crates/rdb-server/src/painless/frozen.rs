@@ -95,7 +95,7 @@ impl V {
             V::Str(s) => Frozen::Str((**s).into()),
             V::Time(t) => date(t)?,
             V::List(l) | V::Arr(l, _) => Frozen::List(l.borrow().iter().map(V::frozen).collect::<EsResult<_>>()?),
-            V::Vals(d) => Frozen::List(d.list().iter().map(V::frozen).collect::<EsResult<_>>()?),
+            V::Vals(d) => Frozen::List(d.list()?.iter().map(V::frozen).collect::<EsResult<_>>()?),
             V::Map(m) if m.kind() == Kind::Point => {
                 let (lat, lon) = super::point(&m.borrow()).unwrap_or_default();
                 Frozen::Point(lat, lon)

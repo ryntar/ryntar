@@ -134,7 +134,10 @@ impl Iter {
             Iter::Items(l, _) => l.next(),
             Iter::Vals(d, i) => {
                 *i += 1;
-                (*i <= d.len()).then(|| d.at(*i - 1))
+                match *i <= d.len() {
+                    true => Some(d.at(*i - 1)?),
+                    false => None,
+                }
             }
             Iter::Map(m, part, keys, i, n, last) => {
                 let Some(k) = keys.get(*i) else { return Ok(None) };
@@ -317,7 +320,7 @@ pub fn doc_value(d: &Vals, i: i64) -> EsResult<V> {
         return Err(no_value());
     }
     match usize::try_from(i).ok().filter(|i| *i < d.len()) {
-        Some(i) => Ok(d.at(i)),
+        Some(i) => d.at(i),
         None if i < 0 => Err(call::outside(i, d.len(), true)),
         None => Err(thrown(
             "index_out_of_bounds_exception",
@@ -566,7 +569,7 @@ fn by_path(run: &mut Run, this: &V, path: &str, or: Option<&V>) -> EsResult<V> {
                     Ok(n) if n >= len => None,
                     Ok(n) => match &at {
                         V::List(l) => l.borrow().get(n).cloned(),
-                        V::Vals(d) => Some(d.at(n)),
+                        V::Vals(d) => Some(d.at(n)?),
                         _ => None,
                     },
                 }
@@ -1013,7 +1016,7 @@ fn on_vals(run: &mut Run, this: &V, d: &Vals, name: &str, a: &[V]) -> EsResult<O
         "get" | "asString" | "asDouble" | "asBigInteger" | "getValue" if d.2 != Read::Doc => {
             let i = if a.len() > 1 { int(a, 0) } else { 0 };
             let v = match usize::try_from(i).ok().filter(|i| *i < d.len()) {
-                Some(i) => d.at(i),
+                Some(i) => d.at(i)?,
                 None => return Ok(a.last().cloned()),
             };
             match (name, v) {
@@ -1026,7 +1029,7 @@ fn on_vals(run: &mut Run, this: &V, d: &Vals, name: &str, a: &[V]) -> EsResult<O
         }
         "asStrings" | "asDoubles" | "asBigIntegers" | "getValues" if d.2 != Read::Doc => {
             copied(d.len())?;
-            let l = d.list().into_iter().map(|v| {
+            let l = d.list()?.into_iter().map(|v| {
                 Ok(match name {
                     "asStrings" => V::str(v.text()?),
                     "asDoubles" => V::Num(as_f64(&v).unwrap_or(f64::NAN)),
@@ -1048,7 +1051,7 @@ fn on_vals(run: &mut Run, this: &V, d: &Vals, name: &str, a: &[V]) -> EsResult<O
         },
         "getLats" | "getLons" => {
             let of = if name == "getLats" { "lat" } else { "lon" };
-            let all = d.list();
+            let all = d.list()?;
             let l = all.iter().filter_map(|v| match v {
                 V::Map(m) => m.borrow().get(of).cloned(),
                 _ => None,
@@ -1062,7 +1065,7 @@ fn on_vals(run: &mut Run, this: &V, d: &Vals, name: &str, a: &[V]) -> EsResult<O
         | "planeDistanceWithDefault"
         | "geohashDistanceWithDefault" => return host::distance(d, name, a).map(Some),
         "getCentroid" | "getLabelPosition" if a.is_empty() => {
-            let all = d.list();
+            let all = d.list()?;
             let at = |v: &V| match v {
                 V::Map(m) => {
                     let m = m.borrow();
@@ -1098,7 +1101,7 @@ fn on_vals(run: &mut Run, this: &V, d: &Vals, name: &str, a: &[V]) -> EsResult<O
         }
         "contains" | "indexOf" | "lastIndexOf" | "subList" | "listIterator" => {
             copied(d.len())?;
-            let l = Shared::new(d.list());
+            let l = Shared::new(d.list()?);
             return on_list(run, &V::List(l.clone()), &l, name, a, false);
         }
         "add" | "addAll" | "set" | "remove" | "removeAll" | "retainAll" | "removeIf" | "replaceAll" | "sort"

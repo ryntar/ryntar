@@ -262,7 +262,13 @@ impl Vals {
             _ => self.0 .0.len(self.1),
         }
     }
-    fn at(&self, i: usize) -> V {
+    /// The value at a place there is.
+    fn at(&self, i: usize) -> EsResult<V> {
+        self.0 .0.check(self.1)?;
+        Ok(self.looked_at(i))
+    }
+    /// The same after [`Row::check`].
+    fn looked_at(&self, i: usize) -> V {
         let v = self.0 .0.value(self.1, i);
         if self.2 != Read::Field {
             return v;
@@ -276,16 +282,20 @@ impl Vals {
             (_, v) => v,
         }
     }
-    pub fn list(&self) -> Vec<V> {
-        (0..self.len()).map(|i| self.at(i)).collect()
+    pub fn list(&self) -> EsResult<Vec<V>> {
+        if self.len() > 0 {
+            self.0 .0.check(self.1)?;
+        }
+        Ok(self.all())
+    }
+    /// [`Vals::list`] of values that were looked at.
+    fn all(&self) -> Vec<V> {
+        (0..self.len()).map(|i| self.looked_at(i)).collect()
     }
     fn first(&self) -> EsResult<V> {
         match self.len() {
             0 => Err(no_value()),
-            _ => {
-                self.0 .0.check(self.1)?;
-                Ok(self.at(0))
-            }
+            _ => self.at(0),
         }
     }
 }
@@ -616,7 +626,7 @@ impl V {
             }
             V::Vals(d) if left.json || d.2 == Read::Doc => {
                 left.spend(d.len() + 2, d.len() * NODE)?;
-                (0..d.len()).try_for_each(|i| d.at(i).check_in(within, left))
+                (0..d.len()).try_for_each(|i| d.at(i)?.check_in(within, left))
             }
             V::Obj(o) if !left.json || o.borrow().printable() => {
                 let o = o.borrow();
@@ -671,7 +681,7 @@ impl V {
                 e.borrow().key.text().unwrap_or_default(),
                 e.borrow().now().json(),
             )])),
-            V::Vals(d) => J::Array(d.list().iter().map(V::json).collect()),
+            V::Vals(d) => J::Array(d.all().iter().map(V::json).collect()),
             V::Time(t) => J::String(t.printed()),
         }
     }
@@ -752,7 +762,7 @@ impl V {
             }
             V::Time(t) => Key::Time(t.clone()),
             V::List(l) => all(&l.borrow())?,
-            V::Vals(d) => all(&d.list())?,
+            V::Vals(d) => all(&d.list()?)?,
             V::Map(m) => {
                 stack()?;
                 copied_map(&m.borrow())?;
@@ -819,7 +829,7 @@ impl V {
             }
             V::Vals(d) => {
                 work_checked(d.len())?;
-                d.list()
+                d.list()?
             }
             V::Obj(o) => match &*o.borrow() {
                 misc::Obj::Vector(v, _) => v.iter().map(|x| V::F32(*x)).collect(),
@@ -1124,7 +1134,7 @@ impl V {
         match self {
             V::List(l) => list(&l.borrow(), out),
             V::View(..) => list(&self.viewed(), out),
-            V::Vals(d) if d.2 == Read::Doc => list(&d.list(), out),
+            V::Vals(d) if d.2 == Read::Doc => list(&d.all(), out),
             V::Obj(o) => match &*o.borrow() {
                 misc::Obj::Optional(_, Some(v)) => {
                     out.push_str(self.class_name().rsplit('.').next().unwrap_or_default());
@@ -1513,9 +1523,9 @@ fn same(a: &V, b: &V) -> EsResult<bool> {
         (V::View(x, p), V::View(y, q)) if p == q => {
             *p != Part::Values && maps(&x.borrow(), &y.borrow(), *p == Part::Entries)?
         }
-        (V::Vals(x), V::Vals(y)) => lists(&x.list(), &y.list())?,
-        (V::Vals(x), V::List(y)) => lists(&x.list(), &y.borrow())?,
-        (V::List(x), V::Vals(y)) => lists(&x.borrow(), &y.list())?,
+        (V::Vals(x), V::Vals(y)) => lists(&x.list()?, &y.list()?)?,
+        (V::Vals(x), V::List(y)) => lists(&x.list()?, &y.borrow())?,
+        (V::List(x), V::Vals(y)) => lists(&x.borrow(), &y.list()?)?,
         (V::List(x), V::List(y)) => {
             let queues = |l: &Shared<Vec<V>>| matches!(l.kind(), Kind::ArrayDeque | Kind::Heap);
             !queues(x) && !queues(y) && lists(&x.borrow(), &y.borrow())?
@@ -2017,12 +2027,23 @@ pub fn of_the_index(filter: &J) -> J {
     filter
 }
 
+/// Whether the `params` of `o` are values for a script: `o` is one, or the body of a `scripted_metric`. (A field, an
+/// aggregation or a sort may have that name too.)
+pub fn has_params(o: &serde_json::Map<String, J>) -> bool {
+    ["source", "inline", "id", "stored"]
+        .iter()
+        .any(|k| o.get(*k).is_some_and(J::is_string))
+        || ["init_script", "map_script", "combine_script", "reduce_script"]
+            .iter()
+            .any(|k| o.contains_key(*k))
+}
+
 /// Refuses what only [`crate::api::Server::script_def`] says of a script, wherever in the part `v` of a request of a client
 /// one is. (What is a script otherwise is looked at where it is read.)
 pub fn from_client(v: &J) -> EsResult<()> {
     match v {
         J::Object(o) => o.iter().try_for_each(|(k, v)| {
-            if k == "params" {
+            if k == "params" && has_params(o) {
                 return Ok(());
             }
             let script = k == "script" || k.ends_with("_script");
@@ -2104,11 +2125,13 @@ pub fn shape(def: &J) -> EsResult<()> {
     Err(e)
 }
 
-/// [`shape`] where Elasticsearch has read the request into a map before (`Script.parse(Object)`).
-pub fn shape_in_map(def: &J) -> EsResult<()> {
+/// [`shape`] where Elasticsearch has read the request into a map before (`Script.parse(Object)`). `marked`: the script may
+/// have [`STORED`] and [`OWN`], as what a client wrote was looked at before.
+pub fn shape_in_map(def: &J, marked: bool) -> EsResult<()> {
+    let mark = |k: &str| marked && (k == STORED || k == OWN);
     const KNOWN: [&str; 7] = ["source", "inline", "id", "stored", "lang", "params", "options"];
     let mut keys = def.as_object().into_iter().flat_map(|o| o.keys());
-    match keys.find(|k| !KNOWN.contains(&k.as_str()) && *k != STORED && *k != OWN) {
+    match keys.find(|k| !KNOWN.contains(&k.as_str()) && !mark(k)) {
         Some(k) => Err(EsError::new(400, "parse_exception", format!("Unsupported field [{k}]"))),
         None => Ok(()),
     }

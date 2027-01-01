@@ -1734,7 +1734,7 @@ enum F {
 
 struct Decay {
     name: &'static str,
-    from: crate::geo::HaversineFrom,
+    from: crate::geo::SloppyFrom,
     c: GeoDecayConsts,
 }
 
@@ -1896,7 +1896,7 @@ impl Quick<'_> {
                         scale: meters(b)?,
                         decay,
                     };
-                    let from = crate::geo::HaversineFrom::new(lat, lon);
+                    let from = crate::geo::SloppyFrom::new(lat, lon);
                     (F::Decay(Box::new(Decay { name: g.name, from, c }), la, lo), Whole::No)
                 }
                 _ => return None,

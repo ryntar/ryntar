@@ -83,7 +83,7 @@ pub fn check(name: &str, typ: &str, o: &Map<String, J>) -> EsResult<()> {
             "stored scripts are not supported on field [{name}]"
         )));
     }
-    crate::painless::shape_in_map(def)?;
+    crate::painless::shape_in_map(def, false)?;
     if def.is_object() && def.get("source").is_none() {
         return Err(EsError::new(
             400,

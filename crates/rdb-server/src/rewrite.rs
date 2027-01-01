@@ -71,7 +71,11 @@ fn is_stored(k: &str, v: &J) -> bool {
 
 fn has_stored(v: &J) -> bool {
     match v {
-        J::Object(o) => o.iter().any(|(k, v)| is_stored(k, v) || k != "params" && has_stored(v)),
+        J::Object(o) => {
+            let given = crate::painless::has_params(o);
+            o.iter()
+                .any(|(k, v)| is_stored(k, v) || !(given && k == "params") && has_stored(v))
+        }
         J::Array(a) => a.iter().any(has_stored),
         _ => false,
     }
@@ -80,14 +84,17 @@ fn has_stored(v: &J) -> bool {
 /// Puts the stored scripts where their names are.
 fn stored(v: &mut J, srv: &Server) -> EsResult<()> {
     match v {
-        J::Object(o) => o.iter_mut().try_for_each(|(k, v)| match is_stored(k, v) {
-            true => {
-                *v = srv.script_def(v)?;
-                Ok(())
-            }
-            false if k == "params" => Ok(()),
-            false => stored(v, srv),
-        }),
+        J::Object(o) => {
+            let given = crate::painless::has_params(o);
+            o.iter_mut().try_for_each(|(k, v)| match is_stored(k, v) {
+                true => {
+                    *v = srv.script_def(v)?;
+                    Ok(())
+                }
+                false if given && k == "params" => Ok(()),
+                false => stored(v, srv),
+            })
+        }
         J::Array(a) => a.iter_mut().try_for_each(|v| stored(v, srv)),
         _ => Ok(()),
     }
