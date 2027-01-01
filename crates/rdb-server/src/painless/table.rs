@@ -434,6 +434,23 @@ pub enum Order {
     Hash(u32),
     /// `TreeMap`
     Sorted,
+    /// what `descendingMap` gives: of the last key first, whatever is asked for
+    Reversed,
+}
+
+impl Order {
+    /// Whether the keys have an order of their own.
+    pub fn is_sorted(self) -> bool {
+        matches!(self, Order::Sorted | Order::Reversed)
+    }
+
+    /// That of `descendingMap`.
+    pub fn turned(self) -> Order {
+        match self {
+            Order::Reversed => Order::Sorted,
+            _ => Order::Reversed,
+        }
+    }
 }
 
 /// What the first room of a table counts among what the script made, as long as the table is there.
@@ -596,9 +613,9 @@ impl<T> Table<T> {
     /// Whether a sorted one can be asked for `k`, or be given it (`put`): Java compares it with those that are there, and
     /// has an error where they are of another class.
     pub fn takes(&self, k: &Key, put: bool) -> EsResult<()> {
-        match self.order {
-            Order::Sorted => self.compares(k, put && self.is_empty()),
-            _ => Ok(()),
+        match self.order.is_sorted() {
+            true => self.compares(k, put && self.is_empty()),
+            false => Ok(()),
         }
     }
 
@@ -637,7 +654,7 @@ impl<T> Table<T> {
     #[inline]
     fn other_of(&self, k: &Key) -> Option<&Key> {
         match (self.order, k) {
-            (Order::Sorted, Key::Obj(_)) => self.sorted().get(&Placed(k.clone())).map(|p| &p.0),
+            (Order::Sorted | Order::Reversed, Key::Obj(_)) => self.sorted().get(&Placed(k.clone())).map(|p| &p.0),
             _ => None,
         }
     }
@@ -734,7 +751,7 @@ impl<T> Table<T> {
             _ if n == 0 => self.came = None,
             Some(c) => drop(c.of.swap_remove(i)),
             // (the last one, or there is no such order)
-            None if i == n || self.order == Order::Sorted => {}
+            None if i == n || self.order.is_sorted() => {}
             None => {
                 super::work(n);
                 let mut of: Vec<u64> = (0..=n as u64).collect();
@@ -793,13 +810,16 @@ impl<T> Table<T> {
     /// The first key of a sorted one, or the last.
     pub fn end(&self, first: bool) -> Option<&Key> {
         let all = self.sorted();
-        let k = if first { all.first() } else { all.last() };
+        let least = first != (self.order == Order::Reversed);
+        let k = if least { all.first() } else { all.last() };
         k.map(|k| &k.0)
     }
 
     /// The keys of a sorted one between two, each with whether it is in itself.
-    pub fn between(&self, from: Option<(Key, bool)>, to: Option<(Key, bool)>) -> impl DoubleEndedIterator<Item = &Key> {
+    pub fn between(&self, from: Option<(Key, bool)>, to: Option<(Key, bool)>) -> Between<'_> {
         use std::ops::Bound;
+        let back = self.order == Order::Reversed;
+        let (from, to) = if back { (to, from) } else { (from, to) };
         let bound = |of: Option<(Key, bool)>| match of {
             Some((k, true)) => Bound::Included(Placed(k)),
             Some((k, false)) => Bound::Excluded(Placed(k)),
@@ -815,7 +835,7 @@ impl<T> Table<T> {
             _ => false,
         };
         let all = (!nothing).then(|| self.sorted().range((bound(from), bound(to))));
-        all.into_iter().flatten().map(|k| &k.0)
+        Between { all, back }
     }
 
     /// Everything in it, in the order it was put there. (Those of a sorted one have only their own.)
@@ -837,6 +857,7 @@ impl<T> Table<T> {
         match self.order {
             Order::Put => self.as_they_came(),
             Order::Sorted => Entries::Sorted(self.sorted().iter(), &self.m),
+            Order::Reversed => Entries::Reversed(self.sorted().iter().rev(), &self.m),
             Order::Hash(room) => {
                 let mask = room.max(1) - 1;
                 let place = |k: &Key| {
@@ -881,6 +902,34 @@ pub enum Entries<'a, T> {
         std::collections::btree_set::Iter<'a, Placed>,
         &'a indexmap::IndexMap<Key, T, Hashed>,
     ),
+    #[allow(private_interfaces)]
+    Reversed(
+        std::iter::Rev<std::collections::btree_set::Iter<'a, Placed>>,
+        &'a indexmap::IndexMap<Key, T, Hashed>,
+    ),
+}
+
+/// See [`Table::between`].
+pub struct Between<'a> {
+    all: Option<std::collections::btree_set::Range<'a, Placed>>,
+    back: bool,
+}
+
+impl<'a> Iterator for Between<'a> {
+    type Item = &'a Key;
+    fn next(&mut self) -> Option<&'a Key> {
+        let all = self.all.as_mut()?;
+        let k = if self.back { all.next_back() } else { all.next() };
+        k.map(|k| &k.0)
+    }
+}
+
+impl DoubleEndedIterator for Between<'_> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        let all = self.all.as_mut()?;
+        let k = if self.back { all.next() } else { all.next_back() };
+        k.map(|k| &k.0)
+    }
 }
 
 impl<'a, T> Iterator for Entries<'a, T> {
@@ -890,6 +939,7 @@ impl<'a, T> Iterator for Entries<'a, T> {
             Entries::All(i) => i.next(),
             Entries::Places(l, m) => m.get_index(l.next()? as usize),
             Entries::Sorted(l, m) => l.find_map(|k| m.get_key_value(&k.0)),
+            Entries::Reversed(l, m) => l.find_map(|k| m.get_key_value(&k.0)),
         }
     }
 
@@ -898,6 +948,7 @@ impl<'a, T> Iterator for Entries<'a, T> {
             Entries::All(i) => i.size_hint(),
             Entries::Places(l, _) => l.size_hint(),
             Entries::Sorted(l, _) => l.size_hint(),
+            Entries::Reversed(l, _) => l.size_hint(),
         }
     }
 }

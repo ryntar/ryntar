@@ -205,6 +205,19 @@ fn raw_values<'v>(r: &Reader<'_>, f: &'v FieldDef, src: &'v J, indexed: bool) ->
     raw
 }
 
+/// How many tokens a value of a `token_count` field has.
+pub fn tokens_of(f: &FieldDef, analyzer: &crate::analysis::Analyzer, v: &J) -> Option<i64> {
+    let holes = !crate::ip::disabled(f, "enable_position_increments");
+    match v {
+        v if f.null_value.as_ref().is_some_and(|n| std::ptr::eq(n, v)) => v.as_i64(),
+        J::Null | J::Object(_) | J::Array(_) => None,
+        v => {
+            let t = crate::mapping::json_word(v);
+            Some(analyzer.positions(&t, &analyzer.analyze(&t), holes) as i64)
+        }
+    }
+}
+
 /// [`values`] of what `_source` has.
 pub fn of_raw<'v>(
     r: &Reader<'_>,
@@ -237,16 +250,7 @@ pub fn of_raw<'v>(
         let Ok(analyzer) = r.analyzers.get(analyzer) else {
             return vec![];
         };
-        let holes = !crate::ip::disabled(f, "enable_position_increments");
-        let count = |v: &J| match v {
-            v if f.null_value.as_ref().is_some_and(|n| std::ptr::eq(n, v)) => v.as_i64(),
-            J::Null | J::Object(_) | J::Array(_) => None,
-            v => {
-                let t = crate::mapping::json_word(v);
-                Some(analyzer.positions(&t, &analyzer.analyze(&t), holes) as i64)
-            }
-        };
-        let mut counts: Vec<i64> = raw.into_iter().filter_map(count).collect();
+        let mut counts: Vec<i64> = raw.into_iter().filter_map(|v| tokens_of(f, &analyzer, v)).collect();
         // (they are read from the doc values in both cases)
         counts.sort_unstable();
         return numbers(counts.into_iter().map(J::from).collect(), format);

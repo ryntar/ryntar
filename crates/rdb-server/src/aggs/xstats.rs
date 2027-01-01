@@ -588,6 +588,9 @@ pub struct Running {
     cov: Vec<Vec<f64>>,
 }
 
+/// In place of the count of a field that only some of the indices have: there is no answer then.
+const PARTLY: u64 = u64::MAX;
+
 /// What a character of a [`StrSt`] takes: its place in the list and in the index, both with room to grow.
 const CHAR_BYTES: usize = 64;
 
@@ -1405,8 +1408,9 @@ impl Running {
             *self = o;
             return;
         }
-        if self.names != o.names {
-            self.merge_by_name(o);
+        let whole = |r: &Running| !r.counts.contains(&PARTLY);
+        if self.names != o.names || !whole(self) || !whole(&o) {
+            self.differ(o);
             return;
         }
         let n_a = self.doc_count as f64;
@@ -1440,85 +1444,48 @@ impl Running {
         self.doc_count += o.doc_count;
     }
 
-    /// Covariance of fields `i` and `j` (`i != j`).
-    fn cov_at(&self, i: usize, j: usize) -> f64 {
-        let (i, j) = if i < j { (i, j) } else { (j, i) };
-        self.cov[i][j - i - 1]
-    }
-
-    /// [`Running::merge`] of states over different field lists (shards of indices that map different
-    /// fields): fields are matched by name, never by position. A field (or pair) known to one side only
-    /// keeps that side's moments.
-    fn merge_by_name(&mut self, o: Running) {
+    /// Together with a state of other fields: what is left is which of them not every index has. (Fields of all stand in
+    /// the order of the request.)
+    fn differ(&mut self, o: Running) {
+        let marked = |r: &Running, n: &String| {
+            r.names
+                .iter()
+                .position(|x| x == n)
+                .is_none_or(|i| r.counts[i] == PARTLY)
+        };
         let mut names = self.names.clone();
-        for n in &o.names {
-            if !names.contains(n) {
-                names.push(n.clone());
-            }
-        }
-        let ia: Vec<Option<usize>> = names.iter().map(|n| self.names.iter().position(|x| x == n)).collect();
-        let ib: Vec<Option<usize>> = names.iter().map(|n| o.names.iter().position(|x| x == n)).collect();
-        let k = names.len();
+        names.extend(o.names.iter().filter(|n| !self.names.contains(n)).cloned());
         crate::memgov::made(running_bytes(names.iter().map(String::len)), "<reduce_aggs>");
-        let n_a = self.doc_count as f64;
-        let n_b = o.doc_count as f64;
-        let n = n_a + n_b;
-        let mut r = Running {
+        let counts = names.iter().map(|n| match marked(self, n) || marked(&o, n) {
+            true => PARTLY,
+            false => 0,
+        });
+        let k = names.len();
+        *self = Running {
             doc_count: self.doc_count + o.doc_count,
-            names,
-            counts: vec![0; k],
+            counts: counts.collect(),
             sums: vec![0.0; k],
             means: vec![0.0; k],
             m2: vec![0.0; k],
             m3: vec![0.0; k],
             m4: vec![0.0; k],
             cov: (0..k).map(|i| vec![0.0; k - i - 1]).collect(),
+            names,
         };
-        let mut deltas = vec![0.0; k];
-        for i in 0..k {
-            match (ia[i], ib[i]) {
-                (Some(a), Some(b)) => {
-                    let d = o.means[b] - self.means[a];
-                    deltas[i] = d;
-                    let (d2, d3, d4) = (d * d, d * d * d, d * d * d * d);
-                    let (m2a, m3a, m4a) = (self.m2[a], self.m3[a], self.m4[a]);
-                    let (m2b, m3b, m4b) = (o.m2[b], o.m3[b], o.m4[b]);
-                    r.m4[i] = m4a
-                        + m4b
-                        + d4 * n_a * n_b * (n_a * n_a - n_a * n_b + n_b * n_b) / (n * n * n)
-                        + 6.0 * d2 * (n_a * n_a * m2b + n_b * n_b * m2a) / (n * n)
-                        + 4.0 * d * (n_a * m3b - n_b * m3a) / n;
-                    r.m3[i] =
-                        m3a + m3b + d3 * n_a * n_b * (n_a - n_b) / (n * n) + 3.0 * d * (n_a * m2b - n_b * m2a) / n;
-                    r.m2[i] = m2a + m2b + d2 * n_a * n_b / n;
-                    r.means[i] = (n_a * self.means[a] + n_b * o.means[b]) / n;
-                    r.counts[i] = self.counts[a] + o.counts[b];
-                    r.sums[i] = self.sums[a] + o.sums[b];
-                }
-                (Some(a), None) => {
-                    (r.counts[i], r.sums[i], r.means[i]) = (self.counts[a], self.sums[a], self.means[a]);
-                    (r.m2[i], r.m3[i], r.m4[i]) = (self.m2[a], self.m3[a], self.m4[a]);
-                }
-                (None, Some(b)) => {
-                    (r.counts[i], r.sums[i], r.means[i]) = (o.counts[b], o.sums[b], o.means[b]);
-                    (r.m2[i], r.m3[i], r.m4[i]) = (o.m2[b], o.m3[b], o.m4[b]);
-                }
-                (None, None) => unreachable!("every name comes from one side"),
-            }
+    }
+
+    /// Elasticsearch has no answer over indices of which some lack a field.
+    pub(super) fn checked(&self, agg: &str) -> EsResult<()> {
+        let partly = self.names.iter().zip(&self.counts).filter(|(_, n)| **n == PARTLY);
+        let mut partly: Vec<&str> = partly.map(|(f, _)| f.as_str()).collect();
+        if partly.is_empty() {
+            return Ok(());
         }
-        for i in 0..k {
-            for j in i + 1..k {
-                r.cov[i][j - i - 1] = match (ia[i], ia[j], ib[i], ib[j]) {
-                    (Some(ai), Some(aj), Some(bi), Some(bj)) => {
-                        self.cov_at(ai, aj) + o.cov_at(bi, bj) + deltas[i] * deltas[j] * n_a * n_b / n
-                    }
-                    (Some(ai), Some(aj), _, _) => self.cov_at(ai, aj),
-                    (_, _, Some(bi), Some(bj)) => o.cov_at(bi, bj),
-                    _ => 0.0,
-                };
-            }
-        }
-        *self = r;
+        partly.sort_unstable();
+        let fields = partly.join(", ");
+        Err(EsError::reduce_failure(EsError::illegal(format!(
+            "Aggregation [{agg}] all fields must exist in all indices, but some indices are missing these fields [{fields}]"
+        ))))
     }
 }
 
@@ -1733,16 +1700,20 @@ mod merge_tests {
     }
 
     #[test]
-    fn merge_matches_fields_by_name() {
-        let mut a = run(&["x", "y"], &[&[1.0, 10.0], &[2.0, 20.0]]);
-        let b = run(&["y"], &[&[30.0]]);
-        a.merge(b);
-        assert_eq!(a.names, vec!["x".to_string(), "y".to_string()]);
-        assert_eq!(a.counts, vec![2, 3]);
-        assert_eq!(a.sums, vec![3.0, 60.0]);
-        // other order of the same fields
-        let mut c = run(&["x", "y"], &[&[1.0, 10.0]]);
-        c.merge(run(&["y", "x"], &[&[20.0, 2.0]]));
-        assert_eq!(c.sums, vec![3.0, 30.0]);
+    fn merge_wants_the_same_fields() {
+        let fields = |r: &Running| format!("{:?}", r.checked("s").unwrap_err().cause());
+        let (x, y) = (|| run(&["x"], &[&[1.0], &[2.0]]), || run(&["y"], &[&[30.0]]));
+        let both = || run(&["x", "y"], &[&[1.0, 10.0], &[2.0, 20.0]]);
+        let mut a = both();
+        a.merge(y());
+        assert!(fields(&a).contains("missing these fields [x]"), "{a:?}");
+        a.merge(both());
+        assert!(fields(&a).contains("missing these fields [x]"), "{a:?}");
+        a.merge(x());
+        assert!(fields(&a).contains("missing these fields [x, y]"), "{a:?}");
+        let mut a = x();
+        a.merge(x());
+        a.checked("s").unwrap();
+        assert_eq!((a.counts[0], a.means[0]), (4, 1.5));
     }
 }

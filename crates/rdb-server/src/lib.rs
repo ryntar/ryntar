@@ -84,6 +84,8 @@ mod apikeys;
 mod appprivs;
 mod asyncs;
 mod attachment;
+#[cfg(test)]
+mod audit17_tests;
 mod auth;
 mod brstem;
 mod btree;
@@ -255,6 +257,7 @@ mod semantic_tests;
 mod settings;
 #[cfg(test)]
 mod shape_tests;
+mod simpledate;
 mod sloppy;
 mod smartcn;
 mod snaprepo;

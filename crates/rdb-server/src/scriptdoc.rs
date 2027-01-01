@@ -440,7 +440,14 @@ impl Record {
 
     /// The fields `names` of a document of an index; `new`: one that is being written, where a word that is there twice is
     /// two values yet.
-    pub fn read(names: &Names, source: &J, mapping: &crate::mapping::Mapping, index: &str, new: bool) -> Record {
+    pub fn read(
+        names: &Names,
+        source: &J,
+        mapping: &crate::mapping::Mapping,
+        analyzers: &crate::analysis::Registry,
+        index: &str,
+        new: bool,
+    ) -> Record {
         let mut out = Record {
             fields: Vec::new(),
             refused: Vec::new(),
@@ -468,7 +475,7 @@ impl Record {
                 out.refused.push((name.clone(), e));
                 continue;
             }
-            let mut l = match Record::values_of(f, source, mapping, index, new) {
+            let mut l = match Record::values_of(f, source, mapping, analyzers, index, new) {
                 Ok(l) => l,
                 Err(e) => {
                     out.refused.push((name.clone(), e));
@@ -490,6 +497,7 @@ impl Record {
         f: &crate::mapping::FieldDef,
         source: &J,
         mapping: &crate::mapping::Mapping,
+        analyzers: &crate::analysis::Registry,
         index: &str,
         new: bool,
     ) -> EsResult<Vec<V>> {
@@ -501,7 +509,7 @@ impl Record {
             return Ok(vec![V::str(c.as_str())]);
         }
         if let Some(def) = crate::fieldscript::of(f) {
-            let made = crate::fieldscript::run(f, def, source, mapping, index, new)?;
+            let made = crate::fieldscript::run(f, def, source, mapping, analyzers, index, new)?;
             let one = |v: &J| match &f.ty {
                 FType::Date { .. } => v.as_i64().map(|ms| V::time(Time::of_millis(ms))),
                 _ => Record::value_of(f, v),
@@ -537,6 +545,13 @@ impl Record {
         if matches!(f.ty, FType::Range(_)) {
             // (all of them are one value, in a form no script reads)
             return Ok(found.first().map(|_| V::Null).into_iter().collect());
+        }
+        if let Some(name) = &f.token_count {
+            let analyzer = analyzers.get(name)?;
+            let counts = found
+                .into_iter()
+                .filter_map(|v| crate::present::tokens_of(f, &analyzer, v));
+            return Ok(counts.map(V::Int).collect());
         }
         // (as the index takes them)
         crate::hitfields::empty_strings_as_null(f, &mut found);

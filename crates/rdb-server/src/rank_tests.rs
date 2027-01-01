@@ -95,7 +95,7 @@ fn ranks_are_those_of_elasticsearch() {
     let s = ready();
     let mut wrong = Vec::new();
     for line in include_str!("testdata/es_recorded_ranks.jsonl").lines() {
-        let case: J = serde_json::from_str(line).unwrap();
+        let case: J = crate::jsonin::from_str(line).unwrap();
         let (at, want) = (case[0].as_str().unwrap(), case[2].as_str().unwrap());
         let got = short(&crate::regress::call(&s, &format!("POST /{at}/_search"), &case[1].to_string()).1);
         if placeless(&got) != placeless(want) {

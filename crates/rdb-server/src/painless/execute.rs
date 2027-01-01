@@ -126,7 +126,14 @@ pub fn run(srv: &crate::api::Server, body: &J) -> EsResult<crate::http::Response
     let v = program.run(vec![
         (
             "doc",
-            V::doc(Record::read(&names, document, &mapping, &index.name, false)),
+            V::doc(Record::read(
+                &names,
+                document,
+                &mapping,
+                &index.analyzers,
+                &index.name,
+                false,
+            )),
         ),
         ("params", params),
         ("_score", V::Num(score)),

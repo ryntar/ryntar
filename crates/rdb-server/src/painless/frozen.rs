@@ -208,6 +208,7 @@ impl Frozen {
     pub fn from_json(j: J) -> Frozen {
         let order = |v: &J| match v.as_i64() {
             Some(-2) => Order::Sorted,
+            Some(-3) => Order::Reversed,
             Some(room @ 0..) => Order::Hash(room as u32),
             _ => Order::Put,
         };
@@ -333,6 +334,7 @@ impl Serialize for Frozen {
         let order = |o: &Order| match o {
             Order::Put => -1,
             Order::Sorted => -2,
+            Order::Reversed => -3,
             Order::Hash(room) => *room as i64,
         };
         if OLDER.get() {

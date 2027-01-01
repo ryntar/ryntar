@@ -6119,7 +6119,7 @@ fn field_value(r: &crate::present::Reader<'_>, name: &str, ty: Ty, src: &J) -> E
             crate::hitfields::source_holders_or(src, path, null, &mut raw);
         }
         let made = crate::fieldscript::of(f)
-            .map(|def| crate::fieldscript::run(f, def, r.whole.unwrap_or(src), r.mapping, r.index, false));
+            .map(|def| crate::fieldscript::run(f, def, r.whole.unwrap_or(src), r.mapping, r.analyzers, r.index, false));
         let made = made.and_then(Result::ok).unwrap_or_default();
         raw.extend(&made);
         let mut out = Vec::new();

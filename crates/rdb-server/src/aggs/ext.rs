@@ -2401,7 +2401,12 @@ pub(super) fn render(d: &AggDef, x: &XDef, s: XSt, cx: &RenderCx<'_>) -> EsResul
     let ty = |f: &str| cx.types.get(f);
     Ok(match (x, s) {
         (XDef::Stats(def @ xstats::SDef::Scripted(_)), XSt::Stats(st)) => xstats::render_scripted(def, st)?,
-        (XDef::Stats(def), XSt::Stats(st)) => xstats::render(def, st, cx.span.get()),
+        (XDef::Stats(def), XSt::Stats(st)) => {
+            if let xstats::SSt::Matrix(run) = &st {
+                run.checked(&d.name)?;
+            }
+            xstats::render(def, st, cx.span.get())
+        }
         (
             XDef::RareTerms {
                 field, max_doc_count, ..

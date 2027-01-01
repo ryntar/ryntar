@@ -1157,7 +1157,7 @@ fn on_set(run: &mut Run, this: &V, s: &Shared<Table<()>>, name: &str, a: &[V]) -
             let t = s.borrow();
             let one = |k: Option<&Key>| k.map_or(V::Null, V::from_key);
             match name {
-                "comparator" => V::Null,
+                "comparator" => comparator(&t),
                 "first" | "last" => one(Some(t.end(name == "first").ok_or_else(no_more)?)),
                 "pollFirst" | "pollLast" => {
                     let k = t.end(name == "pollFirst").cloned();
@@ -1171,12 +1171,7 @@ fn on_set(run: &mut Run, this: &V, s: &Shared<Table<()>>, name: &str, a: &[V]) -
                     copied_map(&t)?;
                     iter(Iter::Back(t.keys().map(V::from_key).collect()))
                 }
-                "descendingSet" => {
-                    copied_map(&t)?;
-                    let mut keys: Vec<Key> = t.keys().cloned().collect();
-                    keys.reverse();
-                    V::set(keys.into_iter().map(|k| (k, ())).collect())
-                }
+                "descendingSet" => V::set(turned(&t, |_| ())?),
                 "headSet" | "tailSet" | "subSet" => V::set(within(name, &t, a)?),
                 _ => one(nearest(name, &t, &a[0])?.as_ref()),
             }
@@ -1200,6 +1195,24 @@ fn nearest<T>(name: &str, t: &Table<T>, k: &V) -> EsResult<Option<Key>> {
     })
 }
 
+/// The same the other way round, with these values.
+fn turned<T, U>(t: &Table<T>, value: impl Fn(&T) -> U) -> EsResult<Table<U>> {
+    copied_map(t)?;
+    let mut out = Table::new(t.order().turned());
+    for (k, v) in t.all() {
+        out.insert(k.clone(), value(v));
+    }
+    Ok(out)
+}
+
+/// The order a map or a set was told of: none, which is that of its keys, but for one that goes the other way.
+fn comparator<T>(t: &Table<T>) -> V {
+    match t.order() {
+        Order::Reversed => V::Fn(Shared::new(Fun::Natural(true))),
+        _ => V::Null,
+    }
+}
+
 /// Those of `headMap(to)`, `tailMap(from)`, `subMap(from, to)`, with or without the ends told of.
 fn within<T: Clone>(name: &str, t: &Table<T>, a: &[V]) -> EsResult<Table<T>> {
     let yes = |i: usize, or: bool| match a.get(i) {
@@ -1217,12 +1230,14 @@ fn within<T: Clone>(name: &str, t: &Table<T>, a: &[V]) -> EsResult<Table<T>> {
         (_, 2) => (Some((key(0)?, true)), Some((key(1)?, false))),
         _ => (Some((key(0)?, yes(1, true))), Some((key(2)?, yes(3, false)))),
     };
+    let order = t.order();
     if let (Some(f), Some(t)) = (&from, &to) {
-        if f.0.natural(&t.0).is_gt() {
+        let (first, last) = if order == Order::Reversed { (t, f) } else { (f, t) };
+        if first.0.natural(&last.0).is_gt() {
             return Err(thrown("illegal_argument_exception", "fromKey > toKey"));
         }
     }
-    let mut out = Table::new(Order::Sorted);
+    let mut out = Table::new(order);
     for k in t.between(from, to) {
         copied(1 + k.text_len() / PIECE)?;
         if let Some(v) = t.at(k) {
@@ -1400,7 +1415,7 @@ fn on_map(run: &mut Run, this: &V, m: &Shared<Table<V>>, name: &str, a: &[V], va
         let mut n = 0;
         let mut out = Vec::new();
         let mut kept: Table<V> = match m.borrow().order() {
-            Order::Sorted => Table::new(Order::Sorted),
+            o if o.is_sorted() => Table::new(o),
             _ => Table::hashed(),
         };
         for (k, v) in all {
@@ -1588,7 +1603,7 @@ fn on_map(run: &mut Run, this: &V, m: &Shared<Table<V>>, name: &str, a: &[V], va
             V::Map(Shared::new(m.borrow().clone()).of_kind(m.kind()))
         }
         ("getByPath", _) => return by_path(run, this, &text::seq(a, 0)?, a.get(1)).map(Some),
-        ("comparator", []) => V::Null,
+        ("comparator", []) => comparator(&m.borrow()),
         (
             "firstKey" | "lastKey" | "firstEntry" | "lastEntry" | "pollFirstEntry" | "pollLastEntry" | "ceilingKey"
             | "ceilingEntry" | "floorKey" | "floorEntry" | "higherKey" | "higherEntry" | "lowerKey" | "lowerEntry"
@@ -1614,18 +1629,8 @@ fn on_map(run: &mut Run, this: &V, m: &Shared<Table<V>>, name: &str, a: &[V], va
                     e
                 }
                 "headMap" | "tailMap" | "subMap" => V::map(within(name, &t, a)?),
-                "descendingMap" => {
-                    copied_map(&t)?;
-                    let mut all: Vec<(Key, V)> = t.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-                    all.reverse();
-                    V::map(all.into_iter().collect())
-                }
-                "descendingKeySet" => {
-                    copied_map(&t)?;
-                    let mut keys: Vec<Key> = t.keys().cloned().collect();
-                    keys.reverse();
-                    V::set(keys.into_iter().map(|k| (k, ())).collect())
-                }
+                "descendingMap" => V::map(turned(&t, V::clone)?),
+                "descendingKeySet" => V::set(turned(&t, |_| ())?),
                 _ => {
                     let k = nearest(name, &t, &a[0])?;
                     match name.ends_with("Entry") {

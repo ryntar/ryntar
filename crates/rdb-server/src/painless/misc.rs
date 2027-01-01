@@ -171,7 +171,7 @@ pub enum Obj {
     /// `DecimalFormat`
     Number(Box<crate::decfmt::DecFmt>, Rc<str>),
     /// `SimpleDateFormat`
-    Dates(Rc<str>),
+    Dates(Rc<crate::simpledate::Pattern>),
     /// Base64: for addresses, for mails (76 to a line), without the end
     Encoder(bool, bool, bool),
     Decoder(bool, bool),
@@ -1303,17 +1303,16 @@ pub fn method(run: &mut Run, this: &V, of: &Shared<Obj>, name: &str, a: &[V]) ->
                     }
                 },
             };
-            let items = crate::datefmt::parts(p).map_err(|e| thrown("illegal_argument_exception", e))?;
-            V::str(crate::datefmt::print(&items, ms, &crate::tz::Zone::UTC))
+            V::str(p.print(ms))
         }
         (Obj::Dates(p), "parse") => {
             let s = text::seq(a, 0)?;
-            match crate::datemath::parse_date(&s, p, &crate::tz::Zone::UTC) {
+            match p.parse(&s, crate::util::now_ms() as i64) {
                 Some(ms) => V::obj(Obj::Date(ms)),
                 None => return Err(thrown("parse_exception", format!("Unparseable date: \"{s}\""))),
             }
         }
-        (Obj::Dates(p), "toPattern") => V::Str(p.clone()),
+        (Obj::Dates(p), "toPattern") => V::Str(p.text().clone()),
         (Obj::Encoder(url, mime, _), "withoutPadding") => V::obj(Obj::Encoder(*url, *mime, true)),
         (Obj::Encoder(url, mime, open), "encodeToString") => {
             use base64::{engine::general_purpose as g, Engine};
@@ -1645,9 +1644,8 @@ pub fn made_of(class: &str, a: &[V], at: u32) -> EsResult<Option<V>> {
             Obj::Number(Box::new(f), p)
         }
         ("java.text.SimpleDateFormat", [_, ..]) => {
-            let p = text::seq(a, 0)?;
-            crate::datefmt::parts(&p).map_err(|e| thrown("illegal_argument_exception", e))?;
-            Obj::Dates(p)
+            let p = crate::simpledate::Pattern::new(text::seq(a, 0)?);
+            Obj::Dates(Rc::new(p.map_err(|e| thrown("illegal_argument_exception", e))?))
         }
         ("java.util.IntSummaryStatistics", _) => Obj::Stats(Stats::new(Of::Int)),
         ("java.util.LongSummaryStatistics", _) => Obj::Stats(Stats::new(Of::Long)),
