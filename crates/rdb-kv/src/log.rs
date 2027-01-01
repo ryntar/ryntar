@@ -224,6 +224,8 @@ impl<T: Copy> SysVec<T> {
         let p = unsafe {
             if cap == 0 {
                 System.dealloc(self.ptr.as_ptr().cast(), Self::layout(self.cap));
+                #[cfg(test)]
+                tests::HELD.with(|h| h.set(h.get() - Self::layout(self.cap).size() as i64));
                 self.ptr = std::ptr::NonNull::dangling();
                 self.cap = 0;
                 return;
@@ -241,6 +243,8 @@ impl<T: Copy> SysVec<T> {
             Some(p) => self.ptr = p,
             None => std::alloc::handle_alloc_error(Self::layout(cap)),
         }
+        #[cfg(test)]
+        tests::HELD.with(|h| h.set(h.get() + Self::layout(cap).size() as i64 - Self::layout(self.cap).size() as i64));
         self.cap = cap;
     }
     fn reserve_exact(&mut self, more: usize) {
@@ -310,6 +314,8 @@ impl<T: Copy> std::ops::Deref for SysVec<T> {
 
 impl<T: Copy> Drop for SysVec<T> {
     fn drop(&mut self) {
+        // (the values are `Copy`; with them counted `set_cap` would keep the room they take)
+        self.len = 0;
         self.set_cap(0);
     }
 }
@@ -876,6 +882,29 @@ impl Log {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// The bytes this thread has taken for blocks and not given back.
+        pub(super) static HELD: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn a_log_that_goes_gives_its_memory_back() {
+        let before = HELD.get();
+        let mut l = Log::default();
+        for i in 0..5000u64 {
+            l.insert(Sid { ms: 1, seq: i }, f(i));
+        }
+        let (full, copy) = (HELD.get(), l.clone());
+        assert!(full > before);
+        for i in 0..4000u64 {
+            l.remove(&Sid { ms: 1, seq: i });
+        }
+        drop(copy);
+        assert!(HELD.get() < before + (full - before) / 2, "{} of {full}", HELD.get());
+        drop(l);
+        assert_eq!(HELD.get(), before);
+    }
 
     fn f(i: u64) -> Fields {
         Fields::of(&[

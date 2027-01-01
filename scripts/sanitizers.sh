@@ -35,10 +35,10 @@ if [ "$WHAT" = miri ] || [ "$WHAT" = all ]; then
   MIRIFLAGS="-Zmiri-disable-isolation" PROPTEST_CASES=2 run miri-format cargo "+$NIGHTLY" miri test -p rdb-format --lib -- --skip all_backends --skip concurrent
 fi
 if [ "$WHAT" = asan ] || [ "$WHAT" = all ]; then
-  RUSTFLAGS="-Zsanitizer=address" CARGO_TARGET_DIR=target/asan run asan cargo "+$NIGHTLY" test -Zbuild-std --target "$HOST" -p rdb-codec -p rdb-format -p rdb-engine -p rdb-kv --lib --tests
+  RUSTFLAGS="-Zsanitizer=address" CARGO_TARGET_DIR=target/asan run asan cargo "+$NIGHTLY" test -Zbuild-std --target "$HOST" -p rdb-codec -p rdb-format -p rdb-engine -p rdb-kv --lib --tests --no-fail-fast
 fi
 if [ "$WHAT" = tsan ] || [ "$WHAT" = all ]; then
-  RUSTFLAGS="-Zsanitizer=thread" CARGO_TARGET_DIR=target/tsan run tsan cargo "+$NIGHTLY" test -Zbuild-std --target "$HOST" -p rdb-common -p rdb-format -p rdb-engine -p rdb-kv --lib --tests
+  RUSTFLAGS="-Zsanitizer=thread" CARGO_TARGET_DIR=target/tsan run tsan cargo "+$NIGHTLY" test -Zbuild-std --target "$HOST" -p rdb-common -p rdb-format -p rdb-engine -p rdb-kv --lib --tests --no-fail-fast
 fi
 case "$WHAT" in
   miri | asan | tsan | all) ;;
