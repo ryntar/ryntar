@@ -268,7 +268,7 @@ mod tests {
             for s in &texts {
                 for nocase in [false, true] {
                     assert_eq!(
-                        m(&p, s, nocase, &mut usize::MAX),
+                        m(&p, s, nocase, &mut { usize::MAX }),
                         redis(&p, s, nocase, 0, &mut false),
                         "{} {} {nocase}",
                         String::from_utf8_lossy(&p),

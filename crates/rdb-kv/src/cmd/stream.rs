@@ -656,14 +656,15 @@ pub fn xreadgroup(c: &mut Ctx, a: &[Bytes]) -> Reply {
                 let k = &keys[p.key];
                 if p.idle {
                     if let Some(crate::types::Value::Stream(st)) = c.quiet_mut(k) {
-                        if let Some(cc) = st.groups.get_mut(&g).and_then(|grp| grp.consumers.get_mut(&cons)) {
+                        let mut grp = st.groups.get_mut(&g);
+                        if let Some(cc) = grp.as_mut().and_then(|grp| grp.consumers.get_mut(&cons)) {
                             cc.seen = now;
                         }
                     }
                     continue;
                 }
                 let Ok(Some(st)) = c.stream_mut(k, false) else { continue };
-                let Some(grp) = st.groups.get_mut(&g) else { continue };
+                let Some(mut grp) = st.groups.get_mut(&g) else { continue };
                 grp.consumer(&cons, now);
                 if wants[p.key].is_some() {
                     for id in &p.ids {
@@ -712,7 +713,7 @@ pub fn xreadgroup(c: &mut Ctx, a: &[Bytes]) -> Reply {
     Reply::NilArray
 }
 
-fn group_mut<'c>(st: &'c mut Stream, g: &[u8]) -> Option<&'c mut Group> {
+fn group_mut<'c>(st: &'c mut Stream, g: &[u8]) -> Option<crate::stream::GroupMut<'c>> {
     st.groups.get_mut(g)
 }
 
@@ -856,7 +857,7 @@ pub fn xgroup(c: &mut Ctx, a: &[Bytes]) -> Reply {
                     None => return bad_id(),
                 }
             };
-            let Some(grp) = group_mut(st, g) else {
+            let Some(mut grp) = group_mut(st, g) else {
                 return Reply::err(format!(
                     "NOGROUP No such consumer group '{}' for key name '{}'",
                     String::from_utf8_lossy(g),
@@ -865,6 +866,7 @@ pub fn xgroup(c: &mut Ctx, a: &[Bytes]) -> Reply {
             };
             grp.last = id;
             grp.read = read;
+            drop(grp);
             c.journal(vec![
                 b"XGROUP".to_vec(),
                 b"SETID".to_vec(),
@@ -885,7 +887,7 @@ pub fn xgroup(c: &mut Ctx, a: &[Bytes]) -> Reply {
                 _ => {}
             }
             if let Ok(Some(st)) = c.stream_mut(key, false) {
-                st.groups.shift_remove(g);
+                st.groups.remove(g);
             }
             c.notify(note::STREAM, "xgroup-destroy", key);
             Reply::Int(1)
@@ -907,15 +909,17 @@ pub fn xgroup(c: &mut Ctx, a: &[Bytes]) -> Reply {
             let Ok(Some(st)) = c.stream_mut(key, false) else {
                 return needs_key();
             };
-            let Some(grp) = group_mut(st, g) else {
+            let Some(mut grp) = group_mut(st, g) else {
                 return Reply::Int(0);
             };
             if sub == "createconsumer" {
                 if grp.consumers.contains_key(cons) {
+                    drop(grp);
                     c.custom_journal = true;
                     return Reply::Int(0);
                 }
                 grp.consumer(cons, now);
+                drop(grp);
                 c.notify(note::STREAM, "xgroup-createconsumer", key);
                 Reply::Int(1)
             } else {
@@ -925,6 +929,7 @@ pub fn xgroup(c: &mut Ctx, a: &[Bytes]) -> Reply {
                     .map(|cc| cc.pel.iter().copied().collect())
                     .unwrap_or_default();
                 if !grp.consumers.contains_key(cons) {
+                    drop(grp);
                     c.custom_journal = true;
                     return Reply::Int(0);
                 }
@@ -932,6 +937,7 @@ pub fn xgroup(c: &mut Ctx, a: &[Bytes]) -> Reply {
                     grp.pel.remove(id);
                 }
                 grp.remove_consumer(cons);
+                drop(grp);
                 c.notify(note::STREAM, "xgroup-delconsumer", key);
                 Reply::Int(pending.len() as i64)
             }
@@ -961,7 +967,7 @@ pub fn xack(c: &mut Ctx, a: &[Bytes]) -> Reply {
     let Ok(Some(st)) = c.stream_mut(&a[1], false) else {
         return Reply::Int(0);
     };
-    let Some(g) = group_mut(st, &a[2]) else {
+    let Some(mut g) = group_mut(st, &a[2]) else {
         return Reply::Int(0);
     };
     Reply::Int(ids.iter().filter(|i| g.ack(**i)).count() as i64)
@@ -1130,10 +1136,9 @@ pub fn xclaim(c: &mut Ctx, a: &[Bytes]) -> Reply {
         return nogroup(key, gname, "");
     };
     let st: &mut Stream = st;
-    let Some(gi) = st.groups.get_index_of(gname) else {
+    let Some(mut g) = st.groups.get_mut(gname) else {
         return nogroup(key, gname, "");
     };
-    let mut g = std::mem::take(&mut st.groups[gi]);
     let mut recs = Vec::new();
     let created = g.consumer(cons, now).1;
     if created {
@@ -1195,7 +1200,7 @@ pub fn xclaim(c: &mut Ctx, a: &[Bytes]) -> Reply {
             entry(id, st.entries.get(&id).as_deref())
         });
     }
-    st.groups[gi] = g;
+    drop(g);
     // (nothing claimed: when the consumer was last seen is no change of the key)
     if !recs.is_empty() {
         c.touch(key);
@@ -1313,7 +1318,7 @@ pub fn xautoclaim(c: &mut Ctx, a: &[Bytes]) -> Reply {
     let Some(crate::types::Value::Stream(st)) = v else {
         return nogroup(key, gname, "");
     };
-    let Some(g) = st.groups.get_mut(gname) else {
+    let Some(mut g) = st.groups.get_mut(gname) else {
         return nogroup(key, gname, "");
     };
     g.consumer(cons, now);
@@ -1327,6 +1332,7 @@ pub fn xautoclaim(c: &mut Ctx, a: &[Bytes]) -> Reply {
             cc.active = now;
         }
     }
+    drop(g);
     if created {
         c.notify(note::STREAM, "xgroup-createconsumer", key);
     }
@@ -1670,7 +1676,7 @@ pub fn xpel(c: &mut Ctx, a: &[Bytes]) -> Reply {
     let Ok(Some(st)) = c.stream_mut(&a[1], false) else {
         return Reply::Ok;
     };
-    if let Some(g) = st.groups.get_mut(&a[2]) {
+    if let Some(mut g) = st.groups.get_mut(&a[2]) {
         for (id, time, count) in all {
             g.assign(id, &a[3], time, count.max(0) as u64);
             if let Some(cc) = g.consumers.get_mut(&a[3]) {

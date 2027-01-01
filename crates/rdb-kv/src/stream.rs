@@ -105,6 +105,8 @@ pub struct Group {
     pub consumers: IndexMap<Bytes, Consumer>,
     /// The bytes of the names of `consumers`.
     pub(crate) names: usize,
+    /// Places in `consumers`, see [`crate::types::most`].
+    pub(crate) places: usize,
 }
 
 impl Group {
@@ -112,6 +114,8 @@ impl Group {
         let created = !self.consumers.contains_key(name);
         if created {
             self.names += name.len();
+            self.consumers.reserve(1);
+            crate::types::most(&mut self.places, self.consumers.capacity());
         }
         let c = self.consumers.entry(name.to_vec()).or_insert_with(|| Consumer {
             seen: now,
@@ -122,9 +126,15 @@ impl Group {
         (c, created)
     }
     pub fn remove_consumer(&mut self, name: &[u8]) {
-        if self.consumers.shift_remove(name).is_some() {
+        if self.consumers.swap_remove(name).is_some() {
             self.names -= name.len();
+            fit(&mut self.consumers, &mut self.places);
         }
+    }
+    /// What it takes beside its name.
+    fn mem(&self) -> usize {
+        // (the names of the consumers are there twice)
+        200 + self.pel.len() * 128 + 2 * self.names + self.consumers.len() * 128 + unused(&self.consumers, self.places)
     }
     /// Gives pending entry `id` to `consumer`.
     pub fn assign(&mut self, id: Sid, consumer: &[u8], time: i64, count: u64) {
@@ -162,6 +172,88 @@ impl Group {
             }
             None => false,
         }
+    }
+}
+
+/// After one left: gives back the places that most have left, so that there are never many that nothing is in.
+fn fit<V>(m: &mut IndexMap<Bytes, V>, places: &mut usize) {
+    if crate::types::roomy(m.len(), *places) {
+        m.shrink_to(crate::types::kept(m.len()));
+        *places = m.capacity();
+    }
+}
+
+/// The bytes of the places that are left in it.
+fn unused<V>(m: &IndexMap<Bytes, V>, places: usize) -> usize {
+    crate::types::spare(m.len(), places) * (std::mem::size_of::<(Bytes, V)>() + 16)
+}
+
+/// The groups of a stream by name, in no order, and what they take, which is counted as they change: a stream may have very
+/// many, and each write asks.
+#[derive(Clone, Debug, Default)]
+pub struct Groups {
+    m: IndexMap<Bytes, Group>,
+    /// See [`crate::types::most`].
+    pub(crate) places: usize,
+    mem: usize,
+}
+
+impl std::ops::Deref for Groups {
+    type Target = IndexMap<Bytes, Group>;
+    fn deref(&self) -> &Self::Target {
+        &self.m
+    }
+}
+
+impl Groups {
+    fn mem(&self) -> usize {
+        self.mem + unused(&self.m, self.places)
+    }
+    pub fn insert(&mut self, name: Bytes, g: Group) {
+        self.remove(&name);
+        self.mem += name.len() + g.mem();
+        self.m.insert(name, g);
+        crate::types::most(&mut self.places, self.m.capacity());
+    }
+    pub fn remove(&mut self, name: &[u8]) {
+        if let Some(g) = self.m.swap_remove(name) {
+            self.mem -= name.len() + g.mem();
+            fit(&mut self.m, &mut self.places);
+        }
+    }
+    pub fn get_mut(&mut self, name: &[u8]) -> Option<GroupMut<'_>> {
+        let g = self.m.get_mut(name)?;
+        Some(GroupMut {
+            was: g.mem(),
+            g,
+            all: &mut self.mem,
+        })
+    }
+}
+
+/// A group that may change; what it takes then is counted when this goes.
+pub struct GroupMut<'a> {
+    g: &'a mut Group,
+    was: usize,
+    all: &'a mut usize,
+}
+
+impl std::ops::Deref for GroupMut<'_> {
+    type Target = Group;
+    fn deref(&self) -> &Group {
+        self.g
+    }
+}
+
+impl std::ops::DerefMut for GroupMut<'_> {
+    fn deref_mut(&mut self) -> &mut Group {
+        self.g
+    }
+}
+
+impl Drop for GroupMut<'_> {
+    fn drop(&mut self) {
+        *self.all = *self.all - self.was + self.g.mem();
     }
 }
 
@@ -288,7 +380,7 @@ pub struct Stream {
     pub last: Sid,
     pub max_deleted: Sid,
     pub added: u64,
-    pub groups: IndexMap<Bytes, Group>,
+    pub groups: Groups,
 }
 
 impl Stream {
@@ -302,9 +394,7 @@ impl Stream {
         self.entries.first_id().unwrap_or_default()
     }
     pub fn mem(&self) -> usize {
-        // (the names of the consumers are there twice)
-        let of = |(n, g): (&Bytes, &Group)| n.len() + 200 + g.pel.len() * 128 + 2 * g.names + g.consumers.len() * 128;
-        self.entries.mem() + self.groups.iter().map(of).sum::<usize>() + 128
+        self.entries.mem() + self.groups.mem() + 128
     }
 
     /// The next automatic id at time `now` (`*`), or with a given millisecond part (`ms-*`).
@@ -550,5 +640,39 @@ impl Stream {
         }
         // (trimming from the head leaves the counters valid: Redis does not move max-deleted-entry-id)
         deleted
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What the groups take is counted as they change, and is what they have.
+    #[test]
+    fn the_memory_of_groups_follows_them() {
+        let mut g = Groups::default();
+        let name = |i: usize| format!("name-{i}").into_bytes();
+        for i in 0..20_000usize {
+            g.insert(name(i % 3000), Group::default());
+            if let Some(mut x) = g.get_mut(&name(i % 700)) {
+                x.assign(Sid::new(i as u64, 0), &name(i % 11), 1, 1);
+                match i % 5 {
+                    0 => drop(x.ack(Sid::new(i as u64 / 2, 0))),
+                    1 => x.remove_consumer(&name(i % 13)),
+                    _ => {}
+                }
+            }
+            if i % 4 == 0 {
+                g.remove(&name(i % 900));
+            }
+        }
+        let sum = |g: &Groups| g.iter().map(|(n, g)| n.len() + g.mem()).sum::<usize>();
+        assert!(g.len() > 1000);
+        assert_eq!(g.mem, sum(&g));
+        for i in 3..3000 {
+            g.remove(&name(i));
+        }
+        assert_eq!(g.mem, sum(&g));
+        assert!(g.capacity() <= 64, "{}", g.capacity());
     }
 }

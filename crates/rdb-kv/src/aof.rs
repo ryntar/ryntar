@@ -944,7 +944,7 @@ pub fn each_record_of(e: &Entry, f: &mut dyn FnMut(&[Part]) -> io::Result<()>) -
                 B(b"MAXDELETEDID"),
                 Own(st.max_deleted.fmt()),
             ])?;
-            for (g, grp) in &st.groups {
+            for (g, grp) in st.groups.iter() {
                 f(&[
                     B(b"XGROUP"),
                     B(b"CREATE"),

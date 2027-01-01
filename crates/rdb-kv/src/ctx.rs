@@ -682,6 +682,11 @@ impl Ctx<'_> {
                     }
                 }
             }
+            if e.val.roomy() {
+                if let Some(v) = Arc::get_mut(&mut e.val) {
+                    v.fit();
+                }
+            }
             let (old, exp) = (e.mem, e.exp);
             e.mem = key.len() + 96 + e.val.mem();
             let new = e.mem;

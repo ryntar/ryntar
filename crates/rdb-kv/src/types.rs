@@ -195,6 +195,31 @@ pub mod limits {
 }
 use limits::{get as lim, HASH_ENTRIES, HASH_VALUE, SET_ENTRIES, SET_INTSET, SET_VALUE, ZSET_ENTRIES, ZSET_VALUE};
 
+/// Whether a container has room for far more than the `len` things it holds: what grew to `cap` places by itself has no more
+/// than twice as many.
+pub(crate) fn roomy(len: usize, cap: usize) -> bool {
+    cap > 4 * len.max(FEW)
+}
+
+/// The places that are counted beside the things themselves: those past what a container takes as it grows.
+pub(crate) fn spare(len: usize, cap: usize) -> usize {
+    cap.saturating_sub(2 * len.max(FEW))
+}
+
+/// The places that one with `len` things is made anew with, or a table with up to twice as many.
+pub(crate) fn kept(len: usize) -> usize {
+    len.max(FEW)
+}
+
+/// Notes the places of a table as it grows. It does not tell them later: a place that something left is not free until the
+/// table is made anew, and is missing from its `capacity`.
+pub(crate) fn most(places: &mut usize, capacity: usize) {
+    *places = capacity.max(*places);
+}
+
+/// Things that are not worth it.
+const FEW: usize = 16;
+
 #[derive(Clone, Debug)]
 pub enum Value {
     Str(Bytes),
@@ -280,27 +305,79 @@ impl Value {
         }
     }
 
-    /// Memory of the value. O(1), so that each write can update it: the collections count the bytes of what they
-    /// hold (a few elements would say little about a list with one large one).
     /// Makes room for the arguments of a command, `n` of them.
     pub fn reserve(&mut self, n: usize) {
         match self {
             Value::List(l) => l.v.reserve(n),
-            Value::Set(s) => s.m.reserve(n),
+            Value::Set(s) => {
+                s.m.reserve(n);
+                most(&mut s.places, s.m.capacity());
+            }
             // (a member and its score, a field and its value)
-            Value::Hash(h) => h.m.reserve(n / 2),
-            Value::ZSet(z) => z.by_member.reserve(n / 2),
+            Value::Hash(h) => {
+                h.m.reserve(n / 2);
+                most(&mut h.places, h.m.capacity());
+            }
+            Value::ZSet(z) => {
+                z.by_member.reserve(n / 2);
+                most(&mut z.places, z.by_member.capacity());
+            }
             Value::Str(_) | Value::Stream(_) | Value::Json(_) => {}
         }
     }
 
+    /// Things, and places for them.
+    fn places(&self) -> (usize, usize) {
+        match self {
+            Value::List(l) => (l.v.len(), l.v.capacity()),
+            Value::Hash(h) => (h.m.len(), h.places),
+            Value::Set(s) => (s.m.len(), s.places),
+            Value::ZSet(z) => (z.by_member.len(), z.places),
+            // (they see to it themselves)
+            Value::Str(_) | Value::Stream(_) | Value::Json(_) => (0, 0),
+        }
+    }
+
+    /// Whether [`Value::fit`] has something to do.
+    pub fn roomy(&self) -> bool {
+        let (n, cap) = self.places();
+        roomy(n, cap)
+    }
+
+    /// Gives back the places that most things have left, or that a command asked for in vain.
+    pub fn fit(&mut self) {
+        let keep = kept(self.places().0);
+        match self {
+            Value::List(l) => l.v.shrink_to(keep),
+            Value::Hash(h) => {
+                h.m.shrink_to(keep);
+                h.places = h.m.capacity();
+            }
+            Value::Set(s) => {
+                s.m.shrink_to(keep);
+                s.places = s.m.capacity();
+            }
+            Value::ZSet(z) => {
+                z.by_member.shrink_to(keep);
+                z.places = z.by_member.capacity();
+            }
+            Value::Str(_) | Value::Stream(_) | Value::Json(_) => {}
+        }
+    }
+
+    /// Memory of the value. O(1), so that each write can update it: the collections count the bytes of what they
+    /// hold (a few elements would say little about a list with one large one), and places far past that.
     pub fn mem(&self) -> usize {
+        let spare = {
+            let (n, cap) = self.places();
+            spare(n, cap)
+        };
         48 + match self {
             Value::Str(b) => b.capacity(),
-            Value::List(l) => l.bytes + 32 * l.len(),
-            Value::Hash(h) => h.bytes + 64 * h.m.len(),
-            Value::Set(s) => s.bytes + 40 * s.m.len(),
-            Value::ZSet(z) => 2 * z.bytes + 96 * z.len(),
+            Value::List(l) => l.bytes + 32 * l.len() + 24 * spare,
+            Value::Hash(h) => h.bytes + 64 * h.m.len() + 64 * spare,
+            Value::Set(s) => s.bytes + 40 * s.m.len() + 40 * spare,
+            Value::ZSet(z) => 2 * z.bytes + 96 * z.len() + 33 * spare,
             Value::Stream(st) => st.mem(),
             Value::Json(j) => j.bytes(),
         }
@@ -313,6 +390,8 @@ pub struct Hash {
     m: IndexMap<Bytes, Bytes>,
     /// The lengths of the fields and values, added up.
     bytes: usize,
+    /// The places of the table, see [`most`].
+    places: usize,
     pub packed: bool,
 }
 
@@ -321,6 +400,7 @@ impl Hash {
         Hash {
             m: IndexMap::new(),
             bytes: 0,
+            places: 0,
             packed: true,
         }
     }
@@ -333,6 +413,7 @@ impl Hash {
         }
         let (kl, vl) = (k.len(), v.len());
         let old = self.m.insert(k, v);
+        most(&mut self.places, self.m.capacity());
         self.bytes = self.bytes + vl + old.as_ref().map_or(kl, |_| 0) - old.as_ref().map_or(0, Vec::len);
         let new = old.is_none();
         if self.m.len() > lim(&HASH_ENTRIES) {
@@ -357,6 +438,8 @@ pub struct Set {
     m: IndexSet<Bytes>,
     /// The lengths of the members, added up.
     bytes: usize,
+    /// The places of the table, see [`most`].
+    places: usize,
     pub ints: bool,
     pub packed: bool,
 }
@@ -366,6 +449,7 @@ impl Set {
         Set {
             m: IndexSet::new(),
             bytes: 0,
+            places: 0,
             ints: true,
             packed: true,
         }
@@ -393,6 +477,7 @@ impl Set {
             self.packed = false;
         }
         self.m.insert(k);
+        most(&mut self.places, self.m.capacity());
         if self.ints && self.m.len() > lim(&SET_INTSET) {
             self.ints = false;
             self.packed = false;
@@ -452,6 +537,8 @@ pub struct ZSet {
     pub by_score: crate::ranked::Ranked,
     /// The lengths of the members, added up.
     bytes: usize,
+    /// The places of the table, see [`most`].
+    places: usize,
     /// Redis would keep it as a skiplist (it has been past the listpack limits); for OBJECT ENCODING only.
     pub big: bool,
 }
@@ -486,6 +573,7 @@ impl ZSet {
             None => {
                 self.bytes += m.len();
                 self.by_score.insert(Score(s), m);
+                most(&mut self.places, self.by_member.capacity());
                 true
             }
         }
@@ -540,6 +628,55 @@ mod memory_tests {
         assert_eq!(Value::Hash(h).mem(), want);
         let want = 48 + s.all().iter().map(|k| k.len() + 40).sum::<usize>();
         assert_eq!(Value::Set(s).mem(), want);
+    }
+
+    /// Places that nothing is in any more are counted, and given back.
+    #[test]
+    fn a_collection_does_not_keep_the_places_of_what_left() {
+        let x = |i: usize| i.to_string().into_bytes();
+        let (mut l, mut h, mut s, mut z) = (List::default(), Hash::new(), Set::new(), ZSet::default());
+        for i in 0..50_000 {
+            l.push(x(i), false);
+            h.insert(x(i), x(i));
+            s.insert(x(i));
+            z.insert(x(i), i as f64);
+        }
+        let mut all = [Value::List(l), Value::Hash(h), Value::Set(s), Value::ZSet(z)];
+        for v in &mut all {
+            let least = match v {
+                Value::List(l) => l.bytes + 32 * l.len(),
+                Value::Hash(h) => h.bytes + 64 * h.m.len(),
+                Value::Set(s) => s.bytes + 40 * s.m.len(),
+                Value::ZSet(z) => 2 * z.bytes + 96 * z.len(),
+                _ => 0,
+            };
+            // (what it grew to by itself is not told apart)
+            assert!(!v.roomy());
+            assert_eq!(v.mem(), 48 + least);
+            for i in 10..50_000 {
+                let gone = match v {
+                    Value::List(l) => l.pop(false).is_some(),
+                    Value::Hash(h) => h.remove(&x(i)),
+                    Value::Set(s) => s.remove(&x(i)),
+                    Value::ZSet(z) => z.remove(&x(i)),
+                    _ => false,
+                };
+                assert!(gone);
+            }
+            let name = v.type_name();
+            assert!(v.roomy() && v.mem() > 1 << 20, "{name}: {}", v.mem());
+            v.fit();
+            assert!(
+                !v.roomy() && v.places().1 <= 64 && v.mem() < 2000,
+                "{name}: {}",
+                v.mem()
+            );
+            // (and for as many arguments that are all the same)
+            v.reserve(100_000);
+            assert!(v.roomy() && v.mem() > 1 << 20, "{name}: {}", v.mem());
+            v.fit();
+            assert!(v.mem() < 2000, "{name}: {}", v.mem());
+        }
     }
 
     #[test]

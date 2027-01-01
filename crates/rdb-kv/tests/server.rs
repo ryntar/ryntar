@@ -4208,9 +4208,17 @@ fn what_has_begun_to_write_goes_on() {
     assert!(matches!(c.cmd(&["EVAL", free, "2", "none", "b"]), V::E(e) if e.contains("OOM")));
     assert_eq!(c.cmd(&["EVAL", free, "2", "a", "b"]), V::I(1));
     c.cmd(&["FLUSHALL"]);
-    for q in [&["MULTI"][..], &["SET", "a", &long], &["SET", "b", "1"], &["EVAL", free, "2", "none", "c"]] {
+    for q in [
+        &["MULTI"][..],
+        &["SET", "a", &long],
+        &["SET", "b", "1"],
+        &["EVAL", free, "2", "none", "c"],
+    ] {
         c.cmd(q);
     }
-    assert_eq!(c.cmd(&["EXEC"]), V::A(vec![V::S("OK".into()), V::S("OK".into()), V::I(1)]));
+    assert_eq!(
+        c.cmd(&["EXEC"]),
+        V::A(vec![V::S("OK".into()), V::S("OK".into()), V::I(1)])
+    );
     s.stop();
 }
