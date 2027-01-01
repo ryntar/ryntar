@@ -259,12 +259,16 @@ const MARKS: [&str; 8] = [
 /// The lines of a file without its tests, comments and definitions.
 fn code(text: &str) -> impl Iterator<Item = &str> {
     // (a module of tests ends with the first line that is only a brace; one in a file of its own is that line)
-    let parts = text.split("\n#[cfg(test)]\nmod ").enumerate();
-    let code = parts.map(|(i, p)| match i {
-        0 => p,
-        _ if p.lines().next().is_some_and(|l| l.ends_with(';')) => p,
-        _ => p.split_once("\n}\n").map_or("", |x| x.1),
-    });
+    fn parts<'a>(text: &'a str, begin: &'static str, end: &'static str) -> impl Iterator<Item = &'a str> {
+        text.split(begin).enumerate().map(move |(i, p)| match i {
+            0 => p,
+            _ if p.lines().next().is_some_and(|l| l.ends_with(';')) => p,
+            _ => p.split_once(end).map_or("", |x| x.1),
+        })
+    }
+    let code = parts(text, "\n#[cfg(test)]\nmod ", "\n}\n");
+    // (those of a module inside of the file)
+    let code = code.flat_map(|p| parts(p, "\n    #[cfg(test)]\n    mod ", "\n    }\n"));
     let lines = code.flat_map(str::lines).map(|l| l.split("//").next().unwrap_or(l));
     lines.filter(|l| !l.contains("fn "))
 }

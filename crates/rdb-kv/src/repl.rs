@@ -425,6 +425,11 @@ impl Repl {
         self.acked.notify_all();
     }
 
+    /// Whether this replica has loaded the keys it was sent.
+    pub fn has_loaded(&self, conn: u64) -> bool {
+        !lock(&self.st).loading.contains_key(&conn)
+    }
+
     pub fn ack(&self, conn: u64, off: u64) {
         let mut st = lock(&self.st);
         // (nobody has more than there is)

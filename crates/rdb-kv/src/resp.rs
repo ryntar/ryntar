@@ -26,6 +26,9 @@ pub enum Reply {
     Push(Vec<Reply>),
     /// Text of `INFO` and the like: `=` (verbatim, `txt`) in RESP3, a bulk string in RESP2.
     Verbatim(String),
+    /// Of a script: text with the three letters of its format, and a number of any length.
+    VerbatimAs([u8; 3], Vec<u8>),
+    BigNumber(Vec<u8>),
     /// One after another with nothing around them, as `SUBSCRIBE a b` answers.
     Several(Vec<Reply>),
 }
@@ -40,7 +43,7 @@ impl Reply {
             let own = 32
                 + match r {
                     Reply::Simple(s) | Reply::Err(s) | Reply::DoubleText(s) | Reply::Verbatim(s) => s.len(),
-                    Reply::Bulk(b) => b.len(),
+                    Reply::Bulk(b) | Reply::VerbatimAs(_, b) | Reply::BigNumber(b) => b.len(),
                     _ => 0,
                 };
             if own >= *left {
@@ -61,7 +64,7 @@ impl Reply {
         std::mem::size_of::<Reply>()
             + match self {
                 Reply::Simple(s) | Reply::Err(s) | Reply::DoubleText(s) | Reply::Verbatim(s) => 16 + s.len(),
-                Reply::Bulk(b) => 16 + b.len(),
+                Reply::Bulk(b) | Reply::VerbatimAs(_, b) | Reply::BigNumber(b) => 16 + b.len(),
                 Reply::Array(v) | Reply::Set(v) | Reply::Push(v) | Reply::Several(v) => v.iter().map(Reply::mem).sum(),
                 Reply::Map(m) => m.iter().map(|(k, v)| k.mem() + v.mem()).sum(),
                 _ => 0,
@@ -106,6 +109,17 @@ pub(crate) fn line(out: &mut Vec<u8>, c: u8, s: &[u8]) {
 
 pub(crate) fn bulk(out: &mut Vec<u8>, b: &[u8]) {
     line(out, b'$', b.len().to_string().as_bytes());
+    out.extend_from_slice(b);
+    out.extend_from_slice(b"\r\n");
+}
+
+fn verbatim(out: &mut Vec<u8>, format: &[u8; 3], b: &[u8], v3: bool) {
+    if !v3 {
+        return bulk(out, b);
+    }
+    line(out, b'=', (b.len() + 4).to_string().as_bytes());
+    out.extend_from_slice(format);
+    out.push(b':');
     out.extend_from_slice(b);
     out.extend_from_slice(b"\r\n");
 }
@@ -177,16 +191,10 @@ pub fn write(out: &mut Vec<u8>, r: &Reply, v3: bool) {
                 bulk(out, s.as_bytes())
             }
         }
-        Reply::Verbatim(s) => {
-            if v3 {
-                line(out, b'=', (s.len() + 4).to_string().as_bytes());
-                out.extend_from_slice(b"txt:");
-                out.extend_from_slice(s.as_bytes());
-                out.extend_from_slice(b"\r\n");
-            } else {
-                bulk(out, s.as_bytes())
-            }
-        }
+        Reply::Verbatim(s) => verbatim(out, b"txt", s.as_bytes(), v3),
+        Reply::VerbatimAs(f, b) => verbatim(out, f, b, v3),
+        Reply::BigNumber(b) if v3 => line(out, b'(', b),
+        Reply::BigNumber(b) => bulk(out, b),
     }
 }
 
@@ -525,101 +533,71 @@ fn inline(b: &[u8]) -> Parsed {
     }
 }
 
-/// Splits a line as `sdssplitargs` does.
-pub fn split_args(l: &[u8]) -> Option<Vec<Vec<u8>>> {
+/// Splits a line as `sdssplitargs` does: a quote opens quoted text also within a word, which ends with it.
+fn split_args(l: &[u8]) -> Option<Vec<Vec<u8>>> {
     let mut out = Vec::new();
     let mut i = 0;
-    while i < l.len() {
-        while i < l.len() && l[i].is_ascii_whitespace() {
+    loop {
+        while l.get(i).is_some_and(u8::is_ascii_whitespace) {
             i += 1;
         }
         if i >= l.len() {
-            break;
+            return Some(out);
         }
         let mut cur = Vec::new();
-        match l[i] {
-            b'"' => {
-                i += 1;
-                loop {
-                    if i >= l.len() {
-                        return None;
-                    }
-                    match l[i] {
-                        b'\\' if i + 3 < l.len() && l[i + 1] == b'x' => {
-                            let h = std::str::from_utf8(&l[i + 2..i + 4])
-                                .ok()
-                                .and_then(|h| u8::from_str_radix(h, 16).ok());
-                            match h {
-                                Some(v) => {
-                                    cur.push(v);
-                                    i += 4;
-                                }
-                                None => {
-                                    cur.push(b'x');
-                                    i += 2;
-                                }
-                            }
-                        }
-                        b'\\' if i + 1 < l.len() => {
-                            cur.push(match l[i + 1] {
-                                b'n' => b'\n',
-                                b'r' => b'\r',
-                                b't' => b'\t',
-                                b'b' => 8,
-                                b'a' => 7,
-                                c => c,
-                            });
-                            i += 2;
-                        }
-                        b'"' => {
-                            i += 1;
-                            if i < l.len() && !l[i].is_ascii_whitespace() {
-                                return None;
-                            }
-                            break;
-                        }
-                        c => {
-                            cur.push(c);
-                            i += 1;
-                        }
-                    }
-                }
+        while let Some(&c) = l.get(i).filter(|c| !c.is_ascii_whitespace()) {
+            i += 1;
+            if !matches!(c, b'"' | b'\'') {
+                cur.push(c);
+                continue;
             }
-            b'\'' => {
-                i += 1;
-                loop {
-                    if i >= l.len() {
-                        return None;
-                    }
-                    match l[i] {
-                        b'\\' if i + 1 < l.len() && l[i + 1] == b'\'' => {
-                            cur.push(b'\'');
-                            i += 2;
-                        }
-                        b'\'' => {
-                            i += 1;
-                            if i < l.len() && !l[i].is_ascii_whitespace() {
-                                return None;
-                            }
-                            break;
-                        }
-                        c => {
-                            cur.push(c);
-                            i += 1;
-                        }
-                    }
-                }
-            }
-            _ => {
-                while i < l.len() && !l[i].is_ascii_whitespace() {
-                    cur.push(l[i]);
-                    i += 1;
-                }
+            i = quoted(l, i, c, &mut cur)?;
+            // (nothing but a space may follow)
+            if l.get(i).is_some_and(|c| !c.is_ascii_whitespace()) {
+                return None;
             }
         }
         out.push(cur);
     }
-    Some(out)
+}
+
+/// Reads to `cur` what stands from `i` on up to the quote `q`; the place after it. None: there is none.
+fn quoted(l: &[u8], mut i: usize, q: u8, cur: &mut Vec<u8>) -> Option<usize> {
+    loop {
+        let c = *l.get(i)?;
+        i += 1;
+        if c == q {
+            return Some(i);
+        }
+        let next = l.get(i).copied();
+        match next {
+            Some(n) if c == b'\\' && q == b'"' => {
+                i += 1;
+                let hex = l.get(i..i + 2).filter(|_| n == b'x');
+                let hex = hex.filter(|h| h.iter().all(u8::is_ascii_hexdigit));
+                let byte = hex
+                    .and_then(|h| std::str::from_utf8(h).ok())
+                    .and_then(|h| u8::from_str_radix(h, 16).ok());
+                cur.push(match n {
+                    _ if byte.is_some() => {
+                        i += 2;
+                        byte.unwrap_or_default()
+                    }
+                    b'n' => b'\n',
+                    b'r' => b'\r',
+                    b't' => b'\t',
+                    b'b' => 8,
+                    b'a' => 7,
+                    n => n,
+                });
+            }
+            Some(b'\'') if c == b'\\' => {
+                i += 1;
+                cur.push(b'\'');
+            }
+            _ => cur.push(c),
+        }
+    }
 }
 
 /// An argument of a record that is written straight from the value it is of.
@@ -689,6 +667,31 @@ pub fn encode_cmd<A: AsRef<[u8]>>(out: &mut Vec<u8>, args: &[A]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (as `sdssplitargs`: a quote opens quoted text within a word, too)
+    #[test]
+    fn inline_arguments_are_split_as_in_redis() {
+        let of = |l: &str| {
+            let v = super::split_args(l.as_bytes())?;
+            Some(
+                v.iter()
+                    .map(|a| String::from_utf8_lossy(a).into_owned())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        for (line, want) in [
+            ("  SET  a\tb ", &["SET", "a", "b"][..]),
+            (r#"SET k"a b" 'c d'"#, &["SET", "ka b", "c d"]),
+            (r#"a "x\x41\n\q\"" '\'\n'"#, &["a", "xA\nq\"", "'\\n"]),
+            (r#""\xZZ" "" it\s"#, &["xZZ", "", "it\\s"]),
+            ("", &[]),
+        ] {
+            assert_eq!(of(line).unwrap(), want, "{line}");
+        }
+        for line in [r#"a "b"#, r#""a"b"#, "it's", r#"'a'"b""#, r#""a\"#] {
+            assert_eq!(of(line), None, "{line}");
+        }
+    }
 
     #[test]
     fn a_command_of_many_short_arguments_is_much() {

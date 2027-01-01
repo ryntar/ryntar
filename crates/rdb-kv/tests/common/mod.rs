@@ -24,7 +24,10 @@ pub enum V {
     I(i64),
     B(Vec<u8>),
     Nil,
+    /// `*-1`: of RESP2 alone, in RESP3 both are `_`.
+    NilArray,
     A(Vec<V>),
+    Set(Vec<V>),
     M(Vec<(V, V)>),
     D(String),
     P(Vec<V>),
@@ -74,6 +77,12 @@ impl Cli {
     pub fn raw(&mut self, b: &[u8]) {
         self.w.write_all(b).unwrap();
     }
+    /// The next line, as it came.
+    pub fn line(&mut self) -> String {
+        let mut l = String::new();
+        self.r.read_line(&mut l).unwrap();
+        l.trim_end_matches("\r\n").to_string()
+    }
     pub fn read(&mut self) -> V {
         let mut l = String::new();
         self.r.read_line(&mut l).unwrap();
@@ -99,13 +108,13 @@ impl Cli {
             "*" | "~" | ">" => {
                 let n: i64 = rest.parse().unwrap();
                 if n < 0 {
-                    return V::Nil;
+                    return V::NilArray;
                 }
                 let v = (0..n).map(|_| self.read()).collect();
-                if t == ">" {
-                    V::P(v)
-                } else {
-                    V::A(v)
+                match t {
+                    ">" => V::P(v),
+                    "~" => V::Set(v),
+                    _ => V::A(v),
                 }
             }
             "%" => {
@@ -135,4 +144,50 @@ pub fn tmpdir(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("rdb-kv-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     d
+}
+
+/// A reply as one line.
+pub fn show(v: &V) -> String {
+    let all = |v: &[V]| v.iter().map(show).collect::<Vec<_>>().join(" ");
+    match v {
+        V::S(s) | V::D(s) => s.clone(),
+        V::E(s) => format!("-{s}"),
+        V::I(n) => format!(":{n}"),
+        V::B(b) => String::from_utf8_lossy(b).into_owned(),
+        V::Nil => "nil".into(),
+        V::NilArray => "nil*".into(),
+        V::A(v) | V::P(v) => format!("[{}]", all(v)),
+        V::Set(v) => format!("~[{}]", all(v)),
+        V::M(v) => format!(
+            "{{{}}}",
+            v.iter()
+                .map(|(k, x)| format!("{}={}", show(k), show(x)))
+                .collect::<Vec<_>>()
+                .join(" ")
+        ),
+    }
+}
+
+/// Runs the commands, words apart by a space (`_`: an empty one, `~`: a space), and compares the answers.
+pub fn check(c: &mut Cli, cases: &[(&str, &str)]) {
+    for (command, want) in cases {
+        let words: Vec<String> = (command.split(' '))
+            .map(|w| if w == "_" { String::new() } else { w.replace('~', " ") })
+            .collect();
+        let words: Vec<&str> = words.iter().map(String::as_str).collect();
+        assert_eq!(show(&c.cmd(&words)), *want, "{command}");
+    }
+}
+
+pub fn info(c: &mut Cli, name: &str) -> String {
+    let V::B(all) = c.cmd(&["INFO", "everything"]) else {
+        panic!("no INFO")
+    };
+    let all = String::from_utf8(all).unwrap();
+    let line = all.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix(':'));
+    line.unwrap_or_else(|| panic!("no {name} in INFO")).to_string()
+}
+
+pub fn lua(c: &mut Cli, code: &str) -> String {
+    show(&c.cmd(&["EVAL", code, "0"]))
 }

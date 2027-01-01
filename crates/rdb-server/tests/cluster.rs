@@ -2278,6 +2278,12 @@ fn redis_strings(port: u16, args: &[&str]) -> BTreeSet<String> {
 fn the_kv_module_fails_over_without_losing_acknowledged_writes() {
     let mut c = Cluster::start_with("kv", true);
     let p = followed_primary(&c);
+    let shards = c.call(1, "GET", "/_kv/_shards", "");
+    assert_eq!(
+        shards["shards"][0]["nodes"].as_array().map(Vec::len),
+        Some(3),
+        "{shards}"
+    );
     // the others are replicas
     for i in (0..3).filter(|&i| i != p) {
         let r = redis(c.kv[i], &["SET", "x", "1"]).unwrap();
@@ -2331,6 +2337,19 @@ fn the_kv_module_fails_over_without_losing_acknowledged_writes() {
     let r = wait_primary(&c, &[0, 1, 2], "after a restart of all");
     check_writes("after a restart of all", c.kv[r], &results);
     assert_eq!(redis(c.kv[r], &["GET", "after"]).unwrap(), "y");
+    // a node by itself cannot have another primary chosen, and says so
+    let quorum = |c: &Cluster| redis(c.kv[0], &["SENTINEL", "CKQUORUM", "ryntar"]).unwrap();
+    let r = quorum(&c);
+    assert!(r.starts_with("+OK 3 usable"), "{r}");
+    for n in &mut c.nodes[1..] {
+        let _ = n.kill();
+        let _ = n.wait();
+    }
+    let t0 = Instant::now();
+    while !quorum(&c).starts_with("-NOQUORUM") {
+        assert!(t0.elapsed() < Duration::from_secs(30), "{}", quorum(&c));
+        std::thread::sleep(Duration::from_millis(200));
+    }
 }
 
 /// A client that reaches an index only through a filtered alias neither changes the documents the filter hides, however
@@ -3125,6 +3144,31 @@ fn kv_shards_grow_and_shrink_and_their_slots_move_without_losing_keys() {
         }
     };
     logged(2);
+    // (two sinks declared at once for one index: neither takes the ids of the other)
+    for round in 0..5 {
+        let (x, y, index) = (format!("x{round}"), format!("y{round}"), format!("both{round}"));
+        rdb_common::thread::scope(|s| {
+            for (n, stream) in [(0, &x), (1, &y)] {
+                let (c, sink) = (&c, json!({"stream": stream, "index": index}).to_string());
+                s.spawn(move || c.call(n, "PUT", &format!("/_kv/_sink/{stream}"), &sink));
+            }
+        });
+        for stream in [&x, &y] {
+            redis_routed(c.kv[0], &["XADD", stream, "5-5", "from", stream]).unwrap();
+        }
+        let end = Instant::now() + Duration::from_secs(30);
+        loop {
+            c.try_call(0, "POST", &format!("/{index}/_refresh"), "");
+            let r = c.try_call(0, "GET", &format!("/{index}/_count"), "");
+            if r.as_ref().is_some_and(|r| r.1["count"] == json!(2)) {
+                break;
+            }
+            assert!(Instant::now() < end, "{index}: {r:?}");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+    let other = c.try_call(0, "PUT", "/_kv/_index/users", r#"{"prefix":"u:"}"#).unwrap();
+    assert_eq!(other.0, 400, "{}", other.1);
     let documents = |what: &str| {
         let end = Instant::now() + Duration::from_secs(30);
         loop {

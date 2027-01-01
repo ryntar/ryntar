@@ -310,11 +310,8 @@ impl<'a> Ctx<'a> {
         }
         if self.kv.ft_on.load(std::sync::atomic::Ordering::Acquire) {
             // (search indexes drop it at their next query)
-            self.kv
-                .ft
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .touched(&[key.to_vec()]);
+            let mut ft = self.kv.ft.lock().unwrap_or_else(|p| p.into_inner());
+            ft.touched(self.kv, &[key.to_vec()], |_| false);
         }
         self.notify(note::EXPIRED, "expired", key);
         self.hash_gone(key);
@@ -662,21 +659,18 @@ impl Ctx<'_> {
         let touched = std::mem::take(&mut self.touched);
         self.touched_set.clear();
         self.fx.by = self.client;
-        if self.kv.ft_on.load(std::sync::atomic::Ordering::Acquire) && !touched.is_empty() {
-            self.kv.ft.lock().unwrap_or_else(|p| p.into_inner()).touched(&touched);
-        }
         if self.kv.ctl.tracks() {
             self.fx.modified.extend(touched.iter().cloned());
         }
-        for key in touched {
-            let h = self.kv.db.hash(&key);
+        for key in &touched {
+            let h = self.kv.db.hash(key);
             let ver = self.kv.db.next_ver();
             let sh = self.lk.shard(h);
-            let Some(e) = sh.get_mut(h, &key) else { continue };
+            let Some(e) = sh.get_mut(h, key) else { continue };
             if e.val.is_empty_aggregate() {
-                sh.remove(h, &key);
-                self.hash_gone(&key);
-                self.notify(note::GENERIC, "del", &key);
+                sh.remove(h, key);
+                self.hash_gone(key);
+                self.notify(note::GENERIC, "del", key);
                 continue;
             }
             e.ver = ver;
@@ -698,10 +692,10 @@ impl Ctx<'_> {
             e.mem = key.len() + 96 + e.val.mem();
             let new = e.mem;
             let ix = match &*e.val {
-                Value::Hash(_) => self.kv.indices_for(&key),
+                Value::Hash(_) => self.kv.indices_for(key),
                 _ => Vec::new(),
             };
-            sh.account(&key, old, new, exp, exp);
+            sh.account(key, old, new, exp, exp);
             for ix in ix {
                 self.fx.hashes.push(HashChange {
                     index: ix,
@@ -709,6 +703,15 @@ impl Ctx<'_> {
                     gone: false,
                 });
             }
+        }
+        if self.kv.ft_on.load(std::sync::atomic::Ordering::Acquire) && !touched.is_empty() {
+            let (kv, lk) = (self.kv, &mut self.lk);
+            let there = |k: &[u8]| {
+                let h = kv.db.hash(k);
+                lk.shard(h).get(h, k).is_some()
+            };
+            let mut ft = kv.ft.lock().unwrap_or_else(|p| p.into_inner());
+            ft.touched(kv, &touched, there);
         }
         self.lk.settle(&self.kv.db.used);
         self.grown();

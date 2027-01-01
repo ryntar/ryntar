@@ -49,10 +49,11 @@ struct Decoder<'a> {
     /// The text of a string with escapes.
     buf: Vec<u8>,
     max: usize,
+    any: bool,
 }
 
-/// Reads `b`; `max`: the most levels.
-pub fn decode(lua: &Lua, b: &[u8], max: usize) -> mlua::Result<Value> {
+/// Reads `b`; `max`: the most levels; `any`: also the numbers of `strtod` that are none of JSON.
+pub fn decode(lua: &Lua, b: &[u8], max: usize, any: bool) -> mlua::Result<Value> {
     if b.len() >= 2 && (b[0] == 0 || b[1] == 0) {
         return Err(lerr("JSON parser does not support UTF-16 or UTF-32"));
     }
@@ -63,6 +64,7 @@ pub fn decode(lua: &Lua, b: &[u8], max: usize) -> mlua::Result<Value> {
         from: 0,
         buf: Vec::new(),
         max,
+        any,
     };
     let t = d.next()?;
     let v = d.value(t, 0)?;
@@ -168,6 +170,8 @@ impl Decoder<'_> {
                     b't' if rest.starts_with(b"true") => (Tok::Bool(true), 4),
                     b'f' if rest.starts_with(b"false") => (Tok::Bool(false), 5),
                     b'n' if rest.starts_with(b"null") => (Tok::Null, 4),
+                    b'-' | b'0'..=b'9' if !self.any && !is_plain(rest) => (Tok::Bad("invalid number"), 0),
+                    c if !self.any && !matches!(c, b'-' | b'0'..=b'9') => (Tok::Bad("invalid token"), 0),
                     _ => number(rest),
                 };
                 self.at += n;
@@ -247,6 +251,15 @@ fn unicode(b: &[u8]) -> Option<(char, usize)> {
     Some((char::from_u32(c)?, 12))
 }
 
+/// Whether a number of JSON may begin so: with a digit, and no other after a zero, nor the `x` of a hexadecimal one.
+fn is_plain(b: &[u8]) -> bool {
+    let b = b.strip_prefix(b"-").unwrap_or(b);
+    match b.first() {
+        Some(b'0') => !matches!(b.get(1), Some(b'0'..=b'9' | b'x' | b'X')),
+        c => c.is_some_and(u8::is_ascii_digit),
+    }
+}
+
 /// The number at the start of `b`, as long as `strtod` reads it.
 fn number(b: &[u8]) -> (Tok, usize) {
     let sign = usize::from(matches!(b.first(), Some(b'-' | b'+')));
@@ -320,7 +333,7 @@ mod tests {
 
     fn get(x: &[u8]) -> Result<Value, String> {
         thread_local!(static LUA: Lua = Lua::new());
-        LUA.with(|l| decode(l, x, 1000)).map_err(|e| e.to_string())
+        LUA.with(|l| decode(l, x, 1000, true)).map_err(|e| e.to_string())
     }
 
     #[test]

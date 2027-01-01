@@ -105,10 +105,14 @@ struct Part<'a> {
     text: Option<Cow<'a, [u8]>>,
 }
 
-/// The first part of `p`, and the rest from its star on.
-fn part(p: &[u8]) -> (Part<'_>, &[u8]) {
+/// The first part of `p`, and the rest from its star on. None: it is longer than the `most` bytes there are, and matches
+/// none of them. (A pattern may be as long as a request, and is held against one name after another.)
+fn part(p: &[u8], most: usize) -> Option<(Part<'_>, &[u8])> {
     let (mut i, mut items, mut plain, mut escaped) = (0, 0, true, false);
     while i < p.len() && p[i] != b'*' {
+        if items == most {
+            return None;
+        }
         match p[i] {
             b'?' | b'[' => plain = false,
             b'\\' if i + 1 < p.len() => escaped = true,
@@ -131,7 +135,7 @@ fn part(p: &[u8]) -> (Part<'_>, &[u8]) {
         }
         Cow::Owned(t)
     });
-    (Part { p, items, text }, rest)
+    Some((Part { p, items, text }, rest))
 }
 
 impl Part<'_> {
@@ -208,7 +212,9 @@ impl Part<'_> {
 /// places where one between two stars matches the first is as good as any: no star is tried again, however many there are,
 /// and a long text is looked for in one pass.
 fn m(p: &[u8], mut s: &[u8], nocase: bool, steps: &mut usize) -> bool {
-    let (first, mut rest) = part(p);
+    let Some((first, mut rest)) = part(p, s.len()) else {
+        return false;
+    };
     if !first.begins(s, nocase) {
         return false;
     }
@@ -218,7 +224,9 @@ fn m(p: &[u8], mut s: &[u8], nocase: bool, steps: &mut usize) -> bool {
     }
     loop {
         let stars = rest.iter().take_while(|c| **c == b'*').count();
-        let (next, more) = part(&rest[stars..]);
+        let Some((next, more)) = part(&rest[stars..], s.len()) else {
+            return false;
+        };
         if more.is_empty() {
             return s
                 .len()
@@ -249,6 +257,17 @@ mod tests {
         assert!(!matches(b"user:*", b"users"));
         assert!(matches(b"a\\*b", b"a*b"));
         assert!(!matches(b"a\\*b", b"axb"));
+    }
+
+    #[test]
+    fn no_more_of_a_pattern_is_read_than_may_match() {
+        // (an item of a pattern is a byte at least, and a name this short has places for three)
+        let long = [b"*".as_slice(), &vec![b'a'; 1 << 20]].concat();
+        assert!(part(&long[1..], 3).is_none());
+        assert_eq!(part(b"abc*d", 3).unwrap().1, b"*d");
+        assert!(!matches(&long, b"aaa"));
+        assert!(!matches(&long[1..], b"aaa"));
+        assert!(matches(b"aaa***", b"aaa"));
     }
 
     /// The same answers as Redis gives, for every short pattern over a few characters.

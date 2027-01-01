@@ -57,8 +57,12 @@ pub struct Node {
 }
 
 impl Node {
+    /// To connect to: an address of IPv6 stands in brackets there.
     pub fn addr(&self) -> String {
-        format!("{}:{}", self.host, self.port)
+        match self.host.contains(':') {
+            true => format!("[{}]:{}", self.host, self.port),
+            false => format!("{}:{}", self.host, self.port),
+        }
     }
 }
 
@@ -356,7 +360,9 @@ pub(crate) fn command(kv: &crate::Kv, a: &[Vec<u8>], held: Option<&mut crate::db
             }
             Reply::Array(out)
         }
-        "shards" => Reply::Array(
+        "shards" => Reply::Array({
+            // (what the others have is known to them alone)
+            let offset = |n: &Node| if n.id == v.me { kv.repl.end() } else { n.offset };
             v.shards
                 .iter()
                 .map(|s| {
@@ -374,7 +380,7 @@ pub(crate) fn command(kv: &crate::Kv, a: &[Vec<u8>], held: Option<&mut crate::db
                                 (b("ip"), b(n.host.clone())),
                                 (b("endpoint"), b(n.host.clone())),
                                 (b("role"), b(if p { "master" } else { "replica" })),
-                                (b("replication-offset"), Reply::Int(n.offset as i64)),
+                                (b("replication-offset"), Reply::Int(offset(n) as i64)),
                                 (b("health"), b("online")),
                             ])
                         })
@@ -384,8 +390,8 @@ pub(crate) fn command(kv: &crate::Kv, a: &[Vec<u8>], held: Option<&mut crate::db
                         (b("nodes"), Reply::Array(nodes)),
                     ])
                 })
-                .collect(),
-        ),
+                .collect()
+        }),
         "nodes" => {
             let mut lines = Vec::new();
             for s in &v.shards {

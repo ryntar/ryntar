@@ -90,10 +90,13 @@ pub fn set(c: &mut Ctx, a: &[Bytes]) -> Reply {
     }
     match exp {
         Exp::At(t) if t <= c.now => {
-            // already in the past: the key is gone, as Redis does it
-            c.del(key);
-            c.journal(vec![b"DEL".to_vec(), key.clone()]);
-            c.notify(note::GENERIC, "del", key);
+            // (already in the past: the key goes, if it is there)
+            if c.del(key) {
+                c.journal(vec![b"DEL".to_vec(), key.clone()]);
+                c.notify(note::GENERIC, "del", key);
+            } else {
+                c.custom_journal = true;
+            }
             return reply;
         }
         Exp::At(t) => {
@@ -183,16 +186,16 @@ pub fn getdel(c: &mut Ctx, a: &[Bytes]) -> Reply {
 
 pub fn getex(c: &mut Ctx, a: &[Bytes]) -> Reply {
     let mut exp = Exp::None;
+    // (what the time says is looked at once the key is known to be there)
+    let mut time = None;
     let mut i = 2;
     while i < a.len() {
         let o = String::from_utf8_lossy(&a[i]).to_ascii_lowercase();
         match o.as_str() {
             "persist" if matches!(exp, Exp::None) => exp = Exp::Persist,
             "ex" | "px" | "exat" | "pxat" if matches!(exp, Exp::None) && i + 1 < a.len() => {
-                exp = match exp_value(c, &o, &a[i + 1], "getex") {
-                    Ok(t) => Exp::At(t),
-                    Err(e) => return e,
-                };
+                exp = Exp::At(0);
+                time = Some((o, &a[i + 1]));
                 i += 1;
             }
             _ => return syntax(),
@@ -204,6 +207,12 @@ pub fn getex(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Ok(None) => return Reply::Nil,
         Err(e) => return e,
     };
+    if let Some((kind, t)) = time {
+        exp = match exp_value(c, &kind, t, "getex") {
+            Ok(t) => Exp::At(t),
+            Err(e) => return e,
+        };
+    }
     match exp {
         Exp::At(t) if t <= c.now => {
             c.del(&a[1]);

@@ -165,6 +165,8 @@ pub struct Aof {
     pub rewriting: AtomicBool,
     /// The last snapshot in the background failed: the next one waits a while. Taken by who starts them.
     pub rewrite_failed: AtomicBool,
+    /// The last snapshot made beside the clients failed (`INFO`).
+    pub last_failed: AtomicBool,
     /// Size of the last snapshot, for the automatic rewrite.
     pub snapshot_size: AtomicU64,
     pub last_save: AtomicU64,
@@ -654,6 +656,7 @@ impl Aof {
             done: Condvar::new(),
             rewriting: AtomicBool::new(false),
             rewrite_failed: AtomicBool::new(false),
+            last_failed: AtomicBool::new(false),
             snapshot_size: AtomicU64::new(snapshot_size),
             last_save: AtomicU64::new(now_secs()),
             failed: AtomicBool::new(false),

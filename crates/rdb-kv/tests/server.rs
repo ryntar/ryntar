@@ -95,7 +95,7 @@ fn transactions_and_watch() {
     b2.cmd(&["SET", "x", "10"]);
     a.cmd(&["MULTI"]);
     a.cmd(&["INCR", "x"]);
-    assert_eq!(a.cmd(&["EXEC"]), V::Nil);
+    assert_eq!(a.cmd(&["EXEC"]), V::NilArray);
     a.cmd(&["MULTI"]);
     assert_eq!(
         a.cmd(&["GET"]),
@@ -113,16 +113,16 @@ fn blocked_pops_are_served_in_order() {
     let s = start(None);
     let addr = s.addr;
     let first = rdb_common::thread::spawn(move || Cli::new(addr).cmd(&["BLPOP", "q", "5"]));
-    std::thread::sleep(Duration::from_millis(100));
+    until_blocked(&s, 1);
     let second = rdb_common::thread::spawn(move || Cli::new(addr).cmd(&["BLPOP", "q", "5"]));
-    std::thread::sleep(Duration::from_millis(100));
+    until_blocked(&s, 2);
     let mut c = Cli::new(addr);
     c.cmd(&["RPUSH", "q", "one"]);
     assert_eq!(first.join().unwrap(), arr(&["q", "one"]));
     c.cmd(&["RPUSH", "q", "two"]);
     assert_eq!(second.join().unwrap(), arr(&["q", "two"]));
     let t = Instant::now();
-    assert_eq!(c.cmd(&["BLPOP", "empty", "0.1"]), V::Nil);
+    assert_eq!(c.cmd(&["BLPOP", "empty", "0.1"]), V::NilArray);
     assert!(t.elapsed() >= Duration::from_millis(100));
     s.stop();
 }
@@ -183,7 +183,7 @@ fn streams_with_consumer_groups() {
     let addr = s.addr;
     let waiter =
         rdb_common::thread::spawn(move || Cli::new(addr).cmd(&["XREAD", "BLOCK", "5000", "STREAMS", "st", "$"]));
-    std::thread::sleep(Duration::from_millis(150));
+    until_blocked(&s, 1);
     c.cmd(&["XADD", "st", "5-0", "k", "new"]);
     assert_eq!(
         waiter.join().unwrap(),
@@ -396,6 +396,16 @@ fn scan_returns_every_key_once_the_cursor_ends() {
     }
     assert_eq!(seen.len(), 500);
     s.stop();
+}
+
+/// Until so many clients of this server wait.
+fn until_blocked(s: &Server, n: usize) {
+    let mut c = Cli::new(s.addr);
+    let line = format!("blocked_clients:{n}\r");
+    until(&line, || match c.cmd(&["INFO", "clients"]) {
+        V::B(t) => String::from_utf8_lossy(&t).contains(&line),
+        _ => false,
+    });
 }
 
 fn until(what: &str, mut f: impl FnMut() -> bool) {
@@ -796,7 +806,8 @@ fn shards_move_clients_and_a_proxy_routes_them() {
     // a blocked pop waits on the shard and is served by a push through the proxy
     let addr = p.addr;
     let t = rdb_common::thread::spawn(move || Cli::new(addr).cmd(&["BLPOP", "q", "5"]));
-    std::thread::sleep(Duration::from_millis(200));
+    let mine = |s: &&Server| matches!(Cli::new(s.addr).cmd(&["LLEN", "q"]), V::I(_));
+    until_blocked([&sa, &sb].into_iter().find(mine).unwrap(), 1);
     assert_eq!(cp.cmd(&["RPUSH", "q", "job"]), V::I(1));
     assert_eq!(t.join().unwrap(), arr(&["q", "job"]));
     // a message published on a shard reaches a subscriber of the proxy
@@ -880,6 +891,7 @@ fn a_primary_without_a_lease_takes_no_writes() {
     assert!(matches!(c.cmd(&["SET", "a", "2"]), V::E(_)));
     s.kv.grant(Instant::now(), ms(), long);
     assert_eq!(c.cmd(&["SET", "a", "2"]), V::S("OK".into()));
+    s.stop();
 }
 
 #[test]
@@ -902,6 +914,7 @@ fn json_documents_stay_as_shallow_as_they_can_be_read_again() {
     assert_eq!(c.cmd(&["JSON.ARRAPPEND", "j", &inner, &deep(20)]), V::A(vec![V::I(1)]));
     let V::B(d) = c.cmd(&["DUMP", "j"]) else { panic!() };
     assert!(!d.is_empty());
+    s.stop();
 }
 
 #[test]
@@ -926,8 +939,24 @@ fn every_node_answers_as_a_sentinel() {
         c.cmd(&["SENTINEL", "get-master-addr-by-name", "ryntar"]),
         arr(&["127.0.0.1", "7001"])
     );
-    assert_eq!(c.cmd(&["SENTINEL", "get-master-addr-by-name", "other"]), V::Nil);
+    assert_eq!(c.cmd(&["SENTINEL", "get-master-addr-by-name", "other"]), V::NilArray);
     assert!(matches!(c.cmd(&["SENTINEL", "replicas", "ryntar"]), V::A(r) if r.len() == 1));
+    let wrong = |n: &str| V::E(format!("ERR wrong number of arguments for 'sentinel|{n}' command"));
+    assert_eq!(c.cmd(&["SENTINEL", "MASTER"]), wrong("master"));
+    assert_eq!(c.cmd(&["SENTINEL", "PRIMARY"]), wrong("primary"));
+    let quorum = &["SENTINEL", "CKQUORUM", "ryntar"];
+    assert!(matches!(c.cmd(quorum), V::S(t) if t.starts_with("OK 2 usable")));
+    // (no majority of the masters answers this node)
+    s.kv.majority.store(false, std::sync::atomic::Ordering::Relaxed);
+    assert!(matches!(c.cmd(quorum), V::E(t) if t.starts_with("NOQUORUM 2 usable")));
+    for name in [
+        "SENTINEL", "MEMORY", "PUBSUB", "COMMAND", "SLOWLOG", "CONFIG", "CLIENT", "SCRIPT",
+    ] {
+        let V::A(lines) = c.cmd(&[name, "HELP"]) else {
+            panic!("{name}")
+        };
+        assert!(lines.len() > 2, "{name}");
+    }
     let mut sub = Cli::new(s.addr);
     sub.cmd(&["SUBSCRIBE", "+switch-master"]);
     std::thread::sleep(Duration::from_millis(100));
@@ -943,6 +972,7 @@ fn every_node_answers_as_a_sentinel() {
         sub.read(),
         arr(&["message", "+switch-master", "ryntar 127.0.0.1 7001 127.0.0.1 7002"])
     );
+    s.stop();
 }
 
 #[test]
@@ -1094,7 +1124,7 @@ fn restore_takes_only_what_dump_writes_and_keeps_the_old_value_otherwise() {
 fn users_who_may_only_read_and_clients_not_signed_in() {
     let s = Server::start(Config {
         addr: "127.0.0.1:0".into(),
-        auth: Some(Arc::new(|u: &str, p: &str| (p == "secret").then_some(u == "writer"))),
+        auth: Some(Arc::new(|u: &str, p: &str| (p == "secret").then_some(u != "reader"))),
         ..Default::default()
     })
     .unwrap();
@@ -1123,6 +1153,40 @@ fn users_who_may_only_read_and_clients_not_signed_in() {
     c.cmd(&["MULTI"]);
     assert!(matches!(c.cmd(&["SET", "a", "1"]), V::E(e) if e.starts_with("NOPERM")));
     assert!(matches!(c.cmd(&["EXEC"]), V::E(e) if e.starts_with("EXECABORT")));
+    // what nodes tell each other is for the user of the cluster alone
+    let of_nodes = [
+        &["RYNTAR.MIGRATE", "127.0.0.1:1", "0", "1"][..],
+        &["RYNTAR.DROPSLOTS", "0", "1"],
+        &["RYNTAR.CLEARSLOTS", "0", "1"],
+        &["RYNTAR.UNBLOCK", "0", "1"],
+        &["RYNTAR.IMPORTING", "x"],
+        &["RYNTAR.SETTLE"],
+        &["RYNTAR.REINDEX", "0", "i", "a"],
+        &["RYNTAR.PUBLISH", "c", "m"],
+        &["RYNTAR.META", "k", "v"],
+        &["RYNTAR.UNMETA", "k"],
+        &["RYNTAR.XNEW", "k"],
+        &["RYNTAR.SYNC", "x", "0"],
+    ];
+    *s.kv.cluster_auth.lock().unwrap() = Some(("nodes".into(), "secret".into()));
+    let closed =
+        |v: V| matches!(v, V::E(e) if ["NOAUTH", "NOPERM", "ERR unknown command"].iter().any(|w| e.starts_with(w)));
+    for who in [None, Some("reader"), Some("writer")] {
+        let mut c = Cli::new(s.addr);
+        if let Some(who) = who {
+            assert_eq!(c.cmd(&["AUTH", who, "secret"]), V::S("OK".into()));
+        }
+        for a in of_nodes {
+            assert!(closed(c.cmd(a)), "{who:?} {a:?}");
+        }
+    }
+    let mut c = Cli::new(s.addr);
+    c.cmd(&["AUTH", "nodes", "secret"]);
+    for a in &of_nodes[..8] {
+        assert!(!closed(c.cmd(a)), "{a:?}");
+    }
+    c.send(&["RYNTAR.SYNC", "x", "0"]);
+    assert!(!c.line().starts_with('-'));
     // before AUTH: ten arguments of 16 KB, as Redis allows
     let mut c = Cli::new(s.addr);
     c.raw(b"*11\r\n");
@@ -1176,7 +1240,7 @@ fn nothing_comes_between_the_commands_of_a_transaction() {
     c.cmd(&["MULTI"]);
     c.cmd(&["EVAL", "return redis.call('SET','never','1')", "1", "never"]);
     std::thread::sleep(Duration::from_millis(20));
-    assert_eq!(c.cmd(&["EXEC"]), V::Nil);
+    assert_eq!(c.cmd(&["EXEC"]), V::NilArray);
     assert_eq!(c.cmd(&["EXISTS", "never"]), V::I(0));
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     other.join().unwrap();
@@ -1196,11 +1260,25 @@ fn blocked_clients_wake_for_their_own_keys() {
         "the clients to block",
         || matches!(c.cmd(&["INFO", "clients"]), V::B(v) if String::from_utf8_lossy(&v).contains("blocked_clients:50")),
     );
-    let t0 = Instant::now();
+    let tries = |c: &mut Cli| match c.cmd(&["INFO", "stats"]) {
+        V::B(t) => {
+            let t = String::from_utf8(t).unwrap();
+            let n = t.lines().find_map(|l| l.strip_prefix("keyspace_misses:")).unwrap();
+            n.trim().parse::<usize>().unwrap()
+        }
+        o => panic!("{o:?}"),
+    };
+    // (each tries once more after it began to wait)
+    std::thread::sleep(Duration::from_millis(200));
+    let before = tries(&mut c);
     for i in 0..2000 {
         c.cmd(&["SET", "other", &i.to_string()]);
     }
-    assert!(t0.elapsed() < secs(20), "{:?}", t0.elapsed());
+    let more = tries(&mut c) - before;
+    assert!(
+        more < 100,
+        "the waiting clients looked {more} times for what nobody wrote"
+    );
     for (i, w) in waiting.iter_mut().enumerate() {
         let k = format!("q{i}");
         assert_eq!(c.cmd(&["RPUSH", &k, "x"]), V::I(1));
@@ -1299,6 +1377,23 @@ fn small_commands_cannot_make_large_replies() {
         v => panic!("{v:?}"),
     }
     run(&times(&["XGROUP", "CREATE", "x", "g", "0"], &[], 0));
+    let words = |a: &[&str]| a.iter().map(|w| w.as_bytes().to_vec()).collect::<Vec<_>>();
+    let ask = words(&["XREADGROUP", "GROUP", "g", "me", "STREAMS", "x", ">"]);
+    let some = match s.kv.call_part(ask, 2 * big.len() + 1000) {
+        rdb_kv::resp::Reply::Array(v) => match &v[0] {
+            rdb_kv::resp::Reply::Array(x) => match &x[1] {
+                rdb_kv::resp::Reply::Array(entries) => entries.len() as i64,
+                r => panic!("{} bytes", r.mem()),
+            },
+            r => panic!("{} bytes", r.mem()),
+        },
+        r => panic!("{} bytes", r.mem()),
+    };
+    assert!((1..3).contains(&some), "{some}");
+    match run(&times(&["XPENDING", "x", "g"], &[], 0)) {
+        V::A(v) => assert_eq!(v[0], V::I(some)),
+        v => panic!("{v:?}"),
+    }
     let who = "c".repeat(100_000);
     for i in 0..3 {
         run(&times(&["XADD", "y", "*", "n", &i.to_string()], &[], 0));
@@ -1465,9 +1560,20 @@ fn hostile_searches_get_errors() {
         let a = long(&["FT.CREATE", "w", list, &n.to_string()], &word, n, &schema);
         assert!(matches!(run(a), V::E(e) if e.contains("limited")), "{list}");
     }
+    // (a list that is gone through for each of the documents takes more than the time of a query)
+    run([
+        "EVAL",
+        "for i = 1, 5000 do redis.call('HSET', 'd:many' .. i, 't', 'hello') end",
+        "0",
+    ]
+    .map(String::from)
+    .to_vec());
     let n = 200_000;
     let a = long(&["FT.SEARCH", "i", "hello", "INFIELDS", &n.to_string()], &word, n, &[]);
     assert_eq!(run(a), V::A(vec![V::I(0)]));
+    run(["EVAL", "for i = 1, 5000 do redis.call('DEL', 'd:many' .. i) end", "0"]
+        .map(String::from)
+        .to_vec());
     let range = |_| ["FILTER", "n", "0", "9"].map(String::from).to_vec();
     assert!(matches!(run(long(&["FT.SEARCH", "i", "hello"], &range, 5000, &[])), V::E(e) if e.contains("too complex")));
     assert!(matches!(run(long(&["FT.SEARCH", "i", "hello", "NOCONTENT"], &range, 3, &[])), V::A(a) if a.len() == 3));
@@ -1661,7 +1767,7 @@ fn a_watched_key_that_comes_and_goes_stops_the_transaction() {
         between.iter().for_each(|c| drop(o.cmd(c)));
         a.cmd(&["MULTI"]);
         a.cmd(&["PING"]);
-        a.cmd(&["EXEC"]) != V::Nil
+        a.cmd(&["EXEC"]) != V::NilArray
     };
     let mut exec = |before: &[&[&str]], between: &[&[&str]]| exec_after(15, before, between);
     assert!(exec(&[], &[]));
@@ -2094,7 +2200,7 @@ fn a_group_may_have_the_name_of_an_option_and_a_quiet_wait_changes_nothing() {
     assert!(matches!(t.join().unwrap(), V::A(l) if l.len() == 1));
     // (a new consumer is a change, even when there is nothing for it)
     let x = c.cmd(&["XREADGROUP", "GROUP", "streams", "c2", "STREAMS", "s", ">"]);
-    assert_eq!(x, V::Nil);
+    assert_eq!(x, V::NilArray);
     assert!(matches!(c.cmd(&["XINFO", "CONSUMERS", "s", "streams"]), V::A(l) if l.len() == 2));
     s.stop();
 }
@@ -2120,7 +2226,7 @@ fn a_watched_key_is_checked_where_the_first_command_runs() {
     c.cmd(&["MULTI"]);
     c.cmd(&["INFO", "server"]);
     c.cmd(&["SET", "w1", "mine"]);
-    assert_eq!(c.cmd(&["EXEC"]), V::Nil);
+    assert_eq!(c.cmd(&["EXEC"]), V::NilArray);
     assert_eq!(c.cmd(&["GET", "w1"]), b("theirs"));
     s.stop();
 }
@@ -2209,8 +2315,7 @@ fn a_proxy_follows_the_shard_and_finds_the_script_to_kill() {
         .unwrap();
     let addr = p.addr;
     let t = rdb_common::thread::spawn(move || Cli::new(addr).cmd(&["EVAL", "while true do end", "1", &key]));
-    std::thread::sleep(Duration::from_millis(300));
-    assert_eq!(c.cmd(&["SCRIPT", "KILL"]), V::S("OK".into()));
+    until("the script to run", || c.cmd(&["SCRIPT", "KILL"]) == V::S("OK".into()));
     assert!(matches!(t.join().unwrap(), V::E(_)));
     assert!(matches!(c.cmd(&["SCRIPT", "KILL"]), V::E(e) if e.starts_with("NOTBUSY")));
     for s in [sa, sb, p] {
@@ -2300,7 +2405,7 @@ fn a_transaction_of_a_proxy_knows_what_was_watched() {
         c.cmd(&["UNWATCH"]);
         assert_eq!(c.cmd(&["WATCH", "bar"]), ok());
         o.cmd(&["SET", "bar", "1"]);
-        assert_eq!(run(&mut c, cmd), V::Nil, "{cmd:?}");
+        assert_eq!(run(&mut c, cmd), V::NilArray, "{cmd:?}");
         // (nothing is watched any more)
         o.cmd(&["SET", "bar", "1"]);
         assert!(matches!(run(&mut c, cmd), V::A(_)), "{cmd:?}");
@@ -2319,7 +2424,7 @@ fn a_transaction_of_a_proxy_knows_what_was_watched() {
     for (s, me) in [(&sa, "a"), (&sb, "b"), (&p, "p")] {
         s.kv.set_cluster(Some(view(me, 5000)));
     }
-    assert_eq!(run(&mut c, &["SET", "bar", "6"]), V::Nil);
+    assert_eq!(run(&mut c, &["SET", "bar", "6"]), V::NilArray);
     assert_eq!(c.cmd(&["GET", "bar"]), V::Nil);
     for s in [sa, sb, p] {
         s.stop();
@@ -2477,18 +2582,26 @@ fn a_long_index_answers_where_there_is_no_room_to_keep_it() {
         assert!(s.kv.used_memory() <= max);
     }
     // writes and another index go on while it is built
-    rdb_common::thread::scope(|t| {
-        let long = t.spawn(|| {
-            let mut c = Cli::new(s.addr);
-            for _ in 0..3 {
-                found(&mut c, "i", many as i64);
+    let mut go_on = || {
+        rdb_common::thread::scope(|t| {
+            let (t0, mut longest) = (Instant::now(), Duration::ZERO);
+            let long = t.spawn(|| {
+                let mut c = Cli::new(s.addr);
+                for _ in 0..3 {
+                    found(&mut c, "i", many as i64);
+                }
+            });
+            while !long.is_finished() {
+                let t1 = Instant::now();
+                assert_eq!(c.cmd(&["SET", "x", "2"]), V::S("OK".into()));
+                longest = longest.max(t1.elapsed());
+                found(&mut c, "j", 400);
             }
-        });
-        while !long.is_finished() {
-            assert_eq!(c.cmd(&["SET", "x", "2"]), V::S("OK".into()));
-            found(&mut c, "j", 400);
-        }
-    });
+            // (one that waited for a build to end waited for a third of them all)
+            longest < t0.elapsed() / 5
+        })
+    };
+    assert!((0..5).any(|_| go_on()), "a write waits until an index is built");
     s.stop();
 }
 
@@ -2997,7 +3110,6 @@ fn large_integers_random_members_and_sources_named_twice() {
 }
 
 /// A client that waits, has sent more, and goes away takes nothing.
-#[cfg(target_os = "linux")]
 #[test]
 fn a_waiting_client_that_went_away_takes_nothing() {
     let s = start(None);
@@ -3176,6 +3288,27 @@ fn names_in_groups_are_counted_and_cut_histories_are_left_out() {
     assert!(used(&mut c) > before + 100_000);
     c.cmd(&["XGROUP", "DELCONSUMER", "s", "g", &name]);
     assert!(used(&mut c) <= before + 200);
+    // (the history of two streams, of which the first fills the reply: the second is not there, which is not the same as
+    // being there with nothing left)
+    let long = "x".repeat(100_000);
+    for k in ["h1", "h2"] {
+        c.cmd(&["XGROUP", "CREATE", k, "g", "0", "MKSTREAM"]);
+        for _ in 0..3 {
+            c.cmd(&["XADD", k, "*", "f", &long]);
+        }
+        c.cmd(&["XREADGROUP", "GROUP", "g", "me", "STREAMS", k, ">"]);
+    }
+    let history = |most: usize| {
+        let ask = ["XREADGROUP", "GROUP", "g", "me", "STREAMS", "h1", "h2", "0", "0"];
+        match s
+            .kv
+            .call_part(ask.iter().map(|w| w.as_bytes().to_vec()).collect(), most)
+        {
+            rdb_kv::resp::Reply::Array(v) => v.len(),
+            r => panic!("{} bytes", r.mem()),
+        }
+    };
+    assert_eq!((history(250_000), history(10_000_000)), (1, 2));
     c.cmd(&["CONFIG", "SET", "maxmemory", "1"]);
     assert!(matches!(c.cmd(&["XGROUP", "CREATECONSUMER", "s", "g", "x"]), V::E(e) if e.starts_with("OOM")));
     assert_eq!(c.cmd(&["XGROUP", "DESTROY", "s", "g"]), V::I(1));
@@ -3264,6 +3397,7 @@ fn small_findings_answer_as_redis() {
     };
     let list = String::from_utf8(list).unwrap();
     assert!(!list.contains("forged") && list.contains("cmd=unknown"), "{list}");
+    s.stop();
 }
 
 /// A write that finds nothing to change gives the key no new version: a transaction of a client that watches it runs.
@@ -3344,7 +3478,7 @@ fn a_write_that_changes_nothing_is_no_write() {
         assert_eq!(c.cmd(cmd), want, "{cmd:?}");
         w.cmd(&["MULTI"]);
         w.cmd(&["PING"]);
-        assert_eq!(w.cmd(&["EXEC"]), V::Nil, "{cmd:?}");
+        assert_eq!(w.cmd(&["EXEC"]), V::NilArray, "{cmd:?}");
     }
     assert_eq!(c.cmd(&["SADD", "str", "m"]), c.cmd(&["HDEL", "str", "m"]));
     s.stop();
@@ -3586,7 +3720,6 @@ fn a_transaction_is_one_piece() {
             &["CONFIG", "GET", "hz"],
             &["SCRIPT", "EXISTS", "x"],
             &["LASTSAVE"],
-            &["BGSAVE"],
             &["UNWATCH"],
             &["CLUSTER", "COUNTKEYSINSLOT", "1"],
             &["AUTH", "x"],
@@ -3601,9 +3734,8 @@ fn a_transaction_is_one_piece() {
     assert!(matches!((&r[2], &r[3]), (V::I(n), V::Nil) if *n > 0), "{r:?}");
     assert_eq!((&r[4], &r[5]), (&b("l"), &V::I(2)));
     assert_eq!((&r[6], &r[7]), (&V::S("OK".into()), &arr(&["hz", "11"])));
-    assert_eq!(r[10], V::S("Background saving scheduled".into()));
-    assert!(matches!(&r[13], V::E(e) if e.starts_with("ERR AUTH")), "{r:?}");
-    assert_eq!(r[15], V::I(3));
+    assert!(matches!(&r[12], V::E(e) if e.starts_with("ERR AUTH")), "{r:?}");
+    assert_eq!(r[14], V::I(3));
     s.stop();
     let mut times = 0;
     for f in std::fs::read_dir(&dir).unwrap().flatten() {
@@ -3612,10 +3744,17 @@ fn a_transaction_is_one_piece() {
             times += b.windows(11).filter(|w| w == b"$5\r\nMULTI\r\n").count();
         }
     }
-    assert!(times <= 1, "{times} records of one transaction");
+    assert_eq!(times, 1, "records of one transaction");
     let s = start(Some(dir.clone()));
     let mut c = Cli::new(s.addr);
     assert_eq!(c.cmd(&["FCALL", "f", "0"]), V::I(4));
+    // (a snapshot begins after it)
+    let r = exec(&mut c, &[&["BGSAVE"], &["SET", "saved", "1"]]);
+    assert_eq!(r[0], V::S("Background saving scheduled".into()));
+    until("the snapshot to end", || match c.cmd(&["INFO", "persistence"]) {
+        V::B(t) => String::from_utf8_lossy(&t).contains("rdb_bgsave_in_progress:0\r"),
+        _ => false,
+    });
     // (the watched keys are looked at before anything runs)
     c.cmd(&["CONFIG", "SET", "hz", "10"]);
     c.cmd(&["WATCH", "k"]);
@@ -3623,7 +3762,7 @@ fn a_transaction_is_one_piece() {
     c.cmd(&["MULTI"]);
     c.cmd(&["CONFIG", "SET", "hz", "12"]);
     c.cmd(&["SET", "k", "1"]);
-    assert_eq!(c.cmd(&["EXEC"]), V::Nil);
+    assert_eq!(c.cmd(&["EXEC"]), V::NilArray);
     assert_eq!(c.cmd(&["CONFIG", "GET", "hz"]), arr(&["hz", "10"]));
     // (subscriptions begin with the reply)
     let r = exec(
@@ -3856,7 +3995,7 @@ fn commands_that_name_very_many_things_take_time_by_their_number() {
     ask.extend(keys.iter().map(String::as_str));
     ask.extend(std::iter::repeat_n(">", keys.len()));
     let t1 = std::time::Instant::now();
-    assert_eq!(c.cmd(&ask), V::Nil);
+    assert_eq!(c.cmd(&ask), V::NilArray);
     assert!(t1.elapsed() < secs(4), "{:?}", t1.elapsed());
     c.cmd(&["XADD", "k0", "1-1", "a", "1"]);
     // (a stream that is named again is read again: the second time there is nothing new)
@@ -3864,6 +4003,7 @@ fn commands_that_name_very_many_things_take_time_by_their_number() {
     ask.extend(std::iter::repeat_n("k0", 1000));
     ask.extend(std::iter::repeat_n(">", 1000));
     assert!(matches!(c.cmd(&ask), V::A(a) if a.len() == 1));
+    s.stop();
 }
 
 /// Any client may name any other as the one to be told: one that has not subscribed took it for an answer.
@@ -3892,7 +4032,8 @@ fn a_client_that_has_not_subscribed_is_told_of_no_keys() {
 /// The ids of deleted entries are given again: the nodes of the stream stay in order, and a trim takes the oldest.
 #[test]
 fn a_stream_set_back_is_trimmed_from_its_start() {
-    let s = start(None);
+    let dir = tmpdir("set-back");
+    let s = start(Some(dir.clone()));
     let mut c = Cli::new(s.addr);
     for i in 1..=100 {
         c.cmd(&["XADD", "s", &format!("1-{i}"), "a", "b"]);
@@ -3900,8 +4041,17 @@ fn a_stream_set_back_is_trimmed_from_its_start() {
     for i in 51..=100 {
         c.cmd(&["XDEL", "s", &format!("1-{i}")]);
     }
-    let ok = V::S("OK".into());
-    assert_eq!(c.cmd(&["XSETID", "s", "1-50", "MAXDELETEDID", "0-0"]), ok);
+    let back = ["XSETID", "s", "1-50", "MAXDELETEDID", "0-0"];
+    assert!(matches!(c.cmd(&back), V::E(e) if e.contains("smaller than current max_deleted_entry_id")));
+    // (older versions took it, and have it in their journals)
+    s.stop();
+    let mut record = format!("*{}\r\n", back.len());
+    back.iter().for_each(|w| record += &format!("${}\r\n{w}\r\n", w.len()));
+    let journal = dir.join("journal.1.resp");
+    let mut file = std::fs::OpenOptions::new().append(true).open(journal).unwrap();
+    std::io::Write::write_all(&mut file, record.as_bytes()).unwrap();
+    let s = start(Some(dir.clone()));
+    let mut c = Cli::new(s.addr);
     for i in 51..=60 {
         c.cmd(&["XADD", "s", &format!("1-{i}"), "a", "b"]);
     }
@@ -3913,6 +4063,7 @@ fn a_stream_set_back_is_trimmed_from_its_start() {
     let V::A(first) = &first[0] else { panic!() };
     assert_eq!(first[0], b("1-21"));
     s.stop();
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// What one more made of the greatest numbers was refused when the records were read: the server did not have its keys.
@@ -4223,6 +4374,30 @@ fn what_has_begun_to_write_goes_on() {
     s.stop();
 }
 
+/// A key that had another type for a moment is no error for who waits, and hides none of the keys beside it.
+#[test]
+fn a_key_of_another_type_for_a_moment_wakes_nobody() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    for round in 0..200 {
+        let mut z = Cli::new(s.addr);
+        z.send(&["BZMPOP", "0", "2", "a", "b", "MIN"]);
+        until("the client waits", || match c.cmd(&["INFO", "clients"]) {
+            V::B(t) => String::from_utf8(t).unwrap().contains("blocked_clients:1\r"),
+            _ => false,
+        });
+        c.cmd(&["RPUSH", "a", "x"]);
+        if round % 2 == 0 {
+            c.cmd(&["DEL", "a"]);
+        }
+        c.cmd(&["ZADD", "b", "1", "m"]);
+        let m = V::A(vec![b("m"), b("1")]);
+        assert_eq!(z.read(), V::A(vec![b("b"), V::A(vec![m])]), "{round}");
+        c.cmd(&["DEL", "a"]);
+    }
+    s.stop();
+}
+
 /// A write wakes whoever waits for its key, and costs what that key does, however many others the client names.
 #[test]
 fn a_reader_of_many_keys_looks_at_those_that_were_written() {
@@ -4351,5 +4526,75 @@ fn searches_return_what_is_not_in_the_schema() {
         ask("j", &["FT.AGGREGATE", "LOAD", "3", "@b", "as", "aa"]),
         arr(&["aa", "5"])
     );
+    s.stop();
+}
+
+/// A shard that closed the connections of a proxy is connected to again: no command is lost for it.
+#[test]
+fn a_proxy_finds_out_that_a_shard_has_closed() {
+    let (sa, sb, p, _) = proxied();
+    let (ok, mut c) = (V::S("OK".into()), Cli::new(p.addr));
+    for round in 0..3 {
+        assert_eq!(c.cmd(&["SET", "bar", "1"]), ok, "{round}");
+        Cli::new(sa.addr).cmd(&["CLIENT", "KILL", "TYPE", "normal"]);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // what is for every shard is no part of a transaction of one
+    c.cmd(&["MULTI"]);
+    for cmd in [
+        &["SCRIPT", "LOAD", "return 1"][..],
+        &["SCRIPT", "FLUSH"],
+        &["FUNCTION", "FLUSH"],
+    ] {
+        assert!(
+            matches!(c.cmd(cmd), V::E(e) if e.contains("inside a transaction")),
+            "{cmd:?}"
+        );
+    }
+    assert!(matches!(c.cmd(&["EXEC"]), V::E(e) if e.starts_with("EXECABORT")));
+    // flags of scripts about the slots ("bar" is on a)
+    let mut c = Cli::new(sa.addr);
+    let run = |c: &mut Cli, flags: &str| {
+        let code = format!("#!lua{flags}\nreturn {{redis.call('GET', 'bar'), redis.call('GET', 'a{{bar}}2')}}");
+        c.cmd(&["EVAL", &code, "1", "bar"])
+    };
+    assert!(matches!(run(&mut c, ""), V::A(_)));
+    assert!(matches!(run(&mut c, " flags=no-cluster"), V::E(e) if e.contains("no-cluster")));
+    for s in [sa, sb, p] {
+        s.stop();
+    }
+}
+
+/// A function that is replaced while it is called runs with the flags of the code that runs.
+#[test]
+fn a_function_runs_with_its_own_flags() {
+    let s = start(None);
+    let (mut c, addr) = (Cli::new(s.addr), s.addr);
+    let lib = |flags: &str, code: &str| {
+        format!("#!lua name=l\nredis.register_function{{function_name='f', callback=function(k) return {code} end, flags={{{flags}}}}}")
+    };
+    let (reads, writes) = (
+        lib("'no-writes'", "redis.call('GET', k[1])"),
+        lib("", "redis.call('SET', k[1], '1')"),
+    );
+    let load = |c: &mut Cli, code: &str| assert_eq!(c.cmd(&["FUNCTION", "LOAD", "REPLACE", code]), b("l"));
+    load(&mut c, &reads);
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    rdb_common::thread::scope(|t| {
+        for _ in 0..3 {
+            t.spawn(|| {
+                let mut c = Cli::new(addr);
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let r = c.cmd(&["FCALL", "f", "1", "k"]);
+                    assert!(!matches!(r, V::E(_)), "{r:?}");
+                }
+            });
+        }
+        for _ in 0..200 {
+            load(&mut c, &writes);
+            load(&mut c, &reads);
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
     s.stop();
 }

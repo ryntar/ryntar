@@ -48,6 +48,36 @@ pub struct Counts {
     pub calls: std::sync::atomic::AtomicU64,
     pub usec: std::sync::atomic::AtomicU64,
     pub failed: std::sync::atomic::AtomicU64,
+    /// Refused before it ran.
+    pub rejected: std::sync::atomic::AtomicU64,
+}
+
+impl Counts {
+    /// Notes that the command ran, for this long.
+    pub fn ran(&self, r: &Reply, took: std::time::Duration) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.calls.fetch_add(1, Relaxed);
+        self.usec.fetch_add(took.as_micros() as u64, Relaxed);
+        if r.is_err() {
+            self.failed.fetch_add(1, Relaxed);
+        }
+    }
+
+    pub fn reset(&self) {
+        for c in [&self.calls, &self.usec, &self.failed, &self.rejected] {
+            c.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    pub const fn new() -> Counts {
+        use std::sync::atomic::AtomicU64;
+        Counts {
+            calls: AtomicU64::new(0),
+            usec: AtomicU64::new(0),
+            failed: AtomicU64::new(0),
+            rejected: AtomicU64::new(0),
+        }
+    }
 }
 
 pub struct Spec {
@@ -213,6 +243,11 @@ impl Room {
     pub(crate) fn take(&mut self, bytes: usize) -> Result<(), Reply> {
         self.left = self.left.checked_sub(bytes).ok_or_else(too_large)?;
         Ok(())
+    }
+
+    /// Nothing more fits.
+    pub(crate) fn spend(&mut self) {
+        self.left = 0;
     }
 
     /// Room for `n` strings with `bytes` in all: asked for before the first of them is copied.

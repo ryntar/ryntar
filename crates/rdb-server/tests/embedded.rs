@@ -1161,6 +1161,109 @@ fn the_kv_module_speaks_redis_and_feeds_the_search() {
     server.shutdown().unwrap();
 }
 
+/// What is declared, and the ids of documents that keys and entries make.
+#[test]
+fn kv_declarations_and_ids_of_documents() {
+    let _one = alone();
+    let dir = Dir::new("kv-declared");
+    let mut cfg = Config {
+        credentials: vec![credential("watcher", Role::Monitor), credential("root", Role::Admin)],
+        ..config(&dir.0)
+    };
+    cfg.kv = Some(rdb_server::KvConfig {
+        addr: "127.0.0.1:0".into(),
+        ..Default::default()
+    });
+    let server = Server::builder(cfg).start().unwrap();
+    let mut c = std::net::TcpStream::connect(server.kv_addr().unwrap()).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let root = |method: &str, path: &str, body: &str| call(&server, Some("root"), method, path, body);
+    // who only watches reads no keys over HTTP, and none here
+    assert_eq!(call(&server, Some("watcher"), "GET", "/_kv/a", "").0, 403);
+    assert!(resp(&mut c, &["AUTH", "watcher", "secret"]).starts_with("-WRONGPASS"));
+    assert_eq!(resp(&mut c, &["AUTH", "root", "secret"]), "+OK\r\n");
+    // the names of the endpoints are no keys
+    for (method, path) in [
+        ("PUT", "/_kv/_index"),
+        ("DELETE", "/_kv/_shards"),
+        ("GET", "/_kv/_command"),
+        ("POST", "/_kv/_sink"),
+    ] {
+        assert_eq!(root(method, path, "x").0, 405, "{method} {path}");
+    }
+    assert_eq!(raw(&server, Some("root"), "HEAD", "/_kv/_index", "").0, 200);
+    assert_eq!(resp(&mut c, &["DBSIZE"]), ":0\r\n");
+    // names that are not UTF-8 look the same in JSON: none of their values is lost
+    let h = "return redis.call('HSET', 'h', '\\255', '1', '\\254', '2')";
+    assert_eq!(resp(&mut c, &["EVAL", h, "0"]), ":2\r\n");
+    let r = root("POST", "/_kv/_command", r#"["HGETALL","h"]"#).1;
+    assert_eq!(r["result"], json!([["\u{fffd}", "1"], ["\u{fffd}", "2"]]));
+    resp(&mut c, &["HSET", "plain", "a", "1"]);
+    let r = root("POST", "/_kv/_command", r#"["HGETALL","plain"]"#).1;
+    assert_eq!(r["result"], json!({"a": "1"}));
+    // nor is such a key the id of a document: of two one would hide the other
+    let keys = "for _, k in ipairs({'u:\\255', 'u:\\254', 'u:1'}) do redis.call('HSET', k, 'a', '1') end return 1";
+    assert_eq!(resp(&mut c, &["EVAL", keys, "0"]), ":1\r\n");
+    let (st, r) = root("PUT", "/_kv/_index/u", r#"{"prefix":"u:"}"#);
+    assert_eq!((st, &r["indexed"], &r["refused"]), (200, &json!(1), &json!(2)), "{r}");
+    assert_eq!(resp(&mut c, &["EVAL", keys, "0"]), ":1\r\n");
+    resp(&mut c, &["HSET", "u:2", "a", "1"]);
+    let until = |path: &str, want: u64| {
+        let t0 = Instant::now();
+        loop {
+            root("POST", &format!("/{path}/_refresh"), "");
+            let n = root("GET", &format!("/{path}/_count"), "").1["count"].clone();
+            if n == json!(want) {
+                break;
+            }
+            assert!(t0.elapsed() < Duration::from_secs(20), "{path}: {n}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    until("u", 2);
+    // another prefix would leave the documents of the first for ever
+    assert_eq!(root("PUT", "/_kv/_index/u", r#"{"prefix":"v:"}"#).0, 400);
+    assert_eq!(root("PUT", "/_kv/_index/u", r#"{"prefix":"u:"}"#).0, 200);
+    // a declaration is a write: none where those are refused
+    resp(&mut c, &["CONFIG", "SET", "min-replicas-to-write", "1"]);
+    let sink = r#"{"stream":"s","index":"i"}"#;
+    let refused = [
+        root("PUT", "/_kv/_index/w", r#"{"prefix":"w:"}"#).0,
+        root("DELETE", "/_kv/_index/u", "").0,
+        root("PUT", "/_kv/_sink/w", sink).0,
+        root("DELETE", "/_kv/_sink/w", "").0,
+    ];
+    resp(&mut c, &["CONFIG", "SET", "min-replicas-to-write", "0"]);
+    assert_eq!(refused, [503; 4]);
+    assert_eq!(root("GET", "/_kv/_index", "").1, json!([{"name": "u", "prefix": "u:"}]));
+    // sinks that are declared at once for one index: neither takes the ids of the other
+    rdb_common::thread::scope(|s| {
+        for k in 0..8 {
+            let body = format!(r#"{{"stream":"s{k}","index":"many"}}"#);
+            s.spawn(move || assert_eq!(root("PUT", &format!("/_kv/_sink/s{k}"), &body).0, 200));
+        }
+    });
+    for k in 0..8 {
+        resp(&mut c, &["XADD", &format!("s{k}"), "5-5", "f", "v"]);
+    }
+    until("many", 8);
+    // an entry that is never taken is acknowledged with its error beside it, and a long one leaves its fields behind
+    let typed = r#"{"mappings":{"properties":{"n":{"type":"long"}}}}"#;
+    assert_eq!(root("PUT", "/typed", typed).0, 200);
+    assert_eq!(root("PUT", "/_kv/_sink/t", r#"{"stream":"t","index":"typed"}"#).0, 200);
+    resp(&mut c, &["XADD", "t", "1-1", "n", "no"]);
+    resp(&mut c, &["XADD", "t", "1-2", "n", &"x".repeat(100_000)]);
+    resp(&mut c, &["XADD", "t", "1-3", "n", "5"]);
+    until("typed", 1);
+    assert_eq!(resp(&mut c, &["XLEN", "{t}:failed:t"]), ":2\r\n");
+    assert!(resp(&mut c, &["XPENDING", "t", "ryntar-sink-t"]).starts_with("*4\r\n:0\r\n"));
+    let r = root("POST", "/_kv/_command", r#"["XRANGE","{t}:failed:t","-","+"]"#).1;
+    let fields = |k: usize| r["result"][k][1].as_array().unwrap().len();
+    assert_eq!((fields(0), fields(1)), (8, 6), "{}", r.to_string().len());
+    drop(c);
+    server.shutdown().unwrap();
+}
+
 /// Bulks that create indices, beside refreshes of several indices: nothing may wait for ever.
 #[test]
 fn bulks_and_refreshes_side_by_side() {

@@ -97,10 +97,7 @@ struct Parsed {
 
 /// `numkeys key... [WEIGHTS w...] [AGGREGATE SUM|MIN|MAX] [WITHSCORES]` from `a[at]` on.
 fn parse(a: &[Bytes], at: usize, op: Op, store: bool, name: &str) -> Result<Parsed, Reply> {
-    let n = match int(&a[at]) {
-        Ok(n) => n,
-        Err(_) => return Err(Reply::err("ERR numkeys should be greater than 0")),
-    };
+    let n = int(&a[at])?;
     if n < 1 {
         return Err(Reply::err(format!(
             "ERR at least 1 input key is needed for '{name}' command"
@@ -373,7 +370,7 @@ pub fn zintercard(c: &mut Ctx, a: &[Bytes]) -> Reply {
     let n = match int(&a[1]) {
         Ok(n) if n >= 1 => n as usize,
         Ok(_) => return Reply::err("ERR at least 1 input key is needed for 'zintercard' command"),
-        Err(_) => return Reply::err("ERR numkeys should be greater than 0"),
+        Err(e) => return e,
     };
     if 2 + n > a.len() {
         return syntax();

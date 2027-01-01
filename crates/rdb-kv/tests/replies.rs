@@ -69,6 +69,31 @@ fn no_reply_is_larger_than_the_limit() {
     }
     assert!(matches!(c.cmd(&["LPOP", "l", "10"]), V::A(v) if v.len() == 10));
     assert!(matches!(c.cmd(&["HKEYS", "h"]), V::A(v) if v.len() == 20));
+    // (an entry that is longer than all there is room for comes alone)
+    for x in [17, 1, 1] {
+        c.cmd(&["XADD", "x", "*", "f", &"x".repeat(x << 20)]);
+    }
+    c.cmd(&["XGROUP", "CREATE", "x", "g", "0"]);
+    for ask in ["XREAD STREAMS x 0", "XREADGROUP GROUP g a STREAMS x >"] {
+        let V::A(of) = c.cmd(&ask.split(' ').collect::<Vec<_>>()) else {
+            panic!("{ask}")
+        };
+        assert!(
+            matches!(&of[0], V::A(x) if matches!(&x[1], V::A(entries) if entries.len() == 1)),
+            "{ask}"
+        );
+    }
+    // (consumers with long names, and nothing read)
+    c.cmd(&["XGROUP", "CREATE", "c", "g", "0", "MKSTREAM"]);
+    for i in 0..20 {
+        c.cmd(&["XGROUP", "CREATECONSUMER", "c", "g", &long(i)]);
+    }
+    let got = c.cmd(&["XINFO", "STREAM", "c", "FULL"]);
+    assert!(
+        got == want,
+        "{}",
+        format!("{got:?}").chars().take(200).collect::<String>()
+    );
     // (what is stored is no reply)
     assert_eq!(c.cmd(&["SUNIONSTORE", "s2", "s"]), V::I(20));
     assert_eq!(c.cmd(&["SINTERCARD", "2", "s", "s2", "LIMIT", "3"]), V::I(3));

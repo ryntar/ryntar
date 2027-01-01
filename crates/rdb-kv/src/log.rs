@@ -95,9 +95,18 @@ impl SegFile {
         Ok(())
     }
 
+    /// An entry, which has its checksum after it: nothing that a disk gives back changed is taken for its fields.
     fn read(&self, at: u64, len: u32) -> Fields {
         let mut b = vec![0u8; len as usize];
-        if let Err(e) = self.read_at(&mut b, at) {
+        let whole = self.read_at(&mut b, at).and_then(|()| {
+            let fields = b.len().saturating_sub(SUM);
+            if b.len() < SUM || crc32fast::hash(&b[..fields]).to_le_bytes() != b[fields..] {
+                return Err(io::Error::other("the checksum of an entry is wrong"));
+            }
+            b.truncate(fields);
+            Ok(())
+        });
+        if let Err(e) = whole {
             // (the file is ours and was written whole; a read error leaves the entry without fields)
             crate::rdb_log(&format!(
                 "kv: reading a stream segment {} failed: {e}",
@@ -110,12 +119,16 @@ impl SegFile {
     }
 }
 
+/// The bytes of the checksum behind each entry in a file.
+const SUM: usize = 4;
+
 /// Entries in a file: the live ones, in id order.
 #[derive(Clone, Debug)]
 struct Seg {
     file: Arc<SegFile>,
     ids: Trimmed<Sid>,
     at: Trimmed<u64>,
+    /// (with the checksum)
     len: Trimmed<u32>,
     /// Bytes of the live entries in the file.
     live: u64,
@@ -964,14 +977,15 @@ impl Log {
         for b in &self.hot[..blocks] {
             for k in 0..b.ids.len() {
                 let f = b.fields(k);
-                if let Err(e) = w.write_all(f) {
+                let sum = crc32fast::hash(f).to_le_bytes();
+                if let Err(e) = w.write_all(f).and_then(|()| w.write_all(&sum)) {
                     crate::rdb_log(&format!("kv: writing a stream segment failed: {e}"));
                     return;
                 }
                 ids.push(b.ids[k]);
                 at.push(pos);
-                len.push(f.len() as u32);
-                pos += f.len() as u64;
+                len.push((f.len() + SUM) as u32);
+                pos += (f.len() + SUM) as u64;
             }
         }
         if let Err(e) = w.flush() {
@@ -1002,6 +1016,33 @@ mod tests {
     thread_local! {
         /// The bytes this thread has taken for blocks and not given back.
         pub(super) static HELD: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Bytes that the disk gives back changed are an entry that could not be read, not other fields and no panic.
+    #[test]
+    fn an_entry_that_changed_on_the_disk_is_not_read() {
+        let dir = std::env::temp_dir().join(format!("kv-log-{}", std::process::id()));
+        let sp = Spill::new(Some(dir.clone()), 4 << 10).unwrap();
+        let mut l = Log::default();
+        for i in 1..=200 {
+            l.insert(Sid::new(i, 0), Fields::of(&[b"field".to_vec(), vec![b'x'; 100]]));
+            l.spill(&sp);
+        }
+        let first = Sid::new(1, 0);
+        assert!(l.cold_len() > 0 && l.get(&first).unwrap().len() > 100);
+        assert!(!read_failed());
+        let seg = l.cold[0].clone();
+        for at in [0, 1, 7, 50, seg.len[0] as u64 - 1] {
+            let mut was = [0];
+            seg.file.read_at(&mut was, at).unwrap();
+            let put = |b: u8| std::os::unix::fs::FileExt::write_all_at(&seg.file.file, &[b], at).unwrap();
+            put(was[0] ^ 0xff);
+            assert!(l.get(&first).is_none_or(|f| f.is_empty()), "{at}");
+            assert!(read_failed(), "{at}");
+            put(was[0]);
+            assert!(l.get(&first).unwrap().len() > 100 && !read_failed());
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

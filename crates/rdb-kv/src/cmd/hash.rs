@@ -219,7 +219,7 @@ pub fn hscan(c: &mut Ctx, a: &[Bytes]) -> Reply {
                 .flat_map(|h| part.clone().filter_map(|i| h.map().get_index(i)))
             {
                 if o.pattern.as_ref().map(|p| work.matches(p, k)).unwrap_or(true) {
-                    for x in [Some(k), Some(v).filter(|_| !o.novalues)].into_iter().flatten() {
+                    for x in [Some(k), (!o.novalues).then_some(v)].into_iter().flatten() {
                         match room.copy(x) {
                             Ok(x) => out.push(x),
                             Err(e) => return e,

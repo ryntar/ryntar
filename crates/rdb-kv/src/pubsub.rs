@@ -125,17 +125,17 @@ impl Conn {
         if self.is_dead() {
             return false;
         }
-        let Some(mut s) = self.s.as_ref() else { return true };
+        let Some(s) = self.s.as_ref() else { return true };
         let _w = self.w.lock().unwrap_or_else(|p| p.into_inner());
         while let Some((m, at)) = self.next() {
-            if s.write_all(&m[at..]).is_err() {
+            if self.write_to(s, &m[at..]).is_err() {
                 self.kill();
                 return false;
             }
             self.wrote(m.len() - at);
         }
         // (what the client does not take is held until it does, or until it is too much: `rdb_common::holders`)
-        if !all(&mut |b| s.write_all(b).is_ok()) {
+        if !all(&mut |b| self.write_to(s, b).is_ok()) {
             self.kill();
             return false;
         }
@@ -249,7 +249,7 @@ impl Conn {
 
     /// Writes the queue until it is empty.
     fn drain(&self) {
-        let Some(mut s) = self.s.as_ref() else { return };
+        let Some(s) = self.s.as_ref() else { return };
         loop {
             let _w = self.w.lock().unwrap_or_else(|p| p.into_inner());
             let (m, at) = {
@@ -260,13 +260,32 @@ impl Conn {
                 };
                 m
             };
-            if s.write_all(&m[at..]).is_err() {
+            if self.write_to(s, &m[at..]).is_err() {
                 self.kill();
                 self.written(&mut self.q.lock().unwrap_or_else(|p| p.into_inner()));
                 return;
             }
             self.wrote(m.len() - at);
         }
+    }
+
+    /// Writes all of `b`. One that has subscribed may take its time: what waits for it has a limit, and a peer that is gone
+    /// is noticed by the system. Of any other a reply waits here, which it has to take.
+    fn write_to(&self, mut s: &TcpStream, mut b: &[u8]) -> std::io::Result<()> {
+        use std::io::ErrorKind::{Interrupted, TimedOut, WouldBlock, WriteZero};
+        while !b.is_empty() {
+            match s.write(b) {
+                Ok(0) => return Err(WriteZero.into()),
+                Ok(n) => b = &b[n..],
+                Err(e) if e.kind() == Interrupted => {}
+                Err(e)
+                    if matches!(e.kind(), WouldBlock | TimedOut)
+                        && self.subscribed.load(Ordering::Relaxed)
+                        && !self.dead.load(Ordering::Relaxed) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
     }
 
     pub fn push(self: &Arc<Self>, items: Vec<Reply>) -> bool {

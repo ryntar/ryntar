@@ -599,8 +599,10 @@ impl Spool {
         })
     }
 
-    /// Sends what came and comes until the replica has all of it; how much that was.
-    fn send(mut self, kv: &Kv, w: &mut TcpStream) -> std::io::Result<u64> {
+    /// Sends what came and comes until the replica has all of it; how much that was. While the replica loads the keys it
+    /// reads nothing (`loads`), and more may come than the backlog holds: it goes to the file until then. An error once it
+    /// is `gone`.
+    fn send(mut self, kv: &Kv, w: &mut TcpStream, loads: &dyn Fn() -> bool, gone: &AtomicBool) -> std::io::Result<u64> {
         let mut f = std::fs::File::open(&self.file.0)?;
         let mut sent = 0;
         let mut b = vec![0u8; kv.repl.part()];
@@ -610,6 +612,13 @@ impl Spool {
                 return Err(std::io::Error::other("the records were not kept"));
             }
             if sent == len {
+                if gone.load(Relaxed) || kv.stop.load(Relaxed) {
+                    return Err(std::io::ErrorKind::NotConnected.into());
+                }
+                if self.job.is_some() && loads() {
+                    std::thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
                 match self.job.take() {
                     None => return Ok(sent),
                     Some(j) => {
@@ -665,6 +674,7 @@ pub fn serve(kv: &Arc<Kv>, sock: &TcpStream, conn: u64, addr: String, id: &[u8],
     let Ok(mut w) = sock.try_clone() else { return };
     let _ = w.set_write_timeout(Some(Duration::from_secs(1)));
     const PATIENCE: Duration = Duration::from_secs(30);
+    crate::proxy::keep_alive(sock);
     // (what a link holds as long as it lasts)
     let mut out = Vec::new();
     // (a replica is not ended like a client for want of memory: here it can be told)
@@ -796,7 +806,12 @@ pub fn serve(kv: &Arc<Kv>, sock: &TcpStream, conn: u64, addr: String, id: &[u8],
                         }
                         Err(x) if matches!(x.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
                             // (it acknowledges every second; a slow disk may hold it up)
-                            if beat.load(Relaxed) && heard.elapsed() > 4 * SILENCE {
+                            // (before the first time it loads the keys)
+                            let most = match beat.load(Relaxed) {
+                                true => Some(4 * SILENCE),
+                                false => (!kv.repl.has_loaded(conn)).then_some(LOADING),
+                            };
+                            if most.is_some_and(|most| heard.elapsed() > most) {
                                 break;
                             }
                             continue;
@@ -827,7 +842,8 @@ pub fn serve(kv: &Arc<Kv>, sock: &TcpStream, conn: u64, addr: String, id: &[u8],
     };
     let mut ok = true;
     if let Some(s) = spool.take() {
-        match s.send(kv, &mut w) {
+        let loads = || !kv.repl.has_loaded(conn);
+        match s.send(kv, &mut w, &loads, &gone) {
             Ok(n) => off += n,
             Err(e) => {
                 crate::rdb_log(&format!("kv: a replica did not take its keys: {e}"));

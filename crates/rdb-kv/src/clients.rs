@@ -69,8 +69,9 @@ struct Tables {
     clients: HashMap<u64, Track>,
     /// Key (stored name) → clients that read it, in order.
     keys: IndexMap<Bytes, Vec<u64>, std::hash::RandomState>,
-    /// About the bytes of `keys`.
+    /// About the bytes of `keys`, and the clients in them all.
     size: usize,
+    items: usize,
     /// The prefixes of BCAST clients, with those of each.
     prefixes: BTreeMap<Arc<[u8]>, Vec<u64>>,
     /// `prefixes` in order, once a write asked for them.
@@ -336,7 +337,7 @@ impl Ctl {
         // client could write. Of one that is gone, or has BCAST now, nobody is told)
         if g.clients.is_empty() {
             g.keys = IndexMap::default();
-            g.size = 0;
+            (g.size, g.items) = (0, 0);
             self.tracking.store(false, Ordering::Relaxed);
         }
     }
@@ -366,9 +367,8 @@ impl Ctl {
         }
     }
 
-    /// After a read-only command of `id`: its keys are remembered (unless OPTIN/OPTOUT say no); the one-shot
-    /// `CLIENT CACHING` is used up.
-    pub fn read<'a>(&self, id: u64, keys: impl Iterator<Item = &'a Bytes>, is_caching_cmd: bool) {
+    /// After a read-only command of `id`: its keys are remembered (unless OPTIN/OPTOUT say no).
+    pub fn read<'a>(&self, id: u64, keys: impl Iterator<Item = &'a Bytes>) {
         if !self.tracking.load(Ordering::Relaxed) {
             return;
         }
@@ -384,9 +384,6 @@ impl Ctl {
         } else {
             true
         };
-        if !is_caching_cmd {
-            t.caching = None;
-        }
         if !want {
             return;
         }
@@ -415,6 +412,7 @@ impl Ctl {
                         crate::refuse::found(2 * more + table);
                     }
                     g.size += more;
+                    g.items += 1;
                     match (there, g.keys.get_mut(k)) {
                         (Some((Err(i), ..)), Some(ids)) => {
                             if more > 0 {
@@ -443,6 +441,7 @@ impl Ctl {
                     break;
                 };
                 g.size = g.size.saturating_sub(tracked(&old, ids.capacity()));
+                g.items -= ids.len();
                 let n = note(Some(&[&old]));
                 for id in ids {
                     self.deliver(&mut g, id, &n, true);
@@ -474,6 +473,7 @@ impl Ctl {
         for k in keys {
             let Some(ids) = g.keys.swap_remove(k) else { continue };
             g.size = g.size.saturating_sub(tracked(k, ids.capacity()));
+            g.items -= ids.len();
             match &mut same {
                 Some((of, ks)) if *of == ids => ks.push(k),
                 _ => {
@@ -538,7 +538,7 @@ impl Ctl {
         }
         let mut g = self.t.lock().unwrap_or_else(|p| p.into_inner());
         g.keys.clear();
-        g.size = 0;
+        (g.size, g.items) = (0, 0);
         let ids: Vec<u64> = g.clients.keys().copied().collect();
         let n = note(None);
         for id in ids {
@@ -593,8 +593,7 @@ impl Ctl {
     /// `INFO`: tracked keys, (key, client) pairs, BCAST prefixes, tracking clients.
     pub fn stats(&self) -> (usize, usize, usize, usize) {
         let g = self.t.lock().unwrap_or_else(|p| p.into_inner());
-        let items = g.keys.values().map(|s| s.len()).sum();
-        (g.keys.len(), items, g.prefixes.len(), g.clients.len())
+        (g.keys.len(), g.items, g.prefixes.len(), g.clients.len())
     }
 }
 
@@ -650,7 +649,7 @@ mod tests {
         let c = Ctl::default();
         c.track(1, Track::default(), &[]).unwrap();
         for i in 0..2 * MAX_TRACKED {
-            c.read(1, [format!("k{i}").into_bytes()].iter(), false);
+            c.read(1, [format!("k{i}").into_bytes()].iter());
         }
         assert_eq!(c.stats().0, MAX_TRACKED);
         // (of the last thousand read about six in ten are left; with one that only makes way for the next, one)
@@ -692,9 +691,9 @@ mod tests {
         let c = Ctl::default();
         c.track(1, Track::default(), &[]).unwrap();
         for i in 0..500 {
-            c.read(1, [format!("k{i}").into_bytes()].iter(), false);
+            c.read(1, [format!("k{i}").into_bytes()].iter());
         }
-        c.read(1, [vec![b'x'; MAX_TRACKED_BYTES + 1]].iter(), false);
+        c.read(1, [vec![b'x'; MAX_TRACKED_BYTES + 1]].iter());
         assert!(c.stats().0 >= 500 - 16);
     }
 
@@ -704,8 +703,8 @@ mod tests {
         let ks: Vec<Bytes> = (0..100).map(|i| format!("k{i}").into_bytes()).collect();
         for id in 1..=50 {
             c.track(id, Track::default(), &[]).unwrap();
-            c.read(id, ks.iter(), false);
-            c.read(id, ks.iter(), false);
+            c.read(id, ks.iter());
+            c.read(id, ks.iter());
         }
         assert_eq!((c.stats().0, c.stats().1), (100, 5000));
         let size = |c: &Ctl| {

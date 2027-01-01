@@ -260,9 +260,9 @@ fn auth_fn(secret: Option<String>) -> Option<Arc<rdb_kv::AuthFn>> {
             let hit = |s: &String| crate::auth::ct_eq(s.as_bytes(), pass.as_bytes());
             return known.iter().any(hit).then_some(true);
         }
-        // (a user with rights on some indices only has none on the keys, over HTTP too)
+        // (who may not read over HTTP may not here: one with rights on some indices only, or one who only watches)
         auth::verify(user, pass)
-            .filter(|r| *r > Role::None)
+            .filter(|r| *r >= Role::Read)
             .map(|r| r >= Role::Write)
     }))
 }
@@ -1053,7 +1053,12 @@ fn indexer(core: Weak<Core>, kv: Arc<rdb_kv::Kv>, p: Arc<Pending>, stop: Arc<Ato
     let mark = kv.cfg.dir.as_ref().map(|d| d.join(INDEXED));
     // (after a crash nobody knows what was still to be indexed: every hash goes again, those that are in are refused
     // by their version)
-    let clean = mark.as_ref().is_none_or(|m| std::fs::remove_file(m).is_ok());
+    // (the mark has to be gone from the disk before the first change: one that came back after a power cut would say that
+    // nothing was left to do)
+    let clean = mark.as_ref().is_none_or(|m| {
+        let dir = m.parent().unwrap_or(std::path::Path::new("."));
+        std::fs::remove_file(m).is_ok() && std::fs::File::open(dir).and_then(|d| d.sync_all()).is_ok()
+    });
     let before = |ms: u64| ms.saturating_sub(600_000) * 1000;
     let all = |since: u64| kv.indices().into_iter().map(move |(n, _)| (n, since));
     // (the hashes to send again: a part each time nothing else waits)
@@ -1384,7 +1389,11 @@ fn longest_entry() -> usize {
     (100 << 20).min(crate::memgov::longest_doc())
 }
 
-/// Puts an entry that the index will never take into the stream of those, so that the entries after it go on.
+/// The most bytes of fields that are kept with the error: the stream of those has a limit of entries, not of bytes.
+const MOST_ASIDE: usize = 64 << 10;
+
+/// Puts an entry that the index will never take into the stream of those, so that the entries after it go on. Of one with
+/// long fields only the id and the error: it is in its own stream still.
 fn set_aside(kv: &Arc<rdb_kv::Kv>, s: &Sink, id: &[u8], error: &J, fields: &[Reply]) -> Result<(), String> {
     let mut add = [
         "XADD",
@@ -1402,7 +1411,8 @@ fn set_aside(kv: &Arc<rdb_kv::Kv>, s: &Sink, id: &[u8], error: &J, fields: &[Rep
     ]
     .map(b)
     .to_vec();
-    add.extend(fields.iter().filter_map(|f| match f {
+    let short = fields.iter().map(Reply::mem).sum::<usize>() <= MOST_ASIDE;
+    add.extend(fields.iter().filter(|_| short).filter_map(|f| match f {
         Reply::Bulk(v) => Some(v.clone()),
         _ => None,
     }));
@@ -1426,7 +1436,7 @@ fn sink_part(kv: &Arc<rdb_kv::Kv>, core: &Core, s: &Sink, g: &str, entries: &[Re
     if entries.is_empty() {
         return Ok(0);
     }
-    let (mut ids, mut sent) = (Vec::new(), Vec::new());
+    let (mut ids, mut sent, mut refused) = (Vec::new(), Vec::new(), 0);
     let made = crate::api::guarded_reading(|| {
         let mut body = Vec::new();
         for e in entries {
@@ -1470,6 +1480,11 @@ fn sink_part(kv: &Arc<rdb_kv::Kv>, core: &Core, s: &Sink, g: &str, entries: &[Re
         };
         if r["errors"].as_bool() == Some(true) {
             let mut later = None;
+            // (acknowledged one by one: what fails after it must not bring it here again)
+            let aside = |id: &Vec<u8>, error: &J, fields: &[Reply]| {
+                set_aside(kv, s, id, error, fields)?;
+                acknowledge(kv, s, g, vec![id.clone()])
+            };
             for ((id, fields), item) in sent.iter().zip(r["items"].as_array().into_iter().flatten()) {
                 let item = &item["index"];
                 match item["status"].as_u64().unwrap_or(500) {
@@ -1480,7 +1495,11 @@ fn sink_part(kv: &Arc<rdb_kv::Kv>, core: &Core, s: &Sink, g: &str, entries: &[Re
                         ids.retain(|x| x != *id);
                     }
                     // (it will never be taken: set aside, so that those after it go on)
-                    _ => set_aside(kv, s, id, &item["error"], fields)?,
+                    _ => {
+                        aside(id, &item["error"], fields)?;
+                        refused += 1;
+                        ids.retain(|x| x != *id);
+                    }
                 }
             }
             if let Some(e) = later {
@@ -1491,7 +1510,10 @@ fn sink_part(kv: &Arc<rdb_kv::Kv>, core: &Core, s: &Sink, g: &str, entries: &[Re
             }
         }
     }
-    let n = ids.len();
+    let n = ids.len() + refused;
+    if ids.is_empty() {
+        return Ok(n);
+    }
     acknowledge(kv, s, g, ids).map(|()| n)
 }
 
@@ -2568,6 +2590,22 @@ pub(crate) fn may_lead(node: &crate::cluster::Node, id: &str, history: Option<&s
         }
 }
 
+/// What the master at `addr` says to [`may_lead`]; None: nothing.
+fn ask_lease(node: &crate::cluster::Node, addr: &str, me: &str, history: &str) -> Option<J> {
+    let r = node
+        .internal_get(addr, "/_internal/kv/lease")
+        .query("node", me)
+        .query("history", history)
+        .timeout(Duration::from_millis(800))
+        .call();
+    crate::jsonin::from_str(&r.ok()?.into_string().ok()?).ok()
+}
+
+/// Whether a master that said this is one of a majority (one of 1.6 does not say).
+fn in_touch(said: &Option<J>) -> bool {
+    said.as_ref().is_some_and(|v| v["majority"] != json!(false))
+}
+
 /// Renews the lease of this node while the masters give it. In a thread of its own: the work of [`cluster`] can take
 /// longer than the lease.
 fn lease(kv: Arc<rdb_kv::Kv>, core: Weak<Core>, stop: Arc<AtomicBool>) {
@@ -2575,6 +2613,8 @@ fn lease(kv: Arc<rdb_kv::Kv>, core: Weak<Core>, stop: Arc<AtomicBool>) {
     let (t, ms) = now();
     // (none before the masters were asked)
     kv.grant(t, ms, Duration::ZERO);
+    // (when a replica last asked whether the masters are there)
+    let mut asked: Option<Instant> = None;
     while !stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(300));
         let Some(c) = core.upgrade() else { break };
@@ -2582,30 +2622,35 @@ fn lease(kv: Arc<rdb_kv::Kv>, core: Weak<Core>, stop: Arc<AtomicBool>) {
             continue;
         };
         drop(c);
-        if kv.repl.replica.load(Ordering::Relaxed) {
-            continue;
+        if let Some(r) = &node.raft {
+            kv.majority.store(r.in_step(), Ordering::Relaxed);
         }
         let me = &node.conf.id;
+        if kv.repl.replica.load(Ordering::Relaxed) {
+            if node.raft.is_none() && asked.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
+                asked = Some(Instant::now());
+                let any = node
+                    .conf
+                    .masters
+                    .iter()
+                    .any(|(_, a)| in_touch(&ask_lease(&node, a, me, "")));
+                kv.majority.store(any, Ordering::Relaxed);
+            }
+            continue;
+        }
         let (t, ms) = now();
         let history = kv.repl.id();
+        let mut touch = false;
         let granted = may_lead(&node, me, Some(&history))
             || node.conf.masters.iter().filter(|(id, _)| id != me).any(|(_, addr)| {
-                match node
-                    .internal_get(addr, "/_internal/kv/lease")
-                    .query("node", me)
-                    .query("history", &history)
-                    .timeout(Duration::from_millis(800))
-                    .call()
-                {
-                    Ok(r) => r
-                        .into_string()
-                        .ok()
-                        .and_then(|b| crate::jsonin::from_str::<J>(&b).ok())
-                        .is_some_and(|v| v["granted"] == json!(true)),
-                    // (also a master of a version without leases: it cannot say who the primary is)
-                    Err(_) => false,
-                }
+                let said = ask_lease(&node, addr, me, &history);
+                touch |= in_touch(&said);
+                // (none also from a master of a version without leases: it cannot say who the primary is)
+                said.is_some_and(|v| v["granted"] == json!(true))
             });
+        if node.raft.is_none() {
+            kv.majority.store(granted || touch, Ordering::Relaxed);
+        }
         if granted && kv.repl.id() == history {
             kv.grant(t, ms, LEASE);
         }
@@ -2889,9 +2934,11 @@ pub(crate) fn elect(node: Arc<crate::cluster::Node>) {
 /// `host:port` as a node of a view; None when it is not one.
 fn addr_node(name: &str, addr: &str) -> Option<rdb_kv::cluster::Node> {
     let (h, p) = addr.rsplit_once(':')?;
+    // (clients are told the bare address of IPv6)
+    let bare = h.strip_prefix('[').and_then(|x| x.strip_suffix(']'));
     Some(rdb_kv::cluster::Node {
         id: rdb_kv::cluster::node_id(name),
-        host: h.to_string(),
+        host: bare.unwrap_or(h).to_string(),
         port: p.parse().ok()?,
         offset: 0,
     })
@@ -2905,6 +2952,7 @@ fn views(
     count: usize,
     members: &crate::btree::BTreeMap<String, usize>,
     sentinel_name: &str,
+    version: u64,
 ) -> (Option<rdb_kv::cluster::View>, Option<rdb_kv::sentinel::View>) {
     let live = |name: &String| s.nodes.get(name).filter(|n| n.alive && !n.kv.is_empty());
     if count > 1 {
@@ -2933,7 +2981,7 @@ fn views(
         let view = rdb_kv::cluster::View {
             shards,
             me: rdb_kv::cluster::node_id(me),
-            epoch: 1,
+            epoch: version,
             extra,
         };
         return (Some(view), None);
@@ -3034,7 +3082,7 @@ fn cluster(
             warned = true;
             rdb_common::log!(Module::Core, Level::Warn, "kv shards of the cluster differ from this node's settings; the cluster's count is used"; cluster = count as u64, settings = want_shards as u64);
         }
-        let (cv, sv) = views(&s, &me, count, &members, &sentinel_name);
+        let (cv, sv) = views(&s, &me, count, &members, &sentinel_name, node.sm.version());
         kv.set_cluster(cv);
         kv.set_sentinel(sv);
         let proxy = count > 1 && !node.conf.data;
@@ -3296,6 +3344,7 @@ pub fn reply_json(r: Reply) -> J {
     match r {
         Reply::Ok => json!("OK"),
         Reply::Simple(s) | Reply::Verbatim(s) => J::String(s),
+        Reply::VerbatimAs(_, b) | Reply::BigNumber(b) => J::String(own(b)),
         Reply::Err(e) => object([("error", J::String(e))]),
         Reply::Int(i) => json!(i),
         Reply::Bool(b) => json!(b),
@@ -3304,8 +3353,11 @@ pub fn reply_json(r: Reply) -> J {
         Reply::Array(a) | Reply::Set(a) | Reply::Push(a) | Reply::Several(a) => {
             J::Array(a.into_iter().map(reply_json).collect())
         }
-        Reply::Map(m) => J::Object(
-            m.into_iter()
+        Reply::Map(m) => {
+            let plain = |k: &Reply| matches!(k, Reply::Bulk(b) if std::str::from_utf8(b).is_ok());
+            let all_plain = m.iter().all(|(k, _)| plain(k));
+            let pairs: Vec<(String, J)> = m
+                .into_iter()
                 .map(|(k, v)| {
                     let k = match k {
                         Reply::Bulk(b) => own(b),
@@ -3313,8 +3365,24 @@ pub fn reply_json(r: Reply) -> J {
                     };
                     (k, reply_json(v))
                 })
-                .collect(),
-        ),
+                .collect();
+            // (names that are not UTF-8 may look the same as text: an object would keep one of them)
+            let names = |p: &[(String, J)]| {
+                p.iter()
+                    .map(|(k, _)| k.as_str())
+                    .collect::<std::collections::HashSet<_>>()
+                    .len()
+            };
+            match all_plain || names(&pairs) == pairs.len() {
+                true => J::Object(pairs.into_iter().collect()),
+                false => J::Array(
+                    pairs
+                        .into_iter()
+                        .map(|(k, v)| J::Array(vec![J::String(k), v]))
+                        .collect(),
+                ),
+            }
+        }
         // (JSON has no infinity: as RESP writes it)
         Reply::Double(d) if !d.is_finite() => json!(d.to_string().to_ascii_lowercase()),
         Reply::Double(d) => json!(d),
@@ -3372,6 +3440,19 @@ pub fn is_kv_path(path: &str) -> bool {
 }
 
 /// The sink `name` beside those there are.
+/// Held from reading what is declared to the declaration that was checked against it.
+static DECLARING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The documents under the prefix it had would stay for ever: nothing tells the index of their hashes any more.
+fn same_prefix(name: &str, was: Option<&str>, prefix: &str) -> EsResult<()> {
+    match was {
+        Some(w) if w != prefix => Err(EsError::illegal(format!(
+            "[{name}] is declared with the prefix [{w}]: delete that declaration first (DELETE /_kv/_index/{name}), and the documents it made"
+        ))),
+        _ => Ok(()),
+    }
+}
+
 fn new_sink(name: &str, stream: &str, index: &str, there: &[Sink]) -> EsResult<Sink> {
     crate::api::valid_index_name(index)?;
     declared(name, "stream", stream, there.iter().map(|s| s.name.as_str()))?;
@@ -3406,7 +3487,7 @@ fn shared_api(
     let done = || Ok(out(200, json!({"acknowledged": true})));
     let missing = |what: &str| Err(EsError::illegal(what.to_string()));
     match (m, name) {
-        ("GET", None) => {
+        ("GET" | "HEAD", None) => {
             let named = |(n, mut j): (String, J)| {
                 j["name"] = json!(n);
                 j
@@ -3421,13 +3502,32 @@ fn shared_api(
                 };
                 crate::api::valid_index_name(name)?;
                 declared(name, "prefix", prefix, there.iter().map(|(n, _)| n.as_str()))?;
+                let was = there.iter().find(|(n, _)| n == name);
+                same_prefix(name, was.and_then(|(_, j)| j["prefix"].as_str()), prefix)?;
                 json!({ "prefix": prefix })
             } else {
                 let (Some(stream), Some(index)) = (body["stream"].as_str(), body["index"].as_str()) else {
                     return missing("[stream] and [index] are required");
                 };
                 let sinks: Vec<Sink> = there.iter().filter_map(|(n, j)| Sink::of(n.clone(), j)).collect();
-                new_sink(name, stream, index, &sinks)?.declaration()
+                let was = sinks.iter().find(|x| x.name == name);
+                let mut new = new_sink(name, stream, index, &sinks)?;
+                // (two at once for one index do not see each other here. So each says first that its ids have the name of
+                // the stream, and takes that back where it is alone after that: the later one sees the other)
+                if !new.named && was != Some(&new) {
+                    let plain = new.declaration();
+                    new.named = true;
+                    let key = format!("{kind}{name}");
+                    node.server.meta_put("kv", &key, new.declaration())?;
+                    let now = shared(&node.sm.get(), kind);
+                    let beside = |(n, j): &(String, J)| n != name && j["index"] == index && j["stream"] != stream;
+                    if !now.iter().any(beside) {
+                        node.server
+                            .meta_replace("kv", &key, Some(&new.declaration()), Some(plain))?;
+                    }
+                    return done();
+                }
+                new.declaration()
             };
             node.server.meta_put("kv", &format!("{kind}{name}"), new)?;
             done()
@@ -3499,6 +3599,20 @@ pub fn http(core: &Arc<Core>, req: &Request, role: Role) -> Option<Response> {
             "this node is a replica of its kv shard: send this to the primary (GET /_kv/_shards)",
         ));
     }
+    if matches!(parts.as_slice(), ["_kv", "_index" | "_sink", _]) && matches!(m, "PUT" | "DELETE") {
+        if let Some(e) = kv.no_writes() {
+            return Some(kv_reply(e));
+        }
+    }
+    // (a declaration is a write: it is acknowledged once its record is as safe as asked)
+    let kept = |seq: u64| match kv.wait_durable(seq) {
+        true => None,
+        false => Some(err(
+            503,
+            "kv_exception",
+            "the journal cannot be written: the declaration is not on disk",
+        )),
+    };
     Some(match (m, parts.as_slice()) {
         ("POST", ["_kv", "_command"]) => {
             let argv: EsResult<Vec<Vec<u8>>> = crate::api::guarded_reading(|| {
@@ -3528,9 +3642,9 @@ pub fn http(core: &Arc<Core>, req: &Request, role: Role) -> Option<Response> {
             }
             kv_reply(kv.call_routed(argv))
         }
-        ("GET", ["_kv", "_shards"]) => shards_api(core, None),
+        ("GET" | "HEAD", ["_kv", "_shards"]) => shards_api(core, None),
         ("PUT", ["_kv", "_shards"]) => shards_api(core, Some(&req.body)),
-        ("GET", ["_kv", "_index"]) => out(
+        ("GET" | "HEAD", ["_kv", "_index"]) => out(
             200,
             json!(kv
                 .indices()
@@ -3556,13 +3670,21 @@ pub fn http(core: &Arc<Core>, req: &Request, role: Role) -> Option<Response> {
                     crate::http::error_body(e.status, &e.typ, &e.reason),
                 ));
             }
+            let one = DECLARING.lock().unwrap_or_else(|p| p.into_inner());
             let there = kv.indices();
-            if let Err(e) = declared(name, "prefix", prefix, there.iter().map(|(n, _)| &**n)) {
+            let was = there.iter().find(|(n, _)| **n == **name).map(|(_, p)| text(p));
+            if let Err(e) = declared(name, "prefix", prefix, there.iter().map(|(n, _)| &**n))
+                .and_then(|()| same_prefix(name, was.as_deref(), prefix))
+            {
                 return Some(err(e.status, &e.typ, e.reason));
             }
             drop(there);
             forget_up_to(&kv, |i| i == *name);
-            kv.declare_index(name, prefix.as_bytes());
+            let seq = kv.declare_index(name, prefix.as_bytes());
+            drop(one);
+            if let Some(r) = kept(seq) {
+                return Some(r);
+            }
             let mut n = 0;
             let mut lost = Refused::default();
             let mut at = Some(0);
@@ -3581,7 +3703,7 @@ pub fn http(core: &Arc<Core>, req: &Request, role: Role) -> Option<Response> {
                     why: long
                         .map(|k| {
                             format!(
-                                "{name}/{k}...: the key is longer than {most} bytes, no document may have such an id"
+                                "{name}/{k}...: the key is longer than {most} bytes or not UTF-8, no document may have such an id"
                             )
                         })
                         .collect(),
@@ -3621,10 +3743,10 @@ pub fn http(core: &Arc<Core>, req: &Request, role: Role) -> Option<Response> {
             out(200, r)
         }
         ("DELETE", ["_kv", "_index", name]) => {
-            kv.drop_index(name);
-            out(200, json!({"acknowledged": true}))
+            let seq = kv.drop_index(name);
+            kept(seq).unwrap_or_else(|| out(200, json!({"acknowledged": true})))
         }
-        ("GET", ["_kv", "_sink"]) => out(
+        ("GET" | "HEAD", ["_kv", "_sink"]) => out(
             200,
             json!(sinks_of(&kv)
                 .into_iter()
@@ -3643,6 +3765,7 @@ pub fn http(core: &Arc<Core>, req: &Request, role: Role) -> Option<Response> {
                     "[stream] and [index] are required",
                 ));
             };
+            let one = DECLARING.lock().unwrap_or_else(|p| p.into_inner());
             let there = sinks_of(&kv);
             let s = match new_sink(name, stream, index, &there) {
                 Ok(s) => s,
@@ -3669,13 +3792,16 @@ pub fn http(core: &Arc<Core>, req: &Request, role: Role) -> Option<Response> {
                     return Some(err(400, "kv_exception", e));
                 }
             }
-            kv.set_meta(&format!("sink:{name}"), s.declaration().to_string().as_bytes());
-            out(200, json!({"acknowledged": true}))
+            let seq = kv.set_meta(&format!("sink:{name}"), s.declaration().to_string().as_bytes());
+            drop(one);
+            kept(seq).unwrap_or_else(|| out(200, json!({"acknowledged": true})))
         }
         ("DELETE", ["_kv", "_sink", name]) => {
-            kv.del_meta(&format!("sink:{name}"));
-            out(200, json!({"acknowledged": true}))
+            let seq = kv.del_meta(&format!("sink:{name}"));
+            kept(seq).unwrap_or_else(|| out(200, json!({"acknowledged": true})))
         }
+        // (these are no keys)
+        (_, ["_kv", "_command" | "_shards" | "_index" | "_sink"]) => no_endpoint(m, req),
         ("GET" | "HEAD", ["_kv", key]) => match kv.call_routed(vec![b("GET"), b(key)]) {
             Reply::Bulk(v) => {
                 let mut r = Response::json(200, v);
@@ -3718,13 +3844,14 @@ pub fn http(core: &Arc<Core>, req: &Request, role: Role) -> Option<Response> {
             Reply::Nil => Response::json(204, Vec::new()),
             o => kv_reply(o),
         },
-        ("GET", ["_queue", name]) => kv_reply(kv.call_routed(vec![b("LLEN"), b(name)])),
-        _ => err(
-            405,
-            "illegal_argument_exception",
-            format!("no kv endpoint for [{m} {}]", req.path),
-        ),
+        ("GET" | "HEAD", ["_queue", name]) => kv_reply(kv.call_routed(vec![b("LLEN"), b(name)])),
+        _ => no_endpoint(m, req),
     })
+}
+
+fn no_endpoint(m: &str, req: &Request) -> Response {
+    let why = format!("no kv endpoint for [{m} {}]", req.path);
+    err(405, "illegal_argument_exception", why)
 }
 
 /// `GET /_kv/_shards`: the shards of kv, their nodes and slots; `PUT /_kv/_shards {"count": N}`: another number.
@@ -3785,7 +3912,11 @@ fn shards_api(core: &Arc<Core>, body: Option<&[u8]>) -> Response {
     let table = slot_table(&s, count);
     let shards: Vec<J> = (0..count)
         .map(|i| {
-            let nodes: Vec<&String> = members.iter().filter(|(_, j)| **j == i).map(|(n, _)| n).collect();
+            // (one shard is on every node with kv, and nothing is written of who is in it)
+            let nodes: Vec<&String> = match count {
+                1 => s.nodes.iter().filter(|(_, n)| !n.kv.is_empty()).map(|(n, _)| n).collect(),
+                _ => members.iter().filter(|(_, j)| **j == i).map(|(n, _)| n).collect(),
+            };
             let slots: Vec<J> = table.iter().filter(|r| r.2 == i).map(|r| json!([r.0, r.1])).collect();
             let n: u64 = table.iter().filter(|r| r.2 == i).map(|r| (r.1 - r.0) as u64 + 1).sum();
             json!({"shard": i, "primary": primary_of(&s, &primary_key(count, i)), "nodes": nodes, "slots": slots, "slot_count": n})
@@ -3874,6 +4005,14 @@ mod chosen_tests {
 #[cfg(test)]
 mod pending_tests {
     use super::*;
+
+    #[test]
+    fn clients_are_told_the_bare_address_of_ipv6() {
+        let host = |a: &str| addr_node("a", a).map(|n| (n.host, n.port));
+        assert_eq!(host("[::1]:6379"), Some(("::1".into(), 6379)));
+        assert_eq!(host("10.0.0.1:6379"), Some(("10.0.0.1".into(), 6379)));
+        assert_eq!(addr_node("a", "[::1]:6379").unwrap().addr(), "[::1]:6379");
+    }
 
     /// A queue that stays full: what it did not take is looked for from the first of them on, not from the last.
     #[test]
