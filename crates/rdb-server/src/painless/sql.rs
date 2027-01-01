@@ -199,7 +199,21 @@ pub fn call(name: &str, a: &[V]) -> EsResult<V> {
     };
     let num =
         |i: usize| as_f64(&a[i]).ok_or_else(|| wrong(format!("A number is required; received [{}]", of_java(&a[i]))));
-    let whole = |i: usize| num(i).map(|x| x as i64);
+    let whole = |i: usize| match &a[i] {
+        V::Int(n) => Ok(*n),
+        _ => num(i).map(|x| x as i64),
+    };
+    let within = |i: usize, name: &str, least: i64| {
+        let (n, most) = (whole(i)?, i64::from(i32::MAX));
+        match (least..=most).contains(&n) {
+            true => Ok(n),
+            false => Err(wrong(format!(
+                "[{name}] out of the allowed range [{least}, {most}], received [{n}]"
+            ))),
+        }
+    };
+    let start = |i: usize| within(i, "start", -i64::from(i32::MAX));
+    let count = |i: usize| within(i, "count", i64::from(i32::MIN));
     let date = |i: usize| match &a[i] {
         V::Time(t) => Ok(t.clone()),
         V::Str(s) => crate::datemath::parse_sql(s)
@@ -261,14 +275,12 @@ pub fn call(name: &str, a: &[V]) -> EsResult<V> {
         "degrees" => V::Num(num(0)?.to_degrees()),
         "radians" => V::Num(num(0)?.to_radians()),
         "atan2" => V::Num(num(0)?.atan2(num(1)?)),
-        "power" => V::Num(num(0)?.powf(num(1)?)),
+        "power" => V::Num(crate::script::java_pow(num(0)?, num(1)?)),
         "round" | "truncate" => {
             let to = whole(1)?.clamp(-400, 400) as i32;
-            // (halves go away from zero)
-            let near = |x: f64| if name == "round" { x.round() } else { x.trunc() };
             match &a[0] {
                 V::Int(i) if to >= 0 => V::Int(*i),
-                V::Int(i) if to < -18 => V::Int(i / i64::MAX),
+                V::Int(_) if to < -18 => V::Int(0),
                 V::Int(i) => {
                     let ten = 10i64.pow(-to as u32);
                     match name {
@@ -278,10 +290,8 @@ pub fn call(name: &str, a: &[V]) -> EsResult<V> {
                         _ => V::Int(i / ten * ten),
                     }
                 }
-                _ => {
-                    let (x, ten) = (num(0)?, 10f64.powi(to));
-                    V::Num(near(x * ten) / ten)
-                }
+                _ if name == "round" => V::Num(crate::sql::round_to(num(0)?, to)),
+                _ => V::Num(crate::sql::truncate_to(num(0)?, to)),
             }
         }
         "asDateTime" => V::Time(date(0)?),
@@ -325,33 +335,29 @@ pub fn call(name: &str, a: &[V]) -> EsResult<V> {
         "trim" => V::str(text(0)?.trim_matches(|c| c <= ' ')),
         "space" | "repeat" => {
             let (s, n) = match name {
-                "space" => (Rc::from(" "), whole(0)?),
-                _ => (text(0)?, whole(1)?),
+                "space" => (Rc::from(" "), count(0)?),
+                _ => (text(0)?, count(1)?),
             };
-            if n <= 0 {
+            // (no blanks are a text, no repetitions are none)
+            if n < 0 || n == 0 && name == "repeat" {
                 return Ok(V::Null);
             }
             super::check_len(s.len().saturating_mul(n as usize))?;
             V::str(s.repeat(n as usize))
         }
-        "left" => cut(&units(&text(0)?), 0, whole(1)?),
+        "left" => cut(&units(&text(0)?), 0, count(1)?),
         "right" => {
-            let (s, n) = (units(&text(0)?), whole(1)?.max(0));
+            let (s, n) = (units(&text(0)?), count(1)?.max(0));
             cut(&s, s.len() as i64 - n, n)
         }
         "substring" => {
-            let n = whole(2)?;
-            if n < 0 {
-                return Err(wrong(format!(
-                    "[length] out of the allowed range [0, 2147483647], received [{n}]"
-                )));
-            }
-            cut(&units(&text(0)?), whole(1)?.saturating_sub(1), n)
+            let (from, n) = (start(1)?, within(2, "length", 0)?);
+            cut(&units(&text(0)?), from.saturating_sub(1), n)
         }
         "position" | "locate" => {
             let (what, s) = (text(0)?, text(1)?);
             let from = if a.len() > 2 {
-                whole(2)?.saturating_sub(1).max(0) as usize
+                start(2)?.saturating_sub(1).max(0) as usize
             } else {
                 0
             };
@@ -371,16 +377,19 @@ pub fn call(name: &str, a: &[V]) -> EsResult<V> {
         }
         "replace" => {
             let (s, p, r) = (text(0)?, text(1)?, text(2)?);
+            if p.is_empty() {
+                return Ok(a[0].clone());
+            }
             let hits = s.matches(&*p).count();
             super::check_len((s.len() - hits * p.len()).saturating_add(hits.saturating_mul(r.len())))?;
             V::str(s.replace(&*p, &r))
         }
         "insert" => {
-            let (s, start, n, with) = (units(&text(0)?), whole(1)?, whole(2)?, text(3)?);
-            if start < 1 || n < 0 || start as usize > s.len() + 1 {
+            let (s, with) = (units(&text(0)?), text(3)?);
+            let (from, n) = (start(1)?.max(1) as usize - 1, within(2, "length", 0)?);
+            if from > s.len() {
                 return Ok(a[0].clone());
             }
-            let from = start as usize - 1;
             let to = from.saturating_add(n as usize).min(s.len());
             let (before, after) = (String::from_utf16_lossy(&s[..from]), String::from_utf16_lossy(&s[to..]));
             super::check_len(before.len() + after.len() + with.len())?;
@@ -389,13 +398,17 @@ pub fn call(name: &str, a: &[V]) -> EsResult<V> {
         "dateAdd" | "dateDiff" => {
             let unit = match text(0)?.to_ascii_lowercase().as_str() {
                 "year" | "years" | "yy" | "yyyy" => "YEARS",
+                "quarter" | "quarters" | "qq" | "q" => "QUARTER",
                 "month" | "months" | "mm" | "m" => "MONTHS",
                 "week" | "weeks" | "ww" | "wk" => "WEEKS",
-                "day" | "days" | "dd" | "d" => "DAYS",
+                // (a day is one, of whatever it is counted)
+                "day" | "days" | "dd" | "d" | "dayofyear" | "dy" | "y" | "weekday" | "weekdays" | "dw" => "DAYS",
                 "hour" | "hours" | "hh" => "HOURS",
                 "minute" | "minutes" | "mi" | "n" => "MINUTES",
                 "second" | "seconds" | "ss" | "s" => "SECONDS",
                 "millisecond" | "milliseconds" | "ms" => "MILLIS",
+                "microsecond" | "microseconds" | "mcs" => "MICROS",
+                "nanosecond" | "nanoseconds" | "ns" => "NANOS",
                 other => {
                     return Err(crate::error::EsError::unsupported(format!(
                         "the unit [{other}] in [{name}]"
@@ -403,22 +416,45 @@ pub fn call(name: &str, a: &[V]) -> EsResult<V> {
                 }
             };
             let (z, o) = zoned(3)?;
+            // (three months, for which there is no unit of time)
+            let (unit, times) = match unit {
+                "QUARTER" => ("MONTHS", 3),
+                unit => (unit, 1),
+            };
             if name == "dateDiff" {
                 // (borders of the unit between the two)
                 let (x, y) = (date(1)?, date(2)?);
-                let floor = |t: &Time| t.truncated(&z, o, if unit == "MILLIS" { "ms" } else { unit });
+                if unit == "WEEKS" {
+                    // (from Sunday on; and, as there, the week of 1970 begins twice)
+                    let sunday = |t: &Time| Some(t.millis()? / 86_400_000 - t.day_from_sunday(&z));
+                    let n = sunday(&y).zip(sunday(&x)).map(|(y, x)| (y - x) / 7);
+                    return Ok(n.map_or(V::Null, V::Int));
+                }
+                let of = match unit {
+                    "MILLIS" => "ms",
+                    "MICROS" => "mcs",
+                    "NANOS" => "ns",
+                    _ if times == 3 => "quarter",
+                    unit => unit,
+                };
+                let floor = |t: &Time| t.truncated(&z, o, of);
                 let (Some(x), Some(y)) = (floor(&x), floor(&y)) else {
                     return Ok(V::Null);
                 };
                 let unit = Time::constant("ChronoUnit", unit).unwrap_or(V::Null);
                 let V::Time(u) = &unit else { return Ok(V::Null) };
-                return Ok(u.call("between", &[V::time(x), V::time(y)])?.unwrap_or(V::Null));
+                let n = u.call("between", &[V::time(x), V::time(y)])?;
+                return Ok(n
+                    .as_ref()
+                    .and_then(super::num::int)
+                    .map_or(V::Null, |n| V::Int(n / times)));
             }
             let at = V::time(Time::Zone(z, o));
             let there = date(2)?.call("withZoneSameInstant", &[at])?.unwrap_or(V::Null);
             let V::Time(t) = &there else { return Ok(V::Null) };
             let unit = Time::constant("ChronoUnit", unit).unwrap_or(V::Null);
-            t.call("plus", &[V::Int(whole(1)?), unit])?.unwrap_or(V::Null)
+            t.call("plus", &[V::Int(whole(1)?.saturating_mul(times)), unit])?
+                .unwrap_or(V::Null)
         }
         other => {
             return Err(crate::error::EsError::unsupported(format!(

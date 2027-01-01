@@ -545,14 +545,13 @@ pub enum SSt {
 
 /// JSON between nodes, as text: bincode cannot read a value whose type it is not told.
 mod as_text {
+    use crate::painless::frozen::{from_text, to_text, Deep};
     use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize, Serializer};
-    pub fn serialize<T: Serialize, S: Serializer>(v: &T, s: S) -> Result<S::Ok, S::Error> {
-        serde_json::to_string(v)
-            .map_err(serde::ser::Error::custom)?
-            .serialize(s)
+    pub fn serialize<T: Deep + Serialize + Sync, S: Serializer>(v: &T, s: S) -> Result<S::Ok, S::Error> {
+        to_text(v).map_err(serde::ser::Error::custom)?.serialize(s)
     }
-    pub fn deserialize<'de, T: DeserializeOwned, D: Deserializer<'de>>(d: D) -> Result<T, D::Error> {
-        crate::jsonin::from_str(&String::deserialize(d)?).map_err(serde::de::Error::custom)
+    pub fn deserialize<'de, T: DeserializeOwned + Send, D: Deserializer<'de>>(d: D) -> Result<T, D::Error> {
+        from_text(&String::deserialize(d)?).map_err(serde::de::Error::custom)
     }
 }
 

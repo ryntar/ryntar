@@ -62,7 +62,27 @@ pub fn run(srv: &crate::api::Server, body: &J) -> EsResult<crate::http::Response
     let def = body.get("script").filter(|s| !s.is_null());
     let def = def.ok_or_else(|| EsError::illegal("Required [script]"))?;
     shape(def).map_err(|e| EsError::wrapped(e, &format!("[{of}] failed to parse field [script]")))?;
-    let name = body["context"].as_str().unwrap_or("painless_test");
+    let name = match body.get("context") {
+        None => "painless_test",
+        Some(J::String(s)) => s,
+        Some(v) => {
+            let why = format!(
+                "[{{pos}}] [{of}] context doesn't support values of type: {}",
+                crate::query::token_name(v)
+            );
+            return Err(EsError::x_content(why).at_value("context"));
+        }
+    };
+    const SETUP: [&str; 4] = ["document", "index", "query", "xcontentType"];
+    let of_setup = body.get("context_setup").and_then(J::as_object);
+    if let Some(k) = of_setup.and_then(|o| o.keys().find(|k| !SETUP.contains(&k.as_str()))) {
+        let near = crate::query::did_you_mean(k, &SETUP);
+        let mut e = EsError::x_content(format!("[{{pos}}] [{of}] failed to parse field [context_setup]"));
+        let why = format!("[{{pos}}] [execute_script_context] unknown field [{k}]{near}");
+        let cause = json!({"type": "x_content_parse_exception", "reason": why});
+        e.extra.push(("caused_by".into(), cause));
+        return Err(e.at_key(k));
+    }
     let context = context_of(name).ok_or_else(|| {
         let mut e = EsError::x_content(format!("Failed to build [{of}] after last required field arrived"));
         let cause = json!({
@@ -82,11 +102,7 @@ pub fn run(srv: &crate::api::Server, body: &J) -> EsResult<crate::http::Response
         if let V::Map(m) = &params {
             let _ = m.clone().of_kind(Kind::Fixed);
         }
-        let v = program.run_any(vec![("params", params)])?;
-        let text = match v {
-            V::Null => "null".to_string(),
-            v => v.text()?,
-        };
+        let text = program.run_text(vec![("params", params)])?;
         return Ok(crate::http::Response::json(
             200,
             crate::util_fmt::to_vec(&json!({"result": text})),
@@ -118,7 +134,19 @@ pub fn run(srv: &crate::api::Server, body: &J) -> EsResult<crate::http::Response
     let score = match setup.get("query").filter(|q| !q.is_null()) {
         None => 0.0,
         Some(q) => match q.get("match_all") {
-            Some(m) => m["boost"].as_f64().unwrap_or(1.0) as f32 as f64,
+            Some(m) => match m.get("boost") {
+                None => 1.0,
+                Some(b) => {
+                    let x = b
+                        .as_f64()
+                        .or_else(|| b.as_str().and_then(crate::util_fmt::parse_java_double));
+                    let x = x.ok_or_else(|| {
+                        let typ = "number_format_exception";
+                        EsError::new(400, typ, format!("For input string: {b}"))
+                    })?;
+                    x as f32 as f64
+                }
+            },
             None => return Err(EsError::unsupported("[_execute] with another query than [match_all]")),
         },
     };

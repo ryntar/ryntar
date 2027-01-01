@@ -115,8 +115,6 @@ fn a_descending_map_goes_down_whatever_is_asked_of_it() {
         (map, "d.ceilingKey(5)", "4"),
         (map, "d.lastEntry()", "1=v1"),
         (map, "d.descendingMap()", "{1=v1, 2=v2, 3=v3, 4=v4}"),
-        (map, "d.pollFirstEntry() + ' ' + d", "4=v4 {3=v3, 2=v2, 1=v1}"),
-        (map, "d.put(0, 'z') + ' ' + d.lastKey()", "null 0"),
         (map, "d.equals(t)", "true"),
         (map, "d.comparator() == null", "false"),
         (map, "t.descendingKeySet().first()", "4"),
@@ -124,9 +122,20 @@ fn a_descending_map_goes_down_whatever_is_asked_of_it() {
         (set, "d.headSet(2)", "[4, 3]"),
         (set, "d.lower(3)", "4"),
         (set, "d.descendingIterator().next()", "1"),
-        (set, "d.add(0) + ' ' + d", "true [4, 3, 2, 1, 0]"),
     ] {
         assert_eq!(script(&s, &format!("{of} return '' + ({source})")), wanted, "{source}");
+    }
+    // (a change would have to reach the map it is of)
+    for (of, source) in [
+        (map, "d.pollFirstEntry()"),
+        (map, "d.put(0, 'z')"),
+        (map, "t.headMap(2).clear()"),
+        (set, "d.add(0)"),
+    ] {
+        let source = json!({"script": {"source": format!("{of} {source}; return 1")}});
+        let (status, r) = call(&s, "POST /_scripts/painless/_execute", &source.to_string());
+        assert_eq!(status, 400, "{r}");
+        assert!(r.to_string().contains("unsupported_operation_exception"), "{r}");
     }
 }
 

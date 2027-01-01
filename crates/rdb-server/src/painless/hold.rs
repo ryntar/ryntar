@@ -5,47 +5,57 @@ use super::misc::Obj;
 use super::*;
 use serde_json::json;
 
-/// The kinds of [`Obj`]. (One more does not compile until it is here, and then the test wants a script for it.)
-fn kind(o: &Obj) -> &'static str {
-    match o {
-        Obj::Text(..) => "Text",
-        Obj::Pattern(_) => "Pattern",
-        Obj::Matcher(_) => "Matcher",
-        Obj::Iter(_) => "Iter",
-        Obj::Stream(_) => "Stream",
-        Obj::Builder(..) => "Builder",
-        Obj::Optional(..) => "Optional",
-        Obj::Fail(..) => "Fail",
-        Obj::Whole(_) => "Whole",
-        Obj::Exact(_) => "Exact",
-        Obj::Digits(..) => "Digits",
-        Obj::Enum(..) => "Enum",
-        Obj::Uuid(..) => "Uuid",
-        Obj::Date(_) => "Date",
-        Obj::Joiner { .. } => "Joiner",
-        Obj::Tokens(..) => "Tokens",
-        Obj::Number(..) => "Number",
-        Obj::Dates(_) => "Dates",
-        Obj::Encoder(..) => "Encoder",
-        Obj::Decoder(..) => "Decoder",
-        Obj::Collector(_) => "Collector",
-        Obj::Stats(_) => "Stats",
-        Obj::Object => "Object",
-        Obj::Bits(_) => "Bits",
-        Obj::Vector(..) => "Vector",
-        Obj::Interval(..) => "Interval",
-        Obj::Cidr(_) => "Cidr",
-        Obj::Extractor(_) => "Extractor",
-        Obj::Path(..) => "Path",
-        Obj::Metadata(_) => "Metadata",
-        Obj::Terms(..) => "Terms",
-        Obj::Address(_) => "Address",
-        Obj::Version(_) => "Version",
-    }
+/// `kind` tells the name of a kind of [`Obj`], of which `KINDS` are all: one more does not compile until it is here, and
+/// then the test wants a script for it.
+macro_rules! kinds {
+    ($($of:pat => $name:literal,)*) => {
+        fn kind(o: &Obj) -> &'static str {
+            match o {
+                $($of => $name,)*
+            }
+        }
+        const KINDS: &[&str] = &[$($name),*];
+    };
 }
 
-/// A value of each kind.
-const OBJECTS: [(&str, &str); 28] = [
+kinds! {
+    Obj::Text(..) => "Text",
+    Obj::Pattern(_) => "Pattern",
+    Obj::Matcher(_) => "Matcher",
+    Obj::Iter(_) => "Iter",
+    Obj::Stream(_) => "Stream",
+    Obj::Builder(..) => "Builder",
+    Obj::Optional(..) => "Optional",
+    Obj::Fail(..) => "Fail",
+    Obj::Whole(_) => "Whole",
+    Obj::Exact(_) => "Exact",
+    Obj::Digits(..) => "Digits",
+    Obj::Enum(..) => "Enum",
+    Obj::Uuid(..) => "Uuid",
+    Obj::Date(_) => "Date",
+    Obj::Joiner { .. } => "Joiner",
+    Obj::Tokens(..) => "Tokens",
+    Obj::Number(..) => "Number",
+    Obj::Dates(_) => "Dates",
+    Obj::Encoder(..) => "Encoder",
+    Obj::Decoder(..) => "Decoder",
+    Obj::Collector(_) => "Collector",
+    Obj::Stats(_) => "Stats",
+    Obj::Object => "Object",
+    Obj::Bits(..) => "Bits",
+    Obj::Vector(..) => "Vector",
+    Obj::Interval(..) => "Interval",
+    Obj::Cidr(_) => "Cidr",
+    Obj::Extractor(_) => "Extractor",
+    Obj::Path(..) => "Path",
+    Obj::Metadata(_) => "Metadata",
+    Obj::Terms(..) => "Terms",
+    Obj::Address(_) => "Address",
+    Obj::Version(_) => "Version",
+}
+
+/// A value of each kind; without a script: where such values are made, which hold no others.
+const OBJECTS: [(&str, &str); 33] = [
     ("Text", "new StringBuilder('ab')"),
     ("Pattern", "/a+/"),
     ("Matcher", "/a+/.matcher('aab')"),
@@ -71,7 +81,14 @@ const OBJECTS: [(&str, &str); 28] = [
     ("Object", ""),
     ("Bits", "new BitSet()"),
     ("Cidr", "new CIDR('10.0.0.0/8')"),
+    // (by functions over the fields of a document)
     ("Extractor", ""),
+    ("Vector", ""),
+    ("Interval", ""),
+    ("Terms", ""),
+    ("Address", ""),
+    ("Version", ""),
+    // (by `field()` and in `ctx`)
     ("Path", ""),
     ("Metadata", ""),
 ];
@@ -260,6 +277,11 @@ fn tell(src: &str) -> Result<J, String> {
 
 #[test]
 fn every_kind_of_object_says_what_it_holds() {
+    let sorted = |mut l: Vec<&'static str>| {
+        l.sort_unstable();
+        l
+    };
+    assert_eq!(sorted(KINDS.to_vec()), sorted(OBJECTS.iter().map(|o| o.0).collect()));
     for (name, src) in OBJECTS.iter().filter(|o| !o.1.is_empty()) {
         let v = tried(&format!("return {src}"))
             .and_then(|p| p.run_any(vec![]))

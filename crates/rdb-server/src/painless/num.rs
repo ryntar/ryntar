@@ -200,6 +200,11 @@ fn dynamic(op: Op, a: &V, b: &V) -> EsResult<V> {
         };
         return math(op, n, a, &V::Int(by));
     }
+    if let (false, V::Obj(_), _) | (false, _, V::Obj(_)) = (whole, a, b) {
+        if let Some((a, b)) = brought(a, b)? {
+            return dynamic(op, &a, &b);
+        }
+    }
     let n = both(a, b, |a, b| match whole {
         true => no_whole(if rank(a).is_none() { a } else { b }),
         false => cast(format!(
@@ -236,6 +241,37 @@ fn both(a: &V, b: &V, refuse: impl Fn(&V, &V) -> EsError) -> EsResult<N> {
         (None, Some(n)) if matches!(a, V::Bool(_)) => Err(super::call::as_number(a, known(n))),
         _ => Err(refuse(a, b)),
     }
+}
+
+/// Two numbers of which one at least is a `BigInteger` or a `BigDecimal`, as Java brings them together: in the type of the
+/// other one, or as an `int`, whatever is lost of them.
+#[cold]
+pub fn brought(a: &V, b: &V) -> EsResult<Option<(V, V)>> {
+    use super::misc::Obj;
+    let exact = |v: &V| match v {
+        V::Obj(o) => matches!(&*o.borrow(), Obj::Whole(_) | Obj::Exact(_)),
+        _ => false,
+    };
+    let n = match (exact(a), exact(b), rank(a), rank(b)) {
+        (true, true, ..) => N::Int,
+        (true, _, _, Some(n)) | (_, true, Some(n), _) => n,
+        _ => return Ok(None),
+    };
+    let one = |v: &V| -> EsResult<V> {
+        let V::Obj(o) = v else { return Ok(v.clone()) };
+        let (low, double) = match &*o.borrow() {
+            Obj::Whole(w) => (w.low(), w.double()),
+            Obj::Exact(e) => (super::misc::low(e)?, e.double()),
+            _ => (0, 0.0),
+        };
+        Ok(match n {
+            N::Double => V::Num(double),
+            N::Float => V::F32(double as f32),
+            N::Long => V::Int(low),
+            _ => V::I32(low as i32),
+        })
+    };
+    Ok(Some((one(a)?, one(b)?)))
 }
 
 /// Two values as one text.
@@ -342,6 +378,11 @@ pub fn related(rel: Rel, n: N, a: &V, b: &V) -> EsResult<bool> {
                     rel.sign()
                 )));
             }
+            if let (V::Obj(_), _) | (_, V::Obj(_)) = (a, b) {
+                if let Some((a, b)) = brought(a, b)? {
+                    return related(rel, n, &a, &b);
+                }
+            }
             let n = both(a, b, |a, b| {
                 cast(format!(
                     "Cannot apply [{}] operation to types [{}] and [{}].",
@@ -420,8 +461,18 @@ pub struct Whole {
     d: Vec<u32>,
 }
 
-/// The most digits of 32 bits one may have.
+/// The most digits of 32 bits one may have. (Java has 65536 times as many.)
 const MOST: usize = 1 << 15;
+
+fn too_long() -> EsError {
+    thrown(
+        "arithmetic_exception",
+        format!(
+            "a BigInteger of more than [{}] bits is not supported by this server",
+            MOST * 32
+        ),
+    )
+}
 
 impl From<u64> for Whole {
     fn from(n: u64) -> Whole {
@@ -452,10 +503,7 @@ impl Whole {
     fn sized(self) -> EsResult<Whole> {
         work_checked(self.d.len())?;
         match self.d.len() > MOST {
-            true => Err(thrown(
-                "arithmetic_exception",
-                "BigInteger would overflow supported range",
-            )),
+            true => Err(too_long()),
             false => Ok(self),
         }
     }
@@ -529,10 +577,7 @@ impl Whole {
     pub fn mul(&self, o: &Whole) -> EsResult<Whole> {
         work_checked(1 + self.d.len().saturating_mul(o.d.len()))?;
         if self.d.len() + o.d.len() > MOST + 1 {
-            return Err(thrown(
-                "arithmetic_exception",
-                "BigInteger would overflow supported range",
-            ));
+            return Err(too_long());
         }
         let mut out = vec![0u32; self.d.len() + o.d.len()];
         for (i, x) in self.d.iter().enumerate() {
@@ -633,13 +678,13 @@ impl Whole {
 
     /// `shiftLeft`, or right where `by` is below zero (of a number that is not).
     pub fn shift(&self, by: i64) -> EsResult<Whole> {
+        if self.d.is_empty() {
+            return Ok(self.clone());
+        }
         if by >= 0 {
             let whole = (by / 32) as usize;
             if whole + self.d.len() > MOST {
-                return Err(thrown(
-                    "arithmetic_exception",
-                    "BigInteger would overflow supported range",
-                ));
+                return Err(too_long());
             }
             work_checked(1 + self.d.len() + whole / super::PIECE)?;
             let mut d = vec![0; whole];
@@ -749,8 +794,12 @@ impl Whole {
             [b'+', ..] => (false, &s[1..]),
             _ => (false, s),
         };
-        if digits.is_empty() || digits.len() > MOST * 8 {
+        if digits.is_empty() {
             return None;
+        }
+        // (a digit of a radix of 32 has 5 bits, one of 10 more than 3)
+        if digits.trim_start_matches('0').len() > MOST * 32 / radix.ilog2().max(1) as usize {
+            crate::memgov::raise(too_long());
         }
         super::must(work_checked(digits.len()));
         let mut d: Vec<u32> = Vec::new();

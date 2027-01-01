@@ -1,7 +1,7 @@
 //! The regular expressions of Java, for `/x/` in a script. A match may read each character of a text so many times only,
 //! as in Elasticsearch: one that goes back without end is an error.
 use super::fault::thrown;
-use super::{check_made, made, work_checked};
+use super::{check_made, made, made_for_now, work_checked};
 use crate::error::EsResult;
 
 /// How often a match may read a text over (`script.painless.regex.limit-factor`).
@@ -107,11 +107,13 @@ enum I {
     /// where a turn of a loop began: a turn that read nothing ends it
     Mark(usize),
     Moved(usize),
-    Start(bool),
-    End(bool),
+    /// at the beginning, and with `true` at that of each line; whether only a line feed ends one
+    Start(bool, bool),
+    End(bool, bool),
     /// `\z`
     Last,
-    Word(bool),
+    /// whether it is one, and whether it knows the letters of all languages
+    Word(bool, bool),
     /// `\G`
     From,
     Back(usize, bool, bool),
@@ -172,9 +174,13 @@ impl Parser {
         if self.has(COMMENTS) {
             loop {
                 match self.c.get(self.i) {
-                    Some(c) if c.is_ascii_whitespace() => self.i += 1,
+                    Some('\t'..='\r' | ' ') => self.i += 1,
                     Some('#') => {
-                        while self.c.get(self.i).is_some_and(|c| *c != '\n') {
+                        while self
+                            .c
+                            .get(self.i)
+                            .is_some_and(|c| !ends_line(*c as u32, self.has(UNIX)))
+                        {
                             self.i += 1;
                         }
                     }
@@ -342,8 +348,8 @@ impl Parser {
                     Set::Range(0x2028, 0x2029),
                 ]))),
             }),
-            '^' => Node::Inst(I::Start(self.has(MULTILINE))),
-            '$' => Node::Inst(I::End(self.has(MULTILINE))),
+            '^' => Node::Inst(I::Start(self.has(MULTILINE), self.has(UNIX))),
+            '$' => Node::Inst(I::End(self.has(MULTILINE), self.has(UNIX))),
             '*' | '+' | '?' => return self.bad(&format!("Dangling meta character '{c}'"), at),
             '\\' => self.escape()?,
             c => self.letter(c as u32),
@@ -456,11 +462,11 @@ impl Parser {
         };
         self.i += 1;
         Ok(match c {
-            'A' => Node::Inst(I::Start(false)),
+            'A' => Node::Inst(I::Start(false, false)),
             'z' => Node::Inst(I::Last),
-            'Z' => Node::Inst(I::End(false)),
-            'b' => Node::Inst(I::Word(true)),
-            'B' => Node::Inst(I::Word(false)),
+            'Z' => Node::Inst(I::End(false, self.has(UNIX))),
+            'b' => Node::Inst(I::Word(true, self.has(UNICODE))),
+            'B' => Node::Inst(I::Word(false, self.has(UNICODE))),
             'G' => Node::Inst(I::From),
             'R' => Node::Inst(I::Break),
             'Q' => {
@@ -936,7 +942,8 @@ impl Maker {
                     self.put(I::Mark(c + 1));
                 }
                 self.node(inner)?;
-                if empty && a <= 1 {
+                // (a turn that reads nothing is the last, also of those there have to be: the others may read nothing too)
+                if empty {
                     self.put(I::Moved(c + 1));
                 }
                 self.code[jump] = I::Jump(self.code.len());
@@ -1097,6 +1104,10 @@ impl Set {
     }
 }
 
+fn ends_line(c: u32, unix: bool) -> bool {
+    c == 10 || !unix && matches!(c, 13 | 0x85 | 0x2028 | 0x2029)
+}
+
 /// The places of the groups of a match: `usize::MAX` where there is none.
 pub type Found = Vec<usize>;
 
@@ -1104,6 +1115,7 @@ enum Undo {
     /// goes on there
     To(usize, usize),
     Group(usize, usize),
+    Open(usize, usize),
     Count(usize, usize),
 }
 
@@ -1112,8 +1124,12 @@ pub struct Run<'r> {
     re: &'r Regex,
     s: &'r [u16],
     groups: Found,
+    /// where the groups begin that are not at their end yet
+    open: Vec<usize>,
     counts: Vec<usize>,
     back: Vec<Undo>,
+    /// how much room of it is counted
+    room: usize,
     /// where the match before ended
     pub from: usize,
     /// the part of the text it is in
@@ -1181,8 +1197,10 @@ impl Regex {
             re: self,
             s,
             groups: vec![usize::MAX; self.groups * 2],
+            open: vec![0; self.groups],
             counts: vec![0; self.counters],
             back: Vec::new(),
+            room: 0,
             from: 0,
             range: (0, s.len()),
             read: 0,
@@ -1282,7 +1300,7 @@ impl Run<'_> {
         self.back.clear();
         let mut steps = self.listed();
         self.told = 0;
-        let end = self.go(0, from, whole, &mut steps)?;
+        let end = self.go(0, from, whole.then_some(self.range.1), &mut steps)?;
         work_checked(steps - self.told + 1)?;
         if end.is_some() {
             made(self.groups.len() * 8);
@@ -1299,14 +1317,25 @@ impl Run<'_> {
         self.groups.len() / 8
     }
 
-    fn word(&self, i: usize) -> bool {
-        let is =
-            |c: u16| Name::Word.has(c as u32) || c > 127 && Name::UWord.has(c as u32) && self.re.flags & UNICODE != 0;
+    fn word(&self, i: usize, all: bool) -> bool {
+        let is = |c: u16| Name::Word.has(c as u32) || c > 127 && all && Name::UWord.has(c as u32);
         self.s.get(i).is_some_and(|c| is(*c))
     }
 
-    /// Runs from an instruction to the [`I::Done`] of its part; what it could go back to within it is gone then.
-    fn go(&mut self, mut pc: usize, mut i: usize, whole: bool, steps: &mut usize) -> EsResult<Option<usize>> {
+    /// Puts back what was changed since there were `n` places to go back to.
+    fn undo(&mut self, n: usize) {
+        while self.back.len() > n {
+            match self.back.pop() {
+                Some(Undo::Group(n, v)) => self.groups[n] = v,
+                Some(Undo::Open(n, v)) => self.open[n] = v,
+                Some(Undo::Count(n, v)) => self.counts[n] = v,
+                Some(Undo::To(..)) | None => {}
+            }
+        }
+    }
+
+    /// Runs from an instruction to the [`I::Done`] of its part, which has to be at `end` if one is given; what it could go back to within it is gone then.
+    fn go(&mut self, mut pc: usize, mut i: usize, end: Option<usize>, steps: &mut usize) -> EsResult<Option<usize>> {
         let base = self.back.len();
         let (lo, hi) = self.range;
         let re = self.re;
@@ -1317,6 +1346,11 @@ impl Run<'_> {
                 self.told = *steps;
                 if self.back.len() > MAX_BACK {
                     return Err(super::err("the regular expression goes back too far"));
+                }
+                let room = self.back.capacity();
+                if room > self.room {
+                    let more = room - std::mem::replace(&mut self.room, room);
+                    made_for_now(more * std::mem::size_of::<Undo>())?;
                 }
             }
             let on = match &re.code[pc] {
@@ -1344,8 +1378,17 @@ impl Run<'_> {
                     continue;
                 }
                 I::Save(n) => {
-                    self.back.push(Undo::Group(*n, self.groups[*n]));
-                    self.groups[*n] = i;
+                    // (until its end is there, a group is what it was the turn before)
+                    let g = *n / 2;
+                    if *n % 2 == 0 {
+                        self.back.push(Undo::Open(g, self.open[g]));
+                        self.open[g] = i;
+                    } else {
+                        for (k, v) in [(*n - 1, self.open[g]), (*n, i)] {
+                            self.back.push(Undo::Group(k, self.groups[k]));
+                            self.groups[k] = v;
+                        }
+                    }
                     true
                 }
                 I::Zero(c) => {
@@ -1392,26 +1435,26 @@ impl Run<'_> {
                     }
                     true
                 }
-                I::Start(lines) => {
+                I::Start(lines, unix) => {
                     // (with `m` it is no match at the end of the text, also when that is empty)
                     i == lo && !(*lines && i == self.s.len())
                         || *lines && i < hi && {
                             let c = self.s[i - 1];
-                            c == 10 || c == 13 && self.s[i] != 10 || matches!(c, 0x85 | 0x2028 | 0x2029)
+                            ends_line(c as u32, *unix) && !(c == 13 && self.s[i] == 10)
                         }
                 }
-                I::End(lines) => {
+                I::End(lines, unix) => {
                     let ends = |i: usize| {
                         let c = self.s[i];
-                        c == 10 && !(i > lo && self.s[i - 1] == 13) || matches!(c, 13 | 0x85 | 0x2028 | 0x2029)
+                        ends_line(c as u32, *unix) && !(c == 10 && !*unix && i > lo && self.s[i - 1] == 13)
                     };
                     i == hi
                         || *lines && ends(i)
                         || ends(i) && (i + 1 == hi || i + 2 == hi && self.s[i] == 13 && self.s[i + 1] == 10)
                 }
                 I::Last => i == hi,
-                I::Word(is) => {
-                    let (a, b) = (i > lo && self.word(i - 1), i < hi && self.word(i));
+                I::Word(is, all) => {
+                    let (a, b) = (i > lo && self.word(i - 1, *all), i < hi && self.word(i, *all));
                     (a != b) == *is
                 }
                 I::From => i == self.from,
@@ -1455,7 +1498,7 @@ impl Run<'_> {
                 }
                 I::Atomic(next) => {
                     super::stack()?;
-                    match self.go(pc + 1, i, false, steps)? {
+                    match self.go(pc + 1, i, None, steps)? {
                         Some(end) => {
                             i = end;
                             pc = *next;
@@ -1467,27 +1510,20 @@ impl Run<'_> {
                 I::Look(is, behind, next) => {
                     super::stack()?;
                     let mut there = false;
-                    work_checked(self.listed())?;
-                    let (before, back) = (self.groups.clone(), self.back.len());
+                    let before = self.back.len();
                     match behind {
-                        None => there = self.go(pc + 1, i, false, steps)?.is_some(),
+                        None => there = self.go(pc + 1, i, None, steps)?.is_some(),
                         Some((least, most)) => {
                             let last = i.saturating_sub(*most).max(lo);
                             let mut from = i.checked_sub(*least);
-                            let range = self.range;
                             while let Some(f) = from.filter(|f| *f >= last && !there) {
-                                // (it ends here: nothing behind this place is read)
-                                self.range.1 = i;
-                                let end = self.go(pc + 1, f, true, steps);
-                                self.range = range;
-                                there = end? == Some(i);
+                                there = self.go(pc + 1, f, Some(i), steps)?.is_some();
                                 from = f.checked_sub(1);
                             }
                         }
                     }
-                    if !*is || !there {
-                        self.groups = before;
-                        self.back.truncate(back);
+                    if !*is {
+                        self.undo(before);
                     }
                     if there == *is {
                         pc = *next;
@@ -1496,7 +1532,7 @@ impl Run<'_> {
                     false
                 }
                 I::Done => {
-                    if !whole || i == self.range.1 {
+                    if end.is_none_or(|e| e == i) {
                         // (what was changed is undone if what is around it fails)
                         let mut kept = base;
                         for k in base..self.back.len() {
@@ -1535,6 +1571,7 @@ impl Run<'_> {
                         break;
                     }
                     Some(Undo::Group(n, v)) => self.groups[n] = v,
+                    Some(Undo::Open(n, v)) => self.open[n] = v,
                     Some(Undo::Count(n, v)) => self.counts[n] = v,
                     None => return Ok(None),
                 }
@@ -1659,6 +1696,50 @@ impl Matcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each as `java.util.regex` has it.
+    #[test]
+    fn groups_ends_and_flags_are_those_of_java() {
+        for (p, flags, s, all) in [
+            // a group is what it was the turn before until it ends
+            (r"(?:(a|b\1)c)+", "", "acbac", "acbac,ba"),
+            (r"(?:(a|b\1)c)+", "", "acbbbb", "ac,a"),
+            // a turn of nothing is the last
+            ("(a*){2,}", "", "aab", "aa,"),
+            (r"(\w*\s?){2,}", "", "foo bar", "foo bar,"),
+            ("(a?){3,1000000}", "", "aab", "aa,"),
+            // what stands before a place sees what is behind it
+            (r"(?<=foo\b)bar", "", "foobar", "none"),
+            (r"(?<=foo)bar", "", "foobar", "bar"),
+            ("(?<=a$)b", "", "ab", "none"),
+            ("(?<=a(?=b))b", "", "ab", "b"),
+            ("(?<!a(?=b))b", "", "ab", "none"),
+            // flags within an expression
+            (r"(?U)\bя", "", "а я", "я"),
+            (r"\bя", "", "а я", "none"),
+            ("(?d)a$", "", "a\r", "none"),
+            ("(?d)a$", "", "a\n", "a"),
+            ("(?dm)^b", "", "a\rb", "none"),
+            ("(?m)^b", "", "a\rb", "b"),
+            ("a\u{b}b", "x", "ab", "ab"),
+            ("a#c\rb", "x", "ab", "ab"),
+            ("(?d)a#c\rb", "x", "ab", "a"),
+        ] {
+            let got = found(p, flags, s).map_or("none".into(), |g| g.join(","));
+            assert_eq!(got, all, "/{p}/{flags} on {s:?}");
+        }
+    }
+
+    /// Two hundred thousand places to go back to are some megabytes.
+    #[test]
+    fn what_a_match_may_go_back_to_is_counted() {
+        let text = vec![b'a' as u16; 200_000];
+        let re = Regex::new("(?:a|b)*", "", false).unwrap();
+        let before = super::super::MADE.get().1;
+        assert!(re.run(&text).find(0).unwrap().is_some());
+        let more = super::super::MADE.get().1 - before;
+        assert!(more >= 200_000 * std::mem::size_of::<Undo>(), "{more}");
+    }
 
     fn found(p: &str, flags: &str, s: &str) -> Option<Vec<String>> {
         let text: Vec<u16> = s.encode_utf16().collect();

@@ -1113,10 +1113,10 @@ fn scripts_without_an_end_are_ended() {
     );
 }
 
-/// The same answer, where `1` and `1.0` are the same number.
+/// The same answer, where `1` and `1.0` are the same number; two whole numbers are the same to the last digit.
 fn alike(a: &J, b: &J) -> bool {
     match (a, b) {
-        (J::Number(x), J::Number(y)) => x == y || x.as_f64() == y.as_f64(),
+        (J::Number(x), J::Number(y)) => x == y || (x.is_f64() || y.is_f64()) && x.as_f64() == y.as_f64(),
         (J::Array(x), J::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(a, b)| alike(a, b)),
         (J::Object(x), J::Object(y)) => {
             x.len() == y.len() && x.iter().all(|(k, a)| y.get(k).is_some_and(|b| alike(a, b)))

@@ -15,7 +15,7 @@ mod exact;
 pub mod execute;
 mod fault;
 mod format;
-mod frozen;
+pub(crate) mod frozen;
 mod held;
 #[cfg(test)]
 mod hold;
@@ -26,6 +26,7 @@ mod lib;
 
 mod misc;
 mod num;
+mod numerals;
 mod parse;
 mod place;
 pub mod plan;
@@ -133,11 +134,38 @@ pub struct Pair {
     pub key: V,
     pub value: V,
     of: Option<Known<Table<V>>>,
+    /// it takes no other value
+    fixed: bool,
 }
 
 impl Pair {
     pub fn alone(key: V, value: V) -> V {
-        V::Entry(Shared::new(Pair { key, value, of: None }))
+        V::Entry(Shared::new(Pair {
+            key,
+            value,
+            ..Pair::default()
+        }))
+    }
+
+    /// One that only tells what was in a map (`firstEntry()`).
+    pub fn told(key: V, value: V) -> V {
+        V::Entry(Shared::new(Pair {
+            key,
+            value,
+            fixed: true,
+            ..Pair::default()
+        }))
+    }
+
+    /// Its value: that of the map, as long as the key is there.
+    pub fn now(&self) -> V {
+        let map = self.of.as_ref().and_then(Known::there);
+        let there = map.and_then(|m| {
+            let k = self.key.key().ok()?;
+            let m = m.try_borrow()?;
+            m.at(&k).cloned()
+        });
+        there.unwrap_or_else(|| self.value.clone())
     }
 
     fn of(map: &Shared<Table<V>>, key: V, value: V) -> V {
@@ -145,6 +173,7 @@ impl Pair {
             key,
             value,
             of: Some(map.known()),
+            fixed: false,
         }))
     }
 }
@@ -583,7 +612,7 @@ impl V {
                 left.spend(20, 4 * NODE)?;
                 let e = e.borrow();
                 e.key.check_in(within, left)?;
-                e.value.check_in(within, left)
+                e.now().check_in(within, left)
             }
             V::Vals(d) if left.json || d.2 == Read::Doc => {
                 left.spend(d.len() + 2, d.len() * NODE)?;
@@ -640,7 +669,7 @@ impl V {
             V::Set(s) => J::Array(s.borrow().keys().map(|k| V::from_key(k).json()).collect()),
             V::Entry(e) => J::Object(Map::from_iter([(
                 e.borrow().key.text().unwrap_or_default(),
-                e.borrow().value.json(),
+                e.borrow().now().json(),
             )])),
             V::Vals(d) => J::Array(d.list().iter().map(V::json).collect()),
             V::Time(t) => J::String(t.printed()),
@@ -681,6 +710,10 @@ impl V {
                     t.insert(k.clone(), ());
                 }
                 V::set(t)
+            }
+            Key::Entry(e) => {
+                k.opened(2);
+                Pair::alone(V::from_key(&e[0]), V::from_key(&e[1]))
             }
             Key::Obj(o) => V::Obj(o.clone()),
             Key::Big(u) => V::Big(*u),
@@ -734,7 +767,11 @@ impl V {
             V::Obj(o) if o.borrow().is_value() => Key::Obj(o.clone()),
             V::Entry(e) => {
                 let e = e.borrow();
-                all(&[e.key.clone(), e.value.clone()])?
+                {
+                    stack()?;
+                    copied(2)?;
+                    Key::entry(e.key.key()?, e.now().key()?).fits()?
+                }
             }
             _ => {
                 return Err(EsError::unsupported(format!(
@@ -790,6 +827,17 @@ impl V {
             },
             _ => return Ok(None),
         }))
+    }
+
+    /// How many are in one that is a collection or an array.
+    fn count(&self) -> usize {
+        match self {
+            V::List(l) | V::Arr(l, _) => l.borrow().len(),
+            V::Set(s) => s.borrow().len(),
+            V::View(m, _) => m.borrow().len(),
+            V::Vals(d) => d.len(),
+            _ => 0,
+        }
     }
 
     /// What a [`V::View`] shows.
@@ -1116,7 +1164,7 @@ impl V {
             V::Entry(e) => {
                 e.borrow().key.say(out);
                 out.push('=');
-                e.borrow().value.say(out);
+                e.borrow().now().say(out);
             }
             V::Str(s) => out.push_str(s),
             v => out.push_str(&must(v.text())),
@@ -1354,7 +1402,19 @@ fn equal(a: &V, b: &V) -> EsResult<bool> {
         (V::I32(x), V::I32(y)) => return Ok(x == y),
         (V::Null, V::Null) => return Ok(true),
         (V::Null, _) | (_, V::Null) => return Ok(false),
+        // (the type both are brought to)
+        (V::Big(_) | V::Int(_) | V::I32(_) | V::I16(_) | V::I8(_) | V::Char(_), V::F32(_))
+        | (V::F32(_), V::Big(_) | V::Int(_) | V::I32(_) | V::I16(_) | V::I8(_) | V::Char(_)) => {
+            return num::related(ir::Rel::Eq, ir::N::Float, a, b)
+        }
+        (V::Big(_), V::Num(_)) | (V::Num(_), V::Big(_)) => return Ok(as_f64(a) == as_f64(b)),
         (V::Big(_), _) | (_, V::Big(_)) => {}
+        // (two of one class by `equals`)
+        (V::Obj(_), _) | (_, V::Obj(_)) if a.java_name() != b.java_name() => {
+            if let Some((a, b)) = num::brought(a, b)? {
+                return equal(&a, &b);
+            }
+        }
         _ => match (num::int(a), num::int(b)) {
             (Some(x), Some(y)) => return Ok(x == y),
             _ => {
@@ -1426,7 +1486,7 @@ fn same(a: &V, b: &V) -> EsResult<bool> {
         (V::Time(x), V::Time(y)) => x == y,
         (V::Entry(x), V::Entry(y)) => {
             let (x, y) = (x.borrow(), y.borrow());
-            same(&x.key, &y.key)? && same(&x.value, &y.value)?
+            same(&x.key, &y.key)? && same(&x.now(), &y.now())?
         }
         (V::Set(x), V::Set(y)) => {
             let (x, y) = (x.borrow(), y.borrow());
@@ -1435,6 +1495,21 @@ fn same(a: &V, b: &V) -> EsResult<bool> {
         }
         // (the keys of a map are a set)
         (V::View(x, Part::Keys), V::Set(y)) | (V::Set(y), V::View(x, Part::Keys)) => keys(&x.borrow(), &y.borrow()),
+        // (and its entries one of them)
+        (V::View(x, Part::Entries), V::Set(y)) | (V::Set(y), V::View(x, Part::Entries)) => {
+            let (x, y) = (x.borrow(), y.borrow());
+            if x.len() != y.len() {
+                return Ok(false);
+            }
+            for (k, v) in x.all() {
+                work_checked(1)?;
+                if y.at(&Key::entry(k.clone(), v.key()?)).is_none() {
+                    return Ok(false);
+                }
+            }
+            true
+        }
+        (V::View(x, p), V::View(y, q)) if p == q && x.same(y) => true,
         (V::View(x, p), V::View(y, q)) if p == q => {
             *p != Part::Values && maps(&x.borrow(), &y.borrow(), *p == Part::Entries)?
         }
@@ -1608,6 +1683,15 @@ fn made(bytes: usize) {
     });
 }
 
+/// What is made for the work itself and goes with it: nothing the script has.
+fn made_for_now(bytes: usize) -> EsResult<()> {
+    MADE.with(|m| {
+        let (large, all) = m.get();
+        m.set((large, all.saturating_add(bytes)));
+    });
+    check_made()
+}
+
 /// A copy the interpreter made for itself (the snapshot a loop goes over) is gone again.
 fn dropped(n: usize) {
     let bytes = n.saturating_mul(std::mem::size_of::<V>()).saturating_add(64);
@@ -1691,6 +1775,14 @@ fn grown(len: usize, what: &str) -> EsResult<()> {
     Ok(())
 }
 
+/// [`grown`] for what may replace one that is there: a full one still takes that.
+fn grown_unless(len: usize, what: &str, there: impl FnOnce() -> bool) -> EsResult<()> {
+    match len >= limits().len && there() {
+        true => Ok(()),
+        false => grown(len, what),
+    }
+}
+
 /// A text of `n` bytes about to be written by what cannot fail.
 fn wrote(n: usize) {
     must(work_checked(1 + n / PIECE));
@@ -1735,6 +1827,7 @@ fn sorted(mut items: Vec<V>, mut cmp: impl FnMut(&V, &V) -> EsResult<std::cmp::O
                 break;
             }
             while let (Some(x), Some(y)) = (a.peek(), b.peek()) {
+                work_checked(1)?;
                 out.extend(if cmp(x, y)?.is_gt() { b.next() } else { a.next() });
             }
             out.extend(a);
@@ -2026,10 +2119,15 @@ pub fn parsed_for(def: &J, context: &'static Context) -> EsResult<(Rc<Program>, 
     known(def, context, def.get(STORED).is_some())
 }
 
+/// [`parsed_for`] without the parameters, which may be many.
+pub fn program_for(def: &J, context: &'static Context) -> EsResult<Rc<Program>> {
+    program(source_of(def)?.0, context, def.get(STORED).is_some())
+}
+
 /// `{"source": "...", "params": {...}}` or a bare string: the program and its `params` map.
 pub fn parse(def: &J, context: &'static Context) -> EsResult<(Program, J)> {
     let (src, params) = source_of(def)?;
-    Ok((compile(src, context)?, params))
+    Ok((compile(src, context)?, given(params)))
 }
 
 /// As [`parse`], of a script that is stored: see [`compile_kept`]. The program is kept for the next time this thread
@@ -2039,13 +2137,22 @@ pub fn parsed_kept(def: &J, context: &'static Context) -> EsResult<(Rc<Program>,
 }
 
 fn known(def: &J, context: &'static Context, kept: bool) -> EsResult<(Rc<Program>, J)> {
+    let (src, params) = source_of(def)?;
+    Ok((program(src, context, kept)?, given(params)))
+}
+
+fn given(params: Option<&J>) -> J {
+    params.cloned().unwrap_or_else(|| J::Object(Map::new()))
+}
+
+/// The program of a text: one this thread has, or a new one.
+fn program(src: &str, context: &'static Context, kept: bool) -> EsResult<Rc<Program>> {
     /// The most bytes of scripts a thread keeps, and of one of them (a program takes some ten times as much).
     const KEPT: usize = 192 << 10;
     const ONE: usize = 64 << 10;
-    let (src, params) = source_of(def)?;
     let there = run::KNOWN.with_borrow(|k| k.iter().find(|p| p.is(src, context, kept)).cloned());
     if let Some(p) = there {
-        return Ok((p, params));
+        return Ok(p);
     }
     let program = Rc::new(match kept {
         true => compile_kept(src, context)?,
@@ -2059,12 +2166,12 @@ fn known(def: &J, context: &'static Context, kept: bool) -> EsResult<(Rc<Program
             }
         });
     }
-    Ok((program, params))
+    Ok(program)
 }
 
-fn source_of(def: &J) -> EsResult<(&str, J)> {
+fn source_of(def: &J) -> EsResult<(&str, Option<&J>)> {
     Ok(match def {
-        J::String(s) => (s.as_str(), J::Object(Map::new())),
+        J::String(s) => (s.as_str(), None),
         J::Object(o) => {
             if !o.contains_key(STORED) {
                 shape(def)?;
@@ -2083,7 +2190,7 @@ fn source_of(def: &J) -> EsResult<(&str, J)> {
                             "must specify either [source] for an inline script or [id] for a stored script",
                         )
                     })?,
-                o.get("params").cloned().unwrap_or(J::Object(Map::new())),
+                o.get("params"),
             )
         }
         J::Array(_) | J::Null => {
@@ -2231,17 +2338,25 @@ mod tests {
     fn what_stays_keeps_its_order() {
         for (class, wanted) in [
             ("LinkedHashMap", "{q=1, b=2, x=4, a=5, c=9, q2=7}"),
-            ("HashMap", "{q=1, a=5, q2=7, b=2, c=9, x=4}"),
+            // (a copy has a table of its own size)
+            (
+                "HashMap",
+                "{q=1, a=5, q2=7, b=2, c=9, x=4}{x=4, q=1, a=5, q2=7, b=2, c=9}",
+            ),
             ("TreeMap", "{a=5, b=2, c=9, q=1, q2=7, x=4}"),
         ] {
             let src = format!(
                 "def m = new {class}(); m.put('q', 1); m.put('z', 0); m.put('b', 2); m.put('c', 3); m.put('x', 4); \
                  m.put('a', 5); m.remove('z'); m.remove('c'); m.put('c', 9); m.put('q2', 7); m.remove('none'); \
                  def n = new {class}(m); n.keySet().removeIf(k -> k == 'q9'); \
-                 if (m.toString() != n.toString() || !m.equals(n) || m.hashCode() != n.hashCode()) {{ return 'copy' }} \
-                 return m.toString()"
+                 if (!m.equals(n) || m.hashCode() != n.hashCode()) {{ return 'copy' }} \
+                 return m.toString() + n"
             );
             let src = src.replace("new TreeMap(m)", "new TreeMap(); n.putAll(m)");
+            let wanted = match class {
+                "HashMap" => wanted.to_string(),
+                _ => wanted.repeat(2),
+            };
             assert_eq!(value(&src), json!(wanted), "{class}");
         }
         // (against one that moves all that stays: any order of puts and removals)

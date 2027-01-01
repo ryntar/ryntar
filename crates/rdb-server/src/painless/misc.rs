@@ -3,7 +3,7 @@ use std::cmp::Ordering;
 use std::rc::Rc;
 
 use super::coll::Iter;
-use super::exact::{Exact, HALF_EVEN, HALF_UP, MODES};
+use super::exact::{placed, Exact, HALF_EVEN, HALF_UP, MODES};
 use super::fault::{class_of, thrown, NO_REASON};
 use super::num::Whole;
 use super::regex::{Matcher, Regex};
@@ -30,6 +30,8 @@ pub struct Stats {
     pub sum: Sum,
     pub min: f64,
     pub max: f64,
+    /// of whole numbers: a `long` is more than a `double` holds
+    ends: (i64, i64),
 }
 
 /// Doubles added as `Collectors.sumWithCompensation` does it.
@@ -71,13 +73,19 @@ impl Stats {
             sum: Sum::default(),
             min: f64::INFINITY,
             max: f64::NEG_INFINITY,
+            ends: match of {
+                Of::Int => (i32::MAX as i64, i32::MIN as i64),
+                _ => (i64::MAX, i64::MIN),
+            },
         }
     }
 
     pub fn add(&mut self, v: &V) {
         self.n += 1;
         let x = as_f64(v).unwrap_or(0.0);
-        self.whole = self.whole.wrapping_add(num::int(v).unwrap_or(0));
+        let whole = num::int(v).unwrap_or(0);
+        self.whole = self.whole.wrapping_add(whole);
+        self.ends = (self.ends.0.min(whole), self.ends.1.max(whole));
         self.sum.add(x);
         self.min = if x.is_nan() { x } else { java_min(self.min, x) };
         self.max = if x.is_nan() { x } else { java_max(self.max, x) };
@@ -86,6 +94,7 @@ impl Stats {
     fn join(&mut self, o: &Stats) {
         self.n += o.n;
         self.whole = self.whole.wrapping_add(o.whole);
+        self.ends = (self.ends.0.min(o.ends.0), self.ends.1.max(o.ends.1));
         self.sum.simple += o.sum.simple;
         self.sum.plus(o.sum.high);
         self.sum.plus(-o.sum.lost);
@@ -94,14 +103,13 @@ impl Stats {
     }
 
     fn end(&self, least: bool) -> V {
-        let x = if least { self.min } else { self.max };
-        match (self.of, self.n, least) {
-            (Of::Int, 0, true) => V::I32(i32::MAX),
-            (Of::Int, 0, false) => V::I32(i32::MIN),
-            (Of::Long, 0, true) => V::Int(i64::MAX),
-            (Of::Long, 0, false) => V::Int(i64::MIN),
-            (Of::Int, ..) => V::I32(x as i32),
-            (Of::Long, ..) => V::Int(x as i64),
+        let (x, whole) = match least {
+            true => (self.min, self.ends.0),
+            false => (self.max, self.ends.1),
+        };
+        match self.of {
+            Of::Int => V::I32(whole as i32),
+            Of::Long => V::Int(whole),
             _ => V::Num(x),
         }
     }
@@ -178,7 +186,8 @@ pub enum Obj {
     Collector(Collector),
     Stats(Stats),
     Object,
-    Bits(Vec<u64>),
+    /// (and how many words it has room for, as `size()` tells it; whether that was asked for)
+    Bits(Vec<u64>, usize, bool),
     /// a vector of a `dense_vector` field, and whether its elements are floats (0), bytes or bits
     Vector(Vec<f32>, u8),
     /// the range of a match an intervals filter looks at: start, end, gaps
@@ -277,7 +286,7 @@ impl Obj {
                 Of::Any => "org.elasticsearch.script.StatsSummary",
             },
             Obj::Object => "java.lang.Object",
-            Obj::Bits(_) => "java.util.BitSet",
+            Obj::Bits(..) => "java.util.BitSet",
             Obj::Vector(..) => "org.elasticsearch.script.field.vectors.DenseVector",
             Obj::Interval(..) => "org.elasticsearch.index.query.IntervalFilterScript$Interval",
             Obj::Cidr(_) => "org.elasticsearch.painless.api.CIDR",
@@ -301,7 +310,7 @@ impl Obj {
                 | Obj::Date(_)
                 | Obj::Enum(..)
                 | Obj::Digits(..)
-                | Obj::Bits(_)
+                | Obj::Bits(..)
                 | Obj::Address(_)
                 | Obj::Version(_)
                 | Obj::Optional(_, None)
@@ -318,7 +327,7 @@ impl Obj {
             (Obj::Date(a), Obj::Date(b)) => a == b,
             (Obj::Enum(a, b, _), Obj::Enum(c, d, _)) => (a, b) == (c, d),
             (Obj::Digits(a, b), Obj::Digits(c, d)) => (a, b) == (c, d),
-            (Obj::Bits(a), Obj::Bits(b)) => a == b,
+            (Obj::Bits(a, ..), Obj::Bits(b, ..)) => a == b,
             (Obj::Address(a), Obj::Address(b)) => a == b,
             (Obj::Version(a), Obj::Version(b)) => a == b,
             // (what is in one is compared by [`same`])
@@ -349,7 +358,7 @@ impl Obj {
             Obj::Exact(e) => e.java_hash(),
             Obj::Uuid(a, b) => long(a ^ b),
             Obj::Date(d) => long(*d as u64),
-            Obj::Bits(b) => {
+            Obj::Bits(b, ..) => {
                 let h = b
                     .iter()
                     .enumerate()
@@ -373,7 +382,7 @@ impl Obj {
             Obj::Exact(e) => (&e.n, e.scale).hash(h),
             Obj::Uuid(a, b) => (a, b).hash(h),
             Obj::Date(d) => d.hash(h),
-            Obj::Bits(b) => b.hash(h),
+            Obj::Bits(b, ..) => b.hash(h),
             Obj::Version(s) => s.hash(h),
             Obj::Address(a) => a.hash(h),
             o => h.write_i32(o.java_hash()),
@@ -388,7 +397,7 @@ impl Obj {
             Obj::Whole(w) => w.size(),
             Obj::Exact(e) => e.n.size(),
             Obj::Tokens(s, _, by, _) => 2 * (s.len() + by.len()),
-            Obj::Bits(b) => 8 * b.len(),
+            Obj::Bits(b, ..) => 8 * b.len(),
             Obj::Vector(v, _) => 4 * v.len(),
             Obj::Version(s) => s.len(),
             Obj::Joiner { sep, ends, empty, text } => {
@@ -421,7 +430,7 @@ impl Obj {
                 let of = |t: &Option<String>| t.as_ref().map_or(0, String::len);
                 ends.0.len() + ends.1.len() + of(empty) + of(text)
             }
-            Obj::Bits(b) => 2 + b.len() * 64 * 12,
+            Obj::Bits(b, ..) => 2 + b.len() * 64 * 12,
             Obj::Vector(v, _) => 2 + v.len() * 24,
             Obj::Version(s) => 2 + 6 * s.len(),
             Obj::Stats(_) => 2048,
@@ -473,26 +482,27 @@ impl Obj {
             Obj::Stats(s) => {
                 let name = self.class_name().rsplit('.').next().unwrap_or_default();
                 let (min, max) = (s.end(true), s.end(false));
+                let f = |x: f64| super::format::format("%f", &V::Num(x));
                 match s.of {
                     Of::Int | Of::Long => format!(
-                        "{name}{{count={}, sum={}, min={}, average={:.6}, max={}}}",
+                        "{name}{{count={}, sum={}, min={}, average={}, max={}}}",
                         s.n,
                         s.whole,
                         min.text()?,
-                        s.mean(),
+                        f(s.mean())?,
                         max.text()?
                     ),
                     _ => format!(
-                        "{name}{{count={}, sum={:.6}, min={:.6}, average={:.6}, max={:.6}}}",
+                        "{name}{{count={}, sum={}, min={}, average={}, max={}}}",
                         s.n,
-                        s.sum.total(),
-                        s.min,
-                        s.mean(),
-                        s.max
+                        f(s.sum.total())?,
+                        f(s.min)?,
+                        f(s.mean())?,
+                        f(s.max)?
                     ),
                 }
             }
-            Obj::Bits(b) => {
+            Obj::Bits(b, ..) => {
                 let l: Vec<String> = bits(b).map(|i| i.to_string()).collect();
                 format!("{{{}}}", l.join(", "))
             }
@@ -544,7 +554,7 @@ impl Obj {
             Obj::Text(..) | Obj::Pattern(_) | Obj::Matcher(_) | Obj::Fail(..) | Obj::Whole(_) | Obj::Exact(_) => false,
             Obj::Digits(..) | Obj::Enum(..) | Obj::Uuid(..) | Obj::Date(_) | Obj::Joiner { .. } => false,
             Obj::Tokens(..) | Obj::Number(..) | Obj::Dates(_) | Obj::Encoder(..) | Obj::Decoder(..) => false,
-            Obj::Stats(_) | Obj::Object | Obj::Bits(_) | Obj::Vector(..) | Obj::Interval(..) => false,
+            Obj::Stats(_) | Obj::Object | Obj::Bits(..) | Obj::Vector(..) | Obj::Interval(..) => false,
             Obj::Cidr(_) | Obj::Extractor(_) | Obj::Terms(..) | Obj::Address(_) | Obj::Version(_) => false,
         }
     }
@@ -830,16 +840,8 @@ fn inverse(w: &Whole, m: &Whole) -> EsResult<Whole> {
     }
 }
 
-/// The scale `s` for the digits of `e`. (Zero takes the nearest there is.)
-fn placed(e: &Exact, s: i64) -> EsResult<i32> {
-    match e.n.is_zero() {
-        true => Ok(s.clamp(i32::MIN as i64, i32::MAX as i64) as i32),
-        false => super::exact::scale(s),
-    }
-}
-
 /// The low 64 bits of its whole part. (Those of a multiple of 10^64 are zero.)
-fn low(e: &Exact) -> EsResult<i64> {
+pub fn low(e: &Exact) -> EsResult<i64> {
     match e.scale <= -64 {
         true => Ok(0),
         false => Ok(e.whole(false)?.low()),
@@ -864,12 +866,13 @@ fn on_exact(e: &Exact, name: &str, a: &[V]) -> EsResult<Option<V>> {
         "subtract" => done(e.add(&other()?.neg())?)?,
         "multiply" => done(e.mul(&other()?)?)?,
         "divide" => exact(e.div(&other()?, digits, rounding)?),
-        "divideToIntegralValue" => exact(e.whole_div(&other()?)?.0),
-        "remainder" => exact(e.whole_div(&other()?)?.1),
+        "divideToIntegralValue" => exact(e.whole_div_to(&other()?, digits)?.0),
+        "remainder" => exact(e.whole_div_to(&other()?, digits)?.1),
         "divideAndRemainder" => {
-            let (q, r) = e.whole_div(&other()?)?;
+            let (q, r) = e.whole_div_to(&other()?, digits)?;
             V::arr(vec![exact(q), exact(r)], table().full("java.math.BigDecimal").array())
         }
+        "pow" if digits > 0 => exact(e.pow_to(int(0), digits, rounding)?),
         "pow" => match int(0) {
             n if !(0..=999_999_999).contains(&n) => return Err(thrown("arithmetic_exception", "Invalid operation")),
             n => done(Exact::of(e.n.pow(n as u32)?, super::exact::scale(e.scale as i64 * n)?))?,
@@ -886,11 +889,11 @@ fn on_exact(e: &Exact, name: &str, a: &[V]) -> EsResult<Option<V>> {
             let by = if name == "movePointLeft" { int(0) } else { -int(0) };
             let x = match by {
                 0 => return Ok(Some(exact(e.clone()))),
-                _ => Exact::of(e.n.clone(), placed(e, e.scale as i64 + by)?),
+                _ => Exact::of(e.n.clone(), placed(&e.n, e.scale as i64 + by)?),
             };
             exact(if x.scale < 0 { x.scaled(0, 7)? } else { x })
         }
-        "scaleByPowerOfTen" => exact(Exact::of(e.n.clone(), placed(e, e.scale as i64 - int(0))?)),
+        "scaleByPowerOfTen" => exact(Exact::of(e.n.clone(), placed(&e.n, e.scale as i64 - int(0))?)),
         "setScale" => exact(e.scaled(int(0), mode(a.get(1)).unwrap_or(7))?),
         "stripTrailingZeros" => exact(e.strip()?),
         "ulp" => exact(Exact::of(Whole::from(1u64), e.scale)),
@@ -1112,11 +1115,19 @@ pub fn method(run: &mut Run, this: &V, of: &Shared<Obj>, name: &str, a: &[V]) ->
         Obj::Joiner { sep, text, empty, .. } => match name {
             "add" | "merge" => {
                 let more = match (&a[0], name) {
-                    (V::Obj(o), "merge") => match o.try_borrow().as_deref() {
-                        Some(Obj::Joiner { text: Some(t), .. }) => t.clone(),
-                        Some(_) => return Ok(Some(this.clone())),
-                        None => text.clone().unwrap_or_default(),
-                    },
+                    (V::Null, "merge") => return Err(thrown("null_pointer_exception", NO_REASON)),
+                    (V::Obj(o), "merge") => {
+                        let there = match o.try_borrow().as_deref() {
+                            Some(Obj::Joiner { text, .. }) => text.clone(),
+                            Some(_) => None,
+                            // (it is this one)
+                            None => text.clone(),
+                        };
+                        match there {
+                            Some(t) => t,
+                            None => return Ok(Some(this.clone())),
+                        }
+                    }
                     (V::Null, _) => "null".into(),
                     _ => text::seq(a, 0)?.to_string(),
                 };
@@ -1135,6 +1146,9 @@ pub fn method(run: &mut Run, this: &V, of: &Shared<Obj>, name: &str, a: &[V]) ->
                 return Ok(Some(this.clone()));
             }
             "setEmptyValue" => {
+                if matches!(a.first(), Some(V::Null)) {
+                    return Err(thrown("null_pointer_exception", "The empty value must not be null"));
+                }
                 let text = text::seq(a, 0)?;
                 made(text.len());
                 check_made()?;
@@ -1198,6 +1212,10 @@ pub fn method(run: &mut Run, this: &V, of: &Shared<Obj>, name: &str, a: &[V]) ->
                 return Ok(Some(V::Null));
             }
             "combine" => {
+                if matches!(a[0], V::Null) {
+                    let why = "Cannot read field \"count\" because \"other\" is null";
+                    return Err(thrown("null_pointer_exception", why));
+                }
                 if let V::Obj(o) = &a[0] {
                     let o = match o.try_borrow().as_deref() {
                         Some(Obj::Stats(o)) => o.clone(),
@@ -1209,7 +1227,7 @@ pub fn method(run: &mut Run, this: &V, of: &Shared<Obj>, name: &str, a: &[V]) ->
             }
             _ => {}
         },
-        Obj::Bits(b) => return on_bits(b, name, a, this),
+        Obj::Bits(b, room, asked) => return on_bits(b, (room, asked), name, a, this),
         _ => {}
     }
     if name == "clone" {
@@ -1436,12 +1454,18 @@ fn marks(s: &str) -> Vec<u16> {
     u
 }
 
-fn on_bits(b: &mut Vec<u64>, name: &str, a: &[V], this: &V) -> EsResult<Option<V>> {
+fn on_bits(
+    b: &mut Vec<u64>,
+    (room, asked): (&mut usize, &mut bool),
+    name: &str,
+    a: &[V],
+    this: &V,
+) -> EsResult<Option<V>> {
     let int = |i: usize| a.get(i).and_then(num::int).unwrap_or(0);
     let other = || -> Vec<u64> {
         let V::Obj(o) = &a[0] else { return Vec::new() };
         match o.try_borrow().as_deref() {
-            Some(Obj::Bits(o)) => o.clone(),
+            Some(Obj::Bits(o, ..)) => o.clone(),
             _ => Vec::new(),
         }
     };
@@ -1449,9 +1473,18 @@ fn on_bits(b: &mut Vec<u64>, name: &str, a: &[V], this: &V) -> EsResult<Option<V
         return Ok(Some(V::I32(-1)));
     }
     if a.first().and_then(num::int).is_some_and(|i| i < 0) && name != "valueOf" {
+        let range = a.len() > 1 && num::int(&a[1]).is_some();
+        let what = match name {
+            _ if name.starts_with("previous") => "fromIndex < -1",
+            _ if range || name.starts_with("next") => "fromIndex < 0",
+            _ => "bitIndex < 0",
+        };
+        return Err(thrown("index_out_of_bounds_exception", format!("{what}: {}", int(0))));
+    }
+    if a.len() > 1 && matches!(name, "set" | "clear" | "flip") && num::int(&a[1]).is_some_and(|i| i < 0) {
         return Err(thrown(
             "index_out_of_bounds_exception",
-            format!("bitIndex < 0: {}", int(0)),
+            format!("toIndex < 0: {}", int(1)),
         ));
     }
     let get = |b: &Vec<u64>, i: usize| b.get(i / 64).is_some_and(|w| w >> (i % 64) & 1 == 1);
@@ -1462,6 +1495,8 @@ fn on_bits(b: &mut Vec<u64>, name: &str, a: &[V], this: &V) -> EsResult<Option<V
         "nextSetBit" | "nextClearBit" | "previousSetBit" | "previousClearBit"
     );
     work_checked(b.len() * if each { 4 } else { 1 })?;
+    // (the words there were to be room for)
+    let mut most = 0;
     let out = match name {
         "set" | "clear" | "flip"
             if !a.is_empty() && a.iter().take(2).all(|v| num::int(v).is_some()) || name == "set" =>
@@ -1493,6 +1528,7 @@ fn on_bits(b: &mut Vec<u64>, name: &str, a: &[V], this: &V) -> EsResult<Option<V
                     _ => b[i / 64] &= !bit,
                 }
             }
+            most = b.len();
             V::Null
         }
         "clear" => {
@@ -1510,6 +1546,9 @@ fn on_bits(b: &mut Vec<u64>, name: &str, a: &[V], this: &V) -> EsResult<Option<V
             made(o.len().saturating_sub(b.len()) * 8);
             check_made()?;
             b.resize(b.len().max(o.len()), 0);
+            if matches!(name, "or" | "xor") {
+                most = b.len();
+            }
             for (i, w) in b.iter_mut().enumerate() {
                 let x = o.get(i).copied().unwrap_or(0);
                 *w = match name {
@@ -1525,7 +1564,7 @@ fn on_bits(b: &mut Vec<u64>, name: &str, a: &[V], this: &V) -> EsResult<Option<V
         "cardinality" => V::I32(b.iter().map(|w| w.count_ones()).sum::<u32>() as i32),
         "isEmpty" => V::Bool(b.is_empty()),
         "length" => V::I32(b.last().map_or(0, |w| (b.len() * 64) as i32 - w.leading_zeros() as i32)),
-        "size" => V::I32((b.len().max(1) * 64) as i32),
+        "size" => V::I32((*room * 64) as i32),
         "get" => V::Bool(get(b, int(0) as usize)),
         "nextSetBit" => V::I32(
             (int(0) as usize..b.len() * 64)
@@ -1548,7 +1587,10 @@ fn on_bits(b: &mut Vec<u64>, name: &str, a: &[V], this: &V) -> EsResult<Option<V
         "clone" => {
             made(8 * b.len());
             check_made()?;
-            V::obj(Obj::Bits(b.clone()))
+            if !*asked {
+                *room = b.len();
+            }
+            V::obj(Obj::Bits(b.clone(), *room, *asked))
         }
         "toLongArray" => {
             copied(b.len())?;
@@ -1568,6 +1610,10 @@ fn on_bits(b: &mut Vec<u64>, name: &str, a: &[V], this: &V) -> EsResult<Option<V
     };
     while b.last() == Some(&0) {
         b.pop();
+    }
+    // (it grows at least to twice its size)
+    if most > *room {
+        (*room, *asked) = (most.max(*room * 2), false);
     }
     Ok(Some(out))
 }
@@ -1652,7 +1698,8 @@ pub fn made_of(class: &str, a: &[V], at: u32) -> EsResult<Option<V>> {
         ("java.util.DoubleSummaryStatistics", _) => Obj::Stats(Stats::new(Of::Double)),
         ("java.util.BitSet", _) => match int(0) {
             n if n < 0 => return Err(thrown("negative_array_size_exception", format!("nbits < 0: {n}"))),
-            _ => Obj::Bits(Vec::new()),
+            _ if a.is_empty() => Obj::Bits(Vec::new(), 1, false),
+            n => Obj::Bits(Vec::new(), (n as usize).div_ceil(64), true),
         },
         ("org.elasticsearch.painless.api.CIDR", _) => {
             let net = text::seq(a, 0)?;
@@ -1752,7 +1799,15 @@ pub fn fixed(class: &str, name: &str, a: &[V]) -> EsResult<Option<V>> {
             of_uuid(h).into()
         }
         ("java.util.Date", "from") => match &a[0] {
-            V::Time(t) => Obj::Date(t.millis().unwrap_or(0)).into(),
+            V::Time(t) => match t.exact_millis() {
+                Some(ms) => Obj::Date(ms).into(),
+                None => {
+                    return Err(thrown(
+                        "illegal_argument_exception",
+                        "java.lang.ArithmeticException: long overflow",
+                    ))
+                }
+            },
             _ => return Err(thrown("null_pointer_exception", NO_REASON)),
         },
         ("java.util.Base64", _) if a.is_empty() => match name {
@@ -1771,7 +1826,8 @@ pub fn fixed(class: &str, name: &str, a: &[V]) -> EsResult<Option<V>> {
             while b.last() == Some(&0) {
                 b.pop();
             }
-            Obj::Bits(b).into()
+            let room = b.len();
+            Obj::Bits(b, room, false).into()
         }
         ("java.util.regex.Pattern", "quote") => {
             let s = text::seq(a, 0)?;

@@ -125,6 +125,8 @@ struct Checker<'a> {
     /// where statements begin
     starts: Vec<u32>,
     lambdas: u32,
+    /// those the script has written
+    texts: rdb_common::btree::BTreeSet<Rc<str>>,
 }
 
 pub fn check(script: &Script, ctx: &Context, free: bool) -> R<Checked> {
@@ -139,6 +141,7 @@ pub fn check(script: &Script, ctx: &Context, free: bool) -> R<Checked> {
         functions: Vec::new(),
         starts: Vec::new(),
         lambdas: 0,
+        texts: Default::default(),
     };
     for f in &script.functions {
         c.declared(f)?;
@@ -992,7 +995,15 @@ impl Checker<'_> {
                 lit(V::Null, ty.unwrap_or(self.k.object))
             }
             Ek::Bool(b) => lit(V::Bool(*b), bool),
-            Ek::Str(s) => lit(V::Str(s.clone()), self.k.string),
+            Ek::Str(s) => {
+                // (one that is written twice is the same text: see `===`)
+                let known = self.texts.get(s).cloned();
+                let s = known.unwrap_or_else(|| {
+                    self.texts.insert(s.clone());
+                    s.clone()
+                });
+                lit(V::Str(s), self.k.string)
+            }
             Ek::Int(s) => self.whole(s, false, want, at),
             Ek::Dec(s) => self.decimal(s, false, at),
             Ek::Regex(p, f) => {
@@ -1060,6 +1071,7 @@ impl Checker<'_> {
                         at,
                     ));
                 };
+                self.here(m, at)?;
                 let args = self.arguments(args, m)?;
                 is(Xk::New(m, args), ty)
             }
@@ -1437,7 +1449,17 @@ impl Checker<'_> {
             };
             let to = n.map_or(self.k.object, |n| self.type_of(n));
             let (a, b) = (self.side(a, ta, to)?, self.side(b, tb, to)?);
+            let twice = match (&a.bare().k, &b.bare().k) {
+                // (what a variable has is itself)
+                (Xk::Local(a, _), Xk::Local(b, _)) if a == b => Some(true),
+                // (these are compared before the script is there, when they are not one yet)
+                (Xk::Lit(V::Str(_)), Xk::Lit(V::Str(_))) => Some(false),
+                _ => None,
+            };
             let k = match (same, n) {
+                (true, None | Some(N::Def)) if !self.free && twice.is_some() => {
+                    Xk::Lit(V::Bool(twice == Some(rel == Rel::Eq)))
+                }
                 (true, None | Some(N::Def)) if !self.free => Xk::Same(rel == Rel::Ne, boxed(a), boxed(b)),
                 _ => Xk::Cmp(rel, n, boxed(a), boxed(b)),
             };
@@ -1512,6 +1534,7 @@ impl Checker<'_> {
                     ));
                 }
                 if let Some(m) = t.constant(ty, name) {
+                    self.here(m, at)?;
                     return Ok(Got::Value(x(at, Xk::Const(m)), if self.free { Ty::DEF } else { m.ret }));
                 }
                 if let Some(inner) = self.named_type(&format!("{}.{name}", ty.name())) {
@@ -1630,6 +1653,16 @@ impl Checker<'_> {
             .collect()
     }
 
+    /// An error where a script uses a class that is allowed and is not here. (One made before this was looked at keeps its
+    /// other branches.)
+    fn here(&self, m: &Member, at: u32) -> R<()> {
+        if self.free || !self.t.absent(m) {
+            return Ok(());
+        }
+        let e = super::lib::missing(m);
+        Err(Fault::illegal(e.reason, at))
+    }
+
     /// Arguments of a call by name, with their types.
     fn loose(&mut self, args: &[E]) -> R<(Vec<X>, Vec<Ty>)> {
         let (mut out, mut types) = (Vec::with_capacity(args.len()), Vec::with_capacity(args.len()));
@@ -1662,6 +1695,7 @@ impl Checker<'_> {
                     ));
                 }
                 if let Some(m) = t.fixed(ty, name, n, self.mask) {
+                    self.here(m, at)?;
                     let args = self.arguments(args, m)?;
                     return Ok(Got::Value(x(at, Xk::Static(m, args)), m.ret));
                 }

@@ -60,6 +60,14 @@ pub fn scale(s: i64) -> EsResult<i32> {
     i32::try_from(s).map_err(|_| thrown("arithmetic_exception", if s > 0 { "Underflow" } else { "Overflow" }))
 }
 
+/// The scale `s` for the digits `n`. (Zero takes the nearest there is.)
+pub fn placed(n: &Whole, s: i64) -> EsResult<i32> {
+    match n.is_zero() {
+        true => Ok(s.clamp(i32::MIN as i64, i32::MAX as i64) as i32),
+        false => scale(s),
+    }
+}
+
 impl Exact {
     pub fn of(n: Whole, scale: i32) -> Exact {
         Exact { n, scale }
@@ -139,7 +147,8 @@ impl Exact {
     }
 
     pub fn mul(&self, o: &Exact) -> EsResult<Exact> {
-        Ok(Exact::of(self.n.mul(&o.n)?, scale(self.scale as i64 + o.scale as i64)?))
+        let to = self.scale as i64 + o.scale as i64;
+        Ok(Exact::of(self.n.mul(&o.n)?, placed(&self.n, to)?))
     }
 
     /// Rounded to so many digits (0: as many as there are).
@@ -204,7 +213,7 @@ impl Exact {
         }
         let wanted = self.scale as i64 - o.scale as i64;
         if self.n.is_zero() {
-            return Ok(Exact::of(Whole::default(), scale(wanted)?));
+            return Ok(Exact::of(Whole::default(), placed(&self.n, wanted)?));
         }
         let (places, mode) = match digits {
             0 => (self.precision() + (10 * o.precision() + 2) / 3, UNNECESSARY),
@@ -260,8 +269,8 @@ impl Exact {
             }
         };
         if less {
-            let near = wanted.clamp(i32::MIN as i64, i32::MAX as i64);
-            return Ok((Exact::of(q.n, near as i32), self.clone()));
+            let to = placed(&q.n, wanted)?;
+            return Ok((Exact::of(q.n, to), self.clone()));
         }
         let q = match q.n.is_zero() {
             true => Exact::of(q.n, scale(wanted)?),
@@ -270,6 +279,58 @@ impl Exact {
         };
         let r = self.add(&q.mul(o)?.neg())?;
         Ok((q, r))
+    }
+
+    /// The same where the quotient may have so many digits (0: as many as it has).
+    pub fn whole_div_to(&self, o: &Exact, digits: i64) -> EsResult<(Exact, Exact)> {
+        let size = |e: &Exact| if e.n.sign() < 0 { e.neg() } else { e.clone() };
+        if digits == 0 || o.n.is_zero() || size(self).order(&size(o)).is_lt() {
+            return self.whole_div(o);
+        }
+        let wanted = self.scale as i64 - o.scale as i64;
+        let q = self.div(o, digits, 1)?;
+        let q = match q.scale {
+            s if s < 0 => {
+                let left = self.add(&q.mul(o)?.neg())?;
+                if size(&left).order(&size(o)).is_ge() {
+                    return Err(thrown("arithmetic_exception", "Division impossible"));
+                }
+                q
+            }
+            0 => q,
+            _ => q.scaled(0, 1)?,
+        };
+        let (more, room) = (wanted - q.scale as i64, digits - q.precision());
+        let q = match more > 0 && room > 0 {
+            true => q.scaled(q.scale as i64 + more.min(room), UNNECESSARY)?,
+            false => q.stripped(wanted)?,
+        };
+        let r = self.add(&q.mul(o)?.neg())?;
+        Ok((q, r))
+    }
+
+    /// `pow(n, context)`: each step is rounded to a few digits more than those asked for.
+    pub fn pow_to(&self, n: i64, digits: i64, mode: u8) -> EsResult<Exact> {
+        let size = n.unsigned_abs();
+        let more = size.to_string().len() as i64;
+        if size > 999_999_999 || n != 0 && more > digits {
+            return Err(thrown("arithmetic_exception", "Invalid operation"));
+        }
+        let one = Exact::of(Whole::from(1u64), 0);
+        let (within, mut out) = (digits + more + 1, one.clone());
+        for i in (0..u64::BITS - size.leading_zeros()).rev() {
+            out = out.mul(&out)?.round(within, mode)?;
+            if size >> i & 1 == 1 {
+                out = out.mul(self)?.round(within, mode)?;
+            }
+        }
+        if n < 0 {
+            out = one.div(&out, within, mode)?;
+        }
+        match n {
+            0 => Ok(out),
+            _ => out.round(digits, mode),
+        }
     }
 
     /// The place of its first digit.
@@ -302,8 +363,14 @@ impl Exact {
     }
 
     pub fn plain(&self) -> String {
-        super::wrote(self.scale.unsigned_abs() as usize);
         let digits = self.n.clone().abs().text(10);
+        // (a zero has no more of them for a scale below it)
+        let zeros = match self.n.is_zero() && self.scale <= 0 {
+            true => 0,
+            false => self.scale.unsigned_abs() as usize,
+        };
+        super::must(super::check_len(zeros.saturating_add(digits.len())));
+        super::wrote(zeros);
         let sign = if self.n.sign() < 0 { "-" } else { "" };
         let s = self.scale;
         match s {

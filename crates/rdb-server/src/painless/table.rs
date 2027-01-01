@@ -30,6 +30,8 @@ pub enum Key {
     List(Rc<Nest<Vec<Key>>>),
     Map(Rc<Nest<Pairs>>),
     Set(Rc<Nest<Keys>>),
+    /// an entry of a map: its key and its value
+    Entry(Rc<Nest<[Key; 2]>>),
     /// what else is compared by what it is (and holds no other value)
     Obj(super::Shared<super::misc::Obj>),
 }
@@ -141,7 +143,9 @@ impl Hash for Key {
             Key::Obj(o) => o.borrow().hash_into(h),
             Key::Big(u) | Key::Num(u) => h.write_u64(*u),
             Key::Time(t) => t.java_hash().hash(h),
-            Key::List(_) | Key::Map(_) | Key::Set(_) => h.write_u64(self.nested().map_or(0, |t| t.hash)),
+            Key::List(_) | Key::Map(_) | Key::Set(_) | Key::Entry(_) => {
+                h.write_u64(self.nested().map_or(0, |t| t.hash))
+            }
         }
     }
 }
@@ -206,8 +210,18 @@ impl Key {
         Key::Set(Rc::new(Nest { of: s, told: t }))
     }
 
+    pub fn entry(k: Key, v: Key) -> Key {
+        let mut t = Told::new(k.java_hash() ^ v.java_hash());
+        t.with(&k);
+        t.with(&v);
+        // (a list of the same two has another)
+        t.hash = hidden().hash_one((0u8, &k, &v));
+        Key::Entry(Rc::new(Nest { of: [k, v], told: t }))
+    }
+
     pub fn nested(&self) -> Option<&Told> {
         match self {
+            Key::Entry(e) => Some(&e.told),
             Key::List(l) => Some(&l.told),
             Key::Map(m) => Some(&m.told),
             Key::Set(s) => Some(&s.told),
@@ -260,6 +274,7 @@ impl Key {
             (Key::List(a), Key::List(b)) => Rc::ptr_eq(a, b) || a.of == b.of,
             (Key::Map(a), Key::Map(b)) => Rc::ptr_eq(a, b) || a.of == b.of,
             (Key::Set(a), Key::Set(b)) => Rc::ptr_eq(a, b) || a.of == b.of,
+            (Key::Entry(a), Key::Entry(b)) => Rc::ptr_eq(a, b) || a.of == b.of,
             (Key::Obj(a), Key::Obj(b)) => a == b,
             _ => false,
         }
@@ -288,7 +303,7 @@ impl Key {
             Key::Num(bits) => long_hash(*bits),
             Key::Str(s) => text_hash(s),
             Key::Time(t) => t.java_hash(),
-            Key::List(_) | Key::Map(_) | Key::Set(_) => self.nested().map_or(0, |t| t.java),
+            Key::List(_) | Key::Map(_) | Key::Set(_) | Key::Entry(_) => self.nested().map_or(0, |t| t.java),
         }
     }
 
@@ -309,6 +324,12 @@ impl Key {
             Key::Num(bits) => out.push_str(&crate::util_fmt::java_double_string(f64::from_bits(*bits))),
             Key::Str(s) => out.push_str(s),
             Key::Time(t) => out.push_str(&t.text()),
+            Key::Entry(e) => {
+                super::must(super::stack());
+                e[0].say(out);
+                out.push('=');
+                e[1].say(out);
+            }
             Key::List(l) => {
                 super::must(super::stack());
                 out.push('[');
@@ -327,7 +348,7 @@ impl Key {
     pub fn text_len(&self) -> usize {
         match self {
             Key::Str(s) => s.len(),
-            Key::List(_) | Key::Map(_) | Key::Set(_) => self.nested().map_or(0, |t| t.size),
+            Key::List(_) | Key::Map(_) | Key::Set(_) | Key::Entry(_) => self.nested().map_or(0, |t| t.size),
             _ => 0,
         }
     }
@@ -352,6 +373,7 @@ impl Key {
             Key::List(_) => 13,
             Key::Map(_) => 14,
             Key::Set(_) => 15,
+            Key::Entry(_) => 16,
         };
         let fraction = |a: f64, b: f64| match (a.is_nan(), b.is_nan()) {
             (false, false) => a.total_cmp(&b),
@@ -384,7 +406,8 @@ impl Key {
     fn is_ordered(&self) -> bool {
         match self {
             Key::Obj(o) => o.borrow().order(&o.borrow()).is_some(),
-            Key::Null | Key::List(_) | Key::Map(_) | Key::Set(_) => false,
+            Key::Time(t) => t.is_ordered(),
+            Key::Null | Key::List(_) | Key::Map(_) | Key::Set(_) | Key::Entry(_) => false,
             _ => true,
         }
     }
@@ -548,8 +571,7 @@ pub fn grown(n: usize) -> u32 {
 
 /// The size of the table for `n` keys a `HashMap` is told of beforehand.
 fn room_for(n: usize) -> u32 {
-    let least = (n as f32 / 0.75 + 1.0) as u32;
-    least.next_power_of_two()
+    (n as f64 / 0.75).ceil().min((1 << 30) as f64) as u32
 }
 
 impl<T> Table<T> {
@@ -570,7 +592,9 @@ impl<T> Table<T> {
 
     /// `new HashSet(collection)` of `n` elements.
     pub fn hashed_for(n: usize) -> Self {
-        Table::new(Order::Hash(room_for(n).max(16)))
+        // (this one reckons with one more)
+        let least = (n as f32 / 0.75) as u32 + 1;
+        Table::new(Order::Hash(least.next_power_of_two().max(16)))
     }
 
     pub fn order(&self) -> Order {
@@ -686,7 +710,9 @@ impl<T> Table<T> {
             }
         }
         if let Order::Hash(room) = &mut self.order {
-            *room = (*room).max(16);
+            if *room == 0 {
+                *room = 16;
+            }
             while self.m.len() as u64 * 4 > *room as u64 * 3 && *room < 1 << 30 {
                 *room *= 2;
             }
@@ -707,7 +733,7 @@ impl<T> Table<T> {
     pub fn expect(&mut self, n: usize) {
         if let (Order::Hash(room), true) = (&mut self.order, n > 0) {
             if *room == 0 {
-                *room = room_for(n);
+                *room = room_for(n).next_power_of_two();
             }
             while n as u64 * 4 > *room as u64 * 3 && *room < 1 << 30 {
                 *room *= 2;
