@@ -1715,10 +1715,12 @@ mod tests {
     }
 
     fn node(name: &str) -> (Raft, Arc<Sm>, PathBuf) {
+        // (tests that run at the same time may use the same name)
+        static NODES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
             "rdb-raft-{name}-{}-{}",
             std::process::id(),
-            crate::util::now_ms()
+            NODES.fetch_add(1, Ordering::Relaxed)
         ));
         let _ = std::fs::remove_dir_all(&dir);
         let sm = Arc::new(Sm::default());
@@ -2222,16 +2224,25 @@ mod tests {
     }
 
     /// A state that takes long to write: until the test lets it go on.
-    struct Slow(Vec<J>, Arc<(Mutex<bool>, Condvar)>);
+    struct Slow(Vec<J>, Arc<(Mutex<Going>, Condvar)>);
+
+    #[derive(Default)]
+    struct Going {
+        begun: bool,
+        on: bool,
+    }
+
     impl Serialize for Slow {
         fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-            let on = self.1 .0.lock().unwrap();
-            drop(self.1 .1.wait_while(on, |on| !*on).unwrap());
+            let mut g = self.1 .0.lock().unwrap();
+            g.begun = true;
+            self.1 .1.notify_all();
+            drop(self.1 .1.wait_while(g, |g| !g.on).unwrap());
             self.0.serialize(s)
         }
     }
 
-    struct SlowSm(Sm, Arc<(Mutex<bool>, Condvar)>);
+    struct SlowSm(Sm, Arc<(Mutex<Going>, Condvar)>);
     impl StateMachine for SlowSm {
         fn apply(&self, cmd: J) -> J {
             self.0.apply(cmd)
@@ -2250,7 +2261,7 @@ mod tests {
     fn a_log_is_compacted_beside_the_work_of_the_node() {
         for installs in [false, true] {
             let (mut r, _, dir) = node(&format!("beside{installs}"));
-            let go = Arc::new((Mutex::new(false), Condvar::new()));
+            let go = Arc::new((Mutex::new(Going::default()), Condvar::new()));
             let sm = Arc::new(SlowSm(Sm::default(), go.clone()));
             r.sm = sm.clone();
             let r = Arc::new(r);
@@ -2259,6 +2270,8 @@ mod tests {
             r.apply_committed();
             r.compact_beside();
             assert!(r.compacting.load(Ordering::Acquire));
+            // (the state is that of the moment the thread began)
+            drop(go.1.wait_while(go.0.lock().unwrap(), |g| !g.begun).unwrap());
             let t = Instant::now();
             assert_eq!(append(&r, 1, n, 1, vec![ent(1, n + 1)], n + 1)["match"], n + 1);
             r.apply_committed();
@@ -2278,7 +2291,7 @@ mod tests {
                 let s = r.on_append(&json!({"term": 4, "leader": "b", "snapshot": s, "commit": n + 5}));
                 assert_eq!(s["match"], n + 5);
             }
-            *go.0.lock().unwrap() = true;
+            go.0.lock().unwrap().on = true;
             go.1.notify_all();
             while r.compacting.load(Ordering::Acquire) {
                 std::thread::sleep(Duration::from_millis(5));

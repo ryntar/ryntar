@@ -65,8 +65,13 @@ the cluster recovered. The causes found:
    only if the current routing is still equal to it and the term does not decrease.
 10. Allocation ids: every assigned copy gets a new id in the routing; `shard_started` must carry the matching id; a
     node drops and recreates a local copy whose id changed.
-11. One in-flight extra copy is allowed (trimmed by the victim rule after it starts); rebalancing moves only a
-    replica, from the most loaded node that holds one. Unit tests check that the allocator reaches a fixed point.
+11. One in-flight extra copy is allowed (trimmed by the victim rule after it starts); rebalancing moves a copy from
+    the most loaded node of a shard, a replica rather than the primary where both are equal. Up to 1.6 it moved only
+    replicas, and a shard without any stayed for ever where it was first put. A primary goes as from a node that is
+    drained: a new copy starts, gets the role with a new term, and the old one is removed. The copies that are to go do
+    not count as load. The role alone is not moved between copies that stay: a former primary may have operations that
+    nobody acknowledged, and would have to be recovered, with one copy less meanwhile. Unit tests check that the
+    allocator reaches a fixed point.
 12. Object-store GC (at most once a minute per shard, from the primary after a publish): delete segment objects not
     referenced by the retained manifests or the primary's snapshot; delete all objects of a deleted index.
 

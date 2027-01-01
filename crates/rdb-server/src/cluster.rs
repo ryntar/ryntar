@@ -235,6 +235,146 @@ pub struct Sm {
     /// The [`weight`] of the state when it was last measured, that of the commands that were let in since, and when
     /// that was.
     size: Mutex<Option<(usize, usize, Instant)>>,
+    /// (taken while `state` is held)
+    changes: Mutex<Changes>,
+}
+
+/// Which indices changed when, for the nodes that ask for what is new in the state ([`Sm::changed_since`]).
+#[derive(Default)]
+struct Changes {
+    /// the version from which on it is known
+    from: u64,
+    /// the version that changed an index last, and the digest of the index, if it was asked for since
+    at: HashMap<String, (u64, Option<[u8; 32]>)>,
+    /// the version that deleted an index
+    gone: HashMap<String, u64>,
+}
+
+impl Changes {
+    /// The state is `s` now; `before`: its indices before.
+    fn note(&mut self, s: &CState, before: &[Arc<IndexMeta>]) {
+        /// Of more deleted indices it is not known when they went.
+        const MOST: usize = 10_000;
+        let same: HashSet<*const IndexMeta> = before.iter().map(Arc::as_ptr).collect();
+        for (name, im) in &s.indices {
+            if !same.contains(&Arc::as_ptr(im)) || !self.at.contains_key(name) {
+                self.at.insert(name.clone(), (s.version, None));
+                self.gone.remove(name);
+            }
+        }
+        if self.at.len() > s.indices.len() {
+            let gone = &mut self.gone;
+            self.at.retain(|name, _| {
+                let there = s.indices.contains_key(name);
+                if !there {
+                    gone.insert(name.clone(), s.version);
+                }
+                there
+            });
+        }
+        if self.gone.len() > MOST {
+            self.gone.clear();
+            self.from = s.version;
+        }
+    }
+
+    /// Nothing is known of how the state came to be `s`.
+    fn begin(&mut self, s: &CState) {
+        *self = Changes {
+            from: s.version,
+            ..Changes::default()
+        };
+        self.note(s, &[]);
+    }
+}
+
+/// The state as a node gets it that has the one of the version `since`.
+#[derive(Serialize, Deserialize)]
+struct Newer {
+    since: u64,
+    /// with the indices alone that have changed
+    state: CState,
+    /// the names of those that were deleted
+    gone: Vec<String>,
+    /// [`digest_of_all`] of the indices there are now: a node that gets another one had another state
+    all: String,
+}
+
+/// The header of an answer that is [`Newer`].
+const NEWER: &str = "x-ryntar-newer";
+
+/// One digest for the indices with these.
+fn digest_of_all(all: &BTreeMap<&str, [u8; 32]>) -> String {
+    hex(&digest(all))
+}
+
+impl Newer {
+    /// The whole state, made from the one before; `known` are the digests of its indices. `None`: it is not the state
+    /// that this belongs to.
+    fn onto(self, before: &CState, known: &mut Digests) -> Option<CState> {
+        if before.version != self.since {
+            return None;
+        }
+        let mut s = self.state;
+        let mut now: BTreeMap<&str, [u8; 32]> = BTreeMap::new();
+        let changed: Vec<(String, [u8; 32])> = s.indices.iter().map(|(n, im)| (n.clone(), digest(&**im))).collect();
+        for (name, im) in &before.indices {
+            if !s.indices.contains_key(name) && !self.gone.contains(name) {
+                s.indices.insert(name.clone(), im.clone());
+                now.insert(name, *known.get(name)?);
+            }
+        }
+        now.extend(changed.iter().map(|(n, d)| (n.as_str(), *d)));
+        if digest_of_all(&now) != self.all {
+            return None;
+        }
+        known.retain(|n, _| !self.gone.contains(n));
+        known.extend(changed);
+        Some(s)
+    }
+}
+
+impl Sm {
+    /// What is new since this version, if that is known.
+    fn changed_since(&self, since: u64) -> Option<Newer> {
+        let (state, mut all, changed, gone) = {
+            let g = self.state.read().unwrap_or_else(|p| p.into_inner());
+            let c = self.changes.lock().unwrap_or_else(|p| p.into_inner());
+            if since == 0 || since < c.from || since > g.version {
+                return None;
+            }
+            let changed: HashSet<String> =
+                c.at.iter()
+                    .filter(|(_, a)| a.0 > since)
+                    .map(|(n, _)| n.clone())
+                    .collect();
+            let gone = c.gone.iter().filter(|(_, v)| **v > since).map(|(n, _)| n.clone());
+            (g.clone(), c.at.clone(), changed, gone.collect())
+        };
+        // (without the locks: the first one that asks has all of them made)
+        let mut made = Vec::new();
+        for (name, (v, d)) in all.iter_mut().filter(|(_, a)| a.1.is_none()) {
+            let digest = state.indices.get(name).map_or([0; 32], |im| digest(&**im));
+            *d = Some(digest);
+            made.push((name.clone(), *v, digest));
+        }
+        let mut c = self.changes.lock().unwrap_or_else(|p| p.into_inner());
+        for (name, v, digest) in made {
+            if let Some(a) = c.at.get_mut(&name).filter(|a| a.0 == v) {
+                a.1 = Some(digest);
+            }
+        }
+        drop(c);
+        let all = all.iter().map(|(n, a)| (n.as_str(), a.1.unwrap_or_default())).collect();
+        let mut state = CState::clone(&state);
+        state.indices.retain(|n, _| changed.contains(n));
+        Some(Newer {
+            since,
+            state,
+            gone,
+            all: digest_of_all(&all),
+        })
+    }
 }
 
 impl Sm {
@@ -244,6 +384,7 @@ impl Sm {
             changed: (Mutex::new(0), rdb_common::sync::Condvar::new()),
             closed: Default::default(),
             size: Mutex::default(),
+            changes: Mutex::default(),
         })
     }
     pub fn get(&self) -> Arc<CState> {
@@ -290,7 +431,10 @@ impl Sm {
     }
     fn set(&self, s: CState) {
         let v = s.version;
-        *self.state.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(s);
+        let mut g = self.state.write().unwrap_or_else(|p| p.into_inner());
+        self.changes.lock().unwrap_or_else(|p| p.into_inner()).begin(&s);
+        *g = Arc::new(s);
+        drop(g);
         self.bump(v);
     }
 }
@@ -898,8 +1042,11 @@ impl StateMachine for Sm {
     }
     fn apply(&self, cmd: J) -> J {
         let mut g = self.state.write().unwrap_or_else(|p| p.into_inner());
+        // (held here, an index that changes becomes another one)
+        let before: Vec<Arc<IndexMeta>> = g.indices.values().cloned().collect();
         let r = apply_cmd(Arc::make_mut(&mut g), cmd);
         let v = g.version;
+        self.changes.lock().unwrap_or_else(|p| p.into_inner()).note(&g, &before);
         drop(g);
         self.bump(v);
         r
@@ -914,6 +1061,15 @@ impl StateMachine for Sm {
 }
 
 // ------------------------------------------------------------------ placement (leader only)
+
+/// The started copy of a shard whose node has the most copies; of several a replica rather than the primary.
+fn most_loaded(r: &Routing, load: &HashMap<String, usize>) -> Option<String> {
+    let copies = r.copies().into_iter().filter(|c| r.is_started(c));
+    copies.max_by_key(|c| {
+        let replica = r.primary.as_deref() != Some(c.as_str());
+        (load.get(c).copied().unwrap_or(0), replica, c.clone())
+    })
+}
 
 /// Desired placement: live copies, missing replicas (different nodes, different zones where possible),
 /// moving off nodes being drained, balancing the number of copies across nodes.
@@ -935,6 +1091,31 @@ pub fn allocate(s: &CState) -> Vec<(String, String, u32, Routing, Routing)> {
                 if let Some(l) = load.get_mut(&c) {
                     *l += 1;
                 }
+            }
+        }
+    }
+    let mut primaries: HashMap<String, usize> = HashMap::new();
+    for p in s
+        .indices
+        .values()
+        .flat_map(|im| &im.routing)
+        .filter_map(|r| r.primary.as_ref())
+    {
+        *primaries.entry(p.clone()).or_default() += 1;
+    }
+    // the copies that go when those that take their places have started: their nodes do not count them any more, or ever
+    // more would be moved away while the first ones are on their way
+    let mut goes: HashMap<(&str, usize), String> = HashMap::new();
+    for (name, im) in &s.indices {
+        for (sh, r) in im.routing.iter().enumerate() {
+            if r.copies().len() <= im.replicas as usize + 1 || r.copies().iter().any(|c| !load.contains_key(c)) {
+                continue;
+            }
+            if let Some(c) = most_loaded(r, &load) {
+                if let Some(n) = load.get_mut(&c) {
+                    *n = n.saturating_sub(1);
+                }
+                goes.insert((name.as_str(), sh), c);
             }
         }
     }
@@ -1036,48 +1217,48 @@ pub fn allocate(s: &CState) -> Vec<(String, String, u32, Routing, Routing)> {
             }
             // rebalancing: a copy from the most loaded node to the least loaded one (by adding a copy)
             if leaving.is_empty() && r.copies().len() == want && r.copies().iter().all(|c| r.is_started(c)) {
-                // source: the most loaded node holding a replica of this shard (never the primary: the victim rule
-                // does not remove primaries, so moving a primary-held shard would remove another replica and loop)
-                let (maxn, maxl) = r
-                    .replicas
+                let on = r.copies();
+                let of = |n: &str| load.get(n).copied().unwrap_or(0);
+                let least = load
                     .iter()
-                    .map(|n| (n.clone(), load.get(n).copied().unwrap_or(0)))
-                    .max_by_key(|(k, v)| (*v, k.clone()))
-                    .unwrap_or_default();
-                let (minn, minl) = load
-                    .iter()
+                    .filter(|(k, _)| !on.contains(k))
                     .min_by_key(|(k, v)| (**v, (*k).clone()))
-                    .map(|(k, v)| (k.clone(), *v))
-                    .unwrap_or_default();
-                if !maxn.is_empty() && maxl > minl + 1 && !r.copies().contains(&minn) {
-                    let zones_ok = !r
-                        .copies()
-                        .iter()
-                        .filter(|c| **c != maxn)
-                        .any(|c| zone(c) == zone(&minn))
-                        || data_nodes.len() <= want;
-                    if zones_ok {
+                    .map(|(k, v)| (k.clone(), *v));
+                let from = most_loaded(&r, &load);
+                if let (Some((minn, minl)), Some(maxn)) = (least, from) {
+                    let zones_ok =
+                        !on.iter().filter(|c| **c != maxn).any(|c| zone(c) == zone(&minn)) || data_nodes.len() <= want;
+                    if of(&maxn) > minl + 1 && zones_ok {
                         r.alloc.insert(minn.clone(), new_id());
                         r.replicas.push(minn.clone());
+                        // (the source goes once the new copy has started)
                         *load.entry(minn).or_default() += 1;
                         *load.entry(maxn).or_default() -= 1;
-                        // the source will be removed once the new copy starts: mark the node as temporarily excess
-                        r.started.retain(|_| true);
                     }
                 }
             }
             // after the moved copy starts, remove the extra one from the most loaded node
             if r.copies().len() > want && leaving.is_empty() && r.copies().iter().all(|c| r.is_started(c)) {
-                let victim = r
-                    .copies()
-                    .into_iter()
-                    .filter(|c| r.primary.as_deref() != Some(c.as_str()))
-                    .max_by_key(|c| (load.get(c).copied().unwrap_or(0), c.clone()));
-                if let Some(v) = victim {
-                    r.replicas.retain(|x| *x != v);
-                    r.started.retain(|x| *x != v);
-                    if let Some(l) = load.get_mut(&v) {
-                        *l = l.saturating_sub(1);
+                let chosen = goes.get(&(name.as_str(), sh)).filter(|c| r.has(c)).cloned();
+                if let Some(v) = chosen.or_else(|| most_loaded(&r, &load)) {
+                    if r.primary.as_deref() == Some(v.as_str()) {
+                        // the role goes to the copy whose node has the fewest primaries; it has every operation, as all
+                        // that have started
+                        let of = |n: &String| primaries.get(n).copied().unwrap_or(0);
+                        let next = (0..r.replicas.len()).min_by_key(|i| (of(&r.replicas[*i]), r.replicas[*i].clone()));
+                        if let Some(p) = next {
+                            let np = r.replicas.remove(p);
+                            *primaries.entry(np.clone()).or_default() += 1;
+                            if let Some(n) = primaries.get_mut(&v) {
+                                *n = n.saturating_sub(1);
+                            }
+                            r.primary = Some(np);
+                            r.term += 1;
+                            r.started.retain(|x| *x != v);
+                        }
+                    } else {
+                        r.replicas.retain(|x| *x != v);
+                        r.started.retain(|x| *x != v);
                     }
                 }
             }
@@ -1562,14 +1743,13 @@ impl Node {
     /// Sends a request with `send` and waits for the answer as long as `goes_on`. A node that falls silent keeps the
     /// connection, and nothing tells it from one that is at work but the masters: so the request has a thread of its own,
     /// which is left behind then, until the time of the request is over.
-    #[allow(clippy::result_large_err)]
     fn ask_while(
         &self,
         addr: &str,
         r: ureq::Request,
-        send: impl FnOnce(ureq::Request) -> Result<ureq::Response, ureq::Error> + Send + 'static,
+        send: impl FnOnce(ureq::Request) -> Asked + Send + 'static,
         goes_on: &dyn Fn() -> bool,
-    ) -> Result<ureq::Response, ureq::Error> {
+    ) -> Asked {
         use std::sync::mpsc::{channel, RecvTimeoutError};
         if addr == self.conf.addr {
             return send(r);
@@ -1598,7 +1778,7 @@ impl Node {
                 Err(RecvTimeoutError::Timeout) => "it was not waited for any longer",
                 Err(RecvTimeoutError::Disconnected) => "the request ended without an answer",
             };
-            return Err(std::io::Error::other(why).into());
+            return Err(Box::new(std::io::Error::other(why).into()));
         }
     }
 
@@ -1607,15 +1787,18 @@ impl Node {
         &self,
         addr: &str,
         r: ureq::Request,
-        send: impl FnOnce(ureq::Request) -> Result<ureq::Response, ureq::Error> + Send + 'static,
+        send: impl FnOnce(ureq::Request) -> Asked + Send + 'static,
     ) -> EsResult<J> {
         let run = self.runs_at(addr);
-        answer_of(addr, self.ask_while(addr, r, send, &|| self.still_runs(addr, &run)))
+        let r = self.ask_while(addr, r, send, &|| self.still_runs(addr, &run));
+        answer_of(addr, r.map_err(|e| *e))
     }
 
     /// [`Node::post`] of a body that is a text already.
     fn post_text(&self, addr: &str, path: &str, body: String) -> EsResult<J> {
-        self.ask(addr, self.req(addr, path), move |r| r.send_string(&body))
+        self.ask(addr, self.req(addr, path), move |r| {
+            r.send_string(&body).map_err(Box::new)
+        })
     }
 
     /// Sends operations to a replica as `{…,"ops":"hex"}`, of which `head` is what comes before the digits. (They are
@@ -1636,6 +1819,7 @@ impl Node {
                 head.as_bytes(),
                 std::io::Read::chain(digits, &b"\"}"[..]),
             ))
+            .map_err(Box::new)
         })
     }
 
@@ -1647,7 +1831,7 @@ impl Node {
             q = q.timeout(t);
         }
         let body = body.to_string();
-        self.ask(addr, q, move |q| q.send_string(&body))
+        self.ask(addr, q, move |q| q.send_string(&body).map_err(Box::new))
     }
 
     /// Sends a request that may be sent again (one that comes twice waits for the first, and finds it done) until it is
@@ -1668,12 +1852,12 @@ impl Node {
         loop {
             let t = Instant::now();
             let (r, body) = (self.req(addr, path).timeout(each), body.clone());
-            let r = self.ask_while(addr, r, move |r| r.send_string(&body), goes_on);
-            let late = matches!(&r, Err(ureq::Error::Transport(_))) && t.elapsed() >= each;
+            let r = self.ask_while(addr, r, move |r| r.send_string(&body).map_err(Box::new), goes_on);
+            let late = matches!(r.as_ref().map_err(|e| &**e), Err(ureq::Error::Transport(_))) && t.elapsed() >= each;
             if late && Instant::now() < end && goes_on() && !self.stop.load(Ordering::Relaxed) {
                 continue;
             }
-            return answer_of(addr, r);
+            return answer_of(addr, r.map_err(|e| *e));
         }
     }
 
@@ -1734,7 +1918,8 @@ impl Node {
         let run = self.runs_at(addr);
         let goes_on = || self.still_runs(addr, &run) && !self.stop.load(Ordering::Relaxed);
         let r = self.req(addr, path).timeout(time);
-        self.ask_while(addr, r, move |r| r.send_string(&text), &goes_on)
+        let r = self.ask_while(addr, r, move |r| r.send_string(&text).map_err(Box::new), &goes_on);
+        r.map_err(|e| *e)
     }
 
     /// [`Self::ask_part`] with an answer in JSON.
@@ -2156,6 +2341,8 @@ impl Node {
         // the error of the last try, and when that was
         let mut failed: Option<(String, Instant)> = None;
         let mut known = Digests::new();
+        // the whole state is asked for until then, not what is new in it
+        let mut whole = Instant::now();
         while !self.stop.load(Ordering::Relaxed) {
             if self.raft.is_none() {
                 // non-master: state from any master (long poll). The one that had news last is asked first; when it has
@@ -2163,7 +2350,8 @@ impl Node {
                 for _ in 0..self.conf.masters.len() {
                     let (_, addr) = &self.conf.masters[at % self.conf.masters.len()];
                     let have = self.sm.version();
-                    let path = format!("/_internal/state?since={have}&brief=true");
+                    let newer = if Instant::now() < whole { "" } else { "&newer=true" };
+                    let path = format!("/_internal/state?since={have}&brief=true{newer}");
                     let r = crate::auth::sign(self.news.get(&crate::tls::peer_url(addr, &path)));
                     let r = meant_for(r, self.name_at(addr).as_deref(), addr).call();
                     if let Ok(r) = r.map_err(|_| ()).and_then(|r| match r.status() {
@@ -2171,12 +2359,27 @@ impl Node {
                         _ => Ok(r),
                     }) {
                         // (a state there is no room for now is asked for again)
+                        let newer = r.header(NEWER).is_some();
                         let state = crate::api::guarded_reading(|| {
                             let b = bytes_of(r)?;
-                            crate::util::read_deep::<CState>(&b).map_err(err500)
+                            if !newer {
+                                let s = crate::util::read_deep::<CState>(&b).map_err(err500)?;
+                                return Ok((Some(s), None));
+                            }
+                            Ok((None, Some(crate::util::read_deep::<Newer>(&b).map_err(err500)?)))
                         });
                         match state {
-                            Ok(mut s) => {
+                            Ok((_, Some(newer))) => {
+                                if let Some(s) = newer.onto(&self.sm.get(), &mut known) {
+                                    self.sm.set(s);
+                                    break;
+                                }
+                                // (the masters begin anew, or write an index in another way)
+                                whole = Instant::now() + Duration::from_secs(60);
+                                continue;
+                            }
+                            Ok((None, None)) => {}
+                            Ok((Some(mut s), None)) => {
                                 if s.version > have {
                                     share(&mut s, &self.sm.get(), &mut known);
                                     self.sm.set(s);
@@ -4299,6 +4502,9 @@ fn misdirected(conf: &NodeConf, to: &str) -> Option<EsError> {
     })
 }
 
+/// The answer of another node, or why there is none.
+type Asked = Result<ureq::Response, Box<ureq::Error>>;
+
 /// What the node at `addr` answered.
 fn answer_of(addr: &str, r: Result<ureq::Response, ureq::Error>) -> EsResult<J> {
     match r {
@@ -4940,7 +5146,16 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
             if brief && state.version <= since {
                 return Some(Ok(Response::text(204, String::new())));
             }
-            crate::api::guarded_reading(|| Ok(Response::json(200, serde_json::to_vec(&*state).map_err(err500)?)))
+            crate::api::guarded_reading(|| {
+                // (asked for by nodes from 1.7 on)
+                let newer = req.param("newer").and_then(|_| n.sm.changed_since(since));
+                let Some(newer) = newer else {
+                    return Ok(Response::json(200, serde_json::to_vec(&*state).map_err(err500)?));
+                };
+                let mut r = Response::json(200, serde_json::to_vec(&newer).map_err(err500)?);
+                r.headers.push((NEWER.into(), "1".into()));
+                Ok(r)
+            })
         }
         ("GET", ["_internal", "ping"]) => ok(json!({"id": n.conf.id, "ready": n.ready()})),
         ("POST", ["_internal", "kv", what @ ("dump" | "restore")]) => {
@@ -9575,6 +9790,62 @@ mod tests {
         );
     }
 
+    /// A node that has a state gets what has changed since, and makes of it the state there is; one that has another
+    /// state of that version, or an older one than is known, gets the whole.
+    #[test]
+    fn a_node_gets_what_is_new_in_the_state() {
+        let mut first = state_with_shard();
+        let m =
+            json!({"properties": {"a": {"type": "text", "fields": {"k": {"type": "keyword"}}}, "n": {"type": "long"}}});
+        let mut im = IndexMeta::clone(&first.indices["x"]);
+        im.mapping = Mapping::from_json(&m).unwrap();
+        im.body = json!({"settings": {"index": {"number_of_shards": 1, "a": 1.5}}});
+        for k in 0..300 {
+            im.uuid = format!("u{k}");
+            first.indices.insert(format!("x{k}"), Arc::new(im.clone()));
+        }
+        first.version = 7;
+        let sm = Sm::new();
+        sm.set(first);
+        let text = |s: &CState| serde_json::to_string(s).unwrap();
+        let read = |s: &str| crate::jsonin::from_str::<CState>(s).unwrap();
+        // (as another node reads it)
+        let mut known = Digests::new();
+        let mut there = read(&text(&sm.get()));
+        share(&mut there, &CState::default(), &mut known);
+
+        let m = json!({"properties": {"b": {"type": "keyword"}}});
+        let m = serde_json::to_value(Mapping::from_json(&m).unwrap()).unwrap();
+        sm.apply(json!({"op": "mapping_merge", "name": "x5", "uuid": "u5", "mapping": m, "all": true}));
+        sm.apply(json!({"op": "alias_changes", "set": [], "remove": [], "delete": [["x6", "u6"]]}));
+        let sent = |since: u64| serde_json::to_string(&sm.changed_since(since).expect("known")).unwrap();
+        let new = sent(7);
+        assert!(new.len() * 50 < text(&sm.get()).len(), "{} bytes", new.len());
+        let onto = |new: &str, s: &CState, known: &mut Digests| {
+            let new: Newer = crate::jsonin::from_str(new).unwrap();
+            new.onto(s, known)
+        };
+        let now = onto(&new, &there, &mut known).expect("the state");
+        assert_eq!(text(&now), text(&sm.get()));
+        assert!(Arc::ptr_eq(&now.indices["x4"], &there.indices["x4"]));
+        assert!(now.indices["x5"].mapping.fields.contains_key("b") && !now.indices.contains_key("x6"));
+        // the next one
+        sm.apply(json!({"op": "alias_changes", "set": [], "remove": [], "delete": [["x7", "u7"]]}));
+        let now = onto(&sent(9), &now, &mut known).expect("the state");
+        assert_eq!(text(&now), text(&sm.get()));
+        // another state of the same version is not built upon
+        let mut other = CState::clone(&now);
+        sm.apply(json!({"op": "alias_changes", "set": [], "remove": [], "delete": [["x8", "u8"]]}));
+        other.indices.remove("x9");
+        assert!(onto(&sent(10), &other, &mut known.clone()).is_none());
+        assert!(onto(&sent(10), &now, &mut known).is_some());
+        assert!(onto(&sent(9), &now, &mut known).is_none());
+        // and of what was before the node began nothing is known
+        assert!(sm.changed_since(6).is_none() && sm.changed_since(0).is_none() && sm.changed_since(12).is_none());
+        sm.set(now);
+        assert!(sm.changed_since(9).is_none());
+    }
+
     /// Two changes at the same time do not give an alias two indices to write to.
     #[test]
     fn an_alias_writes_to_one_index() {
@@ -9802,6 +10073,54 @@ mod tests {
             }
         }
         usize::MAX
+    }
+
+    /// The only copies of shards are spread over the nodes as others are, by a copy that takes over the role: a shard is
+    /// never without a started primary, and no more are on their way than it takes.
+    #[test]
+    fn shards_without_replicas_are_spread_over_the_nodes() {
+        let mut s = state_with_shard();
+        let mut im = IndexMeta::clone(&s.indices["x"]);
+        s.indices.clear();
+        im.replicas = 0;
+        im.routing = vec![Routing {
+            primary: Some("a".into()),
+            started: vec!["a".into()],
+            term: 1,
+            published: true,
+            alloc: BTreeMap::from([("a".to_string(), 1)]),
+            ..Routing::default()
+        }];
+        for k in 0..30 {
+            im.uuid = format!("u{k}");
+            s.indices.insert(format!("x{k}"), Arc::new(im.clone()));
+        }
+        // (the new copies are being made: nothing more is begun meanwhile)
+        let mut on_their_way = s.clone();
+        apply_all(&mut on_their_way);
+        let extra = on_their_way
+            .indices
+            .values()
+            .filter(|i| i.routing[0].copies().len() == 2);
+        assert_eq!(extra.count(), 20);
+        assert!(on_their_way
+            .indices
+            .values()
+            .all(|i| i.routing[0].primary.as_deref() == Some("a")));
+        on_their_way.version += 1;
+        assert_eq!(allocate(&on_their_way).len(), 0);
+
+        let moved = run_to_fixed_point(&mut s, 20);
+        assert_eq!(moved, 40);
+        let mut per: BTreeMap<String, usize> = BTreeMap::new();
+        for im in s.indices.values() {
+            let r = &im.routing[0];
+            let p = r.primary.clone().expect("a primary");
+            assert!(r.is_started(&p) && r.replicas.is_empty(), "{r:?}");
+            assert_eq!(r.term, if p == "a" { 1 } else { 2 });
+            *per.entry(p).or_default() += 1;
+        }
+        assert_eq!(per.values().copied().collect::<Vec<_>>(), [10, 10, 10]);
     }
 
     #[test]

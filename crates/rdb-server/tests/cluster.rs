@@ -5185,6 +5185,76 @@ fn a_replica_that_stands_still_does_not_hold_up_the_writes() {
     assert_eq!(c.call(primary, "GET", "/s/_count", "")["count"], 3);
 }
 
+/// The only copies of shards move to a node that comes, while they are written to: no acknowledged document is lost.
+#[test]
+fn shards_without_replicas_move_to_a_node_that_comes() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut c = Cluster::start("spread");
+    c.nodes[2].kill().expect("kill");
+    c.nodes[2].wait().expect("wait");
+    let end = Instant::now() + Duration::from_secs(60);
+    let wait = |what: &str, done: &dyn Fn() -> bool| {
+        while !done() {
+            assert!(Instant::now() < end, "{what}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let nodes = |c: &Cluster| c.call(0, "GET", "/_cluster/health", "")["number_of_data_nodes"].clone();
+    wait("the node is there still", &|| nodes(&c) == 2);
+    let m = r#"{"settings":{"number_of_shards":6,"number_of_replicas":0}}"#;
+    c.call(0, "PUT", "/p", m);
+    wait_green(&c, 0, "p");
+    c.nodes[2] = c.spawn(2);
+    let primaries = |c: &Cluster| -> Vec<usize> {
+        let r = c.call(0, "GET", "/_cluster/state", "")["indices"]["p"]["routing"].clone();
+        let of: Vec<&J> = r.as_array().expect("routing").iter().collect();
+        let on = |n: usize| of.iter().filter(|r| r["primary"] == json!(format!("n{n}"))).count();
+        let extra = of.iter().any(|r| r["replicas"] != json!([]));
+        if extra {
+            vec![]
+        } else {
+            (0..3).map(on).collect()
+        }
+    };
+    let stop = AtomicBool::new(false);
+    let acked = rdb_common::thread::scope(|sc| {
+        let (one, stop) = (&c, &stop);
+        let writes = sc.spawn(move || {
+            let mut acked = Vec::new();
+            for i in 0.. {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let r = one.try_call(i % 2, "PUT", &format!("/p/_doc/{i}"), &format!("{{\"n\":{i}}}"));
+                if r.is_some_and(|r| r.0 < 300) {
+                    acked.push(i);
+                }
+            }
+            acked
+        });
+        while primaries(&c) != [2, 2, 2] && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        stop.store(true, Ordering::Relaxed);
+        writes.join().expect("the writes")
+    });
+    assert_eq!(primaries(&c), [2, 2, 2]);
+    assert!(!acked.is_empty());
+    c.call(0, "POST", "/p/_refresh", "");
+    for ids in acked.chunks(1000) {
+        let ids: Vec<String> = ids.iter().map(usize::to_string).collect();
+        let r = c.call(1, "POST", "/p/_mget", &json!({ "ids": ids }).to_string());
+        let lost = r["docs"]
+            .as_array()
+            .expect("docs")
+            .iter()
+            .filter(|d| d["found"] != true);
+        assert_eq!(lost.count(), 0);
+    }
+    let found = c.call(1, "GET", "/p/_count", "")["count"].as_u64().expect("a count");
+    assert!(found >= acked.len() as u64, "{found} of {}", acked.len());
+}
+
 /// `_mget` asks each node once for all the documents it has of them.
 #[test]
 fn many_documents_are_asked_of_each_node_at_once() {
