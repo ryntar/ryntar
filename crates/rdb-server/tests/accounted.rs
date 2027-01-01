@@ -567,6 +567,8 @@ fn args_of_a_script(a: &[u8]) -> bool {
 /// `n` times `x` with commas between them, `«n^x»` for the same without; `#` in them for the number of each, `¶` for the
 /// end of a line.
 const REQUESTS: &[(&str, &str)] = &[
+    ("", "PUT /_synonyms/s {\"synonyms_set\":[«N*{\"id\":\"r#\",\"synonyms\":\"a#, b#\"}»]}"),
+    ("PUT /_synonyms/s {\"synonyms_set\":[«N*{\"id\":\"r#\",\"synonyms\":\"a#, b#\"}»]}", "PUT /_synonyms/s/r1 {\"synonyms\":\"x, y\"}"),
     ("", "PUT /i {\"aliases\":{«N*\"a#\":{}»}}"),
     ("", "PUT /i {\"aliases\":{«2000*\"a#\":{\"filter\":{\"term\":{\"k\":\"«1000^x»\"}}}»}}"),
     ("", "PUT /i {\"mappings\":{\"_meta\":{«N*\"m#\":[1,{}]»}}}"),

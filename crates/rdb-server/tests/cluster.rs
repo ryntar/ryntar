@@ -1391,6 +1391,48 @@ fn alias_changes_of_several_nodes_do_not_undo_each_other() {
     }
 }
 
+/// A change of a set of synonyms reaches the searches of every node, and a node that was away has it when it is back.
+#[test]
+fn a_change_of_synonyms_reaches_every_node() {
+    let mut c = Cluster::start("synonyms");
+    c.call(
+        0,
+        "PUT",
+        "/_synonyms/a",
+        r#"{"synonyms_set":[{"id":"r","synonyms":"hello, hi"}]}"#,
+    );
+    let index = r#"{"settings":{"number_of_shards":3,"number_of_replicas":1,"analysis":{"filter":{"s":{"type":"synonym_graph","synonyms_set":"a","updateable":true}},"analyzer":{"a":{"tokenizer":"standard","filter":["s"]}}}},"mappings":{"properties":{"t":{"type":"text","analyzer":"standard","search_analyzer":"a"}}}}"#;
+    c.call(1, "PUT", "/i", index);
+    let docs: String = (0..12)
+        .map(|i| format!("{{\"index\":{{\"_id\":\"{i}\"}}}}\n{{\"t\":\"hi\"}}\n"))
+        .collect();
+    c.call(2, "POST", "/i/_bulk?refresh=true", &docs);
+    let found = |c: &Cluster, n: usize, word: &str| {
+        let body = json!({"query": {"match": {"t": word}}}).to_string();
+        c.try_call(n, "POST", "/i/_count", &body).map(|r| r.1["count"].clone())
+    };
+    for n in 0..3 {
+        assert_eq!(found(&c, n, "hello"), Some(json!(12)), "node {n}");
+    }
+    let r = c.call(2, "PUT", "/_synonyms/a/r", r#"{"synonyms":"hey, hi"}"#);
+    assert_eq!(r["reload_analyzers_details"]["_shards"]["failed"], json!(0), "{r}");
+    for n in 0..3 {
+        assert_eq!(found(&c, n, "hello"), Some(json!(0)), "node {n}");
+        assert_eq!(found(&c, n, "hey"), Some(json!(12)), "node {n}");
+        let (status, r) = c.try_call(n, "DELETE", "/_synonyms/a", "").expect("an answer");
+        assert_eq!(status, 400, "{r}");
+    }
+    c.nodes[1].kill().expect("killed");
+    c.nodes[1].wait().expect("ended");
+    c.call(0, "PUT", "/_synonyms/a/r", r#"{"synonyms":"salut, hi"}"#);
+    c.nodes[1] = c.spawn(1);
+    let end = Instant::now() + Duration::from_secs(60);
+    while (0..3).any(|n| found(&c, n, "salut") != Some(json!(12)) || found(&c, n, "hey") != Some(json!(0))) {
+        assert!(Instant::now() < end, "the nodes do not have the change");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
 #[test]
 fn templates_and_settings_changed_at_once_are_all_kept() {
     let c = Cluster::start("templates");

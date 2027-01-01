@@ -211,7 +211,7 @@ pub(crate) fn place(method: &str, parts: &[&str]) -> Option<Place> {
         ["_search", "scroll"] | ["_search", "scroll", _] => Handler,
         // (the search of an application is a request of its own, on the indices the application names)
         ["_application", "search_application", _, "_search"] => Handler,
-        ["_application", ..] | ["_query_rules", ..] => cluster,
+        ["_application", ..] | ["_query_rules", ..] | ["_synonyms", ..] => cluster,
         ["_security", "_authenticate"] if matches!(method, "GET" | "HEAD") => Open,
         ["_security", "user", "_has_privileges"] if matches!(method, "GET" | "POST") => Open,
         ["_security", "user", "_privileges"] if method == "GET" => Open,
@@ -444,6 +444,18 @@ fn action(method: &str, parts: &[&str]) -> (&'static str, &'static str) {
             "_scripts" if get => ("cluster:admin/script/get", MANAGE),
             "_scripts" if method == "DELETE" => ("cluster:admin/script/delete", MANAGE),
             "_scripts" => ("cluster:admin/script/put", MANAGE),
+            "_synonyms" => {
+                let action = match (method, parts.len() > 2, parts.len() > 1) {
+                    ("PUT", true, _) => "cluster:admin/synonym_rules/put",
+                    ("DELETE", true, _) => "cluster:admin/synonym_rules/delete",
+                    (_, true, _) => "cluster:admin/synonym_rules/get",
+                    ("PUT", ..) => "cluster:admin/synonyms/put",
+                    ("DELETE", ..) => "cluster:admin/synonyms/delete",
+                    (.., true) => "cluster:admin/synonyms/get",
+                    _ => "cluster:admin/synonyms_sets/get",
+                };
+                (action, "manage_search_synonyms,manage,all")
+            }
             "_license" => ("cluster:monitor/xpack/license/get", MONITOR),
             "_index_template" | "_component_template" | "_template" if get => TEMPLATES,
             "_index_template" | "_component_template" | "_template" => {
@@ -2213,6 +2225,7 @@ mod tests {
             (&["_transform"], "transform.rs"),
             (&["_slm"], "slm.rs"),
             (&["_query_rules"], "qrules.rs"),
+            (&["_synonyms"], "synsets.rs"),
             (&["_application", "search_application"], "searchapp.rs"),
             (&["_security"], "rights.rs"),
             (&["_security"], "apikeys.rs"),

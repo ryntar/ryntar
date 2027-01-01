@@ -73,6 +73,7 @@ const API_ROOTS: &[&str] = &[
     "_ssl",
     "_stats",
     "_streams",
+    "_synonyms",
     "_tasks",
     "_template",
     "_transform",

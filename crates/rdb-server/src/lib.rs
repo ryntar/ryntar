@@ -88,6 +88,7 @@ mod attachment;
 #[cfg(test)]
 mod audit17_tests;
 mod auth;
+mod bodyin;
 mod brstem;
 mod btree;
 mod bulkline;
@@ -301,6 +302,7 @@ mod sql_page_tests;
 mod stem;
 mod suggest;
 mod synonyms;
+mod synsets;
 mod tasks;
 mod templates;
 mod text;
@@ -339,5 +341,9 @@ pub(crate) const ES_VERSION: &str = "9.5.7";
 pub(crate) const VERSION_ID: &str = "9111002";
 /// What the description of a snapshot calls that version (nothing reads it back).
 pub(crate) const SNAPSHOT_VERSION: &str = "9.5.6-9.5.7";
+#[cfg(test)]
+mod served_tests;
+#[cfg(test)]
+mod synsets_tests;
 #[cfg(test)]
 mod zero_tests;

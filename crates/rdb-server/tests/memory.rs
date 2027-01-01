@@ -4034,6 +4034,8 @@ const ATTACKS: &[Attack] = &[
             ("PUT", "/_cluster/settings"),
             ("PUT", "/_snapshot/w9"),
             ("PUT", "/_query_rules/w10"),
+            ("PUT", "/_synonyms/w16"),
+            ("PUT", "/_synonyms/w16/r1"),
             ("PUT", "/_application/search_application/w12"),
             ("PUT", "/_security/role/w13"),
             ("PUT", "/_security/user/w14"),
@@ -4986,6 +4988,24 @@ const ATTACKS: &[Attack] = &[
         let patterns: Vec<String> = (0..t.n(4_000)).map(|p| format!("*{}b{p}", "a".repeat(1_000))).collect();
         t.json("POST", &format!("/{i}-f/_field_caps"), json!({ "fields": patterns }));
         t.wipe(&i);
+    }),
+    ("sets of synonyms in many indices", |t| {
+        let id = t.ix();
+        let rules: Vec<_> = (0..t.n(100_000))
+            .map(|r| json!({"id": r.to_string(), "synonyms": format!("a{r}, b{r}, {}", "c".repeat(200))}))
+            .collect();
+        t.json("PUT", &format!("/_synonyms/{id}"), json!({ "synonyms_set": rules }));
+        let syn = json!({"type": "synonym_graph", "synonyms_set": vec![&id; 20], "updateable": true});
+        let analysis = json!({"filter": {"s": syn}, "analyzer": {"a": {"tokenizer": "standard", "filter": ["s"]}}});
+        let text = json!({"type": "text", "analyzer": "standard", "search_analyzer": "a"});
+        let body = json!({"settings": {"analysis": analysis}, "mappings": {"properties": {"t": text}}});
+        for i in 0..5 {
+            t.json("PUT", &format!("/{id}-{i}"), body.clone());
+        }
+        t.json("PUT", &format!("/_synonyms/{id}/0"), json!({"synonyms": "x, y"}));
+        t.send("GET", &format!("/_synonyms/{id}?size=10000"), "");
+        t.wipe(&id);
+        t.send("DELETE", &format!("/_synonyms/{id}"), "");
     }),
     ("rules in many searches of one request", |t| {
         let id = t.ix();

@@ -4222,19 +4222,18 @@ impl Index {
         self.check_blocks(&["read_only", "read_only_allow_delete", "metadata"])
     }
 
-    /// Reads the files of the `updateable` filters again: the analyzers that use them, and the files of the
-    /// index with the new ones. Nothing changes before [`Index::set_analysis_files`].
-    pub fn reread_analysis_files(&self) -> EsResult<(Vec<String>, crate::analysis_files::Files)> {
+    /// Reads the files and synonym sets of the `updateable` filters again: the files of the index with the new ones.
+    /// Nothing changes before [`Index::set_analysis_files`].
+    pub fn reread_analysis_files(&self, sets: crate::analysis_files::Sets) -> EsResult<crate::analysis_files::Files> {
         let settings = self
             .settings
             .read()
             .map_err(|_| EsError::new(500, "exception", "settings lock"))?
             .clone();
-        let names = self.analyzers.reloadable();
-        let newer = crate::analysis_files::collect_updateable(&settings.analysis)?;
+        let newer = crate::analysis_files::collect_updateable(&settings.analysis, sets)?;
         let files = settings.analysis_files.updated(&newer);
         crate::api::guarded_reading(|| Registry::new(&settings.analysis, settings.analysis_version, &files))?;
-        Ok((names, files))
+        Ok(files)
     }
 
     /// Merges the `body` of a mapping request into the mapping. The new one is built beside the old one, outside of the

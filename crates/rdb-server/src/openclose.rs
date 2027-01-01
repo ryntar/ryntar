@@ -59,6 +59,10 @@ pub(crate) fn route(srv: &Server, req: &Request, names: Option<&str>, close: boo
         }
         let on = if close { J::Bool(true) } else { J::Null };
         srv.update_all_settings_shared(&list, &json!({ crate::mapping::CLOSED: on }))?;
+        if !close {
+            // (sets that were changed meanwhile)
+            list.iter().for_each(|i| crate::synsets::settle(srv, i));
+        }
     }
     if srv.node.get().is_none() {
         srv.save_catalog()?;

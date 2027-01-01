@@ -2336,6 +2336,44 @@ fn ordered(text: &str, all: bool) -> String {
     crate::jsonin::from_str::<J>(text).map_or_else(|_| text.into(), |v| walk(&v, all).to_string())
 }
 
+/// Sets of synonyms are in the global state of a snapshot, and an index that uses one searches by it when both are back.
+#[test]
+fn sets_of_synonyms_are_in_the_global_state() {
+    let (d, d2, rd) = (Dir::new("syn"), Dir::new("syn2"), Dir::new("syn-repo"));
+    let reg = Reg::new(fs(&rd.0));
+    let s = server(&d.0);
+    good(&s, "PUT", "/_snapshot/r", reg.def());
+    let set = json!({"synonyms_set": [{"id": "1", "synonyms": "hello, hi"}]});
+    good(&s, "PUT", "/_synonyms/a", set.clone());
+    good(
+        &s,
+        "PUT",
+        "/w",
+        json!({"settings": {"analysis": {
+                   "filter": {"syn": {"type": "synonym_graph", "synonyms_set": "a", "updateable": true}},
+                   "analyzer": {"a": {"type": "custom", "tokenizer": "standard", "filter": ["syn"]}}}},
+               "mappings": {"properties": {"t": {"type": "text", "analyzer": "standard", "search_analyzer": "a"}}}}),
+    );
+    good(&s, "PUT", "/w/_doc/1?refresh=true", json!({"t": "hi"}));
+    good(&s, "PUT", "/_snapshot/r/one?wait_for_completion=true", J::Null);
+
+    let t = server(&d2.0);
+    good(&t, "PUT", "/_snapshot/r", reg.def());
+    let restore = "/_snapshot/r/one/_restore?wait_for_completion=true";
+    good(&t, "POST", restore, json!({"include_global_state": true}));
+    assert_eq!(
+        good(&t, "GET", "/_synonyms/a", J::Null)["synonyms_set"],
+        set["synonyms_set"]
+    );
+    let found = |word: &str| {
+        let r = good(&t, "POST", "/w/_count", json!({"query": {"match": {"t": word}}}));
+        r["count"].clone()
+    };
+    assert_eq!(found("hello"), 1);
+    good(&t, "PUT", "/_synonyms/a/1", json!({"synonyms": "hey, hi"}));
+    assert_eq!((found("hello"), found("hey")), (json!(0), json!(1)));
+}
+
 /// The words of files go with the index into a snapshot and come back with it: the repository's reader needs no
 /// files of its own.
 #[test]

@@ -5677,7 +5677,7 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
         ("PUT" | "POST", [idx, "_mapping"]) => put_mapping(n, idx, req),
         ("PUT", [idx, "_settings"]) => put_settings(n, idx, req),
         ("PUT", ["_settings"]) => put_settings(n, "_all", req),
-        ("POST" | "GET", [idx, "_reload_search_analyzers"]) => reload_analyzers(n, idx),
+        ("POST" | "GET", [idx, "_reload_search_analyzers"]) => crate::synsets::reload_request(&n.server, req, idx),
         ("POST", ["_aliases"]) | ("PUT" | "POST" | "DELETE", [_, "_alias" | "_aliases", _]) => {
             n.server.route_local(req)
         }
@@ -6042,6 +6042,17 @@ fn create_index_cmd(n: &Node, name: &str, b: &J, how: Making) -> EsResult<J> {
     if let Some(e) = refused_writers(&r) {
         return Err(e);
     }
+    // (a synonym set may have been changed while the index was made)
+    let made = n
+        .server
+        .cat()
+        .indices
+        .get(name)
+        .filter(|i| i.uuid == meta.uuid)
+        .cloned();
+    if let Some(i) = made {
+        crate::synsets::settle(&n.server, &i);
+    }
     Ok(if is_own(&r, &meta.uuid) { J::Bool(true) } else { r })
 }
 
@@ -6098,7 +6109,11 @@ fn new_index_meta(n: &Node, name: &str, b: &J, composed: bool) -> EsResult<Index
     } else if !n.masters_know(6) {
         settings.analysis_version = 2;
     }
-    settings.analysis_files = crate::analysis_files::collect(&settings.analysis)?;
+    if !crate::analysis_files::sets_of(&settings.analysis).is_empty() {
+        n.server.masters_know(6, "[synonyms_set] of a synonym filter")?;
+    }
+    let sets = |name: &str| crate::synsets::text(&n.server, name);
+    settings.analysis_files = crate::analysis_files::collect(&settings.analysis, &sets)?;
     let mut mapping = match b.get("mappings") {
         Some(m) => Mapping::from_json(m)?,
         None => Mapping::new(),
@@ -6631,20 +6646,17 @@ fn set_block(n: &Node, expr: &str, block: &str, on: bool) -> EsResult<Response> 
     }
 }
 
-/// `_reload_search_analyzers`: this node reads the files, and all nodes take them from the cluster state.
-fn reload_analyzers(n: &Node, expr: &str) -> EsResult<Response> {
-    let mut details = Vec::new();
-    for i in n.server.cat().resolve(expr, false)? {
-        let (names, files) = i.reread_analysis_files()?;
-        if !names.is_empty() {
-            applied(&n.propose_sync(json!({"op": "analysis_files", "name": i.name, "uuid": i.uuid, "files": files}))?)?;
-        }
-        let state = n.sm.get();
-        let routing = state.indices.get(&i.name).into_iter().flat_map(|m| &m.routing);
-        let holders: crate::btree::BTreeSet<String> = routing.flat_map(|r| r.copies()).collect();
-        details.push((i.name.clone(), names, holders.into_iter().collect()));
-    }
-    ok(crate::api::reload_response(details))
+/// The files of an index, which this node read, go to all nodes by the cluster state.
+pub(crate) fn put_analysis_files(n: &Node, i: &Index, files: crate::analysis_files::Files) -> EsResult<()> {
+    applied(&n.propose_sync(json!({"op": "analysis_files", "name": i.name, "uuid": i.uuid, "files": files}))?)
+}
+
+/// The nodes that have a copy of a shard of the index.
+pub(crate) fn holders(n: &Node, index: &str) -> Vec<String> {
+    let state = n.sm.get();
+    let routing = state.indices.get(index).into_iter().flat_map(|m| &m.routing);
+    let holders: crate::btree::BTreeSet<String> = routing.flat_map(|r| r.copies()).collect();
+    holders.into_iter().collect()
 }
 
 /// A change of the state that the leader did not make is an error.

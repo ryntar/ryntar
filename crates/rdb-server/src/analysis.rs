@@ -2731,7 +2731,18 @@ impl Before<'_> {
 fn synonym_step(graph: bool, name: &str, d: &J, cx: Cx, before: &Before) -> EsResult<Filter> {
     let present = |k: &str| d.get(k).is_some_and(|v| !v.is_null());
     let updateable = flag(d, "updateable", false);
-    let (rules, origin) = if let Some(text) = cx.file(d, "synonyms_path")? {
+    let (rules, origin) = if let Some(names) = crate::analysis_files::set_names(d) {
+        if !updateable {
+            return Err(EsError::illegal(
+                "Can't apply [synonyms_set]! Loading synonyms from index is supported only for search time synonyms!",
+            ));
+        }
+        let texts = names.iter().filter_map(|n| cx.files.set(n)).filter(|t| !t.is_empty());
+        (
+            texts.collect::<Vec<_>>().join("\n"),
+            format!("[{}] synonyms_sets in .synonyms index", names.join(", ")),
+        )
+    } else if let Some(text) = cx.file(d, "synonyms_path")? {
         // (the file, also where the settings have synonyms of their own)
         let path = d.get("synonyms_path").and_then(|x| x.as_str()).unwrap_or("");
         (text.to_string(), path.to_string())
@@ -2740,15 +2751,6 @@ fn synonym_step(graph: bool, name: &str, d: &J, cx: Cx, before: &Before) -> EsRe
             cx.list(d, "synonyms").unwrap_or_default().join("\n"),
             format!("'{name}' analyzer settings"),
         )
-    } else if present("synonyms_set") {
-        if !updateable {
-            return Err(EsError::illegal(
-                "Can't apply [synonyms_set]! Loading synonyms from index is supported only for search time synonyms!",
-            ));
-        }
-        return Err(EsError::unsupported(
-            "[synonyms_set] of a synonym filter (the _synonyms API)",
-        ));
     } else {
         return Err(EsError::illegal(
             "synonym requires either `synonyms`, `synonyms_set` or `synonyms_path` to be configured",

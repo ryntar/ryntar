@@ -322,7 +322,7 @@ pub(crate) fn check_index_body(body: &J, own: &J) -> Result<(), (bool, Box<EsErr
     check_read_block(&body["settings"]).map_err(other)?;
     crate::mapcheck::settings(&own["settings"]).map_err(other)?;
     let settings = Settings::parse(&body["settings"], util::uuid(), util::now_ms()).map_err(other)?;
-    let files = crate::analysis_files::collect(&settings.analysis).map_err(other)?;
+    let files = crate::analysis_files::collect(&settings.analysis, &|_| Some(String::new())).map_err(other)?;
     let analyzers =
         crate::analysis::Registry::new(&settings.analysis, settings.analysis_version, &files).map_err(other)?;
     crate::mapcheck::check(&own["mappings"]).map_err(of_mapping)?;
@@ -2445,6 +2445,7 @@ impl Server {
                 let why = format!("no handler found for uri [{}] and method [{}]", req.path, req.method);
                 Ok(Response::json(400, crate::util_fmt::to_vec(&json!({ "error": why }))))
             }),
+            (_, ["_synonyms", rest @ ..]) => crate::synsets::route(self, req, rest),
             (_, ["_query_rules", rest @ ..]) => crate::qrules::route(self, req, rest),
             (_, ["_application", "search_application", rest @ ..]) => crate::searchapp::route(self, req, rest),
             ("DELETE", ["_search", "scroll", id]) => self.clear_scroll(req, Some(id)),
@@ -2463,7 +2464,7 @@ impl Server {
             ("GET", ["_settings", _]) => self.get_settings(req, "_all"),
             ("PUT", [idx, "_settings"]) => self.put_settings(idx, req),
             ("PUT", ["_settings"]) => self.put_settings("_all", req),
-            ("POST" | "GET", [idx, "_reload_search_analyzers"]) => self.reload_analyzers(idx),
+            ("POST" | "GET", [idx, "_reload_search_analyzers"]) => crate::synsets::reload_request(self, req, idx),
             ("POST", ["_close"]) => crate::openclose::route(self, req, None, true),
             ("POST", ["_open"]) => crate::openclose::route(self, req, None, false),
             ("POST", [idx, "_close"]) => crate::openclose::route(self, req, Some(idx), true),
@@ -3688,7 +3689,10 @@ impl Server {
             settings.replicas = crate::expandrep::wanted(&settings, self.data_nodes()).unwrap_or(settings.replicas);
             match analysis_of {
                 Some(other) => (settings.analysis_version, settings.analysis_files) = other,
-                None => settings.analysis_files = crate::analysis_files::collect(&settings.analysis)?,
+                None => {
+                    let sets = |name: &str| crate::synsets::text(self, name);
+                    settings.analysis_files = crate::analysis_files::collect(&settings.analysis, &sets)?
+                }
             }
             let mut mapping = match body.get("mappings") {
                 Some(m) => Mapping::from_json(m)?,
@@ -3743,6 +3747,8 @@ impl Server {
         cat.indices.insert(name.to_string(), idx.clone());
         also(&mut cat)?;
         cat.put();
+        // (a set may have been changed while the index was made)
+        crate::synsets::settle(self, &idx);
         Ok(idx)
     }
 
@@ -4059,20 +4065,6 @@ impl Server {
             out.insert(i.name.clone(), json!({ "settings": all }));
         }
         ok(J::Object(out))
-    }
-
-    /// `_reload_search_analyzers`: the `updateable` filters take their words from the files again.
-    fn reload_analyzers(&self, expr: &str) -> EsResult<Response> {
-        let list = self.cat().resolve(expr, false)?;
-        let mut details = Vec::new();
-        for i in list {
-            let (names, files) = guarded_reading(|| i.reread_analysis_files())?;
-            if !names.is_empty() {
-                i.set_analysis_files(files)?;
-            }
-            details.push((i.name.clone(), names, vec![crate::obs::node_id().to_string()]));
-        }
-        ok(reload_response(details))
     }
 
     fn put_settings(&self, expr: &str, req: &Request) -> EsResult<Response> {
@@ -6792,7 +6784,7 @@ impl Server {
             "char_filter": list(part("char_filter")),
         });
         let mut shingles = None;
-        let mut files = crate::analysis_files::collect(&own)?;
+        let mut files = crate::analysis_files::collect(&own, &|name| crate::synsets::text(self, name))?;
         let mut def = json!({});
         let unknown = |e: EsError| crate::analysis::unknown_global(&e).unwrap_or(e);
         if let Some(i) = idx {
@@ -7085,20 +7077,6 @@ fn check_analyze(body: &J, index: bool) -> EsResult<()> {
         return Err(EsError::unsupported("[explain] and [attributes] of _analyze"));
     }
     Ok(())
-}
-
-/// The answer of `_reload_search_analyzers`: the analyzers reloaded, by index.
-/// (every node that holds a copy of an index reloads its analyzers once: those are the "shards")
-pub fn reload_response(details: Vec<(String, Vec<String>, Vec<String>)>) -> J {
-    let shards: usize = details.iter().map(|d| d.2.len()).sum();
-    let details: Vec<J> = details
-        .into_iter()
-        .map(|(index, names, nodes)| json!({"index": index, "reloaded_analyzers": names, "reloaded_node_ids": nodes}))
-        .collect();
-    json!({
-        "_shards": {"total": shards, "successful": shards, "failed": 0},
-        "reload_details": details,
-    })
 }
 
 trait HasExpiry {

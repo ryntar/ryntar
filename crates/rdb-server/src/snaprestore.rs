@@ -31,12 +31,13 @@ use std::time::{Duration, Instant};
 
 /// Sections of the cluster-wide documents that `include_global_state` covers, besides the index templates and
 /// the persistent cluster settings.
-pub(crate) const GLOBAL_SECTIONS: [&str; 5] = [
+pub(crate) const GLOBAL_SECTIONS: [&str; 6] = [
     "pipelines",
     "ilm_policies",
     "scripts",
     crate::enrich::SECTION,
     crate::slm::POLICIES,
+    crate::synsets::SECTION,
 ];
 /// Directory of the notes about restores under way.
 const NOTES: &str = "restoring";

@@ -1080,7 +1080,7 @@ Checked on 2026-12-19 against `develop` (`f467dde`), one request each: these Ela
 Basic licence, have no endpoint here: `_mtermvectors`, `_rank_eval`, `_disk_usage` and
 `_field_usage_stats` of an index, `_data_stream/_modify`, `_cluster/reroute`, `_nodes/hot_threads`, `_nodes/usage`,
 the parts of `_security` not
-named in `security.md` (tokens, SAML, OIDC, role mappings, service accounts); `_ml/*` (this server runs no models; `_inference` calls services outside); `_synonyms`; cross-cluster search (`cluster:index` names are read as
+named in `security.md` (tokens, SAML, OIDC, role mappings, service accounts); `_ml/*` (this server runs no models; `_inference` calls services outside); cross-cluster search (`cluster:index` names are read as
 ordinary index names, no remote cluster can be set). Bodies in YAML, CBOR and SMILE are
 refused: JSON only. Also not served: the `plain` and `fvh`
 highlighters, the Cartesian `point` type, the `passthrough` type, failure stores of data streams.
@@ -1165,8 +1165,7 @@ same way, as common nouns (`scripts/compat/nori-user-dict.txt`). Both take the r
 (`user_dictionary`). A filter that reads dictionary attributes (part of speech, base form, reading) right after the
 tokenizer is applied inside it; elsewhere the words carry their attributes along.
 
-Refused with an error rather than ignored: `nbest_cost` / `nbest_examples`, `synonyms_set` (there is no `_synonyms`
-API), `keywords_pattern`, `remove_trailing: false` of `stop`, `hyphenation_decompounder`, options of `cjk_bigram`,
+Refused with an error rather than ignored: `nbest_cost` / `nbest_examples`, `keywords_pattern`, `remove_trailing: false` of `stop`, `hyphenation_decompounder`, options of `cjk_bigram`,
 and the tokenizers and filters not listed here.
 
 ### Synonyms
@@ -1176,6 +1175,15 @@ and the tokenizers and filters not listed here.
 and the filters before the synonym filter, with the exceptions and the errors of Elasticsearch (a
 `word_delimiter_graph`, `shingle` or similar filter before it "cannot be used to parse synonyms"). An `updateable`
 filter may only be used by a search analyzer.
+
+`synonyms_set` takes the rules from one set or several of `_synonyms`: `_synonyms` (the list, `from` / `size`),
+`_synonyms/{set}` and `_synonyms/{set}/{rule}` (`PUT`, `GET`, `DELETE`, `refresh`). A change reaches the search analyzers
+of every open index that uses the set, on every node, before the answer; with `refresh=false` it waits for
+`_reload_search_analyzers`. The sets are part of the cluster state, and of the global state of a snapshot. A set has at
+most 100,000 rules, and one that an open index uses is not deleted. Two differences: a set that is not there is one
+without rules, as in Elasticsearch, but with `lenient: false` an index whose sets are not there or have rules that its
+analyzer cannot read is refused when it is created (Elasticsearch makes an index whose shards do not start); and in a
+cluster the sets need masters of 1.7.
 
 ### Token graphs in queries
 
