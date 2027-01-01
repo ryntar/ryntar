@@ -246,7 +246,7 @@ pub(crate) fn place(method: &str, parts: &[&str]) -> Option<Place> {
         },
         // (the index in the path is the one of lines without their own)
         [_, "_bulk" | "_msearch" | "_mget" | "_mtermvectors"] | [_, "_msearch", "template"] => Handler,
-        [_, "_rank_eval"] => FIRST,
+        [_, "_rank_eval"] | [_, "_mvt", _, _, _, _] => FIRST,
         [_, "_search" | "_count" | "_refresh" | "_flush" | "_forcemerge" | "_field_caps" | "_search_shards"] => FIRST,
         [_, "_stats" | "_segments" | "_recovery" | "_mapping" | "_settings" | "_pit" | "_analyze"] => FIRST,
         [_, "_stats" | "_settings", _] | [_, "_cache", "clear"] => FIRST,
@@ -364,6 +364,7 @@ fn action(method: &str, parts: &[&str]) -> (&'static str, &'static str) {
             "_explain" => ("indices:data/read/explain", READ),
             "_termvectors" => ("indices:data/read/tv", READ),
             "_mtermvectors" => ("indices:data/read/mtv", READ),
+            "_mvt" => ("indices:data/read/xpack/vectortile", READ),
             "_rank_eval" => ("indices:data/read/rank_eval", READ),
             "_field_caps" => ("indices:data/read/field_caps", "view_index_metadata,manage,read,all"),
             "_terms_enum" => ("indices:data/read/xpack/termsenum/list", READ),
@@ -1273,6 +1274,66 @@ mod tests {
         assert!(counts(&v.to_string()) == [false; 3] && counts(&v2) == [false; 3]);
     }
 
+    /// Searches that are rated, those of templates, vectors of terms and tiles are of what the caller may read, through
+    /// the filter of an alias as well.
+    #[test]
+    fn what_reads_by_other_ways_hides_the_same() {
+        let (s, r) = (seeded(), reader());
+        let rated = |index: &str| {
+            let rating = |i: &str| json!({"_index": "secret", "_id": i, "rating": 1});
+            let request =
+                json!({"id": "q", "request": {"query": {"match_all": {}}}, "ratings": [rating("1"), rating("2")]});
+            let body = json!({"requests": [request], "metric": {"recall": {}}}).to_string();
+            (format!("POST /{index}/_rank_eval"), body)
+        };
+        let (line, body) = rated("openalias");
+        let v = good(&s, r, &line, &body);
+        assert_eq!((&v["metric_score"], &v["failures"]), (&json!(0.5), &json!({})), "{v}");
+        assert!(!v.to_string().contains("TOPSECRET"));
+        let (line, body) = rated("secret");
+        refused(&s, r, &line, &body);
+        let v = good(&s, r, "POST /_rank_eval", &body).to_string();
+        assert!(!v.contains("\"_index\":\"secret\",\"_id\":\"1\",\"_score\""), "{v}");
+
+        let search = r#"{"source":{"query":{"match":{"t":"{{w}}"}}},"params":{"w":"words"}}"#;
+        let body =
+            format!("{{}}\n{search}\n{{\"index\":\"secret\"}}\n{search}\n{{\"index\":\"openalias\"}}\n{search}\n");
+        let v = good(&s, r, "POST /_msearch/template", &body);
+        assert_eq!(names(&v["responses"][0]), ["open1/1", "open2/1", "secret/2"], "{v}");
+        assert_eq!(v["responses"][1]["status"], 403, "{v}");
+        assert_eq!(names(&v["responses"][2]), ["secret/2"], "{v}");
+
+        let body = r#"{"docs":[{"_index":"secret","_id":"1"},{"_index":"openalias","_id":"1"},{"_index":"openalias","_id":"2"},{"_index":"open1","_id":"1"}]}"#;
+        let v = good(&s, r, "POST /_mtermvectors", body);
+        assert!(!v.to_string().contains("topsecret"), "{v}");
+        let found: Vec<bool> = [1, 2, 3].map(|i| v["docs"][i]["found"] == true).into();
+        assert!(
+            v["docs"][0].get("error").is_some() && found == [false, true, true],
+            "{v}"
+        );
+
+        good(
+            &s,
+            None,
+            "PUT /secret/_mapping",
+            r#"{"properties":{"p":{"type":"geo_point"}}}"#,
+        );
+        for (i, k) in [("1", "TOPSECRET"), ("2", "shared")] {
+            let d = json!({"k": k, "p": "10,10"}).to_string();
+            good(&s, None, &format!("PUT /secret/_doc/{i}?refresh=true"), &d);
+        }
+        let tile = |who, index: &str| text(&s, who, &format!("POST /{index}/_mvt/p/0/0/0"), r#"{"fields":["k"]}"#);
+        assert!(tile(None, "secret").1.contains("TOPSECRET"));
+        let (status, t) = tile(r, "openalias");
+        assert!(
+            status == 200 && t.contains("shared") && !t.contains("TOPSECRET"),
+            "{status} {t}"
+        );
+        refused(&s, r, "POST /secret/_mvt/p/0/0/0", "");
+        refused(&s, r, "GET /_synonyms", "");
+        refused(&s, r, "PUT /_synonyms/a", r#"{"synonyms_set":[]}"#);
+    }
+
     /// A policy of enrichment is for administrators; what it holds goes to who may write through a pipeline, and to
     /// nobody by a search.
     #[test]
@@ -2100,6 +2161,7 @@ mod tests {
         Read POST /_rank_eval
         Read POST /x/_msearch/template
         Read POST /x/_mtermvectors
+        Read POST /x/_mvt/x/x/x/x
         Read POST /x/_rank_eval
         Read POST /x/_lifecycle/explain
         Admin GET /_ingest/pipeline/_simulate

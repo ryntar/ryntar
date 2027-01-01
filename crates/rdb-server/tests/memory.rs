@@ -4039,6 +4039,7 @@ const ATTACKS: &[Attack] = &[
             ("POST", "/few/_rank_eval"),
             ("POST", "/few/_msearch/template"),
             ("POST", "/few/_mtermvectors"),
+            ("POST", "/few/_mvt/p/1/0/0"),
             ("PUT", "/_application/search_application/w12"),
             ("PUT", "/_security/role/w13"),
             ("PUT", "/_security/user/w14"),
@@ -5029,6 +5030,24 @@ const ATTACKS: &[Attack] = &[
             "/few/_rank_eval",
             json!({"requests": requests, "metric": metric}),
         );
+    }),
+    ("tiles of large shapes", |t| {
+        let id = t.ix();
+        t.ok(
+            "PUT",
+            &format!("/{id}"),
+            json!({"mappings": {"properties": {"g": {"type": "geo_shape"}}}}),
+        );
+        let line: Vec<_> = (0..t.n(100_000))
+            .map(|i| json!([i as f64 / 1000.0, (i % 2) as f64 * 50.0]))
+            .collect();
+        for i in 0..8 {
+            let shape = json!({"g": {"type": "LineString", "coordinates": line}});
+            t.json("PUT", &format!("/{id}/_doc/{i}?refresh=true"), shape);
+        }
+        let all = json!({"extent": 1_000_000, "with_labels": true, "grid_agg": "geohex", "fields": ["*"]});
+        t.json("POST", &format!("/{id}/_mvt/g/0/0/0"), all);
+        t.wipe(&id);
     }),
     ("rules in many searches of one request", |t| {
         let id = t.ix();

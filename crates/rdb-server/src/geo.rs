@@ -2,7 +2,7 @@
 //! so that rectangle boundaries match Elasticsearch.
 use std::collections::HashMap;
 
-type Rings = Vec<Vec<(f64, f64)>>;
+pub(crate) type Rings = Vec<Vec<(f64, f64)>>;
 
 const LAT_DECODE: f64 = 180.0 / 4294967296.0;
 const LON_DECODE: f64 = 360.0 / 4294967296.0;
@@ -285,7 +285,7 @@ fn around(p: Rings, west: f64, east: f64) -> Vec<Rings> {
 }
 
 /// The parts of a polygon on one side of the meridian `x` (`east` of it, or not).
-fn beside(p: &Rings, x: f64, east: bool) -> Vec<Rings> {
+pub(crate) fn beside(p: &Rings, x: f64, east: bool) -> Vec<Rings> {
     let here = |c: &(f64, f64)| (c.0 > x) == east;
     // the pieces of the rings on this side, which begin and end on the meridian, and the rings that lie on it whole
     let mut pieces: Vec<Vec<(f64, f64)>> = Vec::new();
@@ -2083,6 +2083,15 @@ impl TileRows {
         }
         y
     }
+}
+
+/// The diagonal of a rectangle on a map (Mercator), whose width of the earth is 1.
+pub fn map_size(south: f64, north: f64, west: f64, east: f64) -> f64 {
+    let y = |lat: f64| {
+        let lat = lat.clamp(-TILE_MAX_LAT, TILE_MAX_LAT).to_radians();
+        (std::f64::consts::FRAC_PI_4 + lat / 2.0).tan().ln() / (2.0 * std::f64::consts::PI)
+    };
+    ((east - west) / 360.0).hypot(y(north) - y(south))
 }
 
 /// The rectangle of a map tile: (north, west, south, east).

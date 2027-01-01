@@ -33,6 +33,8 @@ pub enum SortField {
     Field(String),
     /// `_geo_distance`: distance from the nearest (or farthest) of the given points
     Geo(Arc<GeoSort>),
+    /// `_shape_size`: how large the rectangle around the shapes of the field is on a map (see `mvt`)
+    Size(Arc<str>),
     /// `_script`: the value a script computes for the document
     Script(Arc<ScriptSort>),
     /// a field of nested objects, with the `nested` context that selects the objects (see `nested`)
@@ -869,6 +871,12 @@ fn parse_sort_item(v: &J) -> EsResult<SortSpec> {
             let (k, o) = m.iter().next().ok_or_else(|| EsError::parsing("[sort] empty"))?;
             match (k.as_str(), o) {
                 ("_geo_distance", J::Object(g)) => parse_geo_sort(g),
+                (crate::mvt::SIZE_SORT, J::Object(g)) if g.len() == 1 && g.get("field").is_some_and(J::is_string) => {
+                    Ok(SortSpec {
+                        field: SortField::Size(g["field"].as_str().unwrap_or("").into()),
+                        ..SortSpec::score()
+                    })
+                }
                 ("_script", J::Object(sc)) => parse_script_sort(sc),
                 ("_geo_distance", _) => Err(no_points()),
                 ("_script", _) => {
@@ -1790,6 +1798,8 @@ pub(crate) enum KeySrc {
     Agg(Arc<Dv>, Arc<crate::index::MultiCol>, SortMode, bool, SK),
     /// Distance from the query points, in the requested unit; `true` — the farthest point counts (mode `max`).
     Geo(Arc<crate::index::GeoPts>, Arc<GeoSort>, Option<SortMode>, bool),
+    /// The diagonal of the rectangle (south, north, west, east) around the shapes, on a map.
+    Size(Box<[Arc<Dv>; 4]>),
     /// A script per row. The first runtime error is kept aside and raised once the segment is done, so the
     /// key functions of ordinary sorts stay infallible.
     Script(
@@ -2150,6 +2160,15 @@ pub(crate) fn key_plan(s: &SortSpec, ctx: &ShardCtx<'_>, st: &SegState) -> EsRes
             None if g.ignore_unmapped => KeySrc::Missing(SK::F(f64::INFINITY)),
             None => return Err(no_geo_sort_field(&g.field)),
         },
+        SortField::Size(name) => match ctx.mapping.get(name) {
+            Some(f) if matches!(f.ty, FType::GeoShape) => KeySrc::Size(Box::new([
+                st.seg.dv(f.col)?,
+                st.seg.dv(f.col + 1)?,
+                st.seg.dv(f.col + 2)?,
+                st.seg.dv(f.col + 3)?,
+            ])),
+            _ => KeySrc::Missing(SK::F(0.0)),
+        },
         SortField::Script(sc) => KeySrc::Script(
             Box::new(sc.script.bind(ctx, st)?),
             sc.kind,
@@ -2360,9 +2379,12 @@ pub(crate) fn make_key(k: &KeySrc, row: u32, score: f32, doc: i64, shard_doc: i6
             _ => SK::S(dv.str_arc(row as usize).or_else(|| m.clone())),
         },
         KeySrc::Missing(m) => m.clone(),
-        KeySrc::Agg(..) | KeySrc::Geo(..) | KeySrc::Script(..) | KeySrc::Nested(..) | KeySrc::Cast(..) => {
-            make_key_rare(k, row, score)
-        }
+        KeySrc::Agg(..)
+        | KeySrc::Geo(..)
+        | KeySrc::Size(..)
+        | KeySrc::Script(..)
+        | KeySrc::Nested(..)
+        | KeySrc::Cast(..) => make_key_rare(k, row, score),
     }
 }
 
@@ -2422,6 +2444,14 @@ fn make_key_rare(k: &KeySrc, row: u32, score: f32) -> SK {
             } else {
                 SK::F(x)
             }
+        }
+        KeySrc::Size(of) => {
+            let [Some(south), Some(north), Some(west), Some(east)] =
+                [0, 1, 2, 3].map(|i: usize| of[i].f64(row as usize))
+            else {
+                return SK::F(0.0);
+            };
+            SK::F(crate::geo::map_size(south, north, west, east))
         }
         KeySrc::Geo(pts, g, mode, far) => {
             // the distances of every point of the document to every point of the sort
@@ -2600,6 +2630,7 @@ pub(crate) fn src_like(src: &KeySrc) -> (SK, Option<SK>) {
         KeySrc::S(_, m) | KeySrc::SMax(_, _, m) => (SK::S(None), Some(SK::S(m.clone()))),
         KeySrc::Agg(_, _, _, int, m) => (if *int { SK::I(0) } else { SK::F(0.0) }, Some(m.clone())),
         KeySrc::Geo(..) => (SK::F(0.0), Some(SK::F(f64::INFINITY))),
+        KeySrc::Size(..) => (SK::F(0.0), None),
         KeySrc::Script(_, ScriptKey::Number, _) => (SK::F(0.0), None),
         KeySrc::Script(..) => (SK::S(None), None),
         KeySrc::Missing(m) => (m.clone(), Some(m.clone())),
@@ -2617,6 +2648,7 @@ pub(crate) fn after_with(specs: &[SortSpec], after: &[SK], likes: &[(SK, Option<
         SortField::Doc => "_doc",
         SortField::ShardDoc => "_shard_doc",
         SortField::Geo(_) => "_geo_distance",
+        SortField::Size(_) => crate::mvt::SIZE_SORT,
         SortField::Script(_) => "_script",
         SortField::Nested(n) => n.field.as_str(),
     };

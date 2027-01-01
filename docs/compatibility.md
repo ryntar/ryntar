@@ -96,6 +96,7 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 | snapshots: `_snapshot/{repo}` (`fs` under `path.repo`, `gcs`, `s3`), `_verify`, `_cleanup`, create / list / `_status` / delete / `_restore` | yes, on a single node and in cluster mode; see "Snapshots" |
 | `_search` GET/POST, `_count`, `_msearch` | yes |
 | `_rank_eval` (`precision`, `recall`, `mean_reciprocal_rank`, `dcg`, `expected_reciprocal_rank`; `templates`, `metric_details`, `unrated_docs`, `failures`) | yes; a `template_id` that is not among `templates` is an error of the request (Elasticsearch: a null pointer, status 500) |
+| `/{index}/_mvt/{field}/{zoom}/{x}/{y}` | yes, see [Vector tiles](#vector-tiles) |
 | PIT: `POST /{index}/_pit?keep_alive`, search with `pit`, `DELETE /_pit` | yes |
 | scroll: `?scroll=`, `POST /_search/scroll`, `DELETE /_search/scroll` (including `_all`) | yes; pages are continued by cursor, so a deep scroll costs the same per page as a shallow one; the total is exact, and `size: 0`, `search_after`, `request_cache` and `track_total_hits: false` are refused, as in Elasticsearch |
 | `_analyze` (analyzer, field, tokenizer + filter) | yes, up to `index.analyze.max_token_count` tokens (10,000) |
@@ -1086,6 +1087,19 @@ ordinary index names, no remote cluster can be set). Bodies in YAML, CBOR and SM
 refused: JSON only. Also not served: the `plain` and `fvh`
 highlighters, the Cartesian `point` type, the `passthrough` type, failure stores of data streams.
 Kibana 9.5.7 works in its main parts: see [kibana.md](kibana.md).
+
+## Vector tiles
+
+`_mvt` gives a tile of the format of Mapbox (version 2) with the layers `hits`, `aggs` and `meta`, for `geo_point` and
+`geo_shape` fields: `grid_agg` (`geotile`, `geohex`), `grid_precision`, `grid_type`, `extent`, `buffer`, `exact_bounds`,
+`size`, `sort`, `fields`, `query`, `runtime_mappings`, `track_total_hits`, `with_labels`, and the metric aggregations
+Elasticsearch takes here. Compared by decoding the tiles of both. What differs:
+
+* Lines and polygons are made simpler and cut at the edge of the tile by other code: the same outline may have a point
+  more or less, by about one step of the tile, and its rings may begin at another point.
+* With `with_labels` the label of a shape whose centre is outside of it is another point on the shape.
+* Shapes are ordered by size in a cluster only when all its masters are of 1.7; before that, tiles of `geo_shape` fields
+  without a `sort` are refused.
 
 ## Query rules, search applications, templates
 

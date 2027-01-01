@@ -218,6 +218,7 @@ mod mmdb;
 mod multiterm;
 mod multival;
 mod mustache;
+mod mvt;
 mod nested;
 #[cfg(test)]
 mod new_functions_tests;

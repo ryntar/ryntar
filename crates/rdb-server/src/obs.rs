@@ -225,7 +225,8 @@ pub fn endpoint(method: &str, path: &str) -> &'static str {
         | [.., "_search", "template"]
         | [.., "_msearch"]
         | [.., "_msearch", "template"]
-        | [.., "_rank_eval"] => "search",
+        | [.., "_rank_eval"]
+        | [_, "_mvt", ..] => "search",
         [.., "_eql", "search"] | [.., "_async_search"] | [.., "_knn_search"] | ["_sql"] | ["_query"] => "search",
         ["_sql", "translate"] => "search",
         [.., "_doc"] => "index_doc",

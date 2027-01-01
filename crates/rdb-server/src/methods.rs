@@ -130,6 +130,7 @@ const METHODS: &[(&str, &[&str])] = &[
             "*/_msearch",
             "*/_msearch/template",
             "*/_mtermvectors",
+            "*/_mvt/*/*/*/*",
             "*/_rank_eval",
             "*/_refresh",
             "*/_reload_search_analyzers",

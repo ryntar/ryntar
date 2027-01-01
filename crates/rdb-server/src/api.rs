@@ -898,7 +898,7 @@ fn ends_with_its_client(req: &Request) -> bool {
         ["_count" | "_query" | "_sql" | "_knn_search" | "_terms_enum" | "_field_caps"] | ["_sql", "translate"] => true,
         // (these change nothing either, and may take long)
         ["_mget" | "_mtermvectors" | "_rank_eval"] => true,
-        [name, ..] if matches!(*name, "_termvectors" | "_explain" | "_validate") => true,
+        [name, ..] if matches!(*name, "_mvt" | "_termvectors" | "_explain" | "_validate") => true,
         [.., "_eql", "search"] => true,
         // (a part of a search of another node)
         ["_internal", "shard", "query" | "fetch" | "rows" | "dfs" | "suggest"] => true,
@@ -2409,6 +2409,7 @@ impl Server {
             (_, [idx, "_terms_enum"]) => crate::docapi::terms_enum(self, req, idx),
             ("POST" | "GET", ["_mtermvectors"]) => crate::docapi::mtermvectors(self, req, None),
             ("POST" | "GET", [idx, "_mtermvectors"]) => crate::docapi::mtermvectors(self, req, Some(idx)),
+            ("POST" | "GET", [idx, "_mvt", field, z, x, y]) => crate::mvt::route(self, req, idx, field, [z, x, y]),
             ("POST" | "GET", ["_rank_eval"]) => crate::rank_eval::route(self, req, None),
             ("POST" | "GET", [idx, "_rank_eval"]) => crate::rank_eval::route(self, req, Some(idx)),
             (_, [idx, "_termvectors"]) => crate::docapi::termvectors(self, req, idx, None),

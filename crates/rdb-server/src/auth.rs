@@ -526,6 +526,7 @@ fn required_role_of(method: &str, parts: &[&str], endpoint: &str) -> Role {
         "_termvectors",
         "_mtermvectors",
         "_rank_eval",
+        "_mvt",
         "_terms_enum",
         "_search_shards",
         "_query",

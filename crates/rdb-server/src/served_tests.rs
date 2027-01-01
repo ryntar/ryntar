@@ -236,3 +236,11 @@ fn mtermvectors() {
     let known = [11, 12, 14, 15, 28, 30, 31, 32, 34, 35, 37, 38];
     replay(include_str!("testdata/es_recorded_mtermvectors.jsonl"), &known);
 }
+
+#[test]
+fn tiles() {
+    // labels of shapes whose centre is outside of them (18, 79 to 85, 142, 143); a point more or less of a shape made
+    // simpler (84 to 87); the words of errors
+    let known = [18, 38, 48, 79, 81, 83, 84, 85, 86, 87, 101, 112, 131, 137, 142, 143];
+    replay(include_str!("testdata/es_recorded_tiles.jsonl"), &known);
+}

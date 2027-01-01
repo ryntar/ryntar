@@ -1433,6 +1433,64 @@ fn a_change_of_synonyms_reaches_every_node() {
     }
 }
 
+/// Tiles, rated searches, searches of templates and vectors of terms are of the shards of every node.
+#[test]
+fn tiles_and_rated_searches_are_of_every_node() {
+    let c = Cluster::start("tiles");
+    let index = r#"{"settings":{"number_of_shards":4,"number_of_replicas":0},"mappings":{"properties":{"g":{"type":"geo_shape"},"t":{"type":"text"}}}}"#;
+    c.call(0, "PUT", "/i", index);
+    // (each square is larger than the one before it)
+    let line = |i: u32| {
+        let to = 1.0 + f64::from(i);
+        let doc = json!({"g": {"type": "Envelope", "coordinates": [[1, to], [to, 1]]}, "t": format!("word w{i}")});
+        format!("{{\"index\":{{\"_id\":\"{i}\"}}}}\n{doc}\n")
+    };
+    c.call(
+        1,
+        "POST",
+        "/i/_bulk?refresh=true",
+        &(1..=12).map(line).collect::<String>(),
+    );
+    let tile = |n: usize| {
+        let url = format!("http://127.0.0.1:{}/i/_mvt/g/2/2/1", c.ports[n]);
+        let r = ureq::get(&url).call().expect("a tile");
+        assert_eq!(r.header("content-type"), Some("application/vnd.mapbox-vector-tile"));
+        let mut b = Vec::new();
+        std::io::Read::read_to_end(&mut r.into_reader(), &mut b).expect("a tile");
+        b
+    };
+    for n in 0..3 {
+        let t = tile(n);
+        // the values of the tags are there in the order of the features: the largest shape first
+        let at = |i: u32| {
+            let id = i.to_string();
+            let value = [&[0x22, id.len() as u8 + 2, 0x0a, id.len() as u8], id.as_bytes()].concat();
+            t.windows(value.len()).position(|w| w == value)
+        };
+        let places: Vec<usize> = (1..=12).rev().map(|i| at(i).expect("the shape")).collect();
+        assert!(places.is_sorted(), "node {n}: {places:?}");
+
+        let rating = |i: u32| json!({"_index": "i", "_id": i.to_string(), "rating": 1});
+        let request =
+            json!({"id": "q", "request": {"query": {"match": {"t": "word"}}}, "ratings": [rating(1), rating(12)]});
+        let body = json!({"requests": [request], "metric": {"recall": {"k": 12}}});
+        let r = c.call(n, "POST", "/i/_rank_eval", &body.to_string());
+        assert_eq!(r["metric_score"], json!(1.0), "{r}");
+        let body = "{}\n{\"source\":{\"query\":{\"match\":{\"t\":\"{{w}}\"}}},\"params\":{\"w\":\"word\"}}\n";
+        let r = c.call(n, "POST", "/i/_msearch/template", body);
+        assert_eq!(r["responses"][0]["hits"]["total"]["value"], json!(12), "{r}");
+        let ids: Vec<String> = (1..=12).map(|i| i.to_string()).collect();
+        let body = json!({"ids": ids, "parameters": {"fields": ["t"]}}).to_string();
+        let r = c.call(n, "POST", "/i/_mtermvectors", &body);
+        for i in 1..=12 {
+            assert!(
+                r["docs"][i - 1]["term_vectors"]["t"]["terms"][format!("w{i}")].is_object(),
+                "{r}"
+            );
+        }
+    }
+}
+
 #[test]
 fn templates_and_settings_changed_at_once_are_all_kept() {
     let c = Cluster::start("templates");

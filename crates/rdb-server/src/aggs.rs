@@ -3118,6 +3118,11 @@ const AGG_TYPES: &[&str] = &[
     "weighted_avg",
 ];
 
+/// Whether there is an aggregation of this type in Elasticsearch.
+pub(crate) fn is_kind(name: &str) -> bool {
+    AGG_TYPES.contains(&name)
+}
+
 /// The error of an aggregation type this server does not have.
 fn unknown_type(agg: &str, name: &str) -> EsError {
     if AGG_TYPES.contains(&name) {
