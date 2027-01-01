@@ -5632,6 +5632,7 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
             let b = body(req);
             crate::tasks::here(&n.server, b["actions"].as_str(), b["detailed"] == true).and_then(|t| ok(J::Object(t)))
         }
+        ("POST", ["_internal", "tasks", "act"]) => crate::tasks::act_here(&n.server, &body(req)).and_then(ok),
         ("POST", ["_internal", "task"]) => {
             let b = body(req);
             let wait = Duration::from_millis(b["wait"].as_u64().unwrap_or(0));
@@ -9922,7 +9923,38 @@ pub(crate) fn task_of(n: &Node, node: &str, id: &str, wait: Duration) -> EsResul
         .map(Some)
 }
 
-/// The tasks that run on the nodes that `wanted` names (their ids; `_all`, `_local`, `*`), by node with its address.
+/// Whether `wanted` names the node (its id; `_all`, `_local`, `*`).
+fn is_wanted(n: &Node, wanted: Option<&str>, id: &str) -> bool {
+    wanted.is_none_or(|w| {
+        w.split(',').any(|x| match x {
+            "_all" => true,
+            "_local" => id == n.conf.id,
+            x => util::named(x, id),
+        })
+    })
+}
+
+/// What [`crate::tasks::act_here`] says on each of the nodes that `wanted` names, by node with its address.
+pub(crate) fn act_on_tasks(n: &Node, wanted: Option<&str>, what: &J) -> EsResult<Vec<(String, String, EsResult<J>)>> {
+    let s = n.sm.get();
+    let nodes: Vec<(&String, &NodeInfo)> = s
+        .nodes
+        .iter()
+        .filter(|(id, x)| x.alive && is_wanted(n, wanted, id))
+        .collect();
+    let ask = |(id, x): (&String, &NodeInfo)| {
+        let said = match *id == n.conf.id {
+            true => crate::tasks::act_here(&n.server, what),
+            false => n.post_timeout(&x.addr, "/_internal/tasks/act", what, Some(Duration::from_secs(30))),
+        };
+        Ok((id.clone(), x.addr.clone(), said))
+    };
+    beside(nodes, "the tasks of a node were not reached", ask)
+        .into_iter()
+        .collect()
+}
+
+/// The tasks that run on the nodes that `wanted` names, by node with its address.
 pub(crate) fn tasks_of_nodes(
     n: &Node,
     wanted: Option<&str>,
@@ -9930,16 +9962,11 @@ pub(crate) fn tasks_of_nodes(
     detailed: bool,
 ) -> EsResult<Vec<(String, String, serde_json::Map<String, J>)>> {
     let s = n.sm.get();
-    let is = |id: &str| {
-        wanted.is_none_or(|w| {
-            w.split(',').any(|x| match x {
-                "_all" => true,
-                "_local" => id == n.conf.id,
-                x => util::named(x, id),
-            })
-        })
-    };
-    let nodes: Vec<(&String, &NodeInfo)> = s.nodes.iter().filter(|(id, x)| x.alive && is(id)).collect();
+    let nodes: Vec<(&String, &NodeInfo)> = s
+        .nodes
+        .iter()
+        .filter(|(id, x)| x.alive && is_wanted(n, wanted, id))
+        .collect();
     let body = json!({"actions": actions, "detailed": detailed});
     let ask = |(id, x): (&String, &NodeInfo)| {
         let tasks = match *id == n.conf.id {

@@ -545,6 +545,10 @@ fn required_role_of(method: &str, parts: &[&str], endpoint: &str) -> Role {
     if parts == ["_scripts", "painless", "_execute"] {
         return Role::Admin;
     }
+    // (the work of somebody else)
+    if parts.last() == Some(&"_rethrottle") {
+        return Role::Admin;
+    }
     // (the same: the pipeline of its destination)
     if endpoint == "_transform" && parts.last() == Some(&"_preview") {
         return Role::Admin;

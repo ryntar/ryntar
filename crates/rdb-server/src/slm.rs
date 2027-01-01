@@ -53,23 +53,9 @@ pub(crate) fn route(srv: &Server, req: &Request, parts: &[&str]) -> Option<EsRes
 }
 
 fn check_parameters(req: &Request) -> EsResult<()> {
-    const KNOWN: [&str; 7] = [
-        "timeout",
-        "master_timeout",
-        "pretty",
-        "human",
-        "error_trace",
-        "filter_path",
-        "format",
-    ];
-    for (k, v) in &req.query {
-        if !KNOWN.contains(&k.as_str()) {
-            let why = format!("request [{}] contains unrecognized parameter: [{k}]", req.path);
-            return Err(EsError::illegal(why));
-        }
-        if k.ends_with("timeout") {
-            crate::util::time_value(k, v)?;
-        }
+    crate::api::only_parameters(req, &["timeout", "master_timeout"])?;
+    for (k, v) in req.query.iter().filter(|(k, _)| k.ends_with("timeout")) {
+        crate::util::time_value(k, v)?;
     }
     Ok(())
 }

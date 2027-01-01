@@ -176,6 +176,8 @@ pub(crate) fn place(method: &str, parts: &[&str]) -> Option<Place> {
         ["_cluster", "state", ..] => cluster,
         ["_cluster", "settings" | "stats" | "pending_tasks" | "allocation", ..] => monitor,
         ["_nodes", ..] | ["_license"] | ["_xpack"] | ["_dashboard", ..] => monitor,
+        ["_tasks", .., "_cancel"] => cluster,
+        ["_reindex" | "_update_by_query" | "_delete_by_query", _, "_rethrottle"] => cluster,
         ["_tasks", ..] | ["_index_template" | "_component_template" | "_template", ..] => monitor,
         ["_scripts", ..] | ["_ingest", ..] | ["_snapshot" | "_slm", ..] => cluster,
         ["_ilm", "policy" | "status" | "start" | "stop", ..] => cluster,
@@ -345,6 +347,9 @@ fn action(method: &str, parts: &[&str]) -> (&'static str, &'static str) {
             "_doc" if method == "DELETE" => ("indices:data/write/delete", "delete,write,all"),
             "_doc" | "_create" => ("indices:data/write/index", "create_doc,create,index,write,all"),
             "_update" => ("indices:data/write/update", "index,write,all"),
+            "_reindex" | "_update_by_query" | "_delete_by_query" if parts.last() == Some(&"_rethrottle") => {
+                ("cluster:admin/reindex/rethrottle", MANAGE)
+            }
             "_bulk" | "_reindex" => WRITE,
             "_delete_by_query" => ("indices:data/write/delete/byquery", "delete,write,all"),
             "_update_by_query" => ("indices:data/write/update/byquery", "index,write,all"),
@@ -387,6 +392,7 @@ fn action(method: &str, parts: &[&str]) -> (&'static str, &'static str) {
             ),
             "_cluster" if get => ("cluster:monitor/settings", MONITOR),
             "_nodes" => ("cluster:monitor/nodes/info", MONITOR),
+            "_tasks" if parts.last() == Some(&"_cancel") => ("cluster:admin/tasks/cancel", "cancel_task,manage,all"),
             "_tasks" => ("cluster:monitor/tasks/lists", MONITOR),
             "_snapshot" if parts.len() < 3 && get => ("cluster:admin/repository/get", SNAPSHOTS),
             "_snapshot" if parts.len() < 3 => ("cluster:admin/repository/put", MANAGE),

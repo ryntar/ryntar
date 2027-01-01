@@ -1276,6 +1276,18 @@ pub fn guarded<T>(f: impl FnOnce() -> EsResult<T>) -> EsResult<T> {
     }
 }
 
+/// [`guarded`], of what may be cancelled by itself: the request it is a part of goes on.
+pub fn cancellable<T>(f: impl FnOnce() -> EsResult<T>) -> EsResult<T> {
+    struct Back(u32);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            GUARDS.set(self.0);
+        }
+    }
+    let _back = Back(GUARDS.replace(0));
+    guarded(f)
+}
+
 /// The error [`raise`] sent up, or the payload of another panic.
 pub fn raised(p: Box<dyn std::any::Any + Send>) -> Result<EsError, Box<dyn std::any::Any + Send>> {
     p.downcast::<Raised>().map(|r| r.0)

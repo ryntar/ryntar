@@ -108,8 +108,8 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 | optimistic concurrency: `if_seq_no` + `if_primary_term` on `_doc`, `_create`, `DELETE` and bulk actions; `seq_no_primary_term` and `version` in search | yes |
 | ingest pipelines | yes, see "Ingest pipelines" |
 | indices options: `ignore_unavailable`, `allow_no_indices`, `expand_wildcards` (`open`, `closed`, `hidden`, `none`, `all`) | yes, for every API that takes index names, each with Elasticsearch's own defaults (`ixopts.rs`); names that start with a point are hidden unless `index.hidden` says otherwise |
-| tasks: `GET /_tasks` (`actions`, `nodes`, `group_by`), `GET /_tasks/{id}` (`wait_for_completion`, `timeout`) | yes, for what can run in the background with `wait_for_completion=false`: `_forcemerge`, `_reindex`, `_update_by_query`, `_delete_by_query`. The by-query requests show how far they are (`status`; in the list with `detailed`). Results of finished tasks are kept in memory (the last 1000) and are lost on restart; the documents that failed are shown whole only to who started the task; `_cat/tasks` answers an empty table; `_tasks/_cancel` — no |
-| a search ends with its client | yes: when the client closes the connection, when an async search is deleted and when the server stops, with `task_cancelled_exception`. In a cluster the part another node works on goes on until the first node closes the connection, for 60 s at most. `_tasks/_cancel` is not there |
+| tasks: `GET /_tasks` (`actions`, `nodes`, `parent_task_id`, `group_by`), `GET /_tasks/{id}` (`wait_for_completion`, `timeout`), `POST /_tasks/_cancel`, `/_tasks/{id}/_cancel` (`actions`, `nodes`, `parent_task_id`, `wait_for_completion`), `_rethrottle` of `_reindex`, `_update_by_query` and `_delete_by_query` | yes, for what can run in the background with `wait_for_completion=false` (`_forcemerge`, the execution of an enrich policy) and for `_reindex`, `_update_by_query`, `_delete_by_query` whether their client waits or not. See [tasks](#tasks) below. The by-query requests show how far they are (`status`; in the list with `detailed`). Results of finished tasks are kept in memory (the last 1000) and are lost on restart; the documents that failed are shown whole only to who started the task; `_cat/tasks` answers an empty table |
+| a search ends with its client | yes: when the client closes the connection, when an async search is deleted and when the server stops, with `task_cancelled_exception`. In a cluster the part another node works on goes on until the first node closes the connection, for 60 s at most. Searches are not listed as tasks, so `_tasks/_cancel` does not reach them |
 | `_async_search` (submit, get, status, delete) and `_query/async` | yes; the answers are kept in memory on the node that ran them until `keep_alive` ends (a second at least for `_async_search`, as in Elasticsearch), and are lost on restart; a search shows its result when it is done, not in parts; `POST _query/async/{id}/stop` is not there. One user takes at most three quarters of the room for kept answers and of the 256 searches that may run at once; who has the privilege `cancel_task` may delete those of others |
 | data stream lifecycle (`lifecycle` of a template, `_data_stream/{name}/_lifecycle`, `_lifecycle/explain`), `_rollover?lazy` | yes: rollover and `data_retention`; `downsampling` — no |
 | `index.auto_expand_replicas` | yes |
@@ -117,6 +117,20 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 | ILM: policies, `index.lifecycle.*` settings, `_ilm/explain`, `retry`, `remove`, `move`, `start` / `stop` / `status` | yes on a single node (`ilmrun.rs`, `scripts/compat/ilm-run.txt`): phases by `min_age`, actions `rollover` (alias or data stream), `set_priority`, `readonly`, `forcemerge`, `allocate`, `migrate` (waits while replicas have nowhere to go, as on a one-node Elasticsearch), `delete`, `wait_for_snapshot`, `unfollow` / `freeze` (nothing to do); `shrink`, `downsample`, `searchable_snapshot` put the index in the `ERROR` step; a step that failed is done again at every poll; `forcemerge` runs beside the loop, two indices at a time, and is seen in `_tasks`, and its `index_codec` is taken and changes nothing. In cluster mode the leader runs the policies; `migrate` does not wait, the cluster places replicas. A new version of a policy reaches the indices that are in a phase already when the phase has the same steps in it, `_ilm/move` takes only steps the policy has, and a client that rolls over at the same moment does not make a second rollover |
 | `_sql`, `_eql` | in part, see the stopped-tasks list |
 | ES\|QL (`_query`, `_query/async`, `_query/view`) | most of it, see "ES\|QL"; the rest is refused with 400 |
+
+### Tasks
+
+* A cancelled `_reindex`, `_update_by_query` or `_delete_by_query` finishes the batch in hand and answers as
+  Elasticsearch does: 200, what was done, and `"canceled": "by user request"`. Its wait for `requests_per_second` ends at
+  once, and so does the search for its documents (that of a request whose client waits goes on to its end).
+* The execution of an enrich policy ends with `task_cancelled_exception` and leaves no index. A merge cannot be
+  cancelled, as in Elasticsearch.
+* `_rethrottle` takes a higher `requests_per_second` at once and a lower one with the next batch. Of a task that is none of
+  the three it says `doesn't support this operation`; Elasticsearch answers with an exception of Java.
+* `_tasks/_cancel` without a filter cancels all that can be cancelled and lists it. In Elasticsearch it cancels itself
+  first, and the answer is `task_cancelled_exception`.
+* There are no slices that run side by side (`slices`), so no task has a parent: `parent_task_id` finds nothing.
+* A node of a version before 1.7 cannot cancel: it is listed in `node_failures`.
 
 ## Indexes and mappings
 
@@ -1028,9 +1042,9 @@ Not implemented (a pipeline that uses one is refused): `inference`, `circle`, `g
 Checked on 2026-12-19 against `develop` (`f467dde`), one request each: these Elasticsearch APIs, all in its free
 Basic licence, have no endpoint here: `_mtermvectors`, `_rank_eval`, `_health_report`, `_script_context`, `_shrink`, `_split`, `_clone`, `_disk_usage` and
 `_field_usage_stats` of an index, `_data_stream/_modify`, `_cluster/reroute`, `_nodes/hot_threads`, `_nodes/usage`,
-`_ingest/processor/grok`, `_reindex/{id}/_rethrottle`; the parts of `_security` not
+`_ingest/processor/grok`; the parts of `_security` not
 named in `security.md` (tokens, SAML, OIDC, role mappings, service accounts); `_ml/*` (this server runs no models; `_inference` calls services outside); `_synonyms`; cross-cluster search (`cluster:index` names are read as
-ordinary index names, no remote cluster can be set); `_tasks/_cancel`. Bodies in YAML, CBOR and SMILE are
+ordinary index names, no remote cluster can be set). Bodies in YAML, CBOR and SMILE are
 refused: JSON only. Also not served: the `plain` and `fvh`
 highlighters, the Cartesian `point` type, the `passthrough` type, failure stores of data streams.
 Kibana 9.5.7 works in its main parts: see [kibana.md](kibana.md).

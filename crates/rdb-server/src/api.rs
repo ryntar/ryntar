@@ -699,6 +699,31 @@ pub(crate) fn object_body(req: &Request) -> EsResult<J> {
     Err(e)
 }
 
+/// Refuses a parameter that the endpoint does not know.
+pub(crate) fn only_parameters(req: &Request, known: &[&str]) -> EsResult<()> {
+    let all = ["pretty", "human", "error_trace", "filter_path", "format"];
+    let named = |k: &str| known.contains(&k) || all.contains(&k);
+    match req.query.iter().find(|(k, _)| !named(k)) {
+        None => Ok(()),
+        Some((k, _)) => {
+            let why = format!("request [{}] contains unrecognized parameter: [{k}]", req.path);
+            Err(EsError::illegal(why))
+        }
+    }
+}
+
+/// A parameter that is `true` or `false`, and nothing else.
+pub(crate) fn strict_flag(req: &Request, name: &str, unless: bool) -> EsResult<bool> {
+    match req.param(name) {
+        None => Ok(unless),
+        Some("" | "true") => Ok(true),
+        Some("false") => Ok(false),
+        Some(v) => Err(EsError::illegal(format!(
+            "Failed to parse value [{v}] as only [true] or [false] are allowed."
+        ))),
+    }
+}
+
 pub(crate) fn body_json(req: &Request) -> EsResult<J> {
     if req.body.iter().all(|b| b.is_ascii_whitespace()) {
         return Ok(J::Null);
@@ -2313,6 +2338,11 @@ impl Server {
             ("GET", ["_cluster", "pending_tasks"]) => crate::admin::pending_tasks(),
             ("GET", ["_tasks"]) => crate::tasks::list(self, req),
             ("GET", ["_tasks", id]) => crate::tasks::get(self, id, req),
+            ("POST", ["_tasks", "_cancel"]) => crate::tasks::cancel(self, None, req),
+            ("POST", ["_tasks", id, "_cancel"]) => crate::tasks::cancel(self, Some(id), req),
+            ("POST", ["_reindex" | "_update_by_query" | "_delete_by_query", id, "_rethrottle"]) => {
+                crate::tasks::rethrottle(self, id, req)
+            }
             ("POST", ["_async_search"]) => crate::asyncs::search(self, req, None),
             ("POST", [idx, "_async_search"]) => crate::asyncs::search(self, req, Some(idx)),
             ("GET", ["_async_search", "status", id]) => {
@@ -2439,29 +2469,36 @@ impl Server {
             ("GET" | "HEAD", [idx, "_source", id]) => self.get_source(req, idx, id),
             ("DELETE", [idx, "_doc", id]) => self.delete_one(req, idx, id),
             ("POST", [idx, "_update", id]) | ("POST", [idx, "_doc", id, "_update"]) => self.update_one(req, idx, id),
-            ("POST", [idx, "_delete_by_query"]) if req.param("wait_for_completion") == Some("false") => self.as_task(
-                req,
-                "indices:data/write/delete/byquery",
-                format!("delete-by-query [{idx}]"),
-            ),
-            ("POST", [idx, "_update_by_query"]) if req.param("wait_for_completion") == Some("false") => self.as_task(
-                req,
-                "indices:data/write/update/byquery",
-                format!("update-by-query [{idx}]"),
-            ),
-            ("POST", ["_reindex"]) if req.param("wait_for_completion") == Some("false") => {
-                let b = body_json(req)?;
-                let name = |v: &J| v["index"].as_str().map_or_else(|| v["index"].to_string(), String::from);
-                let from = match crate::remote::of(&b["source"])? {
-                    Some(r) => format!("[{}]", r.shown()),
-                    None => String::new(),
-                };
-                let what = format!("reindex from {from}[{}] to [{}]", name(&b["source"]), name(&b["dest"]));
-                self.as_task(req, "indices:data/write/reindex", what)
+            ("POST", [idx, "_delete_by_query"]) => {
+                let what = || Ok(format!("delete-by-query [{idx}]"));
+                self.as_by_query(req, "indices:data/write/delete/byquery", what, || {
+                    crate::byquery::delete_by_query(self, req, idx)
+                })
             }
-            ("POST", [idx, "_delete_by_query"]) => crate::byquery::delete_by_query(self, req, idx),
-            ("POST", [idx, "_update_by_query"]) => crate::byquery::update_by_query(self, req, idx),
-            ("POST", ["_reindex"]) => crate::byquery::reindex(self, req),
+            ("POST", [idx, "_update_by_query"]) => {
+                let what = || Ok(format!("update-by-query [{idx}]"));
+                self.as_by_query(req, "indices:data/write/update/byquery", what, || {
+                    crate::byquery::update_by_query(self, req, idx)
+                })
+            }
+            ("POST", ["_reindex"]) => {
+                let what = || {
+                    let b = body_json(req)?;
+                    let name = |v: &J| v["index"].as_str().map_or_else(|| v["index"].to_string(), String::from);
+                    let from = match crate::remote::of(&b["source"])? {
+                        Some(r) => format!("[{}]", r.shown()),
+                        None => String::new(),
+                    };
+                    Ok(format!(
+                        "reindex from {from}[{}] to [{}]",
+                        name(&b["source"]),
+                        name(&b["dest"])
+                    ))
+                };
+                self.as_by_query(req, "indices:data/write/reindex", what, || {
+                    crate::byquery::reindex(self, req)
+                })
+            }
             ("GET" | "POST", ["_scripts", "painless", "_execute"]) => {
                 crate::painless::execute::run(self, &body_json(req)?)
             }
@@ -3813,6 +3850,20 @@ impl Server {
             }
         };
         ok(json!({ "task": crate::tasks::spawn(self, action, description, work)? }))
+    }
+
+    /// A request that goes through the documents of a query: a task, whether its client waits for it or not.
+    fn as_by_query(
+        &self,
+        req: &Request,
+        action: &'static str,
+        what: impl FnOnce() -> EsResult<String>,
+        run: impl FnOnce() -> EsResult<Response>,
+    ) -> EsResult<Response> {
+        match req.param("wait_for_completion") {
+            Some("false") => self.as_task(req, action, what()?),
+            _ => crate::tasks::during(self, action, what, run),
+        }
     }
 
     /// The data nodes that are there.

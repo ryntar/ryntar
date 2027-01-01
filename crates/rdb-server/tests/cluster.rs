@@ -1941,6 +1941,67 @@ fn a_snapshot_policy_runs_once_whoever_leads() {
     assert!(list(&c, 0).iter().any(|s| Some(&s.1) == times.last()));
 }
 
+/// A request that one node works on is listed, slowed down and cancelled through every other.
+#[test]
+fn a_task_is_cancelled_through_any_node() {
+    let c = Cluster::start("cancel");
+    let lines: String = (0..200)
+        .map(|i| format!("{{\"index\":{{\"_index\":\"a\",\"_id\":\"{i}\"}}}}\n{{\"k\":{i}}}\n"))
+        .collect();
+    c.call(0, "POST", "/_bulk?refresh=true", &lines);
+    let body = r#"{"source":{"index":"a","size":10},"dest":{"index":"b"}}"#;
+    let begin = |node: usize| {
+        let path = "/_reindex?wait_for_completion=false&requests_per_second=0.1";
+        c.call(node, "POST", path, body)["task"]
+            .as_str()
+            .expect("a task")
+            .to_string()
+    };
+    for node in 0..3 {
+        let (id, next) = (begin(node), (node + 1) % 3);
+        let of = id.split_once(':').expect("an id").0.to_string();
+        let r = c.call(
+            next,
+            "POST",
+            &format!("/_reindex/{id}/_rethrottle?requests_per_second=0.2"),
+            "",
+        );
+        let shown = &r["nodes"][&of]["tasks"][&id];
+        assert_eq!(shown["status"]["requests_per_second"], json!(0.2), "{r}");
+        let path = match node {
+            0 => format!("/_tasks/{id}/_cancel?wait_for_completion=true"),
+            1 => "/_tasks/_cancel?actions=*reindex&wait_for_completion=true".to_string(),
+            _ => format!("/_tasks/_cancel?nodes={of}&wait_for_completion=true"),
+        };
+        let r = c.call(next, "POST", &path, "");
+        assert_eq!(r["nodes"][&of]["tasks"][&id]["cancelled"], true, "{r}");
+        let r = c.call((node + 2) % 3, "GET", &format!("/_tasks/{id}"), "");
+        assert_eq!(
+            (&r["completed"], &r["response"]["canceled"]),
+            (&json!(true), &json!("by user request")),
+            "{r}"
+        );
+        let r = c.call(next, "POST", &format!("/_tasks/{id}/_cancel"), "");
+        assert_eq!(
+            r["node_failures"][0]["caused_by"]["reason"],
+            format!("task [{id}] is not found"),
+            "{r}"
+        );
+    }
+    // all at once, wherever they are
+    let ids: Vec<String> = (0..3).map(begin).collect();
+    let r = c.call(
+        1,
+        "POST",
+        "/_tasks/_cancel?actions=indices:data/write/*&group_by=parents&wait_for_completion=true",
+        "",
+    );
+    assert_eq!(r["tasks"].as_object().expect("tasks").len(), 3, "{r}");
+    for id in ids {
+        assert_eq!(c.call(0, "GET", &format!("/_tasks/{id}"), "")["completed"], true);
+    }
+}
+
 /// A step that somebody asks for runs at once, whichever node was asked, and not when the policies are next looked at
 /// (after ten minutes by default).
 #[test]

@@ -447,7 +447,7 @@ fn remove_indices(srv: &Server, policy: &str, goes: impl Fn(u128) -> bool) {
 // ---------------------------------------------------------------------------------------------------------
 // running a policy
 
-const ACTION: &str = "policy_execution";
+pub(crate) const ACTION: &str = "policy_execution";
 
 /// The policies this node works on now, with the node (a process may have several) and since when.
 static RUNNING: LazyLock<Mutex<BTreeMap<(String, String), (u64, Instant)>>> = LazyLock::new(Default::default);
@@ -659,6 +659,7 @@ fn execute(srv: &Server, name: &str) -> EsResult<()> {
     let named = named.join(",");
     for s in &sources {
         for shard in 0..s.shards {
+            crate::tasks::go_on()?;
             let whole = match s.itself {
                 true => crate::scope::with_names([s.name.clone()], || {
                     crate::byquery::copy(srv, &s.name, shard, json!({"query": query, "_source": fields}), &new)
