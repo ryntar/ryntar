@@ -80,12 +80,12 @@ struct Tables {
 impl Tables {
     fn without_prefixes(&mut self, id: u64) {
         let had = self.clients.get_mut(&id).map(|t| std::mem::take(&mut t.prefixes));
-        self.nested = None;
         for p in had.unwrap_or_default() {
             if let Some(ids) = self.prefixes.get_mut(&p) {
                 ids.retain(|x| *x != id);
                 if ids.is_empty() {
                     self.prefixes.remove(&p);
+                    self.nested = None;
                 }
             }
         }
@@ -300,7 +300,6 @@ impl Ctl {
             later: std::mem::take(&mut mine.later),
             ..t
         };
-        g.nested = None;
         let mut bytes = 0;
         for p in new {
             if mine.prefixes.contains(p) {
@@ -312,7 +311,10 @@ impl Ctl {
                 .get_key_value(p)
                 .map_or_else(|| Arc::from(p), |(p, _)| p.clone());
             mine.prefixes.insert(p.clone());
-            let ids = g.prefixes.entry(p).or_default();
+            let ids = g.prefixes.entry(p).or_insert_with(|| {
+                g.nested = None;
+                Vec::new()
+            });
             if let Err(i) = ids.binary_search(&id) {
                 ids.insert(i, id);
             }
@@ -388,8 +390,11 @@ impl Ctl {
         if !want {
             return;
         }
+        // (too many, or too little memory: some are forgotten, as if they had changed. Only a few: where that makes no room
+        // the client is told of the key at once, and the others keep theirs)
+        let mut scarce = 16;
         for k in keys {
-            // (too many, or too little memory: some are forgotten, as if they had changed)
+            let mut tries = 16;
             loop {
                 let there = g
                     .keys
@@ -403,10 +408,9 @@ impl Ctl {
                     None if g.keys.len() == g.keys.capacity() => (tracked(k, 1), 2 * 160 * g.keys.len()),
                     None => (tracked(k, 1), 0),
                 };
-                let fits = g.size + more <= MAX_TRACKED_BYTES
-                    && (there.is_some() || g.keys.len() < MAX_TRACKED)
-                    && (more == 0 || crate::refuse::left() >= 2 * more + table);
-                if fits {
+                let room = more == 0 || crate::refuse::left() >= 2 * more + table;
+                let fits = g.size + more <= MAX_TRACKED_BYTES && (there.is_some() || g.keys.len() < MAX_TRACKED);
+                if fits && room {
                     if more > 0 {
                         crate::refuse::found(2 * more + table);
                     }
@@ -426,8 +430,15 @@ impl Ctl {
                 }
                 // (any of them, as Redis does. The last key takes its place: at a fixed one that would be the key read
                 // before this, again and again, while the old ones stay)
-                let any = crate::rand_below(g.keys.len().max(1));
-                let Some((old, ids)) = g.keys.swap_remove_index(any) else {
+                let left = if room { &mut tries } else { &mut scarce };
+                let old = (*left > 0).then(|| {
+                    *left -= 1;
+                    {
+                        let at = crate::rand_below(g.keys.len().max(1));
+                        g.keys.swap_remove_index(at)
+                    }
+                });
+                let Some((old, ids)) = old.flatten() else {
                     self.deliver(&mut g, id, &note(Some(&[k])), true);
                     break;
                 };
@@ -646,6 +657,45 @@ mod tests {
         let g = c.t.lock().unwrap();
         let new = (MAX_TRACKED..2 * MAX_TRACKED).filter(|i| g.keys.contains_key(format!("k{i}").as_bytes()));
         assert!(new.count() > MAX_TRACKED / 3);
+    }
+
+    /// A client that turns tracking on and off does not have the prefixes of others put in order again.
+    #[test]
+    fn prefixes_are_put_in_order_when_they_change() {
+        let c = Ctl::default();
+        let on = |id: u64, ps: &[&[u8]]| {
+            let t = Track {
+                bcast: !ps.is_empty(),
+                ..Default::default()
+            };
+            c.track(id, t, ps).unwrap();
+        };
+        let ready = || c.t.lock().unwrap().nested.is_some();
+        on(1, &[b"a", b"b"]);
+        c.changed(&[b"a1".to_vec()], 0);
+        assert!(ready());
+        on(2, &[]);
+        c.untrack(2);
+        on(3, &[b"a"]);
+        c.untrack(3);
+        assert!(ready());
+        on(3, &[b"c"]);
+        assert!(!ready());
+        c.changed(&[b"a1".to_vec()], 0);
+        c.untrack(3);
+        assert!(!ready());
+    }
+
+    /// A key that has no room even alone costs the others a few of theirs, not all.
+    #[test]
+    fn a_key_without_room_does_not_empty_the_table() {
+        let c = Ctl::default();
+        c.track(1, Track::default(), &[]).unwrap();
+        for i in 0..500 {
+            c.read(1, [format!("k{i}").into_bytes()].iter(), false);
+        }
+        c.read(1, [vec![b'x'; MAX_TRACKED_BYTES + 1]].iter(), false);
+        assert!(c.stats().0 >= 500 - 16);
     }
 
     #[test]

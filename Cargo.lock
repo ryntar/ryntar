@@ -2093,6 +2093,7 @@ dependencies = [
 name = "rdb-kv"
 version = "1.6.0"
 dependencies = [
+ "crc32fast",
  "foldhash 0.2.0",
  "indexmap",
  "libc",
@@ -2101,7 +2102,6 @@ dependencies = [
  "mlua",
  "rdb-common",
  "rustc-hash",
- "serde",
  "serde_json",
 ]
 

@@ -28,7 +28,7 @@ impl Spill {
     /// Spills into `dir`, which is made and emptied of the files of an earlier run.
     pub fn new(dir: Option<PathBuf>, hot_max: usize) -> io::Result<Spill> {
         if let Some(d) = &dir {
-            std::fs::create_dir_all(d)?;
+            crate::aof::private_dir(d)?;
             for e in std::fs::read_dir(d)? {
                 let e = e?;
                 if e.file_name().to_string_lossy().ends_with(".seg") {
@@ -70,7 +70,11 @@ impl SegFile {
     /// A new one in `dir`.
     fn new(dir: &Path) -> io::Result<SegFile> {
         let path = dir.join(format!("{:016x}.seg", NEXT.fetch_add(1, Relaxed)));
-        let file = File::options().read(true).write(true).create_new(true).open(&path)?;
+        let file = crate::aof::private()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
         Ok(SegFile { file, path })
     }
 
@@ -95,7 +99,10 @@ impl SegFile {
         let mut b = vec![0u8; len as usize];
         if let Err(e) = self.read_at(&mut b, at) {
             // (the file is ours and was written whole; a read error leaves the entry without fields)
-            eprintln!("kv: reading a stream segment {} failed: {e}", self.path.display());
+            crate::rdb_log(&format!(
+                "kv: reading a stream segment {} failed: {e}",
+                self.path.display()
+            ));
             b.clear();
             FAILED.set(true);
         }
@@ -733,7 +740,7 @@ impl Log {
                 }
             }
             Err(e) => {
-                eprintln!("kv: a stream segment could not be written anew: {e}");
+                crate::rdb_log(&format!("kv: a stream segment could not be written anew: {e}"));
                 // (it is not tried again for every entry)
                 let seg = Arc::make_mut(&mut self.cold[s]);
                 seg.least = seg.live / 2;
@@ -933,7 +940,10 @@ impl Log {
         let file = match SegFile::new(dir) {
             Ok(f) => f,
             Err(e) => {
-                eprintln!("kv: a stream segment cannot be made in {}: {e}", dir.display());
+                crate::rdb_log(&format!(
+                    "kv: a stream segment cannot be made in {}: {e}",
+                    dir.display()
+                ));
                 return;
             }
         };
@@ -955,7 +965,7 @@ impl Log {
             for k in 0..b.ids.len() {
                 let f = b.fields(k);
                 if let Err(e) = w.write_all(f) {
-                    eprintln!("kv: writing a stream segment failed: {e}");
+                    crate::rdb_log(&format!("kv: writing a stream segment failed: {e}"));
                     return;
                 }
                 ids.push(b.ids[k]);
@@ -965,7 +975,7 @@ impl Log {
             }
         }
         if let Err(e) = w.flush() {
-            eprintln!("kv: writing a stream segment failed: {e}");
+            crate::rdb_log(&format!("kv: writing a stream segment failed: {e}"));
             return;
         }
         drop(w);

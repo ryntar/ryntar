@@ -17,7 +17,6 @@ rustc-hash = "2"
 
 [dev-dependencies]
 proptest.workspace = true
-crc32fast.workspace = true
 criterion.workspace = true
 
 [[bench]]

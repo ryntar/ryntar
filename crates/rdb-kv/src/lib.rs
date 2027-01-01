@@ -1,7 +1,7 @@
 //! ryntar kv: keys in memory, pub/sub and queues, spoken over the Redis protocol (RESP2 and RESP3), so that
 //! Redis clients work unchanged. Off unless a listening address is given.
 //!
-//! A supported command answers as Redis 7 answers; an unsupported one gets an error. Keys live in 64 shards,
+//! A supported command answers as Redis 7 answers; an unsupported one gets an error. Keys live in 1024 shards,
 //! each under its own lock: commands on different keys run in parallel, a command on several keys holds their
 //! shards (in one order, so they cannot deadlock), `MULTI`/`EXEC` and whole-keyspace commands hold all of them.
 pub mod aof;
@@ -308,6 +308,8 @@ pub struct Kv {
     /// Replication: the backlog of a primary, the state of a replica.
     pub repl: repl::Repl,
     pub aof: Option<Arc<Aof>>,
+    /// The directory is this store's alone, see [`Kv::release`].
+    locked: Mutex<Option<std::fs::File>>,
     maxmemory: AtomicUsize,
     policy: AtomicU8,
     notify: AtomicU32,
@@ -372,7 +374,6 @@ pub struct Kv {
     pub(crate) slots_gen: AtomicU64,
     /// About how many bytes the built documents of `FT.SEARCH` take.
     pub(crate) ft_mem: AtomicUsize,
-    /// Held while an index is built part by part.
     /// What this node answers as a Sentinel.
     sentinel_view: RwLock<Option<sentinel::View>>,
     /// The last primary of a view of [`Kv::sentinel`] that had one.
@@ -544,8 +545,15 @@ impl Kv {
     /// Opens the store: replays the journal of `cfg.dir`, if any.
     pub fn open(cfg: Config) -> io::Result<Arc<Kv>> {
         if let (None, Some(t)) = (&cfg.dir, &cfg.temp) {
-            std::fs::create_dir_all(t)?;
+            aof::private_dir(t)?;
         }
+        let locked = match &cfg.dir {
+            Some(d) => {
+                aof::private_dir(d)?;
+                Some(aof::lock_dir(d)?)
+            }
+            None => None,
+        };
         // (files of transfers a crash left)
         for d in [&cfg.dir, &cfg.temp].into_iter().flatten() {
             for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
@@ -569,6 +577,7 @@ impl Kv {
             spill: log::Spill::new(cfg.dir.as_ref().map(|d| d.join("streams")), cfg.stream_memory)?,
             blk: Waiters::default(),
             aof,
+            locked: Mutex::new(locked),
             maxmemory: AtomicUsize::new(cfg.maxmemory),
             policy: AtomicU8::new(cfg.policy as u8),
             notify: AtomicU32::new(0),
@@ -694,6 +703,11 @@ impl Kv {
         Ok(kv)
     }
 
+    /// Lets another store open the directory. Nothing is written to it from here any more.
+    pub fn release(&self) {
+        *self.locked.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
     pub fn maxmemory(&self) -> usize {
         self.maxmemory.load(Ordering::Relaxed)
     }
@@ -727,9 +741,9 @@ impl Kv {
         self.has_indices.load(Ordering::Relaxed)
     }
 
-    /// The indices whose prefix `key` has.
+    /// The indices whose prefix `key` has; a key of another database than 0 is in none.
     pub fn indices_of(&self, key: &[u8]) -> Vec<Arc<str>> {
-        if !self.has_indices() || key.len() > LONGEST_ID {
+        if !self.has_indices() || key.len() > LONGEST_ID || dbs::of(key) != 0 {
             return Vec::new();
         }
         let ix = self.indices.read().unwrap_or_else(|p| p.into_inner());
@@ -743,7 +757,10 @@ impl Kv {
             static SAID: AtomicU64 = AtomicU64::new(0);
             let minute = now_ms() as u64 / 60_000;
             let ix = self.indices.read().unwrap_or_else(|p| p.into_inner());
-            if ix.iter().any(|(_, p)| key.starts_with(p)) && SAID.swap(minute, Ordering::Relaxed) != minute {
+            if dbs::of(key) == 0
+                && ix.iter().any(|(_, p)| key.starts_with(p))
+                && SAID.swap(minute, Ordering::Relaxed) != minute
+            {
                 let from = String::from_utf8_lossy(&key[..64]);
                 rdb_log(&format!(
                     "kv: hashes with keys longer than {LONGEST_ID} bytes are not indexed: {from:?}..."
@@ -792,18 +809,19 @@ impl Kv {
         self.meta.read().unwrap_or_else(|p| p.into_inner()).contains_key(k)
     }
 
-    pub fn set_meta(&self, k: &str, v: &[u8]) {
+    /// The record of it, for [`Kv::wait_durable`]; so do those below.
+    pub fn set_meta(&self, k: &str, v: &[u8]) -> u64 {
         refuse::commit();
         let _lk = self.db.lock_all();
         self.meta_local(k, Some(v.into()));
-        self.journal(&[vec![b"RYNTAR.META".to_vec(), k.as_bytes().to_vec(), v.to_vec()]]);
+        self.journal(&[vec![b"RYNTAR.META".to_vec(), k.as_bytes().to_vec(), v.to_vec()]])
     }
 
-    pub fn del_meta(&self, k: &str) {
+    pub fn del_meta(&self, k: &str) -> u64 {
         refuse::commit();
         let _lk = self.db.lock_all();
         self.meta_local(k, None);
-        self.journal(&[vec![b"RYNTAR.UNMETA".to_vec(), k.as_bytes().to_vec()]]);
+        self.journal(&[vec![b"RYNTAR.UNMETA".to_vec(), k.as_bytes().to_vec()]])
     }
 
     pub fn indices(&self) -> Vec<(Arc<str>, Bytes)> {
@@ -825,7 +843,7 @@ impl Kv {
 
     /// Declares that hashes under `prefix` are documents of index `name`. Every write to a hash from then on is told to
     /// the hooks; those there now: [`Kv::hashes`].
-    pub fn declare_index(&self, name: &str, prefix: &[u8]) {
+    pub fn declare_index(&self, name: &str, prefix: &[u8]) -> u64 {
         refuse::commit();
         // (under every lock: a write to a hash is before the declaration or after it)
         let _lk = self.db.lock_all();
@@ -834,7 +852,7 @@ impl Kv {
             b"RYNTAR.INDEX".to_vec(),
             name.as_bytes().to_vec(),
             prefix.to_vec(),
-        ]]);
+        ]])
     }
 
     /// The hashes of the declared indices whose version is what `since` gives for the index, or later (versions are
@@ -850,7 +868,8 @@ impl Kv {
         let now = now_ms();
         while at < db::SHARDS && out.len() < ENOUGH && !indices.is_empty() {
             for e in self.db.shard(at).all() {
-                if e.ver >= first && !e.expired(now) && matches!(&*e.val, types::Value::Hash(_)) {
+                let hash = matches!(&*e.val, types::Value::Hash(_));
+                if e.ver >= first && !e.expired(now) && hash && dbs::of(&e.key) == 0 {
                     for (_, name, _) in indices.iter().filter(|(s, _, p)| e.ver >= *s && e.key.starts_with(p)) {
                         if e.key.len() > LONGEST_ID {
                             long.0 += 1;
@@ -897,11 +916,11 @@ impl Kv {
         sh.get(h, key).is_some_and(|e| matches!(&*e.val, types::Value::Hash(_)))
     }
 
-    pub fn drop_index(&self, name: &str) {
+    pub fn drop_index(&self, name: &str) -> u64 {
         refuse::commit();
         let _lk = self.db.lock_all();
         self.drop_index_local(name);
-        self.journal(&[vec![b"RYNTAR.UNINDEX".to_vec(), name.as_bytes().to_vec()]]);
+        self.journal(&[vec![b"RYNTAR.UNINDEX".to_vec(), name.as_bytes().to_vec()]])
     }
 
     /// Runs one data command (one of the command table) under the locks of its keys.
@@ -1931,12 +1950,14 @@ impl Kv {
             .map_err(|e| format!("ERR the snapshot thread cannot start: {e}"))
     }
 
-    /// The work of [`Kv::rewrite_as`]. In the `background` it does not begin any more once the server stops: who waits for
-    /// that finds the journal at rest.
+    /// The work of [`Kv::rewrite_as`]. In the `background` it is given up once the server stops: who waits for that finds
+    /// the journal at rest.
     fn snapshot(&self, busy: Rewriting, history: Option<(&str, u64)>, background: bool) -> Result<(), String> {
         let r = self.snapshot_as(&busy.0, history, background);
-        if let Err(e) = &r {
-            rdb_log(&format!("kv: snapshot failed: {e}"));
+        match &r {
+            Err(_) if background && self.stop.load(Ordering::SeqCst) => {}
+            Err(e) => rdb_log(&format!("kv: snapshot failed: {e}")),
+            Ok(()) => {}
         }
         r
     }
@@ -1969,7 +1990,8 @@ impl Kv {
         // (these change with a record in the journal, or, when all is replaced, by who had the turn first)
         meta.extend(self.meta_records());
         drop(turn);
-        aof.write_snapshot(gen, &entries, meta)
+        let over = || background && self.stop.load(Ordering::SeqCst);
+        aof.write_snapshot(gen, &entries, meta, &over)
             .map_err(|e| format!("ERR snapshot failed: {e}"))?;
         aof.whole_again(gen);
         self.stats.dirty.fetch_sub(saved, Ordering::Relaxed);
@@ -2121,7 +2143,7 @@ impl Kv {
                 let mut first = None;
                 for a in proxy::primaries(&v) {
                     let r = if me.as_ref() == Some(&a) {
-                        self.call_as(argv, &o)
+                        self.call_taken(argv, &o)
                     } else {
                         there(&a)
                     };
@@ -2142,7 +2164,7 @@ impl Kv {
                 }
                 for a in proxy::primaries(&v) {
                     let r = match me.as_ref() == Some(&a) {
-                        true => self.call_as(argv, &o),
+                        true => self.call_taken(argv, &o),
                         false => there(&a),
                     };
                     left = match left.checked_sub(r.mem()) {
@@ -2197,8 +2219,13 @@ impl Kv {
                 }
             }
         }
+        self.call_taken(argv, &o)
+    }
+
+    /// Runs it here and waits until the replicas asked for have what it wrote.
+    fn call_taken(self: &Arc<Self>, argv: &[Bytes], o: &Opts) -> Reply {
         let _ = repl::Repl::take_fed();
-        let r = self.call_as(argv, &o);
+        let r = self.call_as(argv, o);
         let fed = repl::Repl::take_fed();
         if fed > 0 && !self.taken(fed) {
             return Reply::err("NOREPLICAS the write reached no replica in time: it may be lost");
@@ -2455,7 +2482,12 @@ pub fn oom() -> Reply {
 }
 
 fn rdb_log(s: &str) {
-    eprintln!("{s}");
+    log_at(rdb_common::log::Level::Warn, s);
+}
+
+/// (the log of the server takes it: in its format, and nothing here ends because nobody reads it)
+fn log_at(l: rdb_common::log::Level, s: &str) {
+    rdb_common::log!(rdb_common::log::Module::Core, l, s);
 }
 
 /// Runs a command that the primary took. No limit applies to it, but there may be no memory for it here: then it is
@@ -2607,7 +2639,7 @@ impl Server {
         Ok(Server { kv, addr, threads })
     }
 
-    /// Stops accepting, writes the journal out and waits for the threads.
+    /// Stops accepting, writes the journal out and waits for the threads, and for a snapshot: the directory is at rest then.
     pub fn stop(self) {
         self.kv.stop.store(true, Ordering::Relaxed);
         self.kv.blk.wake_all();
@@ -2616,9 +2648,13 @@ impl Server {
         }
         if let Some(a) = &self.kv.aof {
             if let Err(e) = a.close() {
-                eprintln!("kv: journal flush on stop failed: {e}");
+                rdb_log(&format!("kv: journal flush on stop failed: {e}"));
+            }
+            while a.rewriting.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
             }
         }
+        self.kv.release();
     }
 }
 
@@ -2627,6 +2663,8 @@ fn cron(kv: Arc<Kv>) {
     let mut tick = 0u64;
     // (after a snapshot that could not begin; each try looks at every key)
     let mut later = 0u64;
+    // (longer each time: every try begins a journal and copies the table of the keys)
+    let mut pause = 100u64;
     while !kv.stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(100));
         tick += 1;
@@ -2640,7 +2678,8 @@ fn cron(kv: Arc<Kv>) {
         }
         if let Some(a) = &kv.aof {
             if a.rewrite_failed.swap(false, Ordering::SeqCst) {
-                later = tick + 100;
+                later = tick + if a.lost() { 100 } else { pause };
+                pause = (pause * 2).min(6000);
             }
             if tick < later || a.rewriting.load(Ordering::SeqCst) || kv.between_copies() {
                 continue;
@@ -2651,6 +2690,9 @@ fn cron(kv: Arc<Kv>) {
             let size = a.journal_size();
             let min = kv.cfg.rewrite_min;
             let long = min > 0 && size >= min && size >= 2 * a.snapshot_size.load(Ordering::Relaxed);
+            if !long && !lost {
+                pause = 100;
+            }
             // (only begun here: expired keys do not wait for the disk)
             if lost || long {
                 if let Err(e) = kv.rewrite(false) {

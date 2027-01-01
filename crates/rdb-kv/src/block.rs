@@ -4,7 +4,7 @@ use crate::types::Bytes;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
-use std::hash::{Hash, Hasher};
+use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
@@ -22,9 +22,9 @@ impl Line {
 
     /// The consumers of a group of a stream.
     pub fn group(name: &[u8]) -> Line {
-        let mut h = rustc_hash::FxHasher::default();
-        name.hash(&mut h);
-        Line(h.finish() | 1 << 63)
+        // (by a secret of this process: nobody finds a name that stands in the line of another group)
+        static BY: std::sync::LazyLock<std::hash::RandomState> = std::sync::LazyLock::new(Default::default);
+        Line(BY.hash_one(name) | 1 << 63)
     }
 }
 
