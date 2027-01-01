@@ -329,14 +329,19 @@ impl Waiters {
     /// the writer's next command sees what they took, as Redis serves them before it replies.
     /// At most 200 ms: a client that does not get to run does not hold the writer.
     pub fn settle(&self) {
+        self.settle_in(Duration::from_millis(200));
+    }
+
+    /// [`Waiters::settle`] with its limit. False: the time was up before all had tried.
+    fn settle_in(&self, most: Duration) -> bool {
         let me = TOKEN.with(|t| t.replace(0));
         if me == 0 {
-            return;
+            return true;
         }
-        let st = self.lock();
-        let _ = self
+        let r = self
             .settled
-            .wait_timeout_while(st, Duration::from_millis(200), |st| st.behind.contains_key(&me));
+            .wait_timeout_while(self.lock(), most, |st| st.behind.contains_key(&me));
+        !r.unwrap_or_else(|p| p.into_inner()).1.timed_out()
     }
 
     /// Waits until `client` is woken or unblocked, at most `d`; whether it was woken: it is to try again.
@@ -371,10 +376,10 @@ mod tests {
         rdb_common::thread::spawn(move || other.wake(&[b"a".to_vec()]))
             .join()
             .unwrap();
-        let t = Instant::now();
+        // (so long that no machine is too slow for it)
+        let most = Duration::from_secs(60);
         w.wake(&key("nobody"));
-        w.settle();
-        assert!(t.elapsed() < Duration::from_millis(100));
+        assert!(w.settle_in(most));
         // client 1 tries, and wakes client 2; this thread woke 1 as well
         w.wake(&key("a"));
         let c = w.clone();
@@ -388,12 +393,8 @@ mod tests {
             c.tried(2, seen);
         });
         let t = Instant::now();
-        w.settle();
-        let took = t.elapsed();
-        assert!(
-            took >= Duration::from_millis(50) && took < Duration::from_millis(190),
-            "{took:?}"
-        );
+        assert!(w.settle_in(most));
+        assert!(t.elapsed() >= Duration::from_millis(50), "{:?}", t.elapsed());
         both.join().unwrap();
         w.unregister(&key("a"), 1, false);
         w.unregister(&key("b"), 2, false);
