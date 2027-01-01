@@ -33,6 +33,7 @@ VOLUME /data
 USER 65532:65532
 EXPOSE 9200
 # (variables, not arguments: what is given to `docker run` is added to them)
-ENV RYNTAR_HTTP_ADDR=0.0.0.0:9200 \
-    RYNTAR_DATA_DIR=/data
+ENV RYNTAR_HTTP_ADDR=0.0.0.0:9200
+# (/data is `./data`, the default: a variable would win over the directory that a configuration file names)
+WORKDIR /
 ENTRYPOINT ["/usr/local/bin/ryntar-server"]

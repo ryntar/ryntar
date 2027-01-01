@@ -47,8 +47,9 @@ VOLUME /data
 EXPOSE 9200
 # (variables, not arguments: what is given to `docker run` is added to them, and a variable or an option of the same name
 # takes their place)
-ENV RYNTAR_HTTP_ADDR=0.0.0.0:9200 \
-    RYNTAR_DATA_DIR=/data
+ENV RYNTAR_HTTP_ADDR=0.0.0.0:9200
+# (/data is `./data`, the default: a variable would win over the directory that a configuration file names)
+WORKDIR /
 # (a server with TLS answers on https only, and http on its port would count as a handshake that failed: with
 # RYNTAR_TLS_CERT only https is asked. With the port given as an option, or with client certificates, give `docker run`
 # its own --health-cmd, or --no-healthcheck)
