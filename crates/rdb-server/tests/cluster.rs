@@ -1367,6 +1367,18 @@ fn a_restore_of_kv_keys_holds_the_slots_in_their_places() {
         std::thread::sleep(Duration::from_millis(300));
     }
     wait_writable(&c);
+    // (a slot may move between the answer that names its node and the next question)
+    let get = |i: usize| {
+        let t0 = Instant::now();
+        loop {
+            let r = redis_routed(c.kv[i % 3], &["GET", &format!("key{i}")]).unwrap();
+            if !["-MOVED", "-TRYAGAIN", "-CLUSTERDOWN"].iter().any(|e| r.starts_with(e)) {
+                return r;
+            }
+            assert!(t0.elapsed() < Duration::from_secs(30), "{r}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
     let set = |v: &str| {
         for i in 0..300 {
             let t0 = Instant::now();
@@ -1402,8 +1414,7 @@ fn a_restore_of_kv_keys_holds_the_slots_in_their_places() {
     for round in 0..3 {
         c.call(1, "POST", "/_snapshot/r/s/_restore?wait_for_completion=true", state);
         for i in 0..300 {
-            let r = redis_routed(c.kv[2], &["GET", &format!("key{i}")]).unwrap();
-            assert_eq!(r, "old", "key{i} in round {round}, {} slots moved", moved());
+            assert_eq!(get(i), "old", "key{i} in round {round}, {} slots moved", moved());
         }
         set("new");
     }
@@ -1417,8 +1428,7 @@ fn a_restore_of_kv_keys_holds_the_slots_in_their_places() {
         std::thread::sleep(Duration::from_millis(200));
     }
     for i in 0..300 {
-        let r = redis_routed(c.kv[1], &["GET", &format!("key{i}")]).unwrap();
-        assert_eq!(r, "new", "key{i}");
+        assert_eq!(get(i), "new", "key{i}");
     }
 }
 
