@@ -14,6 +14,15 @@ allocation	disk.percent	dp,diskPercent
 allocation	host	h
 allocation	node	n
 allocation	node.role	r,role,nodeRole
+circuit_breaker	node_id	id
+circuit_breaker	node_name	nn
+circuit_breaker	breaker	br
+circuit_breaker	limit	l
+circuit_breaker	limit_bytes	lb
+circuit_breaker	estimated	e
+circuit_breaker	estimated_bytes	eb
+circuit_breaker	tripped	t
+circuit_breaker	overhead	o
 component_templates	name	n
 component_templates	version	v
 component_templates	alias_count	a

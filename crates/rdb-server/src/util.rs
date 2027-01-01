@@ -772,7 +772,7 @@ pub struct Borrowed<'a> {
 /// The library takes the tables of a search from a pool and gives them back when it is over, or when it is unwound: with
 /// half a state in them, for the next one that searches. So nothing ends a search; the memory is looked at before each,
 /// and it takes no more than the tables, which have a limit.
-fn search<T>(f: impl FnOnce() -> T) -> T {
+pub(crate) fn search<T>(f: impl FnOnce() -> T) -> T {
     crate::memgov::tick("regex");
     rdb_common::sync::firm(f)
 }
@@ -828,12 +828,6 @@ impl Borrowed<'_> {
     pub fn captures_at<'t>(&self, text: &'t str, from: usize) -> Option<regex::Captures<'t>> {
         self.of.check_work(text.len().saturating_sub(from));
         search(|| self.re().captures_at(text, from))
-    }
-
-    /// The first match that begins at byte `from` or later.
-    pub fn find_at<'t>(&self, text: &'t str, from: usize) -> Option<regex::Match<'t>> {
-        self.of.check_work(text.len().saturating_sub(from));
-        search(|| self.re().find_at(text, from))
     }
 
     pub fn find_iter<'s, 't: 's>(&'s self, text: &'t str) -> impl Iterator<Item = regex::Match<'t>> + 's {
@@ -944,9 +938,9 @@ impl Groups {
         }
     }
 
-    /// The name of the first group that has one.
-    pub fn first_name(&self) -> Option<&str> {
-        self.re.capture_names().flatten().next()
+    /// The names of the groups that have one, in order.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.re.capture_names().flatten()
     }
 
     /// Whether the replacement may name the group.

@@ -108,6 +108,9 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 | optimistic concurrency: `if_seq_no` + `if_primary_term` on `_doc`, `_create`, `DELETE` and bulk actions; `seq_no_primary_term` and `version` in search | yes |
 | ingest pipelines | yes, see "Ingest pipelines" |
 | indices options: `ignore_unavailable`, `allow_no_indices`, `expand_wildcards` (`open`, `closed`, `hidden`, `none`, `all`) | yes, for every API that takes index names, each with Elasticsearch's own defaults (`ixopts.rs`); names that start with a point are hidden unless `index.hidden` says otherwise |
+| `_script_context`, `_script_language` | yes: the contexts and languages that are here (none of Watcher, of similarities or of analysis) |
+| `_ssl/certificates` | yes: the certificate of this node, those that signed it and the files of the authorities. Written after the documentation, **not compared**: it needs TLS in the reference |
+| `_cat/circuit_breaker` | yes, with the one limit there is (`parent`) for each node; `tripped` counts the requests refused with 429 |
 | tasks: `GET /_tasks` (`actions`, `nodes`, `parent_task_id`, `group_by`), `GET /_tasks/{id}` (`wait_for_completion`, `timeout`), `POST /_tasks/_cancel`, `/_tasks/{id}/_cancel` (`actions`, `nodes`, `parent_task_id`, `wait_for_completion`), `_rethrottle` of `_reindex`, `_update_by_query` and `_delete_by_query` | yes, for what can run in the background with `wait_for_completion=false` (`_forcemerge`, the execution of an enrich policy) and for `_reindex`, `_update_by_query`, `_delete_by_query` whether their client waits or not. See [tasks](#tasks) below. The by-query requests show how far they are (`status`; in the list with `detailed`). Results of finished tasks are kept in memory (the last 1000) and are lost on restart; the documents that failed are shown whole only to who started the task; `_cat/tasks` answers an empty table |
 | `GET /_health_report`, `/_health_report/{indicator}` (`verbose`, `size`) | yes, see [health report](#health-report) below |
 | a search ends with its client | yes: when the client closes the connection, when an async search is deleted and when the server stops, with `task_cancelled_exception`. In a cluster the part another node works on goes on until the first node closes the connection, for 60 s at most. Searches are not listed as tasks, so `_tasks/_cancel` does not reach them |
@@ -940,17 +943,17 @@ through indexing with every way of naming a pipeline. The newer processors have 
 `scripts/compat/ingest-*.txt`, all matching Elasticsearch 9.5.7. Date math index names (`<logs-{now/d}>`)
 resolve in request paths, bulk actions and the `_index` a pipeline sets.
 
-`grok` has the library Elasticsearch uses by default (without ECS), and the expressions of the `regex` crate, which takes
-time in proportion to the text whatever the pattern. So these differ:
+`grok` has the whole library of Elasticsearch, without and with ECS (`GET _ingest/processor/grok` lists it). Patterns may
+look ahead and behind, have atomic groups and possessive quantifiers; a field named more than once has all its values.
+Texts are read by an engine that takes time in proportion to them, and only where a look at a place of the match says no,
+or a pattern needs it, by one that tries one way after another. `redact` and `GROK` of ES|QL have the same patterns. Different:
 
-* look-around (`(?=…)`, `(?!…)`, `(?<=…)`, `(?<!…)`), atomic groups (`(?>…)`), possessive quantifiers and references to
-  groups (`\1`) in a pattern are refused when the pipeline is put;
-* the library has the single patterns, not those of whole log lines (`COMMONAPACHELOG`, `COMBINEDAPACHELOG`,
-  `HTTPD_*`, `SYSLOGBASE`, those of Java, Redis, MongoDB, HAProxy, BIND, AWS, Cisco …), nor `BASE16FLOAT`: a pipeline that
-  names one is refused with `Unable to find pattern`. Put them into `pattern_definitions`, without look-around;
-* `IPV4`, `BASE10NUM` and with them `IP` and `NUMBER` do not ask what stands beside them: `%{IP:ip}` finds `234.5.6.7` in
-  `1234.5.6.7`, where Elasticsearch finds nothing, and after `%{GREEDYDATA}` a number is its last digit. A `\b` in front of
-  the pattern, or the text that is to be there, makes both answer alike. `redact` has the same patterns.
+* references to groups (`\1`, `\k<name>`) in a pattern are refused when the pipeline is put;
+* Elasticsearch gives up a text after a second; here the second engine has a limit of steps instead, and takes texts up to
+  400 KiB. The error is the same;
+* ten patterns of ECS lost their brackets in Elasticsearch (`S3_ACCESS_LOG`, `ELB_URI`, `EXIM_REMOTE_HOST`, `IPTABLES`,
+  `CISCOFW106023`, `CISCOFW106100`, `CISCOFW106100_2_3`, `CISCOFW733100`, `ZEEK_FILES_TX_HOSTS`, `ZEEK_FILES_RX_HOSTS`) and are
+  refused there or find less than they are to. Here they are as in logstash-patterns-core, which they come from.
 
 As in Elasticsearch, `{{field}}` escapes the value for JSON; `{{{field}}}` or a `media_type` of `text/plain` does not.
 `html_strip` is a port of Lucene's `HTMLStripCharFilter`, `dissect` of Elasticsearch's parser. `date` reads names of
@@ -1074,9 +1077,9 @@ Not implemented (a pipeline that uses one is refused): `inference`, `circle`, `g
 ## Not served
 
 Checked on 2026-12-19 against `develop` (`f467dde`), one request each: these Elasticsearch APIs, all in its free
-Basic licence, have no endpoint here: `_mtermvectors`, `_rank_eval`, `_script_context`, `_disk_usage` and
+Basic licence, have no endpoint here: `_mtermvectors`, `_rank_eval`, `_disk_usage` and
 `_field_usage_stats` of an index, `_data_stream/_modify`, `_cluster/reroute`, `_nodes/hot_threads`, `_nodes/usage`,
-`_ingest/processor/grok`; the parts of `_security` not
+the parts of `_security` not
 named in `security.md` (tokens, SAML, OIDC, role mappings, service accounts); `_ml/*` (this server runs no models; `_inference` calls services outside); `_synonyms`; cross-cluster search (`cluster:index` names are read as
 ordinary index names, no remote cluster can be set). Bodies in YAML, CBOR and SMILE are
 refused: JSON only. Also not served: the `plain` and `fvh`
@@ -1390,7 +1393,7 @@ by another race make their queries fail.
 | track | result | operations that fail, and why |
 |---|---|---|
 | `geonames` | passes, 30 operations, no errors | — |
-| `http_logs` | passes, 31 operations, no errors | — (the default challenge has no `grok` pipeline; `grok` is implemented, without the composite log patterns) |
+| `http_logs` | passes, 31 operations, no errors | — (the default challenge has no `grok` pipeline; `grok` is implemented) |
 | `pmc` | passes, 7 operations, no errors | — |
 | `nested` | passes, 8 operations, no errors | — |
 | `dense_vector` | passes, 11 operations, no errors | — |

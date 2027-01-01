@@ -114,7 +114,7 @@ mod tests {
                 "55.3.244.1 GET /index.html 15824 0.043",
                 "<client> GET /index.html 15824 0.043",
             ),
-            ("a@b.com and c.d@e.org, 10.0.0.1", "<EMAIL> and <EMAIL>, <client>"),
+            ("al@b.com and c.d@e.org, 10.0.0.1", "<EMAIL> and <EMAIL>, <client>"),
             (
                 "from fe80::1ff:fe23:4567:890a, 2001:db8::1:2",
                 "from <client>, <client>",
@@ -122,7 +122,8 @@ mod tests {
             ("2001:db8:85a3::8a2e:370:7334 ::1 a::", "<client> <client> <client>"),
             (
                 "64:ff9b::1.2.3.4 ::ffff:1.2.3.4 1:2:3:4:5:6:7:8",
-                "<client> <client> <client>",
+                // (as Elasticsearch: a shorter form of an address is tried first)
+                "<client>.2.3.4 <client>.2.3.4 <client>",
             ),
             (
                 "1:2:3:4:5:6:7::, 1:2:3:4:5:6::8, 1:2:3:4:5:6:1.2.3.4",

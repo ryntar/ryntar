@@ -1258,6 +1258,9 @@ pub(crate) fn node_info(srv: &Server) -> J {
 }
 
 /// What `_nodes/stats` tells of this node.
+/// How many requests this node refused for want of memory.
+pub(crate) static TRIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub(crate) fn node_stats(srv: &Server) -> J {
     let list: Vec<Arc<Index>> = srv.cat().indices.values().cloned().collect();
     let mut total = IndexNumbers::ZERO;
@@ -1284,7 +1287,7 @@ pub(crate) fn node_stats(srv: &Server) -> J {
             "fs": {"timestamp": crate::util::now_ms() as u64, "total": {"total_in_bytes": 0, "free_in_bytes": 0, "available_in_bytes": 0}, "data": []},
             "transport": {"server_open": 0, "total_outbound_connections": 0, "rx_count": 0, "rx_size_in_bytes": 0, "tx_count": 0, "tx_size_in_bytes": 0},
             "http": {"current_open": 0, "total_opened": 0},
-            "breakers": {"parent": {"limit_size_in_bytes": heap_max, "limit_size": format_bytes(heap_max as u64), "estimated_size_in_bytes": used, "estimated_size": format_bytes(used as u64), "overhead": 1.0, "tripped": 0}},
+            "breakers": {"parent": {"limit_size_in_bytes": heap_max, "limit_size": format_bytes(heap_max as u64), "estimated_size_in_bytes": used, "estimated_size": format_bytes(used as u64), "overhead": 1.0, "tripped": TRIPPED.load(std::sync::atomic::Ordering::Relaxed)}},
             "script": {"compilations": 0, "cache_evictions": 0, "compilation_limit_triggered": 0},
             "discovery": {"cluster_state_queue": {"total": 0, "pending": 0, "committed": 0}},
             "ingest": {"total": {"count": 0, "time_in_millis": 0, "current": 0, "failed": 0}, "pipelines": {}}
@@ -1335,6 +1338,7 @@ pub fn cat(srv: &Server, req: &Request, parts: &[&str]) -> EsResult<Response> {
             let list = [
                 "aliases",
                 "allocation",
+                "circuit_breaker",
                 "component_templates",
                 "count",
                 "fielddata",
@@ -1379,6 +1383,8 @@ pub fn cat(srv: &Server, req: &Request, parts: &[&str]) -> EsResult<Response> {
         }
         ["master"] => crate::layout::cat_master(srv, req),
         ["nodes"] => crate::layout::cat_nodes(srv, req),
+        ["circuit_breaker"] => crate::layout::cat_breakers(srv, req, None),
+        ["circuit_breaker", names] => crate::layout::cat_breakers(srv, req, Some(names)),
         ["nodeattrs"] => table::<&str>(req, &["node", "host", "ip", "attr", "value"], vec![]),
         ["plugins"] => table::<&str>(req, &["name", "component", "version"], vec![]),
         ["pending_tasks"] => table::<&str>(req, &["insertOrder", "timeInQueue", "priority", "source"], vec![]),

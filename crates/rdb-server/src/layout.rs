@@ -281,6 +281,51 @@ pub(crate) fn cat_nodes(srv: &Server, req: &Request) -> EsResult<Response> {
     table(req, &cols, rows)
 }
 
+/// The limits on memory of every node that answers: there is one for all requests together.
+pub(crate) fn cat_breakers(srv: &Server, req: &Request, names: Option<&str>) -> EsResult<Response> {
+    let all = members(srv);
+    let stats = ask(srv, &all, Ask::Stats);
+    let asked = |name: &str| names.is_none_or(|n| n.split(',').any(|p| crate::util::named(p, name)));
+    let mut rows: Vec<Vec<Cell>> = Vec::new();
+    for (n, s) in all.iter().zip(stats) {
+        let Ok(s) = s else { continue };
+        for (name, b) in s["breakers"].as_object().into_iter().flatten().filter(|b| asked(b.0)) {
+            let bytes = |k: &str| b[k].as_u64().unwrap_or(0);
+            let (limit, used) = (bytes("limit_size_in_bytes"), bytes("estimated_size_in_bytes"));
+            rows.push(vec![
+                n.id.clone().into(),
+                n.name.clone().into(),
+                name.clone().into(),
+                size(limit),
+                limit.to_string().into(),
+                size(used),
+                used.to_string().into(),
+                b["tripped"].to_string().into(),
+                b["overhead"].to_string().into(),
+            ]);
+        }
+    }
+    let mut cols = vec![
+        "node_id",
+        "node_name",
+        "breaker",
+        "limit",
+        "limit_bytes",
+        "estimated",
+        "estimated_bytes",
+        "tripped",
+        "overhead",
+    ];
+    // (these are shown when they are asked for)
+    if req.param("h").is_none() && !req.flag("help") {
+        for c in [8, 6, 4, 1] {
+            cols.remove(c);
+            rows.iter_mut().for_each(|r| drop(r.remove(c)));
+        }
+    }
+    table(req, &cols, rows)
+}
+
 pub(crate) fn cat_allocation(srv: &Server, req: &Request, nodes: Option<&str>) -> EsResult<Response> {
     let l = Layout::of(srv, None, true)?;
     let picked = pick(srv, &l.nodes, nodes);

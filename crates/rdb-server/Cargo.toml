@@ -44,6 +44,8 @@ regex = "1"
 memchr = "2"
 # the lazy DFA of `regexp` queries, stepped over the sorted term dictionary (the engine `regex` already uses)
 regex-syntax = "0.8"
+# grok: patterns that look ahead and behind, which `regex` has not
+fancy-regex = "0.22"
 regex-automata = { version = "0.4", default-features = false, features = ["std", "syntax", "hybrid"] }
 # dictionary word segmentation of Chinese, Japanese and Southeast Asian scripts, as the ICU tokenizer does it
 icu_segmenter = "2"

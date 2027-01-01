@@ -1697,6 +1697,9 @@ impl Server {
             false => self.route(req),
         });
         let short = r.as_ref().is_err_and(|e| e.typ == "circuit_breaking_exception");
+        if short {
+            crate::admin::TRIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let mut resp = match r {
             Ok(r) => r,
             Err(mut e) => {
@@ -2510,6 +2513,10 @@ impl Server {
             (_, ["_scripts", id]) => self.stored_script(req, id, req.param("context")),
             (_, ["_scripts", id, context]) => self.stored_script(req, id, Some(context)),
             (_, ["_ingest", "pipeline", rest @ ..]) => crate::ingest::route(self, req, rest),
+            ("GET", ["_ingest", "processor", "grok"]) => ok(crate::grok::patterns(req)?),
+            ("GET", ["_script_context"]) => ok(crate::painless::context::listed()),
+            ("GET", ["_script_language"]) => ok(crate::painless::context::languages()),
+            ("GET", ["_ssl", "certificates"]) => ok(crate::tls::listed()),
             (_, ["_ingest", kind @ ("geoip" | "ip_location"), rest @ ..]) => crate::iploc::route(req, kind, rest),
             ("POST", ["_index_template", "_simulate_index", name]) => {
                 ok(self.templates().simulate_index(name, template_of(req)?)?)

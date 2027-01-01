@@ -192,6 +192,41 @@ pub fn named(name: &str) -> Option<&'static Context> {
     known.or_else(|| Some(emits(name.strip_suffix("_field")?)).filter(|c| c.name == name))
 }
 
+/// The contexts with their methods, as Elasticsearch shows them; of its own ones those that are here.
+const SHOWN: &str = include_str!("contexts.json");
+/// The contexts of the language `expression`.
+const OF_EXPRESSION: [&str; 8] = [
+    "aggregation_selector",
+    "aggs",
+    "bucket_aggregation",
+    "field",
+    "filter",
+    "number_sort",
+    "score",
+    "terms_set",
+];
+
+fn shown() -> serde_json::Value {
+    crate::jsonin::from_str(SHOWN).unwrap_or_default()
+}
+
+/// `GET /_script_context`.
+pub fn listed() -> serde_json::Value {
+    serde_json::json!({"contexts": shown()})
+}
+
+/// `GET /_script_language`.
+pub fn languages() -> serde_json::Value {
+    let all = shown();
+    let names = all.as_array().into_iter().flatten().filter_map(|c| c["name"].as_str());
+    let (texts, painless): (Vec<&str>, Vec<&str>) = names.partition(|n| n.ends_with("template"));
+    serde_json::json!({"types_allowed": ["inline", "stored"], "language_contexts": [
+        {"language": "expression", "contexts": OF_EXPRESSION},
+        {"language": "mustache", "contexts": texts},
+        {"language": "painless", "contexts": painless},
+    ]})
+}
+
 /// `emit` of a runtime field of a type.
 pub fn emits(typ: &str) -> &'static Context {
     static ALL: [Context; 9] = [

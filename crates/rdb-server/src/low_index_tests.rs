@@ -125,6 +125,42 @@ fn processors_read_what_they_are_given() {
     refused(&s, "PUT /_ingest/pipeline/p", &date.to_string(), 400, "locale");
 }
 
+/// (the answers are those of Elasticsearch 9.5.7)
+#[test]
+fn what_scripts_patterns_and_limits_there_are() {
+    let s = crate::oracle::server();
+    let all = good(&s, "GET /_ingest/processor/grok", "");
+    assert_eq!(all["patterns"].as_object().map(|p| p.len()), Some(320));
+    assert_eq!(all["patterns"]["COMBINEDAPACHELOG"], "%{HTTPD_COMBINEDLOG}");
+    let ecs = good(&s, "GET /_ingest/processor/grok?ecs_compatibility=v1&s=true", "");
+    let names: Vec<&String> = ecs["patterns"].as_object().unwrap().keys().collect();
+    assert!(names.len() == 363 && names.is_sorted());
+    refused(
+        &s,
+        "GET /_ingest/processor/grok?ecs_compatibility=x",
+        "",
+        400,
+        "unsupported ECS compatibility mode [x]",
+    );
+    let contexts = good(&s, "GET /_script_context", "");
+    let contexts = contexts["contexts"].as_array().unwrap();
+    for c in contexts.iter().filter_map(|c| c["name"].as_str()) {
+        assert!(
+            c.ends_with("template") || crate::painless::context::named(c).is_some(),
+            "{c}"
+        );
+    }
+    let of = good(&s, "GET /_script_language", "");
+    let of = |i: usize| of["language_contexts"][i]["contexts"].as_array().map_or(0, Vec::len);
+    assert_eq!((of(1), of(1) + of(2)), (2, contexts.len()));
+    assert_eq!(good(&s, "GET /_ssl/certificates", ""), json!([]));
+    let rows = good(&s, "GET /_cat/circuit_breaker/par*,x?format=json", "");
+    assert_eq!(rows[0]["breaker"], "parent");
+    assert!(rows[0].get("overhead").is_none() && rows[0]["tripped"].is_string());
+    let none = good(&s, "GET /_cat/circuit_breaker/request?format=json&h=nn,o", "");
+    assert_eq!(none, json!([]));
+}
+
 #[test]
 fn a_children_aggregation_says_what_is_wrong_with_it() {
     let s = crate::oracle::server();

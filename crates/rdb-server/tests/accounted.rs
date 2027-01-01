@@ -684,9 +684,9 @@ const NO_REQUEST: &[(&str, &str)] = &[
     ("_query", "it only reads, and a view has at most 10,000 characters"),
     ("_create", "as `_doc`"),
     (
-        "_all _analyze _cache _cat _count _dashboard _field_caps _flush _health _health_report _license _mget _msearch _nodes \
-         _prometheus _recovery _remote _render _resolve _ryntar _search _search_shards _segments _sql _stats \
-         _streams _tasks _validate _xpack",
+        "_all _analyze _cache _cat _count _dashboard _field_caps _flush _health _health_report _license _mget _msearch \
+         _nodes _prometheus _recovery _remote _render _resolve _ryntar _script_context _script_language _search \
+         _search_shards _segments _sql _ssl _stats _streams _tasks _validate _xpack",
         "they read, or change nothing that grows with the request",
     ),
     ("_open", "REQUESTS has it with an index before it"),
@@ -772,7 +772,7 @@ fn every_kind_of_request_that_writes_is_there() {
 /// answer, gets longer than a path or the list of what there is.
 const NOT_ATTACKED: &str =
     "_cache _close _dashboard _flush _health_report _internal _license _monitoring _nodes _open _prometheus _recovery _remote \
-                            _resolve _ryntar _search_shards _segments _streams _tasks _xpack";
+                            _resolve _ryntar _script_context _script_language _search_shards _segments _ssl _streams _tasks _xpack";
 
 #[test]
 fn every_part_of_the_api_is_attacked() {

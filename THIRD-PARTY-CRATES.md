@@ -26,7 +26,9 @@ licence or under the GNU General Public License version 2, as one chooses: here 
 | base64 0.23.1 | MIT OR Apache-2.0 | https://github.com/marshallpierce/rust-base64 |
 | bincode 1.3.3 | MIT | https://github.com/servo/bincode |
 | bit-set 0.11.1 | Apache-2.0 OR MIT | https://github.com/contain-rs/bit-vec |
+| bit-set 0.8.0 | Apache-2.0 OR MIT | https://github.com/contain-rs/bit-set |
 | bit-vec 0.10.2 | Apache-2.0 OR MIT | https://github.com/contain-rs/bit-vec |
+| bit-vec 0.8.0 | Apache-2.0 OR MIT | https://github.com/contain-rs/bit-vec |
 | bitflags 2.13.2 | MIT OR Apache-2.0 | https://github.com/bitflags/bitflags |
 | block-buffer 0.10.4 | MIT OR Apache-2.0 | https://github.com/RustCrypto/utils |
 | block-buffer 0.12.3 | MIT OR Apache-2.0 | https://github.com/RustCrypto/utils |
@@ -79,6 +81,7 @@ licence or under the GNU General Public License version 2, as one chooses: here 
 | equivalent 1.0.3 | Apache-2.0 OR MIT | https://github.com/indexmap-rs/equivalent |
 | errno 0.3.15 | MIT OR Apache-2.0 | https://github.com/lambda-fairy/rust-errno |
 | euclid 0.22.14 | MIT OR Apache-2.0 | https://github.com/servo/euclid |
+| fancy-regex 0.22.0 | MIT | https://github.com/fancy-regex/fancy-regex |
 | fastrand 2.5.0 | Apache-2.0 OR MIT | https://github.com/smol-rs/fastrand |
 | fearless_simd 1.4.0 | Apache-2.0 OR MIT | https://github.com/linebender/fearless_simd |
 | find-msvc-tools 0.1.16 | MIT OR Apache-2.0 | https://github.com/rust-lang/cc-rs |
@@ -788,7 +791,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## bit-set 0.11.1, bit-vec 0.10.2
+## bit-set 0.11.1, bit-set 0.8.0, bit-vec 0.10.2, bit-vec 0.8.0
 
 ```
 Copyright (c) 2023 The Rust Project Developers
@@ -2027,6 +2030,32 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
+```
+
+## fancy-regex 0.22.0
+
+```
+The MIT License
+
+Copyright 2015 The Fancy Regex Authors.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
 ```
 
 ## fearless_simd 1.4.0, kurbo 0.13.2, polycool 0.4.0
