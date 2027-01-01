@@ -1577,14 +1577,14 @@ pub struct OneQuery(u64);
 impl OneQuery {
     thread_local!(static NOW: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) });
 
-    fn new() -> u64 {
+    fn next() -> u64 {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The query that is parsed.
     pub(crate) fn now() -> OneQuery {
-        OneQuery(Self::NOW.get().unwrap_or_else(Self::new))
+        OneQuery(Self::NOW.get().unwrap_or_else(Self::next))
     }
 
     /// Runs `f`, in which a query is parsed.
@@ -1597,7 +1597,7 @@ impl OneQuery {
         }
         let before = Self::NOW.get();
         let _back = Back(before);
-        Self::NOW.set(Some(before.unwrap_or_else(Self::new)));
+        Self::NOW.set(Some(before.unwrap_or_else(Self::next)));
         f()
     }
 }

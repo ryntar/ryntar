@@ -199,8 +199,7 @@ fn days_of(y: i64, month: i64, day: i64) -> i64 {
         return new;
     }
     let (y, m) = if month > 2 { (y, month - 3) } else { (y - 1, month + 9) };
-    let old = 365 * y + y.div_euclid(4) + (153 * m + 2) / 5 + day - 1 - 719_470;
-    old
+    365 * y + y.div_euclid(4) + (153 * m + 2) / 5 + day - 1 - 719_470
 }
 
 fn date_of(day: i64) -> (i64, i64, i64) {

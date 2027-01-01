@@ -849,9 +849,8 @@ were compared with Elasticsearch 9.5.7, the last two over some 430 files of Tika
 * **Text in an old encoding** (windows-1251, Shift_JIS, GBK) is read by what its bytes say. Elasticsearch takes a file without a
   `resource_name` for binary where a tenth of its bytes are not ASCII, and gives no text; with a name it may choose a wrong encoding
   (windows-1251 as `x-MacCyrillic`, whose letters are others). A few bytes that are no file at all may so have a text here.
-* **Office files before 2007**: a workbook that is only protected against changes may be encrypted by Excel with a password of its own;
-  Elasticsearch knows it, here the file counts as encrypted. Workbooks of Excel 4 and before are not read. A date that a file leaves
-  empty is left out; Elasticsearch gives it as `1601-01-01T00:00:00Z`.
+* **Office files before 2007**: workbooks of Excel 4 and before are not read. A date that a file leaves empty is left out;
+  Elasticsearch gives it as `1601-01-01T00:00:00Z`.
 * Of a file whose type is known but has no text here (a picture, an archive) only `content_type` and `content_length` are set, as in
   Elasticsearch. Some rare types have another name or `text/plain`.
 * `language` is found in another way and is left out where the text is too short to tell; Elasticsearch always names one.

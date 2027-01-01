@@ -815,7 +815,7 @@ pub fn format_nanos(format: Option<&str>, utc: i64, rest: u32, zone: &crate::tz:
         None
         | Some("strict_date_optional_time" | "date_optional_time" | "strict_date_optional_time_nanos" | "iso8601") => {
             if rest > 0 && format.is_some_and(|f| f.starts_with("strict_date_optional_time_nanos")) {
-                let digits = 9 - (1..6).take_while(|n| rest % 10u32.pow(*n) == 0).count();
+                let digits = 9 - (1..6).take_while(|n| rest.is_multiple_of(10u32.pow(*n))).count();
                 let pattern = format!("uuuu-MM-dd'T'HH:mm:ss.{}XXX", "S".repeat(digits));
                 return format_nanos(Some(&pattern), utc, rest, zone);
             }
