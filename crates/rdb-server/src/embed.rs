@@ -290,7 +290,7 @@ impl Core {
         let traced = Untraced;
         let _scope = crate::scope::enter(caller.clone());
         let mut resp = match own {
-_ if mcp => crate::mcp::http(self, req, caller),
+            _ if mcp => crate::mcp::http(self, req, caller),
             Found::Nothing => crate::dashboard::denied(req, self.api.handle(req)),
             Found::Route(route, path) => {
                 // without authentication every client may do everything, as over HTTP
