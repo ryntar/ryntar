@@ -173,8 +173,11 @@ fn serve(cli: &config::Cli, env: &[(String, String)], mut cfg: Config) -> Result
     Ok(())
 }
 
+/// Names with their values.
+type Pairs = Vec<(String, String)>;
+
 /// The arguments and the variables as text. A variable in another encoding is none of ours, and is passed over.
-fn of_process(args: impl Iterator<Item = OsString>) -> Result<(Vec<String>, Vec<(String, String)>)> {
+fn of_process(args: impl Iterator<Item = OsString>) -> Result<(Vec<String>, Pairs)> {
     let args = args
         .map(|a| {
             a.into_string()
