@@ -400,7 +400,12 @@ fn a_source_that_was_replaced_goes_also_after_a_crash() {
     let (old, _) = stream(&s, json!({}));
     let to = "downsample-1h-old";
     good(&s, "PUT", "/old/_settings", json!({"index.blocks.write": true}));
-    good(&s, "POST", &format!("/old/_downsample/{to}"), json!({"fixed_interval": "1h"}));
+    good(
+        &s,
+        "POST",
+        &format!("/old/_downsample/{to}"),
+        json!({"fixed_interval": "1h"}),
+    );
     let seen = get(&s, "m").unwrap();
     let mut with = J::clone(&seen);
     with["indices"][0] = json!(to);
