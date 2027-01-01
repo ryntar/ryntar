@@ -193,21 +193,21 @@ pub fn whole_part(s: &str) -> Option<i128> {
     if digits().next().is_none() || !digits().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let mut n: i128 = 0;
-    // (the digits before the point, which the exponent moves)
-    let most = (whole.len() as i64).saturating_add(exp);
-    let mut left = most;
-    for d in digits().chain(std::iter::repeat(b'0')) {
-        if left <= 0 {
-            break;
-        }
-        // (zeros before the number make none, however many the exponent asks for)
-        if n == 0 && d == b'0' && left > s.len() as i64 {
-            left = left.min(s.len() as i64);
-        }
-        n = n.checked_mul(10)?.checked_add(i128::from(d - b'0'))?;
-        left -= 1;
+    let zeros = digits().take_while(|d| *d == b'0').count();
+    if zeros == whole.len() + part.len() {
+        return Some(0);
     }
+    // (the digits before the point, which the exponent moves, but the zeros they begin with)
+    let n = (whole.len() as i64).saturating_add(exp).saturating_sub(zeros as i64);
+    // (more than an `i128` has)
+    if n > 39 {
+        return None;
+    }
+    let n = digits()
+        .skip(zeros)
+        .chain(std::iter::repeat(b'0'))
+        .take(n.max(0) as usize)
+        .try_fold(0i128, |n, d| n.checked_mul(10)?.checked_add(i128::from(d - b'0')))?;
     Some(if below { -n } else { n })
 }
 
@@ -309,6 +309,32 @@ pub fn to_writer<W: std::io::Write, T: serde::Serialize + ?Sized>(w: W, v: &T) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_whole_part_of_a_number_in_a_text() {
+        for (text, is) in [
+            ("0.1e12", Some(100_000_000_000)),
+            ("0.0001e20", Some(10_000_000_000_000_000)),
+            ("-12.5e3", Some(-12_500)),
+            ("12.99", Some(12)),
+            ("0.05e1", Some(0)),
+            ("125e-1", Some(12)),
+            ("007", Some(7)),
+            ("0e999999999999", Some(0)),
+            ("0.000", Some(0)),
+            ("1e-999999999999", Some(0)),
+            ("9007199254740993.0", Some(9_007_199_254_740_993)),
+            ("1e38", Some(10i128.pow(38))),
+            ("1e39", None),
+            ("1e999999999999", None),
+            (".", None),
+            ("1e", None),
+            ("x", None),
+        ] {
+            assert_eq!(whole_part(text), is, "{text}");
+        }
+        assert_eq!(long_part("0.0001e30"), None);
+    }
 
     fn jd(d: f64) -> String {
         let mut s = String::new();
