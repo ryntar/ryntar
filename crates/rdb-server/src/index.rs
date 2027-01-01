@@ -496,22 +496,41 @@ fn encode_meta_r(
     Ok(())
 }
 
+/// The length and the CRC-32 of a file as it was written.
+type Sum = (u64, u32);
+
+/// The files of a segment that are never written again once it is published, by suffix, with what they were then.
+pub(crate) type Sums = Vec<(String, u64, u32)>;
+
+/// Whether a file of a segment stays as it was written. (A text index may be built anew, in a file of its own.)
+fn is_final(suffix: &str) -> bool {
+    suffix == rdb_format::pack::EXT || ["seg", "src", "meta"].iter().any(|s| suffix.ends_with(s))
+}
+
+/// The sums of a segment that was just written: its tables' files, its own and its pack.
+fn sums_of(nested: &[NestedTable], own: [(String, Sum); 3], pack: Option<Sum>) -> Sums {
+    let tables = nested.iter().flat_map(|t| t.seg.sums.iter().cloned());
+    let pack = pack.map(|p| (rdb_format::pack::EXT.to_string(), p));
+    let own = own.into_iter().chain(pack).map(|(s, (len, crc))| (s, len, crc));
+    tables.chain(own).collect()
+}
+
 /// Writes a meta file piece by piece: the shapes of a segment may be most of the memory it takes.
 fn write_meta(
     storage: &dyn Storage,
     path: &str,
     f: impl FnOnce(&mut dyn std::io::Write) -> Result<(), bincode::Error>,
-) -> EsResult<()> {
-    let mut w = std::io::BufWriter::with_capacity(64 << 10, Written(storage.create(path)?, None));
+) -> EsResult<Sum> {
+    let mut w = std::io::BufWriter::with_capacity(64 << 10, Written::new(storage.create(path)?));
     let done = f(&mut w).and_then(|()| Ok(std::io::Write::flush(&mut w)?));
     // (what is left in the buffer after an error is not written)
     let (mut w, _) = w.into_parts();
-    if let Some(e) = w.1.take() {
+    if let Some(e) = w.failed.take() {
         return Err(e.into());
     }
     done.map_err(|e| EsError::new(500, "exception", e.to_string()))?;
-    w.0.finish()?;
-    Ok(())
+    let len = w.to.finish()?;
+    Ok((len, w.sum.finalize()))
 }
 
 #[cfg(test)]
@@ -1203,6 +1222,8 @@ struct SrcWriter {
     offs: Vec<u64>,
     firsts: Vec<u32>,
     sums: Vec<u32>,
+    /// of the whole file
+    sum: crc32fast::Hasher,
     rows: u32,
     first: u32,
     lens: Vec<u32>,
@@ -1220,6 +1241,7 @@ impl SrcWriter {
             offs: Vec::new(),
             firsts: Vec::new(),
             sums: Vec::new(),
+            sum: crc32fast::Hasher::new(),
             rows: 0,
             first: 0,
             lens: Vec::with_capacity(SRC_BLOCK_DOCS),
@@ -1251,6 +1273,7 @@ impl SrcWriter {
         self.w.write_all(stored)?;
         self.offs.push(self.pos);
         self.firsts.push(first);
+        self.sum.update(stored);
         self.sums.push(crc32fast::hash(stored));
         self.pos += stored.len() as u64;
         Ok(())
@@ -1316,15 +1339,15 @@ impl SrcWriter {
     }
 
     /// Writes the directory into the tail of the file (the old layout: returns it for the meta file).
-    fn finish(mut self) -> EsResult<Vec<(u64, u32, u32)>> {
+    fn finish(mut self) -> EsResult<(Vec<(u64, u32, u32)>, Sum)> {
         self.close()?;
         if self.legacy {
             let ends = self.offs.iter().skip(1).chain(std::iter::once(&self.pos));
             let dir = (self.offs.iter().zip(ends).zip(&self.firsts))
                 .map(|((&a, &b), &f)| (a, (b - a) as u32, f))
                 .collect();
-            self.w.finish()?;
-            return Ok(dir);
+            let len = self.w.finish()?;
+            return Ok((dir, (len, self.sum.finalize())));
         }
         let nb = self.firsts.len();
         let mut tail = Vec::with_capacity((nb + 1) * 8 + nb * 8 + 24);
@@ -1347,8 +1370,9 @@ impl SrcWriter {
         tail.extend_from_slice(&(nb as u64).to_le_bytes());
         tail.extend_from_slice(SRC_MAGIC);
         self.w.write_all(&tail)?;
-        self.w.finish()?;
-        Ok(Vec::new())
+        self.sum.update(&tail);
+        let len = self.w.finish()?;
+        Ok((Vec::new(), (len, self.sum.finalize())))
     }
 }
 
@@ -1641,6 +1665,8 @@ pub struct Seg {
     /// bytes on disk of all files of the segment (its tables included), with the [`STORE_EPOCH`] they were
     /// counted at (`Seg::store_bytes`)
     store_bytes: Mutex<Option<(u64, u64)>>,
+    /// what its files were when they were written (none of a segment of a version that did not note it)
+    sums: Sums,
     /// the files stay when the segment is dropped ([`Index::keep_files`])
     keep: std::sync::atomic::AtomicBool,
     storage: Arc<dyn Storage>,
@@ -2002,6 +2028,12 @@ impl Seg {
             }
         }
         Ok(out)
+    }
+
+    /// What a file of the segment was when it was written, if that was noted.
+    pub(crate) fn sum_of(&self, suffix: &str) -> Option<(u64, u32)> {
+        let s = self.sums.iter().find(|x| x.0 == suffix)?;
+        Some((s.1, s.2))
     }
 
     /// Suffixes of the files a copy of the segment is made of: those of [`Seg::file_suffixes`], with the pack in the place of
@@ -3181,14 +3213,31 @@ pub struct Index {
 }
 
 /// A file of the storage as a writer of `std`; the error of the storage is kept.
-struct Written(Box<dyn rdb_format::storage::StorageWrite>, Option<rdb_common::Error>);
+struct Written {
+    to: Box<dyn rdb_format::storage::StorageWrite>,
+    failed: Option<rdb_common::Error>,
+    sum: crc32fast::Hasher,
+}
+
+impl Written {
+    fn new(to: Box<dyn rdb_format::storage::StorageWrite>) -> Written {
+        Written {
+            to,
+            failed: None,
+            sum: crc32fast::Hasher::new(),
+        }
+    }
+}
 
 impl std::io::Write for Written {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        match self.0.write_all(b) {
-            Ok(()) => Ok(b.len()),
+        match self.to.write_all(b) {
+            Ok(()) => {
+                self.sum.update(b);
+                Ok(b.len())
+            }
             Err(e) => {
-                self.1 = Some(e);
+                self.failed = Some(e);
                 Err(std::io::ErrorKind::Other.into())
             }
         }
@@ -3202,7 +3251,7 @@ impl std::io::Write for Written {
 /// Puts `v` in the place of the file `path`, as JSON. It is written as it is made: this cannot be refused.
 pub(crate) fn write_json(storage: &dyn Storage, path: &str, v: &impl serde::Serialize) -> EsResult<()> {
     let tmp = format!("{path}.tmp");
-    let mut w = Written(storage.create_small(&tmp)?, None);
+    let mut w = Written::new(storage.create_small(&tmp)?);
     let done = {
         let mut out = std::io::BufWriter::with_capacity(64 << 10, &mut w);
         serde_json::to_writer(&mut out, v)
@@ -3210,12 +3259,12 @@ pub(crate) fn write_json(storage: &dyn Storage, path: &str, v: &impl serde::Seri
             .and_then(|_| std::io::Write::flush(&mut out).map_err(|e| e.to_string()))
     };
     if let Err(why) = done {
-        return Err(match w.1 {
+        return Err(match w.failed {
             Some(e) => e.into(),
             None => EsError::new(500, "exception", why),
         });
     }
-    w.0.finish()?;
+    w.to.finish()?;
     storage.rename(&tmp, path)?;
     Ok(())
 }
@@ -7661,7 +7710,7 @@ impl Index {
                 shapes.insert(d.path.clone(), Arc::new(rings));
             }
         }
-        w.finish()?;
+        let seg_sum = w.finish()?;
         // _source: a block of a source whose rows all come over, in order and together, is copied as it is;
         // the other documents are packed into new blocks
         let src_path = file("src");
@@ -7720,7 +7769,7 @@ impl Index {
             }
             i += 1;
         }
-        let src_blocks = sw.finish()?;
+        let (src_blocks, src_sum) = sw.finish()?;
         drop(memo);
         let mut ignored = IgnoredRows::default();
         let mut routing = HashMap::new();
@@ -7759,12 +7808,20 @@ impl Index {
             ignored: ignored.clone(),
             shapes: shapes.clone(),
         };
-        if child.is_none() {
-            pack_parts(self.storage.as_ref(), base)?;
-        }
-        write_meta(&*self.storage, &file("meta"), |w| {
+        let pack = match child {
+            None => pack_parts(self.storage.as_ref(), base)?,
+            Some(_) => None,
+        };
+        let meta_sum = write_meta(&*self.storage, &file("meta"), |w| {
             encode_meta_r(w, &meta, &multi_markers(&multi), &vectors, &nested, &routing)
         })?;
+        let name = |ext: &str| child.as_ref().map_or(ext.to_string(), |c| format!("{}{ext}", c.tag));
+        let own = [
+            (name("seg"), (seg_sum.bytes, seg_sum.crc32)),
+            (name("src"), src_sum),
+            (name("meta"), meta_sum),
+        ];
+        let sums = sums_of(&nested, own, pack);
         let src = SrcFile::open(&*self.storage, &src_path, src_blocks, n as u32)?;
         let _firm = rdb_common::sync::Firm::new();
         seg_opened(base, child.as_ref());
@@ -7786,6 +7843,7 @@ impl Index {
             vix_cache: Default::default(),
             keep: Default::default(),
             store_bytes: Default::default(),
+            sums,
             storage: self.storage.clone(),
             cache: self.cache.clone(),
             mapping: self.mapping.shared(),
@@ -7997,10 +8055,10 @@ impl Index {
                 }
             }
         }
-        w.finish()?;
+        let seg_sum = w.finish()?;
         // _source in blocks, beside the parts' files
         let src_path = file("src");
-        let write_src = || -> EsResult<Vec<(u64, u32, u32)>> {
+        let write_src = || -> EsResult<(Vec<(u64, u32, u32)>, Sum)> {
             let mut sw = SrcWriter::create(&*self.storage, &src_path, legacy_layout(base))?;
             // (indexed vectors are kept in the vector file only, see `vectors::stored_sources`)
             let stripped = crate::vectors::stored_sources(self, docs, order, child.is_some());
@@ -8042,7 +8100,7 @@ impl Index {
             })
         };
         let (src_blocks, out) = rayon::join(write_src, build_parts);
-        let (src_blocks, out) = (src_blocks?, out?);
+        let ((src_blocks, src_sum), out) = (src_blocks?, out?);
         drop(multi);
         let idt = out.idt.unwrap_or_else(crate::idtable::IdTable::empty);
         let vectors = out.vectors.unwrap_or_default();
@@ -8056,12 +8114,20 @@ impl Index {
             ignored: ignored.clone(),
             shapes: shapes.clone(),
         };
-        if child.is_none() {
-            pack_parts(self.storage.as_ref(), base)?;
-        }
-        write_meta(&*self.storage, &file("meta"), |w| {
+        let pack = match child {
+            None => pack_parts(self.storage.as_ref(), base)?,
+            Some(_) => None,
+        };
+        let meta_sum = write_meta(&*self.storage, &file("meta"), |w| {
             encode_meta_r(w, &meta, &multi_markers(&multi), &vectors, &nested, &routing)
         })?;
+        let name = |ext: &str| child.as_ref().map_or(ext.to_string(), |c| format!("{}{ext}", c.tag));
+        let own = [
+            (name("seg"), (seg_sum.bytes, seg_sum.crc32)),
+            (name("src"), src_sum),
+            (name("meta"), meta_sum),
+        ];
+        let sums = sums_of(&nested, own, pack);
         let src = SrcFile::open(&*self.storage, &src_path, src_blocks, n as u32)?;
         let _firm = rdb_common::sync::Firm::new();
         seg_opened(base, child.as_ref());
@@ -8083,6 +8149,7 @@ impl Index {
             vix_cache: Default::default(),
             keep: Default::default(),
             store_bytes: Default::default(),
+            sums,
             storage: self.storage.clone(),
             cache: self.cache.clone(),
             mapping: self.mapping.shared(),
@@ -10790,11 +10857,17 @@ impl Index {
 
     /// Open a segment from files in local storage (after download).
     pub fn open_segment(&self, id: u64, base: &str) -> EsResult<Seg> {
-        self.open_rows(id, base, None)
+        self.open_rows(id, base, None, Sums::new())
+    }
+
+    /// The segment a manifest names, with the sums it has of the files.
+    pub(crate) fn open_listed(&self, f: &SegFile) -> EsResult<Seg> {
+        let sums = f.files.iter().filter(|x| is_final(&x.0)).cloned().collect();
+        self.open_rows(f.id, &f.base, None, sums)
     }
 
     /// Opens a segment, or (`child`) a table of nested objects of one, with the tables of its own.
-    fn open_rows(&self, id: u64, base: &str, child: Option<ChildOf>) -> EsResult<Seg> {
+    fn open_rows(&self, id: u64, base: &str, child: Option<ChildOf>, sums: Sums) -> EsResult<Seg> {
         let file = |ext: &str| seg_file(base, child.as_ref(), ext);
         let (m, multi, vectors, dirs, routing) = read_meta(&*self.storage, file("meta"), base)?;
         let multi = open_multi(&*self.storage, &file, multi)?;
@@ -10817,7 +10890,7 @@ impl Index {
                 path: dir.path.clone(),
                 tag: dir.tag.clone(),
             };
-            let seg = Arc::new(self.open_rows(id, base, Some(of))?);
+            let seg = Arc::new(self.open_rows(id, base, Some(of), Sums::new())?);
             nested.push(NestedTable { dir, seg });
         }
         let reader = SegmentReader::open_one_zero(self.storage.clone(), &file("seg"), self.cache.clone())?;
@@ -10854,6 +10927,7 @@ impl Index {
             vix_cache: Default::default(),
             keep: self.opening.load(Ordering::SeqCst).into(),
             store_bytes: Default::default(),
+            sums,
             storage: self.storage.clone(),
             cache: self.cache.clone(),
             mapping: self.mapping.shared(),
@@ -11262,7 +11336,7 @@ impl Index {
             list.push(SegFile {
                 id: s.seg.id,
                 base: s.seg.base.clone(),
-                files: vec![],
+                files: s.seg.sums.clone(),
                 deletes,
             });
         }
@@ -11383,7 +11457,7 @@ impl Index {
             let m: Manifest = StoredFile::json(&*self.storage, &path)?;
             let mut segs = Vec::new();
             let below = m.below();
-            for f in m.segs {
+            for f in &m.segs {
                 let del = match &f.deletes {
                     Some(b) => Some(
                         RoaringBitmap::deserialize_from(&b[..])
@@ -11391,7 +11465,7 @@ impl Index {
                     ),
                     None => None,
                 };
-                segs.push((Arc::new(self.open_segment(f.id, &f.base)?), del));
+                segs.push((Arc::new(self.open_listed(f)?), del));
             }
             self.sweep(sh, &segs);
             // (the manifest is there already: a start needs no room on the disk for it. One of an older version does not
@@ -12068,9 +12142,9 @@ mod pending_bound_tests {
 /// Packs the part files of a new segment (its tables' included) into `{base}.pack`, before its meta file is
 /// written: the segment is not published yet, so readers see either the files or the pack. Core files
 /// (`.seg`, `.src`, `.meta`) stay files of their own.
-fn pack_parts(st: &dyn Storage, base: &str) -> EsResult<()> {
+fn pack_parts(st: &dyn Storage, base: &str) -> EsResult<Option<Sum>> {
     if !st.packs() {
-        return Ok(());
+        return Ok(None);
     }
     let dir = base.rsplit_once('/').map_or("", |x| x.0);
     let prefix = format!("{base}.");
@@ -12088,6 +12162,5 @@ fn pack_parts(st: &dyn Storage, base: &str) -> EsResult<()> {
         })
         .collect();
     suffixes.sort();
-    rdb_format::pack::write_pack(st, base, &suffixes)?;
-    Ok(())
+    Ok(rdb_format::pack::write_pack(st, base, &suffixes)?)
 }

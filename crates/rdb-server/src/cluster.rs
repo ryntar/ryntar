@@ -2922,7 +2922,7 @@ impl Node {
             };
             let seg = match current.get(&f.id) {
                 Some(s) => s.clone(),
-                None => Arc::new(crate::api::guarded_reading(|| index.open_segment(f.id, &f.base))?),
+                None => Arc::new(crate::api::guarded_reading(|| index.open_listed(f))?),
             };
             out.push((seg, del));
         }

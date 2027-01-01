@@ -1196,16 +1196,9 @@ fn run_local(srv: &Server, st: &Store, def: &J, plan: &mut Plan, jobs: &[Job]) -
     let mut open = Vec::new();
     for p in &mut plan.indices {
         for (sh, (seq, segs)) in p.shards.iter().enumerate() {
-            let list: Vec<SegFile> = segs
-                .iter()
-                .map(|f| SegFile {
-                    files: vec![],
-                    ..f.clone()
-                })
-                .collect();
             let manifest = Manifest {
                 seq: *seq,
-                segs: list,
+                segs: segs.clone(),
                 ..Manifest::default()
             };
             crate::index::write_json(&**storage, &format!("{}/{sh}/manifest.json", p.meta.uuid), &manifest)?;

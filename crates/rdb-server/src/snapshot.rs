@@ -1467,33 +1467,56 @@ fn seg_origin(base: &str) -> &str {
     first.split('~').next().unwrap_or(first)
 }
 
+/// A segment of a finished snapshot.
+struct KnownSeg {
+    seg: SegFile,
+    /// uuids of the indices that had it under this [`seg_rest`]: the one it came from, and those restored from it that
+    /// were in a snapshot since
+    of: Vec<String>,
+}
+
 /// Segments of the finished snapshots, by [`seg_rest`]: the copies that can be used again.
-type Known = HashMap<String, Vec<SegFile>>;
+type Known = HashMap<String, Vec<KnownSeg>>;
 
 fn known_segments(st: &dyn ObjectStore, wanted: &HashSet<String>) -> EsResult<Known> {
     let per_doc = repo::read_docs(st, |v| {
-        let mut out: Vec<SegFile> = Vec::new();
+        #[derive(serde::Deserialize)]
+        struct Named {
+            meta: Uuid,
+        }
+        #[derive(serde::Deserialize)]
+        struct Uuid {
+            uuid: String,
+        }
+        let mut out: Vec<(Option<String>, SegFile)> = Vec::new();
         // (a description that does not parse as a whole is not relied upon)
         repo::referenced(&v, &mut HashSet::new())?;
         for (_, index) in v.indices() {
+            let uuid = util::read_deep::<Named>(index).ok().map(|n| n.meta.uuid);
             for f in Doc::shards(index)?.into_iter().flat_map(|s| s.segs) {
                 if wanted.contains(seg_rest(&f.base)) {
-                    out.push(SegFile {
+                    let seg = SegFile {
                         id: f.id,
                         base: f.base,
                         files: f.files,
                         deletes: None,
-                    });
+                    };
+                    out.push((uuid.clone(), seg));
                 }
             }
         }
         Some(out)
     })?;
     let mut known = Known::new();
-    for f in per_doc.into_iter().flatten() {
-        let list = known.entry(seg_rest(&f.base).to_string()).or_default();
-        if !list.iter().any(|x| x.base == f.base) {
-            list.push(f);
+    for (uuid, seg) in per_doc.into_iter().flatten() {
+        let list = known.entry(seg_rest(&seg.base).to_string()).or_default();
+        let at = list.iter().position(|x| x.seg.base == seg.base).unwrap_or_else(|| {
+            let of = vec![seg_origin(&seg.base).to_string()];
+            list.push(KnownSeg { seg, of });
+            list.len() - 1
+        });
+        if let Some(u) = uuid.filter(|u| !list[at].of.contains(u)) {
+            list[at].of.push(u);
         }
     }
     Ok(known)
@@ -1555,9 +1578,11 @@ impl Uploader<'_> {
         let found = match index {
             None => variants
                 .iter()
+                .map(|v| &v.seg)
                 .find(|v| v.files.len() == want.files.len() && want.files.iter().all(|f| v.files.contains(f))),
             Some(i) => {
-                let same_sizes = |v: &&SegFile| {
+                let same_sizes = |v: &&KnownSeg| {
+                    let v = &v.seg;
                     v.files.len() == want.files.len()
                         && want
                             .files
@@ -1566,16 +1591,18 @@ impl Uploader<'_> {
                 };
                 // the id of a segment is given out once in the life of an index (after a restart the ids go on from
                 // the time of the start in ms * 1024, so one that was copied but never published does not come
-                // again unless the clock went back to that very millisecond); the segment of another index
-                // (this one was restored, or that one was) is compared by content
+                // again unless the clock went back to that very millisecond), also where a snapshot of the index names
+                // the copy of another one; otherwise the segment of another index (this one was restored, or that
+                // one was) is compared by content
                 let own = seg_origin(&want.base);
-                match variants.iter().filter(same_sizes).find(|v| seg_origin(&v.base) == own) {
-                    Some(v) => Some(v),
+                let named = |v: &&KnownSeg| v.of.iter().any(|u| u == own);
+                match variants.iter().filter(same_sizes).find(named) {
+                    Some(v) => Some(&v.seg),
                     None => {
                         let mut same = None;
                         for v in variants.iter().filter(same_sizes) {
-                            if self.same_content(i, want, v)? {
-                                same = Some(v);
+                            if self.same_content(i, want, &v.seg)? {
+                                same = Some(&v.seg);
                                 break;
                             }
                         }
@@ -1612,7 +1639,8 @@ impl Uploader<'_> {
                 &blob_name(&base, ext),
                 &self.pace,
             )?;
-            if index.is_none() && (len, c) != (*size, *crc) {
+            // (a file of this process without a noted sum has 0 for it)
+            if (index.is_none() || *crc != 0) && (len, c) != (*size, *crc) {
                 rdb_common::metrics::METRICS.checksum_failures_total.inc();
                 return Err(CopyFail::Source(EsError::new(
                     500,
@@ -1634,7 +1662,14 @@ impl Uploader<'_> {
     }
 
     fn same_content(&self, i: &Index, want: &SegFile, v: &SegFile) -> Result<bool, CopyFail> {
+        let noted = |ext: &str| want.files.iter().find(|f| f.0 == ext && f.2 != 0).map(|f| (f.1, f.2));
         for (ext, size, crc) in &v.files {
+            if let Some(was) = noted(ext) {
+                if was != (*size, *crc) {
+                    return Ok(false);
+                }
+                continue;
+            }
             let (len, r) = open_local(i, &format!("{}.{ext}", want.base)).map_err(CopyFail::Source)?;
             let broken = AtomicBool::new(false);
             let mut cr = CrcReader {
@@ -1683,7 +1718,11 @@ fn wanted_segments(src: &Source) -> EsResult<Vec<SegFile>> {
                     .seg
                     .carried_suffixes()?
                     .into_iter()
-                    .map(|x| Ok((x.clone(), i.storage().size(&format!("{}.{x}", s.seg.base))?, 0)))
+                    .map(|x| {
+                        let here = i.storage().size(&format!("{}.{x}", s.seg.base))?;
+                        let (len, crc) = s.seg.sum_of(&x).unwrap_or((here, 0));
+                        Ok((x, len, crc))
+                    })
                     .collect::<EsResult<_>>()?;
                 Ok(SegFile {
                     id: s.seg.id,

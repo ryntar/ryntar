@@ -1372,6 +1372,88 @@ fn a_shard_that_cannot_be_read_makes_the_snapshot_partial() {
     assert!(contents(&s, "ra").is_empty());
 }
 
+fn packed_server(dir: &Path) -> Arc<Server> {
+    let fs = rdb_format::storage::LocalFs::with_options(dir, false, false).unwrap();
+    server_on(Arc::new(rdb_format::pack::PackFs::new(fs)), 256 << 20)
+}
+
+fn flip_a_byte(file: &Path) {
+    let mut b = std::fs::read(file).unwrap();
+    let at = b.len() / 2;
+    b[at] ^= 1;
+    std::fs::write(file, b).unwrap();
+}
+
+#[test]
+fn a_file_changed_on_the_disk_does_not_get_into_a_good_snapshot() {
+    let (d, rd) = (Dir::new("rot"), Dir::new("repo"));
+    let reg = Reg::new(fs(&rd.0));
+    let mut s = packed_server(&d.0);
+    good(&s, "PUT", "/_snapshot/r", reg.def());
+    for ext in ["seg", "src", "meta", "pack"] {
+        bulk(&s, ext, 0..50, "one");
+    }
+    good(&s, "POST", "/_refresh", J::Null);
+    // (of the files of a segment that was opened again the sums are known too)
+    for again in [false, true] {
+        if again {
+            drop(s);
+            s = packed_server(&d.0);
+        }
+        for ext in ["seg", "src", "meta", "pack"] {
+            let base = s.cat().indices[ext].shard_segments(0)[0].0.base.clone();
+            let file = d.0.join(format!("{base}.{ext}"));
+            flip_a_byte(&file);
+            let path = format!("/_snapshot/r/{ext}-{again}?wait_for_completion=true");
+            let r = good(&s, "PUT", &path, J::Null)["snapshot"].clone();
+            flip_a_byte(&file);
+            assert_eq!(r["state"], "PARTIAL", "{ext}: {r}");
+            assert_eq!(r["failures"][0]["index"], ext);
+            let why = r["failures"][0]["reason"].as_str().unwrap();
+            assert!(why.contains("checksum mismatch"), "{why}");
+            good(&s, "DELETE", &format!("/_snapshot/r/{ext}-{again}"), J::Null);
+        }
+    }
+    let r = good(&s, "PUT", "/_snapshot/r/whole?wait_for_completion=true", J::Null);
+    assert_eq!(r["snapshot"]["state"], "SUCCESS", "{r}");
+}
+
+/// An index restored by a version that notes no sums: its files are compared once, not at every snapshot.
+#[test]
+fn a_restored_index_is_compared_with_the_repository_once() {
+    let (d, rd) = (Dir::new("once"), Dir::new("repo"));
+    let st = fs(&rd.0);
+    let reg = Reg::new(st.clone());
+    let uuid = {
+        let s = packed_server(&d.0);
+        good(&s, "PUT", "/_snapshot/r", reg.def());
+        bulk(&s, "a", 0..50, "one");
+        good(&s, "PUT", "/_snapshot/r/s1?wait_for_completion=true", J::Null);
+        good(&s, "DELETE", "/a", J::Null);
+        good(&s, "POST", "/_snapshot/r/s1/_restore?wait_for_completion=true", J::Null);
+        let uuid = s.cat().indices["a"].uuid.clone();
+        uuid
+    };
+    let path = d.0.join(format!("{uuid}/0/manifest.json"));
+    let mut m: J = crate::jsonin::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    for f in m["segs"].as_array_mut().unwrap() {
+        f["files"] = json!([]);
+    }
+    std::fs::write(&path, m.to_string()).unwrap();
+    let s = packed_server(&d.0);
+    let copied = |snap: &str| {
+        let path = format!("/_snapshot/r/{snap}?wait_for_completion=true");
+        good(&s, "PUT", &path, J::Null);
+        let v: J = crate::jsonin::from_slice(&st.get(&snaprepo::snap_key(snap)).unwrap().unwrap()).unwrap();
+        v["stats"]["files_copied"].as_u64().unwrap()
+    };
+    assert_eq!(copied("s2"), 0);
+    // (were the files read, they would be found to differ and copied)
+    let base = s.cat().indices["a"].shard_segments(0)[0].0.base.clone();
+    flip_a_byte(&d.0.join(format!("{base}.src")));
+    assert_eq!(copied("s3"), 0);
+}
+
 #[test]
 fn an_index_that_cannot_be_opened_is_not_a_good_snapshot() {
     let (d, rd) = (Dir::new("shut"), Dir::new("repo"));
