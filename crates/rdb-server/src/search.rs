@@ -6566,13 +6566,16 @@ mod request_limit_tests {
         // bucket_sort: a huge window is just an empty/short page, invalid values are 400
         let sorted =
             |ps: J| json!({"size": 0, "aggs": {"t": {"terms": {"field": "k"}, "aggs": {"p": {"bucket_sort": ps}}}}});
-        let (st, r) = search(&s, sorted(json!({"from": i64::MAX, "size": i64::MAX})));
+        let most = i32::MAX;
+        rejected(sorted(json!({"from": i64::MAX})), "failed to parse field [from]");
+        rejected(sorted(json!({"size": i64::MAX})), "failed to parse field [size]");
+        let (st, r) = search(&s, sorted(json!({"from": most, "size": most})));
         assert_eq!(
             (st, r["aggregations"]["t"]["buckets"].as_array().map(|b| b.len())),
             (200, Some(0)),
             "{r}"
         );
-        let (st, r) = search(&s, sorted(json!({"from": 3, "size": i64::MAX})));
+        let (st, r) = search(&s, sorted(json!({"from": 3, "size": most})));
         assert_eq!(
             (st, r["aggregations"]["t"]["buckets"].as_array().map(|b| b.len())),
             (200, Some(2))

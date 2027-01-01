@@ -173,6 +173,8 @@ mod kstem;
 mod kuromoji;
 mod kvglue;
 mod langstem;
+#[cfg(test)]
+mod language_tests;
 mod lattice;
 mod layout;
 mod longest;

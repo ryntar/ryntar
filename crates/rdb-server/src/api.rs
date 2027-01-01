@@ -2476,7 +2476,7 @@ impl Server {
             (_, ["_query", "view"]) => crate::esql::view::route(self, req, None),
             (_, ["_query", "view", name]) => crate::esql::view::route(self, req, Some(name)),
             ("POST" | "GET", ["_query"]) => crate::esql::handle(self, req).map_err(EsError::closed_is_a_block),
-            ("POST" | "GET", ["_sql"]) => crate::sql::handle(self, &body_json(req)?, req.param("format")),
+            ("POST" | "GET", ["_sql"]) => crate::sql::handle(self, &body_json(req)?, req),
             (_, ["_sql", other]) => Err(EsError::unsupported(format!("_sql/{other}"))),
             ("PUT", ["_ilm", "policy", name]) => ok(crate::ilm::put(self, name, &req.body)?),
             ("GET", ["_ilm", "policy"]) => ok(crate::ilm::get(self, None)?),
@@ -5019,7 +5019,11 @@ impl Server {
                 ingest_errors[i] = Some(e);
             }
         }
-        if req.param("pipeline").is_some() || !op_pipelines.is_empty() || crate::ingest::any_index_pipeline(self) {
+        if req.param("pipeline").is_some() || !op_pipelines.is_empty() || {
+            let mut seen = std::collections::HashSet::new();
+            let mut names = ops.iter().map(|op| op.1.as_str());
+            names.any(|idx| seen.insert(idx) && crate::ingest::has_pipeline(self, idx))
+        } {
             let ingest_t0 = Instant::now();
             let mut ran = false;
             dropped = vec![false; ops.len()];
@@ -5069,7 +5073,14 @@ impl Server {
                     }
                     continue;
                 }
-                let done = crate::ingest::apply_within(&mut slow, self, requested, idx, id.as_deref(), source);
+                // (the routing of the request, not that of an alias)
+                let own = own_routings.binary_search_by_key(&i, |(at, _)| *at).ok();
+                let given = match self.cat().aliases.contains_key(idx) {
+                    true => own.map(|at| own_routings[at].1.clone()),
+                    false => routings[i].clone(),
+                };
+                let of = given.as_deref();
+                let done = crate::ingest::apply_within(&mut slow, self, requested, idx, id.as_deref(), of, source);
                 ran |= !matches!(done, Ok(crate::ingest::Ingested::Unchanged));
                 let error = match done {
                     Ok(crate::ingest::Ingested::Unchanged) => None,
@@ -5080,13 +5091,6 @@ impl Server {
                     }) => match press.longer(source.len(), s.len()).and_then(|()| {
                         // (the routing is that of the index or alias it goes to in the end)
                         if &index != idx {
-                            let given = match self.cat().aliases.contains_key(idx) {
-                                true => own_routings
-                                    .binary_search_by_key(&i, |(at, _)| *at)
-                                    .ok()
-                                    .map(|at| own_routings[at].1.clone()),
-                                false => routings[i].take(),
-                            };
                             routings[i] = self.write_routing(&index, given.as_deref())?;
                         }
                         Ok(index)
@@ -5615,8 +5619,9 @@ impl Server {
         // an ingest pipeline may rewrite the document, send it elsewhere or drop it
         let mut target = (idx.to_string(), id.map(String::from));
         let mut rewritten: Option<Vec<u8>> = None;
-        if req.param("pipeline").is_some() || crate::ingest::any_index_pipeline(self) {
-            match crate::ingest::apply(self, req.param("pipeline"), idx, id, &req.body)? {
+        if req.param("pipeline").is_some() || crate::ingest::has_pipeline(self, idx) {
+            let routing = req.param("routing");
+            match crate::ingest::apply(self, req.param("pipeline"), idx, id, routing, &req.body)? {
                 crate::ingest::Ingested::Unchanged => {}
                 crate::ingest::Ingested::Doc { index, id, source } => {
                     target = (index, id);
@@ -7775,7 +7780,7 @@ mod server_tests {
                 200
             );
         }
-        let got = crate::ingest::apply(&s, None, "tpl-alias", None, br#"{"n":3}"#).unwrap();
+        let got = crate::ingest::apply(&s, None, "tpl-alias", None, None, br#"{"n":3}"#).unwrap();
         assert!(!matches!(got, crate::ingest::Ingested::Unchanged));
         assert_eq!(call(&s, "POST", "/tpl-alias/_doc", r#"{"n":3}"#).0, 400);
         let _ = std::fs::remove_dir_all(dir);

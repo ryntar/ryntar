@@ -554,9 +554,11 @@ const NULL_IS_NOTHING: &[&str] = &[
     "nested",
 ];
 
-/// Queries Elasticsearch reads with its `ObjectParser`, which words the errors of an option in its own way; `true`: as a
+/// Queries (and the bodies of `_eql/search` and `_sql`) Elasticsearch reads with its `ObjectParser`, which words the errors of an option in its own way; `true`: as a
 /// `parsing_exception`.
 const OBJECTS: &[(&str, bool)] = &[
+    ("eql/search", false),
+    ("sql/query", false),
     ("bool", false),
     ("combined_fields", false),
     ("distance_feature", false),
@@ -568,7 +570,7 @@ const OBJECTS: &[(&str, bool)] = &[
 ];
 
 /// The error of an option whose value is of a kind it cannot have (`what`: "numeric", "of boolean type").
-fn no_such_kind(name: &str, key: &str, v: &J, what: &str) -> EsError {
+pub(crate) fn no_such_kind(name: &str, key: &str, v: &J, what: &str) -> EsError {
     let token = token_name(v);
     let e = match OBJECTS.iter().find(|o| o.0 == name) {
         Some((_, parsing)) => {
@@ -587,7 +589,7 @@ fn no_such_kind(name: &str, key: &str, v: &J, what: &str) -> EsError {
 }
 
 /// The error `e` of the text an option has.
-fn bad_option(name: &str, key: &str, e: EsError) -> EsError {
+pub(crate) fn bad_option(name: &str, key: &str, e: EsError) -> EsError {
     let Some((_, parsing)) = OBJECTS.iter().find(|o| o.0 == name) else {
         return e.at_value(key);
     };
@@ -954,8 +956,8 @@ fn slop_of(name: &str, body: &J) -> EsResult<u32> {
     u32::try_from(slop).map_err(|_| EsError::illegal("No negative slop allowed."))
 }
 
-/// The fields of a `multi_match`: one named twice has the boost given last.
-fn each_once(fields: Vec<(String, f32)>) -> Vec<(String, f32)> {
+/// The fields of a `multi_match` or a `query_string`: one named twice has the boost given last.
+pub(crate) fn each_once(fields: Vec<(String, f32)>) -> Vec<(String, f32)> {
     let mut at: std::collections::HashMap<String, usize> = Default::default();
     let mut out: Vec<(String, f32)> = Vec::with_capacity(fields.len());
     for (f, b) in fields {
@@ -2986,7 +2988,8 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                 boost: boost_of(name, body)?,
             }
         }
-        crate::eql::FILTER => Q::Eql(Arc::new(crate::eql::filter(body)?)),
+        // (a name like any other when it comes from a client)
+        crate::eql::FILTER if crate::eql::is_own() => Q::Eql(Arc::new(crate::eql::filter(body)?)),
         "distance_feature" => {
             let o = body
                 .as_object()
@@ -3256,10 +3259,17 @@ type NearTerm = (String, f32, Vec<(u32, u32)>);
 pub(crate) fn num_value(v: &J) -> Option<f64> {
     match v {
         J::Number(n) => n.as_f64(),
-        J::String(s) => s.trim().parse().ok(),
+        J::String(s) => crate::esql::java_f64(s),
         J::Bool(b) => Some(*b as i64 as f64),
         _ => None,
     }
+}
+
+/// Whether a text is a number for the field: a `long` is not read as a double is, with spaces around it and its type after
+/// it.
+pub(crate) fn is_number(f: &FieldDef, s: &str) -> bool {
+    let plain = !s.contains(char::is_whitespace) && !s.ends_with(['d', 'D', 'f', 'F']);
+    (plain || !matches!(f.ty, FType::Long)) && crate::esql::java_f64(s).is_some()
 }
 
 /// Query value → core value for the field's column.
@@ -3291,7 +3301,7 @@ fn core_value(f: &FieldDef, v: &J) -> EsResult<Option<Value>> {
                 )))
             }
         },
-        t if t.is_integer() => match whole(v)? {
+        t if t.is_integer() => match whole(v, matches!(f.ty, FType::Long))? {
             // (a fraction, or a number no such field can have: no matches)
             Whole::Int(x, true) => i64::try_from(x).ok().map(Value::I64),
             // (no number, and a `long` cannot be asked for it)
@@ -3316,7 +3326,7 @@ enum Whole {
 }
 
 /// The number `v` is, exactly: through a float it would be another one past 2^53.
-fn whole(v: &J) -> EsResult<Whole> {
+fn whole(v: &J, long: bool) -> EsResult<Whole> {
     let of_float = |x: f64| match x.floor() {
         f if f.abs() < 1e38 => Whole::Int(f as i128, f == x),
         f => Whole::Beyond(f > 0.0),
@@ -3344,10 +3354,12 @@ fn whole(v: &J) -> EsResult<Whole> {
             false => Whole::Int(n, exact),
         });
     }
-    match text.parse::<f64>() {
-        Ok(x) if x.is_nan() => Ok(Whole::NotOne),
-        Ok(x) if !text.contains(char::is_whitespace) => Ok(of_float(x)),
-        _ => Err(not_a_number(v)),
+    // (a `long` is not read as a double is, with spaces around it and its type after it)
+    let plain = !text.contains(char::is_whitespace) && !text.ends_with(['d', 'D', 'f', 'F']);
+    match crate::esql::java_f64(text).filter(|_| plain || !long) {
+        Some(x) if x.is_nan() => Ok(Whole::NotOne),
+        Some(x) => Ok(of_float(x)),
+        None => Err(not_a_number(v)),
     }
 }
 
@@ -3716,7 +3728,7 @@ fn integer_range(
             let kind = if long { "a long" } else { "an integer" };
             EsError::illegal(format!("Value [{}] is out of range for {kind}", json_text(v)))
         };
-        match whole(v)? {
+        match whole(v, matches!(f.ty, FType::Long))? {
             Whole::Int(x, exact) if unsigned || (x >= min && x + i128::from(!exact) <= max) => Ok((x, exact)),
             // (as Java makes an int of it; there is no such `long`)
             Whole::NotOne if !long => Ok((0, true)),
@@ -4858,6 +4870,27 @@ impl<'a> ShardCtx<'a> {
                 constant(select(&|f| wanted.contains(f)), *boost)
             }
             Q::Exists { field, boost } if field == IGNORED => constant(select(&|_| true), *boost),
+            Q::MultiTerm {
+                field, matcher, boost, ..
+            } if field == IGNORED => constant(select(&|f| matcher.is_match(f)), *boost),
+            Q::Range {
+                field,
+                gt,
+                gte,
+                lt,
+                lte,
+                boost,
+                ..
+            } if field == IGNORED => {
+                let [gt, gte, lt, lte] = [gt, gte, lt, lte].map(|b| b.as_ref().map(value_text));
+                let within = |f: &str| {
+                    gt.as_ref().is_none_or(|b| f > b.as_str())
+                        && gte.as_ref().is_none_or(|b| f >= b.as_str())
+                        && lt.as_ref().is_none_or(|b| f < b.as_str())
+                        && lte.as_ref().is_none_or(|b| f <= b.as_str())
+                };
+                constant(select(&within), *boost)
+            }
             Q::Prefix { field, value, boost } if field == IGNORED => {
                 constant(select(&|f| f.starts_with(value.as_str())), *boost)
             }
@@ -6370,6 +6403,12 @@ impl<'a> ShardCtx<'a> {
             .filter(|f| !f.ty.is_text())
         {
             crate::fielddata::check_doc_values(self.mapping, f)?;
+        }
+        if let Q::FunctionScore(fs) = q {
+            // (one that finds nothing is not made)
+            if !matches!(fs.query, Q::MatchNone) && !self.elsewhere(&fs.query) {
+                fs.check(self)?;
+            }
         }
         let analyzer = match q {
             Q::Match { analyzer, .. } => Some(("match", analyzer)),

@@ -201,21 +201,26 @@ pub fn parse(kind: &str, v: &J) -> EsResult<Option<Pipe>> {
             },
         },
         "serial_diff" => {
-            let lag = v.get("lag").and_then(|x| x.as_i64()).unwrap_or(1);
-            if lag <= 0 {
-                return Err(EsError::illegal(
-                    "Lag must be a positive, non-zero integer.  Value supplied was",
-                ));
+            // (a fraction is cut off)
+            let lag = v
+                .get("lag")
+                .and_then(|x| x.as_i64().or_else(|| x.as_f64().map(|x| x as i64)))
+                .unwrap_or(1);
+            // (one of none was refused before)
+            Op::SerialDiff {
+                lag: lag.max(1) as usize,
             }
-            Op::SerialDiff { lag: lag as usize }
         }
         "moving_fn" => {
             let window = v
                 .get("window")
                 .and_then(|x| x.as_i64())
-                .ok_or_else(|| EsError::parsing("[moving_fn] requires [window]"))?;
+                .ok_or_else(|| EsError::request("Required [window]"))?;
             if window <= 0 {
-                return Err(EsError::illegal("[window] must be a positive, non-zero integer."));
+                let mut built = EsError::x_content("Failed to build [moving_fn] after last required field arrived");
+                let why = EsError::illegal("[window] must be a positive, non-zero integer.");
+                built.extra.push(("caused_by".into(), J::Object(why.cause())));
+                return Err(EsError::wrapped(built, "[moving_fn] failed to parse field [script]").at_value("script"));
             }
             let script = v
                 .get("script")
@@ -272,9 +277,17 @@ pub fn parse(kind: &str, v: &J) -> EsResult<Option<Pipe>> {
                 Some(J::Array(a)) => a
                     .iter()
                     .map(|x| {
-                        x.as_f64()
-                            .filter(|p| (0.0..=100.0).contains(p))
-                            .ok_or_else(|| EsError::illegal("[percents] must be numbers in [0, 100]"))
+                        let p = match x {
+                            J::String(s) => crate::util_fmt::parse_java_double(s).ok_or_else(|| {
+                                EsError::new(400, "number_format_exception", format!("For input string: \"{s}\""))
+                            })?,
+                            x => x.as_f64().unwrap_or(f64::NAN),
+                        };
+                        let why = "percents must only contain non-null doubles from 0.0-100.0 inclusive";
+                        (0.0..=100.0)
+                            .contains(&p)
+                            .then_some(p)
+                            .ok_or_else(|| EsError::illegal(why))
                     })
                     .collect::<EsResult<_>>()?,
                 Some(_) => return Err(EsError::parsing("[percents] must be an array")),
@@ -825,7 +838,8 @@ mod tests {
             &json!({"buckets_path": "m", "window": 2, "script": "values.size()"})
         )
         .is_err());
-        assert!(parse("serial_diff", &json!({"buckets_path": "m", "lag": 0})).is_err());
+        let of_none = json!({"d": {"serial_diff": {"buckets_path": "m", "lag": 0}}});
+        assert!(crate::aggs::parse(&json!({"h": {"terms": {"field": "f"}, "aggs": of_none}})).is_err());
         assert!(parse("cumulative_sum", &json!({})).is_err());
         assert!(parse("terms", &json!({})).unwrap().is_none());
     }

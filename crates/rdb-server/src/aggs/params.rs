@@ -140,6 +140,52 @@ fn declared(kind: &str) -> Option<(bool, bool, &'static [(&'static str, T)])> {
                 ("rehash", Scalar),
             ],
         ),
+        "cumulative_sum" | "cumulative_cardinality" => (false, false, &[("buckets_path", Any), FORMAT]),
+        "bucket_script" => (
+            false,
+            false,
+            &[("buckets_path", Any), ("script", Any), FORMAT, ("gap_policy", Text)],
+        ),
+        "bucket_sort" => (
+            false,
+            false,
+            &[
+                ("sort", Any),
+                ("from", Int(i64::MIN, "")),
+                ("size", Int(i64::MIN, "")),
+                ("gap_policy", Text),
+            ],
+        ),
+        "normalize" => (false, false, &[("buckets_path", Any), ("method", Text), FORMAT]),
+        "moving_fn" => (
+            false,
+            false,
+            &[
+                ("buckets_path", Any),
+                ("window", Int(i64::MIN, "")),
+                ("shift", Int(i64::MIN, "")),
+                ("script", Any),
+                FORMAT,
+                ("gap_policy", Text),
+            ],
+        ),
+        "bucket_correlation" => (
+            false,
+            false,
+            &[("buckets_path", Any), ("function", Any), ("gap_policy", Text)],
+        ),
+        "change_point" => (false, false, &[("buckets_path", Any), ("gap_policy", Text)]),
+        "bucket_count_ks_test" => (
+            false,
+            false,
+            &[
+                ("buckets_path", Any),
+                ("alternative", Any),
+                ("fractions", Any),
+                ("sampling_method", Text),
+                ("gap_policy", Text),
+            ],
+        ),
         "percentiles" => (
             true,
             true,
@@ -276,20 +322,86 @@ pub(super) fn read<'a>(kind: &str, name: &str, v: &'a J) -> EsResult<Cow<'a, J>>
     let Some(o) = v.as_object() else {
         return Ok(Cow::Borrowed(v));
     };
+    by_token(kind, name, o)?;
     let changed = match declared(kind) {
-        Some((values, format, own)) => object(kind, kind, name, o, |key| {
-            let common: &[(&str, T)] = if values { VALUES } else { &[] };
-            let format: &[(&str, T)] = if format { &[FORMAT] } else { &[] };
-            find(own, key)
-                .or_else(|| find(common, key))
-                .or_else(|| find(format, key))
-        })?,
+        Some((values, format, own)) => {
+            let known = |key: &str| {
+                let common: &[(&str, T)] = if values { VALUES } else { &[] };
+                let format: &[(&str, T)] = if format { &[FORMAT] } else { &[] };
+                find(own, key)
+                    .or_else(|| find(common, key))
+                    .or_else(|| find(format, key))
+            };
+            let changed = object(kind, kind, name, o, known).map_err(|mut e| {
+                // (one that has no other parameters than these)
+                let lost = o.keys().find(|k| !values && known(k).is_none());
+                if let Some(k) = lost.filter(|k| e.reason.ends_with(&format!("unknown field [{k}]"))) {
+                    let names: Vec<&str> = own.iter().map(|x| x.0).collect();
+                    e.reason += &crate::query::did_you_mean(k, &names);
+                }
+                e
+            })?;
+            // (with the place of the parameter)
+            if let Some(g) = o.get("gap_policy") {
+                let g = serde_json::json!({ "gap_policy": g });
+                crate::pipeline::Gap::parse(&g).map_err(|e| failed(kind, "gap_policy", e))?;
+            }
+            changed
+        }
         None => {
             let own = coerced(kind);
             object(kind, kind, name, o, |key| Some(find(own, key).unwrap_or(Any)))?
         }
     };
     Ok(changed.map_or(Cow::Borrowed(v), |m| Cow::Owned(J::Object(m))))
+}
+
+/// The aggregations that go by what comes next in the text of a request: each key with the kinds of value it has, and what
+/// is said of any other.
+fn by_token(kind: &str, name: &str, o: &Map<String, J>) -> EsResult<()> {
+    const PATH: (&str, &str) = ("buckets_path", "VALUE_STRING START_ARRAY START_OBJECT");
+    const GAP: (&str, &str) = ("gap_policy", "VALUE_STRING");
+    const TEXT: (&str, &str) = ("format", "VALUE_STRING");
+    // (and the kinds of value any key may have, as far as the kind alone tells)
+    let (known, some): (&[(&str, &str)], &str) = match kind {
+        "serial_diff" => (
+            &[PATH, GAP, TEXT, ("lag", "VALUE_NUMBER")],
+            "VALUE_STRING VALUE_NUMBER START_ARRAY",
+        ),
+        "derivative" => (&[PATH, GAP, TEXT, ("unit", "VALUE_STRING")], "VALUE_STRING START_ARRAY"),
+        "bucket_selector" => (
+            &[PATH, GAP, ("script", "VALUE_STRING START_OBJECT")],
+            "VALUE_STRING START_ARRAY START_OBJECT",
+        ),
+        "avg_bucket" | "max_bucket" | "min_bucket" | "sum_bucket" | "stats_bucket" => (&[PATH, GAP, TEXT], ""),
+        "extended_stats_bucket" => (&[PATH, GAP, TEXT, ("sigma", "VALUE_NUMBER")], ""),
+        "percentiles_bucket" => (
+            &[PATH, GAP, TEXT, ("percents", "START_ARRAY"), ("keyed", "VALUE_BOOLEAN")],
+            "",
+        ),
+        _ => return Ok(()),
+    };
+    for (key, v) in o {
+        let token = crate::vectors::token_name(v);
+        let of = |kinds: &str| kinds.split(' ').any(|k| k == token);
+        if known.iter().any(|(k, kinds)| k == key && of(kinds)) {
+            if let (true, Some(lag)) = (key == "lag", v.as_f64().filter(|x| *x < 1.0)) {
+                return Err(EsError::parsing(format!(
+                    "Lag must be a positive, non-zero integer.  Value supplied was{} in [{name}]: [lag].",
+                    lag as i64
+                ))
+                .at_value(key));
+            }
+            continue;
+        }
+        return Err(EsError::parsing(match some {
+            "" => format!("Unexpected token {token} [{key}] in [{name}]"),
+            some if of(some) => format!("Unknown key for a {token} in [{name}]: [{key}]."),
+            _ => format!("Unexpected token {token} in [{name}]."),
+        })
+        .at_value(key));
+    }
+    Ok(())
 }
 
 fn find(list: &[(&str, T)], key: &str) -> Option<T> {

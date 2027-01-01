@@ -76,7 +76,8 @@ pub struct Config {
     pub release_memory: Option<fn()>,
     /// The program that reads the files of the ingest processor `attachment`: `ryntar-server`, or one that calls
     /// [`crate::read_file`] when its first argument is [`crate::READ_FILE`]. Each file is then read by a process of its
-    /// own, with a limit of memory and time. Default: none, files are read in this process.
+    /// own, with a limit of memory and time. Default: none, files are read in this process, where only the reading of a
+    /// PDF has the limit of time.
     pub read_files_with: Option<PathBuf>,
     /// The start waits up to five minutes for a data directory that another process still has; once this is true, it ends
     /// with an error instead. Default: none.

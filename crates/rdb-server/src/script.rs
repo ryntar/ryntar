@@ -368,18 +368,39 @@ enum Marks {
 }
 
 /// The functions of the `expression` language this server has, with the name `ev` knows them by.
-const EXPRESSION_FNS: [(&str, &str); 10] = [
-    ("abs", "abs"),
-    ("ceil", "ceil"),
-    ("exp", "exp"),
-    ("floor", "floor"),
-    ("ln", "log"),
-    ("log10", "log10"),
-    ("max", "max"),
-    ("min", "min"),
-    ("pow", "pow"),
-    ("sqrt", "sqrt"),
+/// (And how many numbers each takes.)
+const EXPRESSION_FNS: [(&str, &str, usize); 10] = [
+    ("abs", "abs", 1),
+    ("ceil", "ceil", 1),
+    ("exp", "exp", 1),
+    ("floor", "floor", 1),
+    ("ln", "log", 1),
+    ("log10", "log10", 1),
+    ("max", "max", 2),
+    ("min", "min", 2),
+    ("pow", "pow", 2),
+    ("sqrt", "sqrt", 1),
 ];
+
+/// What is wrong with an expression: how it is written, or (`link`) what it names.
+fn bad_expression(why: String, link: bool) -> EsError {
+    let mut e = EsError::new(
+        400,
+        "script_exception",
+        if link { "link error" } else { "compile error" },
+    );
+    let cause = serde_json::json!({"type": "parse_exception", "reason": why});
+    e.extra.push(("caused_by".into(), cause));
+    e
+}
+
+/// `Math.pow`: unlike here, what is raised to no number is none, nor is 1 to one without end.
+pub fn java_pow(x: f64, y: f64) -> f64 {
+    match y.is_nan() || x.abs() == 1.0 && y.is_infinite() {
+        true => f64::NAN,
+        false => x.powf(y),
+    }
+}
 
 /// An expression together with the height of its tree. The height bounds the recursion of everything that
 /// walks the tree afterwards (`ev`, `Drop`), including long left-deep chains such as `a + b + c + ...`
@@ -531,12 +552,21 @@ impl Parser {
     /// A function of the `expression` language with its arguments, after its name.
     #[inline(never)]
     fn expression_call(&mut self, name: &str) -> EsResult<Parsed> {
-        let Some((_, f)) = EXPRESSION_FNS.iter().find(|(n, _)| *n == name) else {
-            return Err(unsupported(&format!(
-                "the function [{name}] of the expression language"
-            )));
+        let Some((_, f, takes)) = EXPRESSION_FNS.iter().find(|f| f.0 == name) else {
+            let others = "acos acosh asin asinh atan atan2 atanh cos cosh haversin logn sin sinh tan tanh";
+            return Err(match others.split(' ').any(|f| f == name) {
+                true => unsupported(&format!("the function [{name}] of the expression language")),
+                false => bad_expression(format!("Unrecognized function call ({name})."), false),
+            });
         };
         let (args, h) = self.args()?;
+        if args.len() != *takes {
+            let found = args.len();
+            return Err(bad_expression(
+                format!("Expected ({takes}) arguments for function call ({name}), but found ({found})."),
+                false,
+            ));
+        }
         node(E::Call(f.to_string(), args), h + 1)
     }
     /// The value of a field: an error for a document without one in painless, 0 in an expression.
@@ -601,7 +631,7 @@ impl Parser {
                 "true" => Ok(E::Bool(true)),
                 "false" => Ok(E::Bool(false)),
                 "null" => Ok(E::Null),
-                "params" => {
+                "params" if !self.expression => {
                     let place = self.at.get(self.i).copied();
                     let param = |name: String| match (self.marks, place) {
                         (Marks::Places, Some(at)) => {
@@ -795,6 +825,15 @@ impl Parser {
                         return self.geo_decay(name);
                     }
                     _ if self.expression && self.peek_op("(") => return self.expression_call(other),
+                    // (a parameter is called by its name alone, which may have points)
+                    _ if self.expression => {
+                        let mut name = id;
+                        while let (true, Some(T::Id(part))) = (self.peek_op("."), self.t.get(self.i + 1)) {
+                            name = format!("{name}.{part}");
+                            self.i += 2;
+                        }
+                        Ok(E::Param(name))
+                    }
                     _ => Err(unsupported(&format!("identifier [{other}]"))),
                 },
             },
@@ -877,7 +916,16 @@ fn expression_of(src: &str, expression: bool, marks: Marks) -> EsResult<E> {
         at,
         marks,
     };
-    let (e, _) = p.expr()?;
+    let (e, _) = p.expr().map_err(|mut e| {
+        let cause = e.extra.iter_mut().find(|(k, _)| k == "caused_by");
+        if let Some((_, c)) = cause.filter(|_| expression) {
+            c["reason"] = J::String(format!(
+                "Invalid expression '{src}': {}",
+                c["reason"].as_str().unwrap_or("")
+            ));
+        }
+        e
+    })?;
     if p.i != p.t.len() {
         return Err(unsupported("statements other than a single expression"));
     }
@@ -1103,6 +1151,21 @@ impl Program {
         Ok(self)
     }
 
+    /// A parameter it names and is not given.
+    pub fn unknown(&self, given: &HashMap<String, Val>) -> Option<&str> {
+        fn walk<'e>(e: &'e E, given: &HashMap<String, Val>) -> Option<&'e str> {
+            match e {
+                E::Param(n) => (!given.contains_key(n)).then_some(n),
+                E::Un(_, x) => walk(x, given),
+                E::Bin(_, a, b) => walk(a, given).or_else(|| walk(b, given)),
+                E::Tern(c, a, b) => [c, a, b].into_iter().find_map(|e| walk(e, given)),
+                E::Call(_, args) => args.iter().find_map(|e| walk(e, given)),
+                _ => None,
+            }
+        }
+        walk(&self.e, given)
+    }
+
     /// Whether the script reads `_score`.
     pub fn uses_score(&self) -> bool {
         fn walk(e: &E) -> bool {
@@ -1148,6 +1211,13 @@ impl Script {
 pub fn parse_script(v: &J) -> EsResult<(Program, HashMap<String, Val>)> {
     let s = Source::parse(v)?;
     let mut prog = s.compile()?;
+    if s.expression {
+        if let Some(name) = prog.unknown(&s.params) {
+            // (the parameters are no variable of their own)
+            let name = if name.starts_with("params.") { "params" } else { name };
+            return Err(bad_expression(format!("Unknown variable [{name}]"), true));
+        }
+    }
     let given = v.get("params").and_then(|p| p.as_object()).into_iter().flatten();
     prog.integers(given.filter(|(_, x)| x.is_i64() || x.is_u64()).map(|(k, _)| k.clone()));
     Ok((prog, s.params))
@@ -1407,12 +1477,11 @@ fn parse_source(v: &J) -> EsResult<Source> {
                 J::Number(n) => n
                     .as_i64()
                     .map_or_else(|| Val::Num(n.as_f64().unwrap_or(f64::NAN)), Val::long),
-                J::Bool(b) => Val::Bool(*b),
                 // (one the expression does not name is of no matter)
-                J::String(_) if expression && names(src, k) => {
-                    let why = format!("Parameter [{k}] must be a numeric type");
-                    return Err(EsError::illegal(why));
+                _ if expression && names(src, k) => {
+                    return Err(bad_expression(format!("Parameter [{k}] must be a numeric type"), true));
                 }
+                J::Bool(b) => Val::Bool(*b),
                 J::String(s) => Val::Str(s.clone()),
                 J::Null => Val::Null,
                 // a list of numbers is a query vector
@@ -1611,7 +1680,7 @@ fn geo_decay_value(g: &GeoDecay, p: &HashMap<String, Val>, doc: &dyn DocView) ->
         }
     };
     let (la, lo) = doc.geo(&g.field)?.ok_or_else(|| no_value(&g.field))?;
-    let distance = (crate::geo::haversine_m(c.lat, c.lon, la, lo) - c.offset).max(0.0);
+    let distance = (crate::geo::sloppy_m(c.lat, c.lon, la, lo) - c.offset).max(0.0);
     Ok(Val::Num(crate::painless::decayed(g.name, distance, c.scale, c.decay)))
 }
 
@@ -2019,7 +2088,7 @@ fn vec_ev(f: &F, rows: &[u32], score: &[f64], ok: &mut [bool]) -> Vec<f64> {
                     Math::Ln => v.ln(),
                     Math::Log10 => v.log10(),
                     Math::Exp => v.exp(),
-                    Math::Pow => v.powf(y(i)),
+                    Math::Pow => java_pow(*v, y(i)),
                     Math::Round => crate::present::java_round(*v),
                     Math::Floor => v.floor(),
                     Math::Ceil => v.ceil(),
@@ -2091,7 +2160,7 @@ fn fast_ev(f: &F, r: usize, score: f64) -> Option<f64> {
                 Math::Ln => a[0].ln(),
                 Math::Log10 => a[0].log10(),
                 Math::Exp => a[0].exp(),
-                Math::Pow => a[0].powf(a[1]),
+                Math::Pow => java_pow(a[0], a[1]),
                 Math::Round => crate::present::java_round(a[0]),
                 Math::Floor => a[0].floor(),
                 Math::Ceil => a[0].ceil(),
@@ -2210,7 +2279,7 @@ fn ev(e: &E, p: &HashMap<String, Val>, doc: &dyn DocView) -> EsResult<Val> {
                 "log" => g(0).ln(),
                 "log10" => g(0).log10(),
                 "exp" => g(0).exp(),
-                "pow" => g(0).powf(g(1)),
+                "pow" => java_pow(g(0), g(1)),
                 "round" => crate::present::java_round(g(0)),
                 "floor" => g(0).floor(),
                 "ceil" => g(0).ceil(),

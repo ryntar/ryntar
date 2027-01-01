@@ -104,7 +104,7 @@ impl RowScript {
 
     /// Whether a script of the `intervals` query accepts one.
     pub fn interval(&self, start: i32, end: i32, gaps: i32) -> EsResult<bool> {
-        let (prog, _) = painless::parsed_for(&self.def, self.context)?;
+        let prog = painless::program_for(&self.def, self.context)?;
         let vars: Vec<_> = prog
             .name("interval")
             .map(|n| (n, V::interval(start, end, gaps)))
@@ -449,7 +449,7 @@ impl BucketScript {
             of: self,
             prog: match self.lang {
                 Lang::Expression => None,
-                _ => Some(painless::parsed_for(&self.def, self.context)?.0),
+                _ => Some(painless::program_for(&self.def, self.context)?),
             },
             old: match (&self.old, &self.lang) {
                 (Some(s), Lang::Expression | Lang::Stored) => Some(s.compiled()?),
@@ -512,6 +512,14 @@ impl BucketRun<'_> {
         let old = |p: &crate::script::Program| -> EsResult<V> {
             let mut vars = self.of.old.as_ref().map(|s| s.params.clone()).unwrap_or_default();
             set_all(&mut vars, given);
+            // (what the buckets do not give is no number there)
+            while let Some(name) = p
+                .unknown(&vars)
+                .map(String::from)
+                .filter(|_| self.of.lang == Lang::Expression)
+            {
+                vars.insert(name, Val::Num(f64::NAN));
+            }
             p.eval(&vars, &crate::script::NoDoc).map(of_old)
         };
         let Some(prog) = &self.prog else {

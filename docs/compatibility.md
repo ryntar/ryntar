@@ -691,7 +691,8 @@ Scripts (`{"source", "lang", "params"}`, a string, or the `id` of a stored one) 
 script gets each of its values as `_value`), are taken by every aggregation where the reference takes them: `terms`,
 `rare_terms`, `multi_terms`, `composite` sources, `histogram`, `date_histogram`, `range`, `date_range`, `missing`,
 `diversified_sampler`, the metrics from `min` to `median_absolute_deviation`, `string_stats`, `rate`, `weighted_avg`
-and `t_test`; `value_type` too. `scripted_metric` keeps lists, maps and sets as its state. The answers and errors to some
+and `t_test`; `value_type` too. `scripted_metric` keeps lists, maps, sets and the `keySet()` of a map as its state, and an array as a list; a
+`BigInteger` or a `Date` in it is refused. The answers and errors to some
 500 requests were compared (`testdata/es_recorded_agg_scripts.jsonl`); see "Painless" for what a script may do. Different: `_score` in the script of an aggregation under one that collects its
 documents afterwards (`sampler` and others) is refused; `value_type: ip`, a script over an `ip` field and maps whose
 keys are numbers in the answer of a `scripted_metric` are answered, where the reference drops the connection.
@@ -706,7 +707,8 @@ Elasticsearch gives only under a paid licence (`geo_line`, `categorize_text`,
 
 A date pattern has every letter of Java's `DateTimeFormatter`, optional parts in brackets and padding (`p`), and all
 named formats of Elasticsearch are read and printed; a format that is none is refused when the mapping is made. The
-whole names of time zones (`zzzz`, `v` and `vvvv` of a named zone) are not printed: such a request is refused.
+whole names of time zones (`zzzz`, `v` and `vvvv` of a named zone) are not printed: such a request is refused. They are read,
+except `IST` and the names of Kazakh cities; `BST` is the time of London in summer and winter, Elasticsearch takes it for UTC.
 A number in a `range` or `term` query on a date is milliseconds, whatever the format of the field, unless the query has
 a `format`; in a document, in a `date_range`, a decay or a `distance_feature`, and on a `date_range` field it is a text
 that the format reads (`2024` is a year by the default one).
@@ -760,8 +762,18 @@ About 1,300 scripts and 1,100 requests were compared (`testdata/es_recorded_pain
 `testdata/es_recorded_script_requests.jsonl`). Different: the values of a range field cannot be read (the
 reference gives their binary form); a lone half of a surrogate pair becomes U+FFFD where a string is cut there; the order
 in which a comparator is asked; lists that are views or cannot be changed in Java are copies here
-(`subList`, `Collections.unmodifiableList`); a stream is at most 500 steps long; `Spliterator`, `Calendar`,
-`Collator` and the rarer calendars of `java.time.chrono` are not there (see "Methods that are not there"); the texts of some parse errors; and the frames of Java in a
+(`subList`, `Collections.unmodifiableList`), and so are parts of sorted maps and sets and those that go down (`headMap`,
+`subSet`, `descendingMap` and the like), which refuse to be changed; a list, a map or a set that is a key of a map or is in a set is a copy
+there, which later changes do not reach; `===` of two
+variables with one large number (`def k = l`) is false; a `BigInteger` has at most 2^20 bits (Java: 2^31); the flag `c` (`CANON_EQ`) of a regular
+expression changes nothing; a stream is at most 500 steps long; classes that are
+allowed there and are not here do not compile (`painless/absent.txt` has all of them: `Calendar`, `TimeZone`, `Currency`,
+`Formatter`, `HexFormat`, `Normalizer`, `MessageFormat`, `ChoiceFormat`, `BreakIterator`, `Collator`, `Bidi`, `ByteBuffer`,
+`Character.UnicodeBlock` and `UnicodeScript`, `Spliterator`, `MonthDay`, `OffsetTime`, `DateTimeFormatterBuilder`,
+`FormatStyle`, `ZoneRules`, `WeekFields`, `ValueRange`, the calendars of `java.time.chrono` and some smaller ones), and some
+methods of the others say `not supported by this server` when they are called: the settings of `NumberFormat`,
+`DecimalFormat` and `DateFormat`, all of `Locale` but its constants, the chronology, locale and zone of a
+`DateTimeFormatter` with `ofLocalizedDate` and the like, `ZoneId.getRules`, `Clock.fixed` (see "Methods that are not there"); the texts of some parse errors; and the frames of Java in a
 `script_stack`. Also: a stored script without `lang` is accepted (the reference refuses it), as is
 `script` in an ordinary field of them, without a warning; a `BigDecimal` beyond the range of a double is
 `null` in the answer; and `too_many_buckets` that is found when the parts of an answer are put together is not wrapped in
@@ -769,7 +781,7 @@ another error.
 
 `"lang": "expression"` is one expression over numbers, where `doc['f']` is the value itself, a document without a value gives
 0, a condition counts as 1 or 0, and the functions are bare: `abs`, `ceil`, `exp`, `floor`, `ln`, `log10`, `max`, `min`, `pow`, `sqrt`; other
-functions of the expression language are refused.
+functions of the expression language are refused. Parameters are called by their names alone (`factor`, not `params.factor`).
 
 ### Methods that are not there
 
@@ -840,7 +852,8 @@ Compared with Elasticsearch 9.5.7 with 361 requests on 2026-12-30. What differs:
 that an index names as its default or final pipeline cannot be deleted), `_simulate` (also `verbose`) with an inline or a stored
 pipeline. Pipelines run on `_bulk` (request-level and per-action `pipeline`) and on single-document indexing:
 `?pipeline=`, `index.default_pipeline`, `index.final_pipeline`, `_none`; a pipeline may change `_index` and `_id`
-or drop the document. Stored in the cluster state in cluster mode.
+or drop the document, and sees `_routing`. Differences: a write whose pipeline changes `_routing`, `_version`, `_version_type`,
+`_if_seq_no`, `_if_primary_term` or `_dynamic_templates` is refused; `field_access_pattern` may be `classic` only. Stored in the cluster state in cluster mode.
 
 Processors: `set`, `remove` (`keep`, with templates), `rename`, `lowercase`, `uppercase`, `trim`, `convert`, `split`, `join`,
 `append`, `gsub`, `sort`, `json`, `kv`, `urldecode`, `html_strip`, `bytes`, `date`, `dissect`, `csv`,
@@ -1215,7 +1228,7 @@ BM25 with Lucene arithmetic (float, SmallFloat norms, k1 + 1 in the weight) — 
 
 `POST /_query`, `POST /_query/async` and views (`_query/view/{name}`). The language is that of 9.5.7: the answers, the
 warnings and the texts of the errors were compared with a real one, function by function over the types, with null and
-with several values (some 9,100 recorded answers are tests: `testdata/es_recorded_esql*.jsonl`).
+with several values (some 9,900 recorded answers are tests: `testdata/es_recorded_esql*.jsonl`).
 
 * Commands: `FROM` with `METADATA` and patterns, `ROW`, `SHOW INFO`, `WHERE`, `EVAL`, `STATS ... BY` with a `WHERE` of
   every aggregate, `INLINE STATS`, `SORT`, `LIMIT` (`BY` too), `KEEP`, `DROP`, `RENAME`, `MV_EXPAND`, `DISSECT`, `GROK`;
@@ -1263,7 +1276,10 @@ the documents with that key, not those with any; what is similar to an unknown n
 only those the query names; of several problems in a query the first is told, not all ("Found 2 problems"); groups without a
 `SORT`, and rows that are equal by it, may come in another order; an `unsigned_long` ends at 2^63-1; functions that need
 a paid licence there (`ST_GEOHEX` of shapes, `ST_EXTENT_AGG` of shapes, ...) answer here; the statistics
-(`documents_found`, `cpu_nanos`, ...) are counts of this server.
+(`documents_found`, `cpu_nanos`, ...) are counts of this server; a condition with a constant that the field cannot have
+(`dn == TO_DATETIME("9999-12-31")` of a `date_nanos`) finds the rows it holds for, where Elasticsearch refuses it in a
+`WHERE` and answers it in an `EVAL`; a function that fails for a row says "evaluation of [...] failed, treating result
+as null" also where Elasticsearch, whose function reads the field itself, says "warnings during evaluation of [...]".
 
 How it runs: conditions the index can answer are part of the search. The rows
 are read from doc values on the nodes of the shards, whatever index, alias or number of nodes; only a column that has
@@ -1388,6 +1404,7 @@ time, error rate, store size and segment count are real.
 
 ### EQL notes (2026-12-05)
 
+* As in Elasticsearch, an event without a timestamp is found by a query of events, and is in no sequence.
 * An EQL search ends after 90 s, an ES|QL query after 10 minutes, with 429 `timeout_exception`.
 
 * Functions `startsWith`, `endsWith`, `stringContains`, `concat`, `length`, `between` and their `~` forms. Every shard

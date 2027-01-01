@@ -209,6 +209,19 @@ pub struct FieldReq {
     pub unmapped: bool,
 }
 
+/// The `format` of such an entry.
+pub fn format_of(v: Option<&J>) -> EsResult<Option<String>> {
+    match v {
+        None | Some(J::Null) => Ok(None),
+        Some(J::String(f)) => Ok(Some(f.clone())),
+        Some(v) => {
+            let token = crate::vectors::token_name(v);
+            let why = format!("[{{pos}}] [fetch_field_and_format] format doesn't support values of type: {token}");
+            Err(EsError::x_content(why).at_value("format"))
+        }
+    }
+}
+
 /// `["a", {"field": "b*", "format": "epoch_millis"}]`
 pub fn parse_field_list(name: &str, v: &J) -> EsResult<Vec<FieldReq>> {
     let one = |x: &J| -> EsResult<FieldReq> {
@@ -225,14 +238,7 @@ pub fn parse_field_list(name: &str, v: &J) -> EsResult<Vec<FieldReq>> {
                 {
                     return Err(EsError::x_content(format!("[{name}] unknown field [{k}]")).at_key(k));
                 }
-                let format = match o.get("format") {
-                    None | Some(J::Null) => None,
-                    Some(J::String(f)) => Some(f.clone()),
-                    Some(_) => {
-                        let why = format!("[{name}] format doesn't support values that are no text");
-                        return Err(EsError::x_content(why).at_value("format"));
-                    }
-                };
+                let format = format_of(o.get("format"))?;
                 Ok(FieldReq {
                     pattern: o
                         .get("field")

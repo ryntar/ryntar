@@ -1661,7 +1661,7 @@ fn a_json_of_a_script_counts() {
     );
     assert_eq!(
         run("Json.dump(['a': [1, 2]], true)").1["result"],
-        json!("{\n  \"a\": [\n    1,\n    2\n  ]\n}")
+        json!("{\n  \"a\" : [\n    1,\n    2\n  ]\n}")
     );
     let deep = "def l = []; for (int i = 0; i < 90000; ++i) l.add(1); for (int i = 0; i < 900; ++i) l = [l]; Json.dump(l, true).length()";
     let (st, r) = run(deep);
@@ -2983,8 +2983,8 @@ fn expressions_read_numbers_only() {
         let q = json!({"script_score": {"query": {"match_all": {}}, "script": script}});
         s.call("POST", "/xe/_search", vec![], &json!({"query": q})).0
     };
-    assert_eq!(ask("doc['n'].value * params.x"), 200);
-    assert_eq!(ask("doc['n'].value * params.t"), 400);
+    assert_eq!(ask("doc['n'].value * x"), 200);
+    assert_eq!(ask("doc['n'].value * t"), 400);
 }
 
 /// A phrase that begins where its first word stands twice counts twice: the best document is not passed over for the

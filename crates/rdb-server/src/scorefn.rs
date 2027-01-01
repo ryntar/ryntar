@@ -2,10 +2,10 @@
 //! `boosting`, `pinned`, `terms_set`.
 use crate::error::{EsError, EsResult};
 use crate::index::{Dv, SegState};
-use crate::mapping::FType;
+use crate::mapping::{FType, FieldDef};
 use crate::painless::context;
 use crate::query::{Res, ShardCtx, Q};
-use crate::rowscript::{RowScript, SegScript, PIECE};
+use crate::rowscript::{no_query, RowScript, SegScript, PIECE};
 use rdb_common::sync::Arc;
 use roaring::RoaringBitmap;
 use serde_json::Value as J;
@@ -65,15 +65,14 @@ pub enum FuncKind {
     Script(Arc<RowScript>),
     Random {
         seed: u32,
+        /// (only with a seed of the request)
         field: Option<String>,
     },
     Decay {
         shape: Shape,
         field: String,
-        origin: Option<J>,
-        scale: J,
-        offset: Option<J>,
-        decay: f64,
+        /// `origin`, `scale`, `offset` and `decay`, which are read as the field is ([`Fall`])
+        params: serde_json::Map<String, J>,
         /// how the distances of a document with several values combine
         mode: DecayMode,
     },
@@ -151,143 +150,212 @@ fn bad(reason: impl Into<String>) -> EsError {
     EsError::parsing(reason)
 }
 
-fn parse_mode(v: Option<&J>, name: &str, default: Mode, boost_mode: bool) -> EsResult<Mode> {
-    Ok(match v.and_then(J::as_str).map(str::to_lowercase).as_deref() {
-        None => default,
-        Some("multiply") => Mode::Multiply,
-        Some("sum") => Mode::Sum,
-        Some("avg") => Mode::Avg,
-        Some("max") => Mode::Max,
-        Some("min") => Mode::Min,
-        Some("first") if !boost_mode => Mode::First,
-        Some("replace") if boost_mode => Mode::Replace,
-        Some(other) => {
-            return Err(bad(format!(
-                "failed to parse [function_score] query. illegal {name} [{other}]"
-            )))
+/// `score_mode` or `boost_mode`.
+fn parse_mode(v: Option<&J>, default: Mode, boost_mode: bool) -> EsResult<Mode> {
+    let Some(name) = v.and_then(text) else {
+        return Ok(default);
+    };
+    let name = name.to_uppercase();
+    Ok(match name.as_str() {
+        "MULTIPLY" => Mode::Multiply,
+        "SUM" => Mode::Sum,
+        "AVG" => Mode::Avg,
+        "MAX" => Mode::Max,
+        "MIN" => Mode::Min,
+        "FIRST" if !boost_mode => Mode::First,
+        "REPLACE" if boost_mode => Mode::Replace,
+        _ => {
+            return Err(no_constant(
+                match boost_mode {
+                    true => "CombineFunction",
+                    false => "FunctionScoreQuery.ScoreMode",
+                },
+                &name,
+            ))
         }
     })
 }
 
-/// One function: the object holds at most one of the function keys, plus `filter` and `weight`.
-fn parse_func(o: &serde_json::Map<String, J>, top_level: bool) -> EsResult<Option<Func>> {
-    let mut kind = None;
-    let mut set = |k: FuncKind, name: &str| -> EsResult<()> {
-        if kind.is_some() {
-            return Err(bad(format!(
-                "failed to parse [function_score] query. already found function, now encountering [{name}]. use [functions] array if you want to define several functions."
-            )));
+fn no_constant(list: &str, name: &str) -> EsError {
+    EsError::illegal(format!(
+        "No enum constant org.elasticsearch.common.lucene.search.function.{list}.{name}"
+    ))
+}
+
+/// A value as the text it is in the request.
+fn text(v: &J) -> Option<String> {
+    match v {
+        J::String(s) => Some(s.clone()),
+        J::Number(_) | J::Bool(_) => Some(v.to_string()),
+        _ => None,
+    }
+}
+
+/// The options of a function, each with its last value (a list gives the values in it).
+struct Options<'a>(Vec<(&'a str, &'a J)>);
+
+impl<'a> Options<'a> {
+    fn of(name: &str, v: &'a serde_json::Map<String, J>, known: &[&str]) -> EsResult<Options<'a>> {
+        let mut all = Vec::new();
+        for (k, v) in v {
+            if !known.contains(&k.as_str()) {
+                return Err(bad(format!("{name} query does not support [{k}]")));
+            }
+            let last = match v {
+                J::Array(a) => a.last(),
+                v => Some(v),
+            };
+            all.extend(last.filter(|v| !v.is_null()).map(|v| (k.as_str(), v)));
         }
-        kind = Some(k);
-        Ok(())
+        Ok(Options(all))
+    }
+
+    fn get(&self, k: &str) -> Option<&'a J> {
+        self.0.iter().find(|x| x.0 == k).map(|x| x.1)
+    }
+
+    fn double(&self, k: &str) -> EsResult<Option<f64>> {
+        self.get(k).map(|v| number(v, k)).transpose()
+    }
+}
+
+fn field_value(o: &serde_json::Map<String, J>) -> EsResult<FuncKind> {
+    let o = Options::of("field_value_factor", o, &["field", "factor", "modifier", "missing"])?;
+    let modifier = o.get("modifier").and_then(text).map(|m| m.to_uppercase());
+    let modifier = match modifier.as_deref() {
+        None | Some("NONE") => Modifier::None,
+        Some("LOG") => Modifier::Log,
+        Some("LOG1P") => Modifier::Log1p,
+        Some("LOG2P") => Modifier::Log2p,
+        Some("LN") => Modifier::Ln,
+        Some("LN1P") => Modifier::Ln1p,
+        Some("LN2P") => Modifier::Ln2p,
+        Some("SQUARE") => Modifier::Square,
+        Some("SQRT") => Modifier::Sqrt,
+        Some("RECIPROCAL") => Modifier::Reciprocal,
+        Some(other) => return Err(no_constant("FieldValueFactorFunction.Modifier", other)),
     };
-    for (k, v) in o {
-        match k.as_str() {
-            "field_value_factor" => {
-                let field = v
-                    .get("field")
-                    .and_then(|x| x.as_str())
-                    .ok_or_else(|| bad("[field_value_factor] required field 'field' missing"))?
-                    .to_string();
-                let modifier = v.get("modifier").and_then(J::as_str).map(str::to_lowercase);
-                let modifier = match modifier.as_deref() {
-                    None | Some("none") => Modifier::None,
-                    Some("log") => Modifier::Log,
-                    Some("log1p") => Modifier::Log1p,
-                    Some("log2p") => Modifier::Log2p,
-                    Some("ln") => Modifier::Ln,
-                    Some("ln1p") => Modifier::Ln1p,
-                    Some("ln2p") => Modifier::Ln2p,
-                    Some("square") => Modifier::Square,
-                    Some("sqrt") => Modifier::Sqrt,
-                    Some("reciprocal") => Modifier::Reciprocal,
-                    Some(other) => return Err(EsError::illegal(format!("Illegal modifier [{other}]"))),
-                };
-                let double = |k: &str| v.get(k).map(|x| number(x, k)).transpose();
-                set(
-                    FuncKind::FieldValue {
-                        field,
-                        factor: double("factor")?.unwrap_or(1.0) as f32 as f64,
-                        modifier,
-                        missing: double("missing")?,
-                    },
-                    k,
-                )?;
+    Ok(FuncKind::FieldValue {
+        factor: o.double("factor")?.unwrap_or(1.0) as f32 as f64,
+        modifier,
+        missing: o.double("missing")?,
+        field: o
+            .get("field")
+            .and_then(text)
+            .ok_or_else(|| bad("[field_value_factor] required field 'field' missing"))?,
+    })
+}
+
+fn random(o: &serde_json::Map<String, J>) -> EsResult<FuncKind> {
+    let o = Options::of("random_score", o, &["seed", "field"])?;
+    let seed = match o.get("seed") {
+        None => None,
+        Some(J::String(s)) => Some(crate::util::murmur3_x86_32(s.as_bytes(), 0) as u32),
+        Some(J::Number(n)) => match n.as_i64() {
+            Some(n) => Some(n as u32),
+            None => {
+                let why = "random_score seed must be an int, long or string, not 'VALUE_NUMBER'";
+                return Err(bad(why));
             }
-            "script_score" => {
-                let script = v.get("script").ok_or_else(|| bad("[script_score] requires [script]"))?;
-                set(FuncKind::Script(RowScript::of_query(script, &context::SCORES)?), k)?;
-            }
-            "random_score" => {
-                let seed = match v.get("seed") {
-                    Some(J::Number(n)) => n.as_i64().unwrap_or(0) as u32,
-                    Some(J::String(s)) => crate::util::murmur3_x86_32(s.as_bytes(), 0) as u32,
-                    // no seed: a different order on every request
-                    _ => crate::util::now_ms() as u32,
-                };
-                let field = v.get("field").and_then(|f| f.as_str()).map(String::from);
-                set(FuncKind::Random { seed, field }, k)?;
-            }
-            "gauss" | "exp" | "linear" => {
-                let shape = match k.as_str() {
-                    "gauss" => Shape::Gauss,
-                    "exp" => Shape::Exp,
-                    _ => Shape::Linear,
-                };
-                let spec = v.as_object().ok_or_else(|| bad(format!("[{k}] malformed")))?;
-                let (field, params) = spec
-                    .iter()
-                    .find(|(name, _)| name.as_str() != "multi_value_mode")
-                    .ok_or_else(|| bad(format!("[{k}] requires a field")))?;
-                let scale = params
-                    .get("scale")
-                    .cloned()
-                    .ok_or_else(|| bad(format!("[{k}] requires [scale]")))?;
-                let decay = params
-                    .get("decay")
-                    .map(|d| number(d, "decay"))
-                    .transpose()?
-                    .unwrap_or(0.5);
-                let mode = match spec.get("multi_value_mode") {
-                    None => DecayMode::Min,
-                    Some(m) => match m.as_str().map(|s| s.to_ascii_lowercase()).as_deref() {
-                        Some("min") => DecayMode::Min,
-                        Some("max") => DecayMode::Max,
-                        Some("avg") => DecayMode::Avg,
-                        Some("sum") => DecayMode::Sum,
-                        Some("median") => DecayMode::Median,
-                        _ => {
-                            return Err(EsError::illegal(format!(
-                                "Illegal sort mode: {}",
-                                m.as_str().map(String::from).unwrap_or_else(|| m.to_string())
-                            )))
-                        }
-                    },
-                };
-                if !(decay > 0.0 && decay < 1.0) {
-                    return Err(EsError::illegal("decay must be in the range (0..1)"));
-                }
-                set(
-                    FuncKind::Decay {
-                        shape,
-                        field: field.clone(),
-                        origin: params.get("origin").cloned(),
-                        scale,
-                        offset: params.get("offset").cloned(),
-                        decay,
-                        mode,
-                    },
-                    k,
-                )?;
-            }
-            "filter" | "weight" => {}
-            _ if top_level => {}
-            other => {
-                return Err(bad(format!(
-                    "failed to parse [function_score] query. unknown function [{other}]"
-                )))
-            }
+        },
+        Some(v) => {
+            return Err(bad(format!(
+                "random_score seed must be an int/long or string, not '{}'",
+                crate::vectors::token_name(v)
+            )))
         }
+    };
+    Ok(FuncKind::Random {
+        // (without one: a different order on every request)
+        seed: seed.unwrap_or_else(|| crate::util::now_ms() as u32),
+        field: o.get("field").and_then(text).filter(|_| seed.is_some()),
+    })
+}
+
+fn decay(shape: Shape, o: &serde_json::Map<String, J>) -> EsResult<FuncKind> {
+    let (mut mode, mut of) = (DecayMode::Min, None);
+    for (k, v) in o {
+        match v {
+            J::Object(params) => of = Some((k, params)),
+            J::String(_) | J::Number(_) | J::Bool(_) if k == "multi_value_mode" => {
+                let name = text(v).unwrap_or_default();
+                mode = match name.to_ascii_lowercase().as_str() {
+                    "min" => DecayMode::Min,
+                    "max" => DecayMode::Max,
+                    "avg" => DecayMode::Avg,
+                    "sum" => DecayMode::Sum,
+                    "median" => DecayMode::Median,
+                    _ => return Err(EsError::illegal(format!("Illegal sort mode: {name}"))),
+                }
+            }
+            _ => return Err(bad(MALFORMED)),
+        }
+    }
+    let (field, params) = of.ok_or_else(|| bad(MALFORMED))?;
+    Ok(FuncKind::Decay {
+        shape,
+        field: field.clone(),
+        params: params.clone(),
+        mode,
+    })
+}
+
+const MALFORMED: &str = "malformed score function score parameters.";
+
+/// One function: the object holds at most one of the function keys, plus `filter` and `weight`. `top_level`: the query
+/// itself, where a weight is a function of its own.
+fn parse_func(o: &serde_json::Map<String, J>, top_level: bool) -> EsResult<Option<Func>> {
+    let mut kind: Option<(FuncKind, &str)> = None;
+    let twice = |was: &str, now: &str| {
+        bad(match top_level {
+            true => format!(
+                "failed to parse [function_score] query. already found function [{was}], now encountering [{now}]. use [functions] array if you want to define several functions."
+            ),
+            false => format!(
+                "failed to parse function_score functions. already found [{was}], now encountering [{now}]."
+            ),
+        })
+    };
+    let mut weighed = false;
+    for (k, v) in o {
+        let k = k.as_str();
+        match k {
+            "weight" => {
+                if let (true, Some((_, was))) = (top_level, &kind) {
+                    return Err(twice(was, k));
+                }
+                weighed = true;
+                continue;
+            }
+            "filter" if !top_level => continue,
+            "field_value_factor" | "script_score" | "random_score" | "gauss" | "exp" | "linear" => {}
+            _ if top_level => continue,
+            _ => return Err(no_field(k)),
+        }
+        let J::Object(of) = v else {
+            return Err(no_field(k));
+        };
+        match &kind {
+            Some((_, was)) => return Err(twice(was, k)),
+            None if top_level && weighed => return Err(twice("weight", k)),
+            None => {}
+        }
+        let it = match k {
+            "field_value_factor" => field_value(of)?,
+            "random_score" => random(of)?,
+            "gauss" => decay(Shape::Gauss, of)?,
+            "exp" => decay(Shape::Exp, of)?,
+            "linear" => decay(Shape::Linear, of)?,
+            _ => {
+                if let Some(k) = of.keys().find(|k| *k != "script") {
+                    return Err(bad(format!("script_score query does not support [{k}]")));
+                }
+                let script = of.get("script");
+                let script = script.ok_or_else(|| bad("script_score requires 'script' field"))?;
+                FuncKind::Script(RowScript::of_query(script, &context::SCORES)?)
+            }
+        };
+        kind = Some((it, k));
     }
     let weight = match o.get("weight") {
         None => None,
@@ -301,7 +369,7 @@ fn parse_func(o: &serde_json::Map<String, J>, top_level: bool) -> EsResult<Optio
         _ => None,
     };
     Ok(match (kind, weight) {
-        (Some(kind), weight) => Some(Func { filter, weight, kind }),
+        (Some((kind, _)), weight) => Some(Func { filter, weight, kind }),
         (None, Some(w)) => Some(Func {
             filter,
             weight: Some(w),
@@ -316,56 +384,59 @@ fn parse_func(o: &serde_json::Map<String, J>, top_level: bool) -> EsResult<Optio
     })
 }
 
+fn no_field(k: &str) -> EsError {
+    bad(format!(
+        "failed to parse [function_score] query. field [{k}] is not supported"
+    ))
+}
+
 impl FunctionScore {
     pub fn parse(body: &J) -> EsResult<FunctionScore> {
         let o = body
             .as_object()
             .ok_or_else(|| bad("[function_score] query malformed"))?;
-        for k in o.keys() {
-            if !matches!(
-                k.as_str(),
-                "query"
-                    | "functions"
-                    | "score_mode"
-                    | "boost_mode"
-                    | "max_boost"
-                    | "min_score"
-                    | "boost"
-                    | "_name"
-                    | "weight"
-                    | "field_value_factor"
-                    | "script_score"
-                    | "random_score"
-                    | "gauss"
-                    | "exp"
-                    | "linear"
-            ) {
+        // (the first of what gives the functions: a list, or one of them)
+        let mut given: Option<&str> = None;
+        for k in o.keys().map(String::as_str) {
+            match k {
+                "query" | "score_mode" | "boost_mode" | "max_boost" | "min_score" | "boost" | "_name" => continue,
+                "functions" | "weight" | "field_value_factor" | "script_score" | "random_score" | "gauss" | "exp"
+                | "linear" => {}
+                _ => return Err(no_field(k)),
+            }
+            let Some(was) = given.replace(k) else { continue };
+            if (was == "functions") != (k == "functions") {
+                let name = |k: &str| match k {
+                    "functions" => "[functions] array".to_string(),
+                    k => format!("[{k}]"),
+                };
+                let now = format!("[{k}]");
                 return Err(bad(format!(
-                    "failed to parse [function_score] query. unknown field [{k}]"
+                    "failed to parse [function_score] query. [you can either define [functions] array or a single function, not both. already found {}, now encountering {now}.]",
+                    name(was)
                 )));
             }
         }
-        let mut functions = Vec::new();
-        let single = parse_func(o, true)?;
-        match (o.get("functions"), single) {
-            (Some(_), Some(f)) if !matches!(f.kind, FuncKind::Weight) => {
-                return Err(bad(
-                    "failed to parse [function_score] query. already found a function, now encountering [functions].",
-                ))
-            }
-            (Some(J::Array(a)), top) => {
+        let mut functions: Vec<Func> = Vec::new();
+        match o.get("functions") {
+            Some(J::Array(a)) => {
                 for f in a {
                     let fo = f
                         .as_object()
                         .ok_or_else(|| bad("[functions] entries must be objects"))?;
                     functions.extend(parse_func(fo, false)?);
                 }
-                // a top-level weight next to `functions` is one more function
-                functions.extend(top);
             }
-            (Some(_), _) => return Err(bad("[functions] must be an array")),
-            (None, Some(f)) => functions.push(f),
-            (None, None) => {}
+            Some(_) => return Err(no_field("functions")),
+            None => functions.extend(parse_func(o, true)?),
+        }
+        let mut score_mode = parse_mode(o.get("score_mode"), Mode::Multiply, false)?;
+        // (one function for all documents: there is nothing to combine, nor to divide by its weight)
+        if let [one] = &mut functions[..] {
+            if matches!(one.filter, None | Some(Q::MatchAll(_))) {
+                one.filter = None;
+                score_mode = Mode::First;
+            }
         }
         let number = |k: &str| crate::query::float_option("function_score", body, k);
         Ok(FunctionScore {
@@ -374,13 +445,157 @@ impl FunctionScore {
                 None => Q::MatchAll(1.0),
             },
             functions: functions.into(),
-            score_mode: parse_mode(o.get("score_mode"), "score_mode", Mode::Multiply, false)?,
-            boost_mode: parse_mode(o.get("boost_mode"), "boost_mode", Mode::Multiply, true)?,
+            score_mode,
+            boost_mode: parse_mode(o.get("boost_mode"), Mode::Multiply, true)?,
             max_boost: number("max_boost")?.unwrap_or(f32::MAX),
             min_score: number("min_score")?,
             boost: crate::query::valid_boost(number("boost")?.unwrap_or(1.0), "function_score")?,
         })
     }
+
+    /// Refuses a function that cannot be made in this index, whatever its documents are.
+    pub fn check(&self, ctx: &ShardCtx<'_>) -> EsResult<()> {
+        for f in self.functions.iter() {
+            crate::util::paced(1);
+            match &f.kind {
+                FuncKind::FieldValue { field, missing, .. } => valued(ctx, field, *missing).map(drop)?,
+                FuncKind::Decay {
+                    shape, field, params, ..
+                } => Fall::of(ctx, *shape, field, params).map(drop)?,
+                FuncKind::Random { field: Some(f), .. } => {
+                    let known = ctx.mapping.get(f).is_some() || ctx.runtime_field(f).is_some();
+                    if !known && !ctx.mapping.fields.is_empty() {
+                        return Err(no_query(EsError::illegal(format!(
+                            "Field [{f}] is not mapped on [[{}/{}]] and cannot be used as a source of random numbers.",
+                            ctx.index.name, ctx.index.uuid
+                        ))));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The field a `field_value_factor` reads; `None`: it is not mapped, and each document has the value `missing`.
+fn valued<'a>(ctx: &'a ShardCtx<'_>, field: &str, missing: Option<f64>) -> EsResult<Option<&'a FieldDef>> {
+    match ctx.mapping.get(field) {
+        Some(fd) if fd.ty.is_numeric() => Ok(Some(fd)),
+        Some(fd) => Err(no_query(EsError::illegal(format!(
+            "Field [{field}] is of type [{}], but only numeric types are supported.",
+            fd.ty.name()
+        )))),
+        None if ctx.runtime_field(field).is_some() => Err(no_runtime("field_value_factor", field)),
+        None if missing.is_some() => Ok(None),
+        None => Err(no_query(EsError::new(
+            400,
+            "exception",
+            format!("Unable to find a field mapper for field [{field}]. No 'missing' value defined."),
+        ))),
+    }
+}
+
+fn no_runtime(function: &str, field: &str) -> EsError {
+    EsError::unsupported(format!("[{function}] over the runtime field [{field}]"))
+}
+
+/// A decay function in an index: where its values fall from, and how.
+struct Fall {
+    from: From,
+    offset: f64,
+    curve: Curve,
+}
+
+enum From {
+    Number(f64),
+    Point((f64, f64)),
+}
+
+impl Fall {
+    fn of(ctx: &ShardCtx<'_>, shape: Shape, field: &str, params: &serde_json::Map<String, J>) -> EsResult<Fall> {
+        let Some(fd) = ctx.mapping.get(field) else {
+            return Err(match ctx.runtime_field(field) {
+                Some(_) => no_runtime("decay", field),
+                None => bad(format!("unknown field [{field}]")),
+            });
+        };
+        Fall::over(fd, shape, params).map_err(no_query)
+    }
+
+    fn over(fd: &FieldDef, shape: Shape, params: &serde_json::Map<String, J>) -> EsResult<Fall> {
+        let unset = |why: &str| EsError::new(400, "parse_exception", why);
+        let known = ["origin", "scale", "offset", "decay"];
+        let get = |k: &str| params.get(k).filter(|v| !v.is_null());
+        let options = || {
+            if let Some(k) = params.keys().find(|k| !known.contains(&k.as_str())) {
+                return Err(unset(&format!("parameter [{k}] not supported!")));
+            }
+            get("decay").map_or(Ok(0.5), |d| number(d, "decay"))
+        };
+        let (from, scale, offset, decay) = match &fd.ty {
+            FType::GeoPoint => {
+                let decay = options()?;
+                let of = |k: &str| get(k).map(far).transpose();
+                let from = match get("origin") {
+                    Some(o) => {
+                        crate::geo::parse_point(o).ok_or_else(|| unset("failed to parse [origin] as a geo point"))?
+                    }
+                    None => (0.0, 0.0),
+                };
+                let scale = of("scale")?.ok_or_else(|| unset("[origin] and [scale] must be set for geo fields."))?;
+                (From::Point(from), scale, of("offset")?, decay)
+            }
+            FType::Date { format } => {
+                let decay = options()?;
+                let of = |k: &str| get(k).map(|v| time(v, k)).transpose();
+                let mut opts = crate::datemath::DateOpts::new(Some(format), None).map_err(EsError::illegal)?;
+                opts.texts = true;
+                let from = match get("origin") {
+                    Some(o) => crate::datemath::resolve(o, false, &opts).map_err(|e| unset(&e))?,
+                    None => opts.now,
+                };
+                let scale = of("scale")?.ok_or_else(|| unset("[scale] must be set for date fields."))?;
+                (From::Number(from as f64), scale, of("offset")?, decay)
+            }
+            t if t.is_numeric() => {
+                let decay = options()?;
+                let of = |k: &str| get(k).map(|v| number(v, k)).transpose();
+                let (Some(from), Some(scale)) = (of("origin")?, of("scale")?) else {
+                    let why = "both [scale] and [origin] must be set for numeric fields.";
+                    return Err(unset(why));
+                };
+                (From::Number(from), scale, of("offset")?, decay)
+            }
+            t => {
+                return Err(EsError::illegal(format!(
+                    "field [{}] is of type [{}], but only numeric types are supported.",
+                    fd.path,
+                    t.name()
+                )))
+            }
+        };
+        Ok(Fall {
+            from,
+            curve: Curve::checked(shape, scale, decay)?,
+            offset: offset_ok(offset.unwrap_or(0.0))?,
+        })
+    }
+}
+
+/// A length of time of a decay function in milliseconds.
+fn time(v: &J, what: &str) -> EsResult<f64> {
+    let given = text(v).unwrap_or_default();
+    // (a sign before a length is read, and refused as the number it makes)
+    let (sign, length) = match given.strip_prefix('-') {
+        Some(rest) => (-1.0, J::from(rest)),
+        None => (1.0, v.clone()),
+    };
+    duration_ms(&length, what).map(|ms| sign * ms).map_err(|_| {
+        EsError::illegal(format!(
+            "failed to parse setting [DecayFunctionParser.{what}] with value [{given}] as a time value: unit is missing or unrecognized"
+        ))
+    })
 }
 
 /// A function bound to the columns of one segment.
@@ -414,8 +629,6 @@ enum Bound<'a> {
         /// no row has more than one point
         single: bool,
     },
-    /// the field is not mapped: the function is neutral
-    Neutral,
 }
 
 /// A decay curve with its constant precomputed from `scale` and `decay`.
@@ -440,9 +653,11 @@ impl Curve {
     /// A curve for a user's `scale`: it must be a finite number above 0, or every score would be NaN.
     fn checked(shape: Shape, scale: f64, decay: f64) -> EsResult<Curve> {
         if !(scale.is_finite() && scale > 0.0) {
-            return Err(EsError::illegal(format!(
-                "[scale] must be greater than 0, got [{scale}]"
-            )));
+            return Err(EsError::illegal("function_score : scale must be > 0.0."));
+        }
+        if !(decay > 0.0 && decay < 1.0) {
+            let why = "function_score : decay must be in the range [0..1].";
+            return Err(EsError::illegal(why));
         }
         Ok(Curve::new(shape, scale, decay))
     }
@@ -459,9 +674,7 @@ impl Curve {
 /// A decay `offset` must be a finite number of at least 0.
 fn offset_ok(offset: f64) -> EsResult<f64> {
     if !(offset.is_finite() && offset >= 0.0) {
-        return Err(EsError::illegal(format!(
-            "[offset] must be greater than or equal to 0, got [{offset}]"
-        )));
+        return Err(EsError::illegal("function_score : offset must be > 0.0"));
     }
     Ok(offset)
 }
@@ -476,15 +689,28 @@ fn duration_ms(v: &J, what: &str) -> EsResult<f64> {
         .ok_or_else(|| EsError::illegal(format!("failed to parse [{what}] as a time value: [{v}]")))
 }
 
+/// A number of a request, also given as a text.
 fn number(v: &J, what: &str) -> EsResult<f64> {
-    v.as_f64()
-        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-        .ok_or_else(|| EsError::illegal(format!("[{what}] must be a number, got [{v}]")))
+    match v {
+        J::Number(n) => Ok(n.as_f64().unwrap_or(f64::NAN)),
+        J::String(s) => crate::util_fmt::parse_java_double(s).ok_or_else(|| no_number(s)),
+        // (the error of a value of another kind)
+        v => crate::query::float_option("function_score", &serde_json::json!({ what: v }), what)
+            .map(|x| f64::from(x.unwrap_or(f32::NAN))),
+    }
+}
+
+fn no_number(s: &str) -> EsError {
+    EsError::new(400, "number_format_exception", format!("For input string: \"{s}\""))
 }
 
 fn meters(v: &J, what: &str) -> EsResult<f64> {
     crate::geo::parse_distance(v)
         .ok_or_else(|| EsError::illegal(format!("failed to parse [{what}] as a distance: [{v}]")))
+}
+
+fn far(v: &J) -> EsResult<f64> {
+    crate::geo::parse_distance(v).ok_or_else(|| no_number(&text(v).unwrap_or_default()))
 }
 
 fn bind<'a>(f: &'a Func, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Bound<'a>> {
@@ -495,107 +721,46 @@ fn bind<'a>(f: &'a Func, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Bound<'a
             factor,
             modifier,
             missing,
-        } => match ctx.mapping.get(field) {
-            Some(fd) if fd.ty.is_numeric() => Bound::Field {
-                dv: st.seg.dv(fd.col)?,
-                field,
-                factor: *factor,
-                modifier: *modifier,
-                missing: *missing,
+        } => Bound::Field {
+            dv: match valued(ctx, field, *missing)? {
+                Some(fd) => st.seg.dv(fd.col)?,
+                None => Arc::new(Dv::Missing),
             },
-            Some(fd) => {
-                return Err(EsError::illegal(format!(
-                    "Field [{field}] is of type [{}], but only numeric types are supported.",
-                    fd.ty.name()
-                )))
-            }
-            None => match missing {
-                Some(_) => Bound::Field {
-                    dv: Arc::new(Dv::Missing),
-                    field,
-                    factor: *factor,
-                    modifier: *modifier,
-                    missing: *missing,
-                },
-                None => {
-                    return Err(EsError::illegal(format!(
-                        "Unable to find a field mapper for field [{field}]. No 'missing' value defined."
-                    )))
-                }
-            },
+            field,
+            factor: *factor,
+            modifier: *modifier,
+            missing: *missing,
         },
         FuncKind::Script(s) => Bound::Script(s.bind(ctx, st)?),
         FuncKind::Random { seed, .. } => Bound::Random(*seed),
         FuncKind::Decay {
             shape,
             field,
-            origin,
-            scale,
-            offset,
-            decay,
+            params,
             mode,
-        } => match ctx.mapping.get(field) {
-            None => Bound::Neutral,
-            Some(fd) => match &fd.ty {
-                FType::GeoPoint => {
-                    let origin = origin
-                        .as_ref()
-                        .and_then(crate::geo::parse_point)
-                        .ok_or_else(|| EsError::illegal("[origin] must be set for geo fields."))?;
-                    Bound::DecayGeo {
-                        pts: crate::index::GeoPts::open(&st.seg, fd.col)?,
-                        origin,
-                        offset: offset_ok(offset.as_ref().map(|o| meters(o, "offset")).transpose()?.unwrap_or(0.0))?,
-                        curve: Curve::checked(*shape, meters(scale, "scale")?, *decay)?,
-                        mode: *mode,
-                        single: !st.seg.multi.contains_key(&fd.col) && !st.seg.multi.contains_key(&(fd.col + 1)),
-                    }
-                }
-                FType::Date { format } => {
-                    let mut opts = crate::datemath::DateOpts::new(Some(format), None).map_err(EsError::illegal)?;
-                    opts.texts = true;
-                    let origin = match origin {
-                        Some(o) => crate::datemath::resolve(o, false, &opts)
-                            .map_err(|e| EsError::new(400, "parse_exception", e))?
-                            as f64,
-                        None => opts.now as f64,
-                    };
-                    Bound::DecayNum {
-                        dv: st.seg.dv(fd.col)?,
-                        multi: st.seg.multi.get(&fd.col).cloned(),
-                        mode: *mode,
-                        origin,
-                        offset: offset_ok(
-                            offset
-                                .as_ref()
-                                .map(|o| duration_ms(o, "offset"))
-                                .transpose()?
-                                .unwrap_or(0.0),
-                        )?,
-                        curve: Curve::checked(*shape, duration_ms(scale, "scale")?, *decay)?,
-                    }
-                }
-                t if t.is_numeric() => {
-                    let origin = origin
-                        .as_ref()
-                        .ok_or_else(|| EsError::illegal("[origin] must be set for numeric fields."))?;
-                    Bound::DecayNum {
-                        dv: st.seg.dv(fd.col)?,
-                        multi: st.seg.multi.get(&fd.col).cloned(),
-                        mode: *mode,
-                        origin: number(origin, "origin")?,
-                        offset: offset_ok(offset.as_ref().map(|o| number(o, "offset")).transpose()?.unwrap_or(0.0))?,
-                        curve: Curve::checked(*shape, number(scale, "scale")?, *decay)?,
-                    }
-                }
-                t => {
-                    return Err(EsError::illegal(format!(
-                        "field [{field}] is of type [{}], but only numeric, date and geo_point types are supported.",
-                        t.name()
-                    )))
-                }
-            },
-        },
+        } => {
+            let Fall { from, offset, curve } = Fall::of(ctx, *shape, field, params)?;
+            let fd = ctx.mapping.get(field);
+            let fd = fd.ok_or_else(|| bad(format!("unknown field [{field}]")))?;
+            match from {
+                From::Point(origin) => Bound::DecayGeo {
+                    pts: crate::index::GeoPts::open(&st.seg, fd.col)?,
+                    origin,
+                    offset,
+                    curve,
+                    mode: *mode,
+                    single: !st.seg.multi.contains_key(&fd.col) && !st.seg.multi.contains_key(&(fd.col + 1)),
+                },
+                From::Number(origin) => Bound::DecayNum {
+                    dv: st.seg.dv(fd.col)?,
+                    multi: st.seg.multi.get(&fd.col).cloned(),
+                    mode: *mode,
+                    origin,
+                    offset,
+                    curve,
+                },
+            }
+        }
     })
 }
 
@@ -663,7 +828,7 @@ impl Bound<'_> {
     /// `quick`: the value of a script computed ahead for the row (see [`crate::script::Fast::eval_many`]).
     fn value(&self, st: &SegState, row: u32, query_score: f32, quick: Option<f64>) -> EsResult<f64> {
         Ok(match self {
-            Bound::Weight | Bound::Neutral => 1.0,
+            Bound::Weight => 1.0,
             Bound::Field {
                 dv,
                 field,
@@ -764,6 +929,10 @@ fn combine(mode: Mode, a: f64, b: f64) -> f64 {
 
 pub fn eval_function_score(ctx: &ShardCtx<'_>, fs: &FunctionScore, st: &SegState, need: bool) -> EsResult<Res> {
     let mut base = ctx.eval(&fs.query, st, true)?;
+    // (what finds nothing has no functions, whatever they are)
+    if matches!(fs.query, Q::MatchNone) || ctx.elsewhere(&fs.query) {
+        return Ok(base);
+    }
     // (the boost is that of the query: what the functions give is not multiplied by it)
     if fs.boost != 1.0 && (need || fs.min_score.is_some()) {
         let mut scores = base.scores.take().unwrap_or_else(|| vec![1.0; st.seg.rows as usize]);
@@ -836,7 +1005,7 @@ pub fn eval_function_score(ctx: &ShardCtx<'_>, fs: &FunctionScore, st: &SegState
             crate::util::paced(bound.len());
             let qs = base.scores.as_ref().map_or(1.0, |s| s[row as usize]);
             // values of the functions whose filter admits the row, combined by score_mode
-            let (mut acc, mut weights, mut n) = (None::<f64>, 0f64, 0usize);
+            let (mut acc, mut weights) = (None::<f64>, 0f64);
             for (i, (filter, weight, b)) in bound.iter().enumerate() {
                 if filter.as_ref().is_some_and(|f| !f.contains(row)) {
                     continue;
@@ -845,10 +1014,8 @@ pub fn eval_function_score(ctx: &ShardCtx<'_>, fs: &FunctionScore, st: &SegState
                 let (values, taken) = &mut pre[i];
                 let v = b.value(st, row, qs, values.get(*taken).copied())?;
                 *taken += 1;
-                n += 1;
                 weights += w;
                 acc = Some(match (acc, fs.score_mode) {
-                    (None, Mode::Avg) => v * w,
                     (None, _) => v * w,
                     (Some(a), Mode::First) => a,
                     (Some(a), Mode::Avg) => a + v * w,
@@ -860,7 +1027,9 @@ pub fn eval_function_score(ctx: &ShardCtx<'_>, fs: &FunctionScore, st: &SegState
             }
             let factor = match (acc, fs.score_mode) {
                 (None, _) => 1.0,
-                (Some(a), Mode::Avg) if n > 0 && weights != 0.0 => a / weights,
+                // (functions without any weight change nothing)
+                (Some(_), Mode::Avg | Mode::Sum) if weights == 0.0 => 1.0,
+                (Some(a), Mode::Avg) => a / weights,
                 (Some(a), _) => a,
             };
             let factor = combine(Mode::Min, factor, fs.max_boost as f64);
@@ -918,6 +1087,7 @@ fn arithmetic_only(
         // (a script is opened for each call: see `SegScript::on`)
         let most = if matches!(one, Bound::Script(_)) { PART } else { 512 };
         for (i, out) in out.chunks_mut(most).enumerate() {
+            crate::util::in_time();
             let from = p * PART + i * most;
             let within = from as u32..(from + out.len()) as u32;
             let some: Vec<u32> = match whole {
@@ -961,11 +1131,7 @@ fn arithmetic_only(
                 _ => return None,
             };
             let score = |v: f64, qs: f64| -> Option<f32> {
-                // one function: score_mode combines nothing (`avg` divides by its own weight)
-                let factor = match fs.score_mode {
-                    Mode::Avg if w != 0.0 => v * w / w,
-                    _ => v * w,
-                };
+                let factor = v * w;
                 // (the general loop tells what is wrong with a value or a score)
                 if v < 0.0 || factor.is_nan() {
                     return None;
@@ -1035,12 +1201,7 @@ fn geo_decay_only(
         } else {
             1.0
         };
-        // one function: score_mode combines nothing (`avg` divides by its own weight)
-        let factor = match fs.score_mode {
-            Mode::Avg if w != 0.0 => v * w / w,
-            _ => v * w,
-        }
-        .min(fs.max_boost as f64);
+        let factor = (v * w).min(fs.max_boost as f64);
         combine(fs.boost_mode, qs as f64, factor) as f32
     };
     let mut scores = vec![0f32; rows];
@@ -1050,6 +1211,7 @@ fn geo_decay_only(
     let sound = |out: &[f32]| out.iter().fold(true, |ok, s| ok & (*s >= 0.0));
     let all = scores.par_chunks_mut(PART).enumerate().map(|(p, out)| {
         mode.run(|| {
+            crate::util::in_time();
             let from = p * PART;
             if whole {
                 for (i, s) in out.iter_mut().enumerate() {
@@ -1199,6 +1361,9 @@ pub fn eval_script_filter(ctx: &ShardCtx<'_>, script: &Arc<RowScript>, st: &SegS
     Ok(docs)
 }
 
+/// After how many rows a loop over them looks at the clock.
+const LOOK: u32 = 4096;
+
 /// `distance_feature`: documents that have the field, scored `boost * pivot / (pivot + distance)`.
 pub fn eval_distance_feature(
     ctx: &ShardCtx<'_>,
@@ -1233,6 +1398,9 @@ pub fn eval_distance_feature(
             let dv = st.seg.dv(fd.col)?;
             let multi = st.seg.multi.get(&fd.col);
             for row in 0..rows {
+                if row % LOOK == 0 {
+                    crate::util::in_time();
+                }
                 if let (true, Some(v)) = (st.live(row), dv.f64(row as usize)) {
                     // (the nearest value of the document)
                     let mut near = (v - o).abs();
@@ -1261,6 +1429,9 @@ pub fn eval_distance_feature(
                 .ok_or_else(|| EsError::illegal("[pivot] must be greater than 0"))?;
             let pts = crate::index::GeoPts::open(&st.seg, fd.col)?;
             for row in 0..rows {
+                if row % LOOK == 0 {
+                    crate::util::in_time();
+                }
                 if !st.live(row) {
                     continue;
                 }
@@ -1406,6 +1577,7 @@ pub fn eval_terms_set(
     let mut scores = need.then(|| vec![0f64; rows]);
     let mut any = RoaringBitmap::new();
     for t in terms {
+        crate::util::in_time();
         let q = Q::Term {
             field: field.to_string(),
             value: t.clone(),
@@ -1511,6 +1683,7 @@ mod tests {
         assert!(Curve::checked(Shape::Gauss, 0.0, 0.5).is_err());
         assert!(Curve::checked(Shape::Linear, f64::NAN, 0.5).is_err());
         assert!(Curve::checked(Shape::Exp, 2.0, 0.5).is_ok());
+        assert!(Curve::checked(Shape::Exp, 2.0, 1.5).is_err());
         assert!(offset_ok(-1.0).is_err());
         assert_eq!(DecayMode::Median.pick(&mut []), f64::INFINITY);
     }
@@ -1523,10 +1696,10 @@ mod tests {
         .unwrap();
         assert_eq!(
             (fs.functions.len(), fs.boost_mode, fs.score_mode),
-            (1, Mode::Sum, Mode::Multiply)
+            (1, Mode::Sum, Mode::First)
         );
-        let fs = FunctionScore::parse(&json!({"functions": [{"weight": 2}, {"filter": {"term": {"k": "a"}}, "random_score": {"seed": 1}}], "weight": 3, "score_mode": "first"})).unwrap();
-        assert_eq!(fs.functions.len(), 3);
+        let fs = FunctionScore::parse(&json!({"functions": [{"weight": 2}, {"filter": {"term": {"k": "a"}}, "random_score": {"seed": 1}}], "score_mode": "first"})).unwrap();
+        assert_eq!(fs.functions.len(), 2);
         assert!(FunctionScore::parse(&json!({"functions": [{}]})).is_err());
         assert!(FunctionScore::parse(&json!({"functions": [{"bogus": {}}]})).is_err());
         assert!(FunctionScore::parse(
@@ -1534,7 +1707,6 @@ mod tests {
         )
         .is_err());
         assert!(FunctionScore::parse(&json!({"boost_mode": "first"})).is_err());
-        assert!(FunctionScore::parse(&json!({"gauss": {"n": {"origin": 0, "scale": 1, "decay": 1.5}}})).is_err());
         assert!(FunctionScore::parse(&json!({"nope": 1})).is_err());
     }
 }

@@ -9797,17 +9797,8 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                 if acc[0] == f64::NEG_INFINITY {
                     json!({})
                 } else {
-                    let (pos_left, pos_right, neg_left, neg_right) = (acc[2], acc[3], acc[4], acc[5]);
                     // the box may cross the date line when that makes it narrower
-                    let (left, right) = if pos_left.is_infinite() {
-                        (neg_left, neg_right)
-                    } else if neg_left.is_infinite() {
-                        (pos_left, pos_right)
-                    } else if *wrap && (pos_right - neg_left) > (180.0 - pos_left) + (neg_right + 180.0) {
-                        (pos_left, neg_right)
-                    } else {
-                        (neg_left, pos_right)
-                    };
+                    let (left, right) = crate::geo::narrowest((acc[2], acc[3]), (acc[4], acc[5]), *wrap);
                     json!({"bounds": {"top_left": {"lat": acc[0], "lon": left}, "bottom_right": {"lat": acc[1], "lon": right}}})
                 }
             }

@@ -852,6 +852,8 @@ fn apply_cmd(s: &mut CState, mut c: J) -> J {
         "meta_put" if c["unique"] == true && view_taken(s, &name).is_some() => {
             json!({"error": "taken", "what": view_taken(s, &name)})
         }
+        // (`most`: no more of them than so many, of masters of form 6)
+        "meta_put" if c["most"].as_u64().is_some_and(|most| is_full(s, &c, &name, most)) => json!({"error": "full"}),
         "meta_put" => {
             let section = c["section"].as_str().unwrap_or("").to_string();
             s.meta
@@ -899,6 +901,12 @@ type Gone = HashSet<(String, u64)>;
 fn still_to_send<'a>(r: &'a Routing, gone: &Gone) -> Vec<&'a String> {
     let there = |x: &&String| !gone.contains(&((*x).clone(), alloc_of(r, x)));
     r.replicas.iter().filter(there).collect()
+}
+
+/// Whether a section of the state has `most` bodies, and none of this name.
+fn is_full(s: &CState, c: &J, name: &str, most: u64) -> bool {
+    let of = s.meta.get(c["section"].as_str().unwrap_or(""));
+    of.is_some_and(|m| m.len() as u64 >= most && !m.contains_key(name))
 }
 
 fn remove_copy(r: &mut Routing, node: &str) {
@@ -4098,7 +4106,8 @@ const WIRE: u64 = 2;
 /// of (1.3.2). 4: changes of mappings and settings that name the index by its uuid, too, changes of aliases that look
 /// for an index of the name, and a new index that expects the write index of an alias (1.4). 5: changes of aliases that
 /// leave an alias one index to write to, and values of `constant_keyword` that come from a document (1.6). 6: semantic
-/// fields with sparse vectors, and endpoints of other inference services than `openai` (1.7).
+/// fields with sparse vectors, endpoints of other inference services than `openai`, and a limit on the number of views
+/// (1.7).
 const STATE_FORM: u64 = 6;
 
 /// The form from which on a node knows what a closed index is.
@@ -5122,7 +5131,8 @@ impl Node {
             }
         };
         let params: Vec<(String, String)> = serde_json::from_value(b["params"].clone()).unwrap_or_default();
-        let mut req = SearchReq::parse(&b["body"], &params)?;
+        // (the node that asks has looked at it)
+        let mut req = crate::eql::own(|| SearchReq::parse(&b["body"], &params))?;
         if !b["dfs"].is_null() {
             req.dfs_stats = Some(Arc::new(serde_json::from_value(b["dfs"].clone()).map_err(err500)?));
         }
@@ -5254,7 +5264,7 @@ impl Node {
             (x.index.clone(), x.shard, x.snap.clone())
         };
         let params: Vec<(String, String)> = serde_json::from_value(b["params"].clone()).unwrap_or_default();
-        let req = SearchReq::parse(&b["body"], &params)?;
+        let req = crate::eql::own(|| SearchReq::parse(&b["body"], &params))?;
         let specs = search::effective_specs(&req);
         let mut cands: Vec<Cand> = bincode::deserialize(&unhex(b["cands"].as_str().unwrap_or(""))).map_err(err500)?;
         for c in cands.iter_mut() {
@@ -7957,7 +7967,8 @@ fn parse_bulk(
     // documents whose pipelines took too long
     let mut slow = 0;
     let mut failed = crate::datastream::Failed::default();
-    let ingest_any = req.param("pipeline").is_some() || crate::ingest::any_index_pipeline(&n.server);
+    // which names lead to a pipeline of an index
+    let mut piped: HashMap<String, bool> = HashMap::new();
     // (once an operation was refused for want of memory all after it are: see `Server::bulk`)
     let mut full: Option<EsError> = None;
     // (documents whose values were looked up at once, still to come)
@@ -8030,7 +8041,11 @@ fn parse_bulk(
         }
         // ingest pipelines run on the coordinator, before the document is routed to its shard
         let requested = m.get("pipeline").and_then(|p| p.as_str()).or(req.param("pipeline"));
-        if action == "update" && (ingest_any || requested.is_some()) {
+        let mut of_index = || {
+            let of = || crate::ingest::has_pipeline(&n.server, &idx);
+            *piped.entry(idx.clone()).or_insert_with(of)
+        };
+        if action == "update" && (requested.is_some() || of_index()) {
             let t = Instant::now();
             let (server, id) = (&n.server, id.as_deref());
             let done = crate::bulkline::update_through_pipelines(&mut slow, server, requested, &idx, id, &src);
@@ -8054,7 +8069,7 @@ fn parse_bulk(
                 }
             }
         }
-        if matches!(action.as_str(), "index" | "create") && (ingest_any || requested.is_some()) {
+        if matches!(action.as_str(), "index" | "create") && (requested.is_some() || of_index()) {
             let t = Instant::now();
             if looked_at == 0 {
                 // (the documents after this one are taken as its like: where they are not it is only of no use)
@@ -8065,7 +8080,15 @@ fn parse_bulk(
                 crate::enrich::ahead(&n.server, all.map(|s| (requested, &*idx, s)));
             }
             looked_at -= 1;
-            let done = crate::ingest::apply_within(&mut slow, &n.server, requested, &idx, id.as_deref(), &src);
+            let done = crate::ingest::apply_within(
+                &mut slow,
+                &n.server,
+                requested,
+                &idx,
+                id.as_deref(),
+                given.as_deref(),
+                &src,
+            );
             let done = done.and_then(|d| {
                 if let crate::ingest::Ingested::Doc { source, .. } = &d {
                     press.longer(src.len(), source.len())?;
@@ -8344,8 +8367,9 @@ fn single_write(n: &Node, req: &Request, idx: &str, id: Option<&&str>, create: b
     let mut target = (idx.to_string(), id.map(|s| s.to_string()));
     let mut src = req.body.clone();
     let mut chosen = false;
-    if req.param("pipeline").is_some() || crate::ingest::any_index_pipeline(&n.server) {
-        match crate::ingest::apply(&n.server, req.param("pipeline"), idx, id.copied(), &req.body)? {
+    if req.param("pipeline").is_some() || crate::ingest::has_pipeline(&n.server, idx) {
+        let routing = req.param("routing");
+        match crate::ingest::apply(&n.server, req.param("pipeline"), idx, id.copied(), routing, &req.body)? {
             crate::ingest::Ingested::Unchanged => {}
             crate::ingest::Ingested::Doc { index, id, source } => {
                 target = (index, id);
@@ -10833,6 +10857,21 @@ mod tests {
         changes["views"] = J::Null;
         assert_eq!(apply_cmd(&mut s, &changes), J::Bool(true));
         assert_eq!(apply_cmd(&mut s, &view("v"))["what"], "alias");
+        // (and there are as many of them as there may be; one that is there may be changed)
+        let limited = |name: &str| {
+            let mut c = view(name);
+            c["most"] = json!(2);
+            c
+        };
+        let mut s = state_with_shard();
+        for (name, want) in [
+            ("a", J::Bool(true)),
+            ("b", J::Bool(true)),
+            ("c", json!({"error": "full"})),
+            ("a", J::Bool(true)),
+        ] {
+            assert_eq!(apply_cmd(&mut s, &limited(name)), want, "{name}");
+        }
     }
 
     /// A mapping that can not be read changes nothing.

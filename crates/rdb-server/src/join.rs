@@ -243,6 +243,11 @@ pub(crate) fn own_window() -> usize {
     WINDOW.with(|w| *w.borrow())
 }
 
+/// Until the value is dropped, the searches of this thread are the server's own: `index.max_result_window` does not hold.
+pub(crate) fn wide() -> crate::util::Lent<usize> {
+    crate::util::lend(&WINDOW, MAX_MATCHES)
+}
+
 /// [`search_in`] with a window of the server's own: `index.max_result_window` is a limit for clients.
 pub(crate) fn search_wide(srv: &Server, target: &str, body: J) -> EsResult<J> {
     let _window = crate::util::lend(&WINDOW, MAX_MATCHES);

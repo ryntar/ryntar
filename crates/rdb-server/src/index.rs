@@ -3836,9 +3836,9 @@ pub fn parse_shape(v: &J, close: bool, clockwise: bool) -> Option<Vec<Rings>> {
     // (a document that was accepted is read as it was then)
     let as_before = crate::memgov::is_acknowledged();
     if let J::String(s) = v {
-        return match crate::esql::wkt_geojson(s, close) {
+        return match crate::esql::wkt_geojson(s, close && !as_before) {
             Some(g) => parse_shape(&g, close, clockwise),
-            None => wkt_parts(s, 0, close, clockwise),
+            None => wkt_parts(s, 0, close && !as_before, clockwise),
         };
     }
     let all = |of: &J| -> Option<Vec<Rings>> {
@@ -3916,6 +3916,13 @@ pub fn parse_shape(v: &J, close: bool, clockwise: bool) -> Option<Vec<Rings>> {
         "multilinestring" => c?.as_array()?.iter().map(line).collect::<Option<Vec<_>>>()?,
         _ => return None,
     })
+}
+
+/// Whether a field of shapes closes the open rings of its polygons (`coerce`).
+pub(crate) fn closes_rings(f: &FieldDef) -> bool {
+    f.extra
+        .get("coerce")
+        .is_some_and(|c| crate::mapping::json_word(c) == "true")
 }
 
 fn is_clockwise(orientation: &str) -> bool {

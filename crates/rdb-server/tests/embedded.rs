@@ -1825,6 +1825,16 @@ fn files_are_read_by_another_process() {
 fn files_are_read_in_this_process() {
     let _one = alone();
     let dir = Dir::new("attachment-here");
+    let page = json!({"pipeline": {"processors": [{"attachment": {"field": "d"}}]},
+        "docs": [{"_source": {"d": "PGh0bWw+PHA+b25lPHA+dHdv"}}]});
+    let simulate = |s: &Server| call(s, None, "POST", "/_ingest/pipeline/_simulate", &page.to_string()).1;
+    // (a server before this one had a program for it, which is not there)
+    let mut c = config(&dir.0);
+    c.read_files_with = Some("/no/such/program".into());
+    let s = Server::builder(c).start().unwrap();
+    let r = simulate(&s).to_string();
+    assert!(r.contains("the process that reads files does not start"), "{r}");
+    s.shutdown().unwrap();
     let s = Server::builder(config(&dir.0)).start().unwrap();
     let ask = |data: &str| {
         let body = json!({"pipeline": {"processors": [{"attachment": {"field": "d", "properties": ["content", "Content_Type"]}}]},
