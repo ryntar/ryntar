@@ -3202,7 +3202,7 @@ impl std::io::Write for Written {
 /// Puts `v` in the place of the file `path`, as JSON. It is written as it is made: this cannot be refused.
 pub(crate) fn write_json(storage: &dyn Storage, path: &str, v: &impl serde::Serialize) -> EsResult<()> {
     let tmp = format!("{path}.tmp");
-    let mut w = Written(storage.create(&tmp)?, None);
+    let mut w = Written(storage.create_small(&tmp)?, None);
     let done = {
         let mut out = std::io::BufWriter::with_capacity(64 << 10, &mut w);
         serde_json::to_writer(&mut out, v)
@@ -11252,7 +11252,7 @@ impl Index {
         for s in segs {
             let deletes = match &s.deletes {
                 Some(d) => {
-                    let mut b = Vec::new();
+                    let mut b = Vec::with_capacity(d.serialized_size());
                     d.serialize_into(&mut b)
                         .map_err(|e| EsError::new(500, "exception", e.to_string()))?;
                     Some(b)

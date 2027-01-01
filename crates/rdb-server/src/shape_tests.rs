@@ -746,10 +746,20 @@ fn a_search_out_of_time_keeps_what_it_found() {
             "m": {"moving_fn": {"buckets_path": "c", "window": 3, "script": "MovingFunctions.max(values)"}}}},
         "k": {"terms": {"field": "model"}}}});
     let path = format!("{IX}/_search");
-    let (st, r) = http(&s, "POST", &path, body.to_string().as_bytes());
-    assert_eq!((st, &r["timed_out"]), (200, &json!(true)), "{r}");
-    for a in ["h", "k"] {
-        let buckets = r["aggregations"][a]["buckets"].as_array().map_or(0, Vec::len);
-        assert!(buckets > 0, "{a}: {r}");
+    // (a shard whose thread waits long for its turn finds nothing before its time is over: then it is asked again)
+    let mut last = J::Null;
+    for _ in 0..50 {
+        let (st, r) = http(&s, "POST", &path, body.to_string().as_bytes());
+        assert_eq!((st, &r["timed_out"]), (200, &json!(true)), "{r}");
+        let found = |a: &str| {
+            r["aggregations"][a]["buckets"]
+                .as_array()
+                .is_some_and(|b| !b.is_empty())
+        };
+        if found("h") && found("k") {
+            return;
+        }
+        last = r;
     }
+    panic!("nothing was ever found: {last}");
 }

@@ -34,7 +34,7 @@ pub struct Track {
 /// What a client is still to be told. (A copy of how it tracks has none of it.)
 #[derive(Default)]
 pub struct Later {
-    notes: Vec<Note>,
+    notes: crate::queue::Queue<Note>,
     bytes: crate::refuse::Waiting,
 }
 
@@ -354,10 +354,7 @@ impl Ctl {
             return Later::default();
         };
         t.busy = !over;
-        let mut later = std::mem::take(&mut t.later);
-        // (taken from its end)
-        later.notes.reverse();
-        later
+        std::mem::take(&mut t.later)
     }
 
     pub fn set_caching(&self, id: u64, v: Option<bool>) {

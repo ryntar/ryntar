@@ -2833,7 +2833,22 @@ fn run_gen(mut g: Gen, seed: u64, requests: u64, max_docs: u64, stats: &mut Stat
     }
     let stripped = if ext && seed % 3 == 1 { strip_vix(&s, seed) } else { 0 };
     // an alias whose filter every search through it applies
-    let alias_filter = ext.then(|| g.gen_q(1, false));
+    // (one that fails, as some are made to, would fail each of them: the run would check little)
+    let works = |q: &J| {
+        http(
+            &s,
+            "POST",
+            &format!("/{INDEX}/_count"),
+            json!({"query": q}).to_string().as_bytes(),
+        )
+        .0 == 200
+    };
+    let alias_filter = ext.then(|| loop {
+        let q = g.gen_q(1, false);
+        if works(&q) {
+            break q;
+        }
+    });
     if let Some(f) = &alias_filter {
         let body = json!({"actions": [{"add": {"index": INDEX, "alias": "fa", "filter": f}}]});
         let (st, r) = http(&s, "POST", "/_aliases", body.to_string().as_bytes());

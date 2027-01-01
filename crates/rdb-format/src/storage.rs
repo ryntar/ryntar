@@ -85,6 +85,11 @@ pub trait Storage: Send + Sync + 'static {
     fn create_scratch(&self, path: &str) -> Result<Box<dyn StorageWrite>> {
         self.create(path)
     }
+    /// [`Storage::create`] for a file that is small, or comes in large pieces: nothing to speak of is taken to gather
+    /// what is written. (A manifest is written where nothing can be refused any more.)
+    fn create_small(&self, path: &str) -> Result<Box<dyn StorageWrite>> {
+        self.create(path)
+    }
     /// Atomically rename with replacement.
     fn rename(&self, from: &str, to: &str) -> Result<()>;
     /// Like [`Storage::rename`], without making the new directory entry durable by itself: for files that only
@@ -243,6 +248,9 @@ struct MapCache {
     prune_at: usize,
 }
 
+/// What is gathered of a file before it is written.
+const GATHER: usize = 1 << 20;
+
 impl LocalFs {
     pub fn new(root: impl Into<PathBuf>) -> Result<Self> {
         Self::with_options(root, false, true)
@@ -262,13 +270,13 @@ impl LocalFs {
     pub fn root(&self) -> &Path {
         &self.root
     }
-    fn create_with(&self, path: &str, durable: bool) -> Result<Box<dyn StorageWrite>> {
+    fn create_with(&self, path: &str, durable: bool, gather: usize) -> Result<Box<dyn StorageWrite>> {
         let full = self.full(path)?;
         self.make_dir_of(&full)?;
         self.forget(path);
         let file = io_ctx!(File::create(&full), "create {}", full.display())?;
         Ok(Box::new(LocalWriter {
-            file: std::io::BufWriter::with_capacity(1 << 20, file),
+            file: std::io::BufWriter::with_capacity(gather, file),
             path: full,
             written: 0,
             durable,
@@ -524,10 +532,13 @@ impl Storage for LocalFs {
         io_ctx!(p.try_exists(), "look for {}", p.display())
     }
     fn create(&self, path: &str) -> Result<Box<dyn StorageWrite>> {
-        self.create_with(path, self.durable)
+        self.create_with(path, self.durable, GATHER)
     }
     fn create_scratch(&self, path: &str) -> Result<Box<dyn StorageWrite>> {
-        self.create_with(path, false)
+        self.create_with(path, false, GATHER)
+    }
+    fn create_small(&self, path: &str) -> Result<Box<dyn StorageWrite>> {
+        self.create_with(path, self.durable, 4 << 10)
     }
     fn rename(&self, from: &str, to: &str) -> Result<()> {
         let (f, t) = (self.full(from)?, self.full(to)?);

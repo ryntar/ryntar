@@ -4,7 +4,7 @@ use crate::refuse::Waiting;
 use crate::resp::{self, Reply};
 use crate::types::Bytes;
 use indexmap::IndexMap;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::io::Write;
 use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -33,7 +33,7 @@ pub type Message = Arc<Vec<u8>>;
 #[derive(Default)]
 struct Queue {
     /// messages, each from a place on (what the socket took at once is not there); one for all its receivers
-    list: VecDeque<(Message, usize)>,
+    list: crate::queue::Queue<(Message, usize)>,
     /// of `list`, and of the message that is being written
     bytes: Waiting,
     /// a thread writes the queue
@@ -43,7 +43,7 @@ struct Queue {
 impl Queue {
     fn push(&mut self, m: Message, at: usize) {
         self.bytes.add(m.len() - at);
-        self.list.push_back((m, at));
+        self.list.push((m, at));
     }
 }
 
@@ -101,7 +101,7 @@ impl Conn {
     }
 
     fn next(&self) -> Option<(Message, usize)> {
-        self.q.lock().unwrap_or_else(|p| p.into_inner()).list.pop_front()
+        self.q.lock().unwrap_or_else(|p| p.into_inner()).list.pop()
     }
 
     /// `n` bytes of the queue are written (until then they are held for a client that does not read).
@@ -160,7 +160,7 @@ impl Conn {
     }
 
     fn clear(&self, q: &mut Queue) {
-        q.list = VecDeque::new();
+        q.list = Default::default();
         q.bytes = Waiting::default();
         self.waits.store(0, Ordering::Relaxed);
     }
@@ -254,7 +254,7 @@ impl Conn {
             let _w = self.w.lock().unwrap_or_else(|p| p.into_inner());
             let (m, at) = {
                 let mut q = self.q.lock().unwrap_or_else(|p| p.into_inner());
-                let Some(m) = q.list.pop_front() else {
+                let Some(m) = q.list.pop() else {
                     self.written(&mut q);
                     return;
                 };

@@ -22,6 +22,7 @@ mod need;
 pub mod num;
 pub mod proxy;
 pub mod pubsub;
+mod queue;
 pub mod ranked;
 pub mod refuse;
 pub mod repl;

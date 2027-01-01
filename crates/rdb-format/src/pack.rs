@@ -344,6 +344,10 @@ impl<S: Storage> Storage for PackFs<S> {
         self.forget(path);
         self.inner.create(path)
     }
+    fn create_small(&self, path: &str) -> Result<Box<dyn StorageWrite>> {
+        self.forget(path);
+        self.inner.create_small(path)
+    }
     fn create_scratch(&self, path: &str) -> Result<Box<dyn StorageWrite>> {
         self.inner.create_scratch(path)
     }

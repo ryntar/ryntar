@@ -425,6 +425,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[cfg_attr(miri, ignore = "Miri does not tell where a stack is")]
     fn the_stack_is_given_back() {
         // (the pages of this stack alone: the kernel may keep it in one mapping with memory of other threads beside it)
         let resident = || {
