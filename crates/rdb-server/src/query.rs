@@ -1628,6 +1628,17 @@ fn at_least(sets: &[RoaringBitmap], min: i64, rows: u32) -> EsResult<RoaringBitm
 }
 
 impl ShardCtx<'_> {
+    /// Whether a query asks for documents of other indices only: nothing else of it matters here then, nor whether the
+    /// fields of this index can do it.
+    pub(crate) fn elsewhere(&self, q: &Q) -> bool {
+        let Q::Bool { must, filter, .. } = q else { return false };
+        let not_here = |q: &Q| match q {
+            Q::IndexName { names, pattern, .. } => !self.index_named(names, pattern),
+            q => matches!(q, Q::MatchNone),
+        };
+        must.iter().chain(filter).any(not_here)
+    }
+
     /// Whether a query on `_index` takes the documents of the index of this shard: the same for each segment, so found
     /// once. (Compared for each, the names would be counted for each.)
     pub(crate) fn index_named(&self, names: &Arc<IndexNames>, pattern: &IndexPattern) -> bool {
@@ -6276,6 +6287,9 @@ impl<'a> ShardCtx<'a> {
     /// within a lenient one, which forgives what a field cannot do, but nothing else.
     pub(crate) fn own_check(&self, q: &Q, forgiven: bool) -> EsResult<()> {
         crate::util::paced(1);
+        if self.elsewhere(q) {
+            return Ok(());
+        }
         let forgiven = forgiven || matches!(q, Q::Tolerant { lenient: true, .. });
         if matches!(q, Q::Semantic(_)) {
             crate::semantic::form(self, q)?;
@@ -6357,6 +6371,9 @@ impl<'a> ShardCtx<'a> {
     /// Builds what a shard builds before it reads any row: the expansion of `query_string` queries, whose
     /// errors (a value a field cannot hold) fail a shard even when it has no documents, as in Elasticsearch.
     pub fn build_check(&self, q: &Q) -> EsResult<()> {
+        if self.elsewhere(q) {
+            return Ok(());
+        }
         self.own_check(q, false)?;
         match q {
             Q::QueryString { ast, opts } => {

@@ -3556,8 +3556,9 @@ const WIRE: u64 = 2;
 /// fields without a column, one more index for a stream as it is by then. 3: mappings that expect the one they were made
 /// of (1.3.2). 4: changes of mappings and settings that name the index by its uuid, too, changes of aliases that look
 /// for an index of the name, and a new index that expects the write index of an alias (1.4). 5: changes of aliases that
-/// leave an alias one index to write to, and values of `constant_keyword` that come from a document (1.6).
-const STATE_FORM: u64 = 5;
+/// leave an alias one index to write to, and values of `constant_keyword` that come from a document (1.6). 6: semantic
+/// fields with sparse vectors, and endpoints of other inference services than `openai` (1.7).
+const STATE_FORM: u64 = 6;
 
 /// The form from which on a node knows what a closed index is.
 const CLOSING: u64 = 4;
@@ -5528,6 +5529,7 @@ fn create_index(n: &Node, name: &str, req: &Request) -> EsResult<Response> {
     crate::api::check_create_body(&b)?;
     crate::api::valid_index_name(name)?;
     let b = crate::ixsettings::of_index(b)?;
+    crate::semantic::check_endpoints(&n.server, &b["mappings"]["properties"])?;
     if n.server.cat().aliases.contains_key(name) {
         return Err(EsError::new(
             400,

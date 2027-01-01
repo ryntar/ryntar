@@ -2622,6 +2622,16 @@ impl Server {
         Ok(())
     }
 
+    /// Refuses `what` while a master may be there that does not know of it (see [`crate::cluster::Node::masters_know`]).
+    pub(crate) fn masters_know(&self, form: u64, what: &str) -> EsResult<()> {
+        match self.node.get().is_none_or(|n| n.masters_know(form)) {
+            true => Ok(()),
+            false => Err(EsError::unsupported(format!(
+                "{what} while masters of an older version, or that are away and may be, belong to the cluster"
+            ))),
+        }
+    }
+
     /// Puts `body` (None: removes the document) where `seen` is what there is. `false`: there is something else.
     pub(crate) fn meta_replace(&self, section: &str, name: &str, seen: Option<&J>, body: Option<J>) -> EsResult<bool> {
         crate::memgov::if_unchanged(|| self.replace_meta(section, name, seen, body))
@@ -3314,6 +3324,7 @@ impl Server {
         check_create_body(&body)?;
         let body = crate::ixsettings::of_index(body)?;
         self.check_no_stream(name)?;
+        crate::semantic::check_endpoints(self, &body["mappings"]["properties"])?;
         self.create_index_inner(name, &body)?;
         ok(json!({"acknowledged": true, "shards_acknowledged": true, "index": name}))
     }
@@ -5438,14 +5449,42 @@ impl Server {
                     if body.is_null() {
                         body = json!({});
                     }
-                    body["sort"] = J::Array(
-                        v.split(',')
-                            .map(|s| match s.split_once(':') {
-                                Some((f, o)) => json!({ f: o }),
-                                None => J::String(s.into()),
-                            })
-                            .collect(),
-                    );
+                    let sorts = v.split(',').map(|s| match s.split_once(':') {
+                        Some((f, o)) => json!({ f: o }),
+                        None => J::String(s.into()),
+                    });
+                    // (after those of the body)
+                    let mut all = match body["sort"].take() {
+                        J::Null => vec![],
+                        J::Array(a) => a,
+                        one => vec![one],
+                    };
+                    all.extend(sorts);
+                    body["sort"] = J::Array(all);
+                }
+                // (what the body does not say is read where the parameters are)
+                "from"
+                | "size"
+                | "terminate_after"
+                | "version"
+                | "seq_no_primary_term"
+                | "explain"
+                | "track_scores"
+                | "timeout"
+                | "stored_fields"
+                    if body.get(k).is_some_and(|b| !b.is_object())
+                        && (k != "timeout"
+                            || crate::util::parse_duration(&crate::query::json_text(&body[k.as_str()])).is_some()) =>
+                {
+                    body[k.as_str()] = match k.as_str() {
+                        "stored_fields" if v != "_none_" => v.split(',').map(J::from).collect(),
+                        _ => J::from(v.as_str()),
+                    };
+                }
+                "docvalue_fields" => {
+                    if let Some(J::Array(a)) = body.get_mut("docvalue_fields") {
+                        a.extend(v.split(',').filter(|f| !f.is_empty()).map(J::from));
+                    }
                 }
                 _ => {}
             }
@@ -5578,6 +5617,9 @@ impl Server {
             None => self.route_targets(idx.copied().unwrap_or("_all"), req, targets)?,
         };
         let mut sreq = sreq.map_err(|e| shard_parse_error(e, &targets))?;
+        if let Some(r) = &mut sreq.rank {
+            Arc::make_mut(r).resolve(&|id| crate::inference::Endpoint::get(self, id));
+        }
         match req.param("search_type") {
             None | Some("query_then_fetch") => {}
             // scores with the term statistics of all shards

@@ -225,6 +225,8 @@ mod query;
 mod querystring;
 mod raft;
 mod ranges;
+#[cfg(test)]
+mod rank_tests;
 mod redact;
 #[cfg(test)]
 mod regress;

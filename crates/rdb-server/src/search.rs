@@ -4642,6 +4642,16 @@ impl Passes {
     fn failed(&self) -> rdb_common::sync::MutexGuard<'_, std::collections::HashMap<usize, EsError>> {
         self.failed.lock().unwrap_or_else(|p| p.into_inner())
     }
+
+    /// Takes over what another pass has to tell.
+    pub(crate) fn join(&self, of: &Passes) {
+        let mut all = self.failed();
+        for (i, e) in of.failed().drain() {
+            all.entry(i).or_insert(e);
+        }
+        let late = of.timed_out.load(std::sync::atomic::Ordering::Relaxed);
+        self.timed_out.fetch_or(late, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 pub fn search_with(
@@ -4783,8 +4793,8 @@ pub fn search_with(
             }
             if e.status == 400 {
                 *e = crate::api::in_index(e.clone(), &exec.describe(i).0, &exec.index_uuid(i));
-                // (a pass of a larger search: what it leaves out would be missed without a word)
-                if req.page_only && !is_unmapped_sort(e) {
+                // (a pass of a larger search that does not tell of it: what it leaves out would be missed without a word)
+                if req.page_only && req.passes.is_none() && !is_unmapped_sort(e) {
                     return Err(e.clone());
                 }
             }

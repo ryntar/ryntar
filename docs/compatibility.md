@@ -100,7 +100,7 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 | `?q=` with `df`, `default_operator`, `analyzer`, `lenient` on `_search` and `_count` (replaces the query of the body) | yes |
 | `_delete_by_query`, `_update_by_query`, `_reindex` (`max_docs`, `conflicts`, `scroll_size` / `source.size`, `slice` by `_id`, `refresh`, `?q=`, `source._source`, `dest.op_type`) | yes, with scripts (see "Painless"); any other key, `sort` among them, is refused; `wait_for_completion=false` gives a task |
 | `_reindex` from another cluster (`source.remote`: `host`, `username` and `password`, `api_key`, `headers`, `socket_timeout`, `connect_timeout`) | yes, from hosts the server was started with in `--reindex-remote-whitelist` (`reindex.remote.whitelist` of Elasticsearch, with `*`); certificates are checked against the public authorities or those of `--reindex-ssl-ca`. Tried with Elasticsearch 9.5.7, with and without security. The source is read from a point in time, so a page that got lost, or is larger than 100 MB (less where memory is small), is asked for again, in smaller pages if need be; a source without points in time (before 7.12) is read by a scroll, and then a lost page ends the copy. The mapping is not copied, as in Elasticsearch: create the index first. Refused where Elasticsearch takes them: a host with a user or a query string in it, `sort`, `runtime_mappings` |
-| `_inference`: `PUT` (also `/_update`), `GET`, `POST`, `DELETE` of an endpoint, `_services` | embeddings (`text_embedding`) of a service with the API of OpenAI (`"service": "openai"`), see "Inference and `semantic_text`" |
+| `_inference`: `PUT` (also `/_update`), `GET`, `POST`, `DELETE` of an endpoint, `_services` | embeddings (`text_embedding`) of a service with the API of OpenAI (`"service": "openai"`); `text_embedding`, `sparse_embedding` and `rerank` of one with the API of Hugging Face (`hugging_face`, `hugging_face_elser`), see "Inference and `semantic_text`" |
 | `_transform`: `PUT`, `GET`, `DELETE`, `_update`, `_start`, `_stop`, `_reset`, `_schedule_now`, `_preview`, `_stats`, `_node_stats`, `_upgrade`, `set_upgrade_mode`; `_cat/transforms` | `pivot` and `latest`, once and continuous, see "Transforms" |
 | index templates: `_index_template`, `_component_template`, `_template` (PUT / GET / HEAD / DELETE, `?create`, `_simulate_index`), applied to explicit and automatic index creation | yes, including data streams (a template with `data_stream`, then `PUT _data_stream/{name}` or a first write), `allow_auto_create`, `ignore_missing_component_templates`; layers are joined and templates checked when they are put as in ES. Refused: `downsampling` and `frozen_after` of `lifecycle`, the options of `data_stream_options` but a failure store that is off, `runtime` fields of a mapping. |
 | optimistic concurrency: `if_seq_no` + `if_primary_term` on `_doc`, `_create`, `DELETE` and bulk actions; `seq_no_primary_term` and `version` in search | yes |
@@ -221,7 +221,7 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
   `missing` aggregation is ignored where ES fails the request;
 * also accepted: `percolator` (and the `percolate` query), `join` (and `has_child` / `has_parent` /
   `parent_id`), `completion` (the `completion` suggester), `rank_feature` / `rank_features` (the
-  `rank_feature` query), `sparse_vector` (the `sparse_vector` query with `query_vector`), `semantic_text` (see "Inference and `semantic_text`"),
+  `rank_feature` query), `sparse_vector` (the `sparse_vector` query with `query_vector`, or with `query` and `inference_id`), `semantic_text` (see "Inference and `semantic_text`"),
   `histogram`, `version`;
 * not supported — rejected at mapping time: the Cartesian `point`;
 * dynamic mapping as in ES (string → text + keyword(256), integer → long, fractional → float), `dynamic: false/strict`,
@@ -551,8 +551,11 @@ scanned on the int8 form (float vectors from 32 dimensions on), and the best of 
   paging, sorting, `post_filter`, `min_score`, aggregations, `collapse`, `rescore`, highlighting, `explain`
   and scroll work on the combined result. Such a search scores text queries with the statistics of all
   shards of the index, as ES does (it runs them as `dfs_query_then_fetch`). Retrievers `knn` and `standard`
-  (`query`, `filter`) are read as the request they stand for; `rrf`, `rescorer` and
-  `random_reranker` rank the lists of the retrievers inside them.
+  (`query`, `filter`) are read as the request they stand for; `rrf`, `linear`, `rescorer`,
+  `text_similarity_reranker` and `random_reranker` rank the lists of the retrievers inside them, which may be such retrievers, too.
+  `rrf` and `linear` take `query` with `fields` in the place of `retrievers`. Compared with Elasticsearch 9.5.7 with 470 requests on
+  2027-01-01. What differs: in cluster mode these retrievers are refused, `explain` describes the score as that of a found
+  document and not how it was made, and the place in the request that an error names is that of the outer key.
 * Vectors in `nested` objects: every object has its own. `k` counts the enclosing documents, each found and scored by
   its nearest object, in the `knn` section and in a `knn` query inside a `nested` query; a `knn` query outside of it
   matches nothing, as in ES. A `filter` applies to the objects when it is about their fields, otherwise to the
@@ -586,8 +589,8 @@ Differences from Elasticsearch:
   shards first); only `profile` with it is refused; the dimensions a first document gives a field without `dims` are recorded per node and not
   published in the cluster mapping;
 * not supported (refused): `element_type: bfloat16`, `copy_to` on a vector field,
-  `query_vector_builder`, the retrievers `linear`, `pinned`, `rule`,
-  `diversify` and `text_similarity_reranker` (the last needs a model), `inner_hits` of a `knn` section in cluster mode, loops over `vectorValue` and the other methods of
+  `query_vector_builder`, the retrievers `pinned`, `rule` and
+  `diversify`, `inner_hits` of a `knn` section in cluster mode, loops over `vectorValue` and the other methods of
   `doc['f']` in scripts, a change of `index_options` by a mapping update (ES allows some);
 * a search over several indices with a `knn` section takes term statistics per index, ES over all of them;
 * a decimal that lies exactly between two floats is rounded through double precision.
@@ -750,13 +753,27 @@ functions of the expression language are refused.
 
 ## Inference and `semantic_text`
 
-The server runs no models. An endpoint of `_inference` names a service over HTTP that has the API of OpenAI for embeddings: OpenAI
-itself, or one of your own, such as Ollama, LocalAI, vLLM or `llama.cpp`:
+The server runs no models. An endpoint of `_inference` names a service over HTTP. For embeddings that may be one with the API of
+OpenAI: OpenAI itself, or one of your own, such as Ollama, LocalAI, vLLM or `llama.cpp`:
 
 ```
 PUT /_inference/text_embedding/words
 {"service": "openai", "service_settings": {"api_key": "...", "model_id": "nomic-embed-text", "url": "http://ollama:11434/v1/embeddings"}}
 ```
+
+For sparse vectors and for reranking it is one with the API of Hugging Face: an inference endpoint there, or Text Embeddings
+Inference on a machine of your own:
+
+```
+PUT /_inference/rerank/judge
+{"service": "hugging_face", "service_settings": {"api_key": "...", "url": "http://tei:80/rerank"}}
+PUT /_inference/sparse_embedding/splade
+{"service": "hugging_face", "service_settings": {"api_key": "...", "url": "http://tei:80/embed_sparse"}}
+```
+
+The texts of a window (10, unless `rank_window_size` says more) go to the reranker in one request; Text Embeddings Inference takes 32 unless
+it is started with a larger `--max-client-batch-size`. Its sparse vectors, which name words by their numbers, are read, too; Elasticsearch
+refuses them.
 
 Only hosts the server was started with are called: `--inference-hosts` / `RYNTAR_INFERENCE_HOSTS` (`host:port`, comma-separated,
 `*` for any characters; `api.openai.com:443` by default, `none` for none). See [security.md](security.md).
@@ -765,7 +782,8 @@ A `semantic_text` field cuts its text into pieces (`chunking_settings`: `sentenc
 their vectors when a document is written, and is searched by `semantic`, `match` and `knn` queries. As in Elasticsearch: the vectors are not in `_source` unless asked for
 (`_source.exclude_vectors: false`), an update of another field does not ask again, `copy_to` into the field, the highlighter `semantic`,
 `index_options.dense_vector`, `search_inference_id`, a refusal of a change to an endpoint with another model, the type `text` in
-`_field_caps`; in ES|QL the field is read as `text` and is searched by `match` and `:`.
+`_field_caps`. The endpoint may give dense or sparse vectors; for sparse ones there are `index_options.sparse_vector` and the query
+`sparse_vector`. In ES|QL the field is read as `text` and is searched by `match` and `:`.
 
 How many texts go into a request follows from how fast the service has answered: 16 at first, up to 256, fewer for a model that runs on a
 processor at home. A service that has not answered a request within 30 s gets fewer texts at a time; one that takes longer for a single text fails
@@ -773,9 +791,8 @@ the document. Tried with Ollama 0.40 (`all-minilm`, `nomic-embed-text`, on a pro
 
 Compared with Elasticsearch 9.5.7 with 361 requests on 2026-12-30. What differs:
 
-* one service, `openai`, and one task, `text_embedding`: no `sparse_embedding`, `rerank`, `completion` and `chat_completion`, no stream;
+* three services, `openai`, `hugging_face` and `hugging_face_elser`: no `completion` and `chat_completion`, no stream;
   the endpoints Elasticsearch brings with it (`.elser-2-elasticsearch` and the like) are not there, so `inference_id` has to be given;
-* `rrf` and `linear` retrievers with `query` and `fields` are refused: name the retrievers;
 * the `knn` *section* of a search is refused on such a field, as in Elasticsearch: use the `knn` query;
 * a few texts are cut a few words sooner or later: Chinese, emoji and abbreviations by `recursive` with `separators` of
   one's own, and words with a hyphen by `sentence`;

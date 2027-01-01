@@ -1143,8 +1143,11 @@ impl Mapping {
     pub fn take_dims(&mut self, other: &Mapping) {
         for (path, f) in &mut self.fields {
             let Some(o) = other.fields.get(path) else { continue };
-            if vector_dims(f) == Some(0) && vector_dims(o).is_some_and(|d| d > 0) {
+            // (the vectors of a semantic field may turn out to be sparse ones)
+            let sparse = f.hidden && crate::sparse::is_sparse(o);
+            if vector_dims(f) == Some(0) && (sparse || vector_dims(o).is_some_and(|d| d > 0)) {
                 f.ty = o.ty.clone();
+                f.declared = o.declared.clone();
                 f.extra = o.extra.clone();
                 f.index = o.index;
             }

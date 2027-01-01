@@ -93,6 +93,18 @@ pub struct SparseQ {
     pub boost: f32,
 }
 
+impl SparseQ {
+    /// A search for these words with weights, of the field that is still to be named.
+    pub(crate) fn of(words: &J, boost: f32) -> Option<SparseQ> {
+        Some(SparseQ {
+            field: String::new(),
+            tokens: token_list(words)?,
+            prune: Prune::Mapped,
+            boost,
+        })
+    }
+}
+
 fn token_list(v: &J) -> Option<Vec<(String, f32)>> {
     v.as_object()?
         .iter()
@@ -131,18 +143,18 @@ pub fn parse(body: &J) -> EsResult<Q> {
         .get("field")
         .and_then(|x| x.as_str())
         .ok_or_else(|| EsError::parsing("Required [field]"))?;
-    // exactly one of a vector and an inference endpoint
+    // exactly one of a vector and an inference endpoint (whose place its answer has taken: [`crate::semantic::rewrite`])
     let vector = match (o.get("query_vector"), o.contains_key("inference_id")) {
         (Some(v), false) => v,
-        (None, true) => {
-            return Err(EsError::unsupported(
-                "[inference_id] of a [sparse_vector] query (there are no inference endpoints; give [query_vector])",
-            ))
+        (None, _) if o.contains_key("query") => {
+            return Err(EsError::unsupported("[query] of a [sparse_vector] query in this place"))
         }
         _ => {
-            return Err(EsError::parsing(
-                "Failed to build [sparse_vector] after last required field arrived",
-            ))
+            let why = "[sparse_vector] requires one of [query_vector] or [inference_id] for sparse_vector fields";
+            let e = crate::retrievers::unbuilt(TYPE, EsError::illegal(why));
+            let mut out = EsError::parsing(e.reason.clone());
+            out.extra.push(("caused_by".into(), J::Object(e.cause())));
+            return Err(out);
         }
     };
     let config = o

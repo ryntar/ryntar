@@ -4210,6 +4210,15 @@ pub struct Registry {
     version: u32,
 }
 
+/// The words of a text, as the analyzer `standard` cuts it.
+pub(crate) fn standard_words(text: &str) -> Vec<String> {
+    static ALL: rdb_common::sync::LazyLock<Option<Registry>> =
+        rdb_common::sync::LazyLock::new(|| Registry::new(&J::Null, VERSION, &Files::default()).ok());
+    let analyzer = ALL.as_ref().and_then(|r| r.get("standard").ok());
+    let words = analyzer.map(|a| a.analyze(text)).unwrap_or_default();
+    words.into_iter().map(|t| t.term).collect()
+}
+
 impl Registry {
     /// `position_increment_gap` of a text field: how many positions are left between two of its values.
     pub fn gap(&self, f: &crate::mapping::FieldDef) -> u32 {

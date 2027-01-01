@@ -5,11 +5,11 @@ use serde_json::{json, Value as J};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 
-type Asked = Arc<Mutex<Vec<String>>>;
+pub(crate) type Asked = Arc<Mutex<Vec<String>>>;
 
 /// A service on a port of its own: the texts it was asked for are written down; it refuses those with "bad" in them, and
-/// takes 0.3 s for each with "slow".
-fn service() -> (String, Asked) {
+/// takes 0.3 s for each with "slow". Asked as Hugging Face is, it ranks `texts` and gives the words of `inputs`.
+pub(crate) fn service() -> (String, Asked) {
     crate::inference::configure(&["127.0.0.1:*".to_string()], 100).unwrap();
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/v1/embeddings", l.local_addr().unwrap());
@@ -43,12 +43,26 @@ fn serve(mut to: TcpStream, log: &Asked) -> Option<()> {
         let mut body = vec![0; len];
         from.read_exact(&mut body).ok()?;
         let body: J = crate::jsonin::from_slice(&body).ok()?;
-        let texts: Vec<String> = match &body["input"] {
+        let hugging = ["texts", "inputs"].into_iter().find(|k| body[*k].is_array());
+        let texts: Vec<String> = match &body[hugging.unwrap_or("input")] {
             J::Array(a) => a.iter().filter_map(|t| t.as_str().map(String::from)).collect(),
             t => vec![t.as_str()?.to_string()],
         };
+        const WORDS: [&str; 4] = ["cat", "dog", "sun", "sea"];
+        let count = |t: &str| WORDS.map(|w| t.split_whitespace().filter(|x| *x == w).count() as f64);
+        let asked = count(body["query"].as_str().unwrap_or(""));
+        let rank = |(i, t): (usize, &String)| {
+            let fits: f64 = count(t).iter().zip(&asked).map(|(a, b)| a * b).sum();
+            json!({"index": i, "score": fits / (1 + t.split_whitespace().count()) as f64})
+        };
+        let words = |t: &String| match WORDS.iter().zip(count(t)).filter(|(_, n)| *n > 0.0) {
+            mut some if some.clone().next().is_some() => {
+                some.by_ref().map(|(w, n)| (w.to_string(), json!(n))).collect()
+            }
+            _ => json!({"none": 0.5}),
+        };
         let vector = |t: &String| {
-            let has = ["cat", "dog", "sun", "sea"].map(|w| t.split_whitespace().filter(|x| *x == w).count() as f64);
+            let has = count(t);
             match has.iter().map(|x| x * x).sum::<f64>().sqrt() {
                 0.0 => vec![0.5; 4],
                 n => has.iter().map(|x| x / n).collect(),
@@ -58,6 +72,12 @@ fn serve(mut to: TcpStream, log: &Asked) -> Option<()> {
         std::thread::sleep(std::time::Duration::from_millis(300) * slow as u32);
         let (status, answer) = match texts.iter().any(|t| t.contains("bad")) {
             true => (400, json!({"error": {"message": "a bad text"}})),
+            false if hugging == Some("texts") => (200, texts.iter().enumerate().map(rank).collect()),
+            // (as Text Embeddings Inference names words: by number)
+            false if texts.iter().any(|t| t.contains("numbered")) => {
+                (200, texts.iter().map(|_| json!([{"index": 7, "value": 1.5}])).collect())
+            }
+            false if hugging == Some("inputs") => (200, texts.iter().map(words).collect()),
             false => {
                 let data: Vec<J> = (texts.iter().enumerate())
                     .map(|(i, t)| json!({"object": "embedding", "index": i, "embedding": vector(t)}))
@@ -79,7 +99,7 @@ fn serve(mut to: TcpStream, log: &Asked) -> Option<()> {
     }
 }
 
-fn call(s: &Server, what: &str, body: J) -> J {
+pub(crate) fn call(s: &Server, what: &str, body: J) -> J {
     let body = match &body {
         J::Null => String::new(),
         J::String(t) => t.clone(),
