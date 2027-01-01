@@ -411,12 +411,22 @@ fn dynamic_template(name: &str, t: &J) -> EsResult<()> {
         if !m.contains_key("type") || !fixed(&t["mapping"]) {
             return None;
         }
-        let all = serde_json::json!({ "x": m });
-        fields(Some(&all), "", None)
-            .and_then(|()| crate::mapping::Mapping::from_json(&serde_json::json!({ "properties": all })).map(|_| ()))
-            .err()
+        let mut all = serde_json::json!({ "properties": { "x": m } });
+        let tried = fields(all.get("properties"), "", None).and_then(|()| {
+            no_aliases(&mut all);
+            crate::mapping::Mapping::from_json(&all).map(|_| ())
+        });
+        tried.err()
     });
     refused.map_or(Ok(()), |cause| Err(invalid_template(name, t, cause)))
+}
+
+/// Takes the aliases out of a definition that is tried alone: the fields they are for are not in it.
+fn no_aliases(of: &mut J) {
+    if let Some(J::Object(all)) = of.get_mut("properties") {
+        all.retain(|_, f| f["type"] != "alias" || f.get("path").is_none_or(J::is_null));
+        all.iter_mut().for_each(|(_, f)| no_aliases(f));
+    }
 }
 
 /// Whether a definition has no place for the name or the type of the field.

@@ -724,7 +724,14 @@ fn scripts_and_libraries_stay_as_long_as_they_should() {
     assert_eq!(c.cmd(&["SCRIPT", "EXISTS", &sha]), V::A(vec![V::I(1)]));
     // (more functions than mlua has places for)
     let many = "#!lua name=many\nfor i = 1, 8200 do redis.register_function('f' .. i, function() return i end) end";
-    assert_eq!(c.cmd(&["FUNCTION", "LOAD", many]), b("many"));
+    let loaded = c.cmd(&["FUNCTION", "LOAD", many]);
+    // (a library has half a second, which is not enough under a sanitizer)
+    if slow() > 1 && show(&loaded).contains("FUNCTION LOAD timeout") {
+        s.stop();
+        let _ = std::fs::remove_dir_all(dir);
+        return;
+    }
+    assert_eq!(loaded, b("many"));
     assert_eq!(c.cmd(&["FCALL", "f8200", "0"]), V::I(8200));
     let wide =
         "#!lua name=wide\nlocal t = {} for i = 1, 7990 do t[i] = 'x' .. i end redis.register_function(unpack(t))";

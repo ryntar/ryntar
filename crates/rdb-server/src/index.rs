@@ -11853,21 +11853,24 @@ impl Index {
         &self,
         shard: u32,
         id: &str,
-        source: Arc<[u8]>,
+        source: impl AsRef<[u8]> + Into<Arc<[u8]>>,
         routing: Option<String>,
         seq_no: u64,
         version: u64,
     ) -> EsResult<()> {
         let sh = &self.shards[shard as usize];
         let mut doc = crate::api::guarded_reading(|| {
-            let v: J = crate::jsonin::from_slice(&source).map_err(|e| EsError::document_parsing(e.to_string()))?;
+            let v: J =
+                crate::jsonin::from_slice(source.as_ref()).map_err(|e| EsError::document_parsing(e.to_string()))?;
             self.parse_stored(&v)
         })?;
         doc.routing = routing;
         // (a copy with no room for it says so, and is made anew once there is some)
-        let bytes = PendingDoc::held(id, &source, &doc);
+        let bytes = PendingDoc::held(id, source.as_ref(), &doc);
         crate::memgov::check_room(bytes, "<bulk>")?;
         crate::memgov::granted(bytes);
+        // (what came from another node is copied only now)
+        let source = source.into();
         let mut w = sh.lock_settled()?;
         let prev = sh.lookup(&w, id);
         if prev.is_some_and(|e| e.seq_no >= seq_no) {
@@ -11928,7 +11931,7 @@ impl Index {
                 version,
                 ..
             } => {
-                self.redo(shard, id, Arc::from(&source[..]), routed.cloned(), *seq_no, *version)?;
+                self.redo(shard, id, &source[..], routed.cloned(), *seq_no, *version)?;
             }
             ReplicaOp::Delete { id, seq_no, version } => {
                 let mut w = sh.lock_settled()?;

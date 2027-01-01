@@ -2095,7 +2095,9 @@ fn bind_ip(defs: &mut [AggDef], ty: &dyn Fn(&str) -> Option<FType>) -> EsResult<
                 if let Some(m) = missing {
                     // (what is counted is whether there is a value)
                     match (*kind == MetricKind::ValueCount, &t) {
-                        (true, Some(FType::Ip | FType::Version)) => {}
+                        // (it is no address also where no document asks for it)
+                        (true, Some(FType::Ip)) => drop(key_of(m)?),
+                        (true, Some(FType::Version)) => {}
                         (true, None | Some(FType::Keyword { .. })) => *m = json!(0),
                         // (a field of another type is refused for that, not for the value)
                         _ if !has_numbers(t.as_ref()) => {}
@@ -2107,9 +2109,11 @@ fn bind_ip(defs: &mut [AggDef], ty: &dyn Fn(&str) -> Option<FType>) -> EsResult<
                 field,
                 missing: Some(m),
                 ..
-            } if !matches!(ty(field), Some(FType::Ip | FType::Version | FType::Range(_))) => {
-                *m = missing_term(m, ty(field).as_ref(), None)?;
-            }
+            } => match ty(field) {
+                Some(FType::Ip) => drop(key_of(m)?),
+                Some(FType::Version | FType::Range(_)) => {}
+                t => *m = missing_term(m, t.as_ref(), None)?,
+            },
             Kind::ExtStats { field, missing, .. } | Kind::Percentiles { field, missing, .. } => {
                 let t = ty(field);
                 if let Some(m) = missing.as_mut().filter(|_| has_numbers(t.as_ref())) {

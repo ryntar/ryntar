@@ -346,7 +346,8 @@ fn roomy<R: Send>(levels: usize, f: impl FnOnce() -> R + Send) -> R {
         return f();
     }
     let older = OLDER.get();
-    let done = rdb_common::thread::scope(|s| s.spawn(|| written(older, f)).join());
+    let f = crate::memgov::along(move || written(older, f));
+    let done = rdb_common::thread::scope(|s| s.spawn(f).join());
     done.unwrap_or_else(|p| std::panic::resume_unwind(p))
 }
 

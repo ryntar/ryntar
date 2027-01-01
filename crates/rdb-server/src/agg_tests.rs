@@ -1024,7 +1024,7 @@ fn methods_that_are_not_there_are_named() {
         (
             "return Normalizer.normalize('a', Normalizer.Form.NFC)".into(),
             "Normalizer",
-            "NFC",
+            "normalize",
         ),
         (
             "return BreakIterator.getWordInstance()".into(),
@@ -1042,6 +1042,30 @@ fn methods_that_are_not_there_are_named() {
         );
         assert!(said.contains(&format!("{method}] in a script")), "{script}: {said}");
         assert!(docs.contains(class), "docs/compatibility.md: {class}");
+    }
+}
+
+/// A `missing` that is no address is refused, whether a document asks for it or not.
+#[test]
+fn a_missing_address_is_looked_at_before_the_documents() {
+    let s = crate::oracle::server();
+    let m = r#"{"mappings":{"properties":{"a":{"type":"ip"},"k":{"type":"keyword"}}}}"#;
+    good(&s, "PUT /mi", m);
+    good(&s, "PUT /mi/_doc/1?refresh=true", r#"{"k":"x"}"#);
+    for kind in ["value_count", "cardinality"] {
+        for id in ["1", "none"] {
+            let of = |m: J| {
+                let a = json!({kind: {"field": "a", "missing": m}});
+                let all = json!({"k": {"terms": {"field": "k"}, "aggs": {"a": a}}});
+                json!({"size": 0, "query": {"ids": {"values": [id]}}, "aggs": all}).to_string()
+            };
+            let (status, r) = call(&s, "POST /mi/_search", &of(json!(0.0)));
+            assert!(
+                status == 400 && r.to_string().contains("'0.0' is not an IP string literal."),
+                "{kind} {id}: {status} {r}"
+            );
+            good(&s, "POST /mi/_search", &of(json!("::1")));
+        }
     }
 }
 

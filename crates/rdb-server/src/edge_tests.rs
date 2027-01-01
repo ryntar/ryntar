@@ -800,6 +800,38 @@ fn a_number_in_a_string_is_no_date() {
     good(&s, "PUT /n/_doc/2", json!({"a": "AB12"}));
 }
 
+/// The field an alias of a dynamic template is for is looked at with the field that the template makes.
+#[test]
+fn a_dynamic_template_may_make_an_alias() {
+    let s = server();
+    let of = |mapping: J| json!({"mappings": {"dynamic_templates": [{"x": {"match": "*", "mapping": mapping}}]}});
+    for m in [
+        json!({"type": "alias", "path": "nope"}),
+        json!({"type": "object", "properties": {"a": {"type": "alias", "path": "nope"}}}),
+    ] {
+        good(&s, "PUT /al", of(m));
+        good(&s, "DELETE /al", J::Null);
+    }
+    for m in [
+        json!({"type": "alias"}),
+        json!({"type": "alias", "path": "nope", "x": 1}),
+        json!({"type": "keyword", "fields": {"a": {"type": "alias", "path": "nope"}}}),
+    ] {
+        let (st, why) = bad(&s, "PUT /al", of(m.clone()));
+        assert!(
+            st == 400 && why.contains("dynamic template [x] has invalid content"),
+            "{m}: {st} {why}"
+        );
+    }
+    good(&s, "PUT /al", of(json!({"type": "alias", "path": "big"})));
+    good(
+        &s,
+        "PUT /al/_mapping",
+        json!({"properties": {"big": {"type": "keyword"}}}),
+    );
+    assert_eq!(bad(&s, "PUT /al/_doc/1", json!({"zz": "a"})).0, 400);
+}
+
 #[test]
 fn what_a_dynamic_template_names_is_there() {
     let s = server();

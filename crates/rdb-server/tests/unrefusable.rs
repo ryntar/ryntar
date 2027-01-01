@@ -239,6 +239,7 @@ const PARTS: &[(&str, usize, &str)] = &[
     ("rdb-server/src/index.rs", 6, "`off_pool`: `along`, and its pool as the caller; builds and refreshes of what was accepted; merges, which ask for their memory"),
     ("rdb-server/src/journal.rs", 1, "syncs of journals, which wait for the disk and take nothing: `step`"),
     ("rdb-server/src/layout.rs", 1, "`along`"),
+    ("rdb-server/src/painless/frozen.rs", 1, "`along`: a deep state of a script is written or read while the caller waits"),
     ("rdb-server/src/pools.rs", 1, "pools whose threads may always be refused"),
     ("rdb-server/src/raft.rs", 1, "short messages while a long one is on its way"),
     ("rdb-server/src/snaprepo.rs", 1, "as the caller: `stoppable`, `guarded`"),

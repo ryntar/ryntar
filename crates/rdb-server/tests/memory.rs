@@ -4157,6 +4157,8 @@ const ATTACKS: &[Attack] = &[
             &format!("{r}/s?wait_for_completion=true"),
             json!({"indices": "few"}),
         );
+        // (a name that stays as it was is free)
+        t.send("DELETE", "/few", "");
         for (from, to) in [
             ("(.*)".to_string(), many("$1", t.n(2_000_000))),
             (String::new(), "x".repeat(t.n(8_000_000))),
@@ -4165,7 +4167,7 @@ const ATTACKS: &[Attack] = &[
             let to = to.replace(',', "");
             t.json(
                 "POST",
-                &format!("{r}/s/_restore"),
+                &format!("{r}/s/_restore?wait_for_completion=true"),
                 json!({"rename_pattern": from, "rename_replacement": to}),
             );
         }
@@ -6925,6 +6927,8 @@ const MEANT: &[&str] = &[
     "that has not encountered an error when running a Lifecycle Policy",
     "NOSCRIPT No matching script",
     "ERR Function not found",
+    // (a name that is long, of which the error has the beginning)
+    "ERR unknown subcommand 'nnnnnnnn",
     "ERR Library not found",
     "unfinished string near",
     "stack_overflow_error",
