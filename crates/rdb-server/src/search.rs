@@ -3765,8 +3765,10 @@ fn legacy_rank(
         };
         let mut sel: Vec<(u32, f32)> = Vec::new();
         let mut thr: Option<(u32, f32)> = None;
-        for row in docs {
-            crate::util::paced(specs.len());
+        for (i, row) in docs.iter().enumerate() {
+            if i % 1024 == 0 {
+                crate::util::paced(1024 * specs.len());
+            }
             let score = scores.map_or(f32::NAN, |s| s[row as usize]);
             if score > *max_score {
                 *max_score = score;
@@ -5419,9 +5421,11 @@ fn fetch_part(
         .collect();
     // (each hit has a context of its own; what names mean is found once for an index, what queries stand for once for a
     // shard)
+    let maps: Vec<Arc<crate::mapping::Mapping>> = targets.iter().map(|t| t.index.mapping()).collect();
     let found: Vec<Arc<crate::query::Named>> = targets
         .iter()
-        .map(|t| req.names.of(t.index, &t.index.mapping()))
+        .zip(&maps)
+        .map(|(t, m)| req.names.of(t.index, m))
         .collect();
     let likes: Vec<crate::query::Expanded> = targets.iter().map(|_| Default::default()).collect();
     // the scripts of `script_fields` over the segments of the hits
@@ -5583,9 +5587,9 @@ fn fetch_part(
                     None => v,
                 })
             };
-            let seen = st.seg.seen_of(raw)?;
+            let seen = st.seg.seen_by(&maps[c.shard_idx], raw)?;
             if extras
-                && !(t.index.mapping().source.is_whole()
+                && !(maps[c.shard_idx].source.is_whole()
                     || req.docvalue_fields.is_empty() && req.stored_fields.is_empty() && !t.index.has_scripts())
             {
                 whole = Some(parse(raw)?);
@@ -6026,6 +6030,8 @@ fn serialized_part(
         });
     let mut sort_forms: Vec<Option<Vec<sortform::KeyForm>>> = vec![None; if field_sorts { targets.len() } else { 0 }];
     let mut last_score: Option<(u32, String)> = None;
+    // (of each index once: the threads of a page would wait for one another)
+    let mut maps: Vec<Option<Arc<crate::mapping::Mapping>>> = vec![None; targets.len()];
     // (the level-1 spans of `fetch_part`, for the stages this hit has)
     let trace = crate::obs::current();
     let mut lap_at = crate::obs::clock(&trace);
@@ -6034,14 +6040,15 @@ fn serialized_part(
         let t = &targets[c.shard_idx];
         let st = &t.snap.segs[c.seg];
         // (`_source` is read first, to size the hit)
-        let source = source && t.index.mapping().source.is_there();
+        let map = maps[c.shard_idx].get_or_insert_with(|| t.index.mapping());
+        let source = source && map.source.is_there();
         let seen;
         let text = if source {
             if src_memo.0 != (c.shard_idx, c.seg) {
                 src_memo = ((c.shard_idx, c.seg), None);
             }
             let raw = st.seg.source_in(c.row, &mut src_memo.1)?;
-            seen = st.seg.seen_of(raw)?;
+            seen = st.seg.seen_by(map, raw)?;
             let text = std::str::from_utf8(&seen).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
             text.trim()
         } else {

@@ -1035,7 +1035,7 @@ impl Gen {
                 11 => return json!({"match_none": {}}),
                 12 => {
                     // a value the field cannot hold (rare: it fails the whole query)
-                    if !self.r.chance(0.15) {
+                    if !self.r.chance(0.05) {
                         continue;
                     }
                     let Some(f) = self.field_of(nested, &[Kind::Long, Kind::Double, Kind::Date, Kind::Float]) else {

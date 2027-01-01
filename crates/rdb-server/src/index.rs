@@ -2165,6 +2165,12 @@ impl Seg {
     /// What the mapping lets be seen of the source of a row; `raw`: the source.
     pub fn seen_of<'a>(&self, raw: &'a [u8]) -> EsResult<std::borrow::Cow<'a, [u8]>> {
         let mapping = self.mapping.0.read().unwrap_or_else(|p| p.into_inner()).clone();
+        self.seen_by(&mapping, raw)
+    }
+
+    /// As [`Self::seen_of`], by the mapping the caller has: who goes through many rows, on several threads at once, asks
+    /// for it once.
+    pub fn seen_by<'a>(&self, mapping: &Mapping, raw: &'a [u8]) -> EsResult<std::borrow::Cow<'a, [u8]>> {
         mapping.source.of(raw, self.child.as_deref().map(|c| c.path.as_str()))
     }
 

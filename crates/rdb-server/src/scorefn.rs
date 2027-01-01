@@ -1046,24 +1046,25 @@ fn geo_decay_only(
     let mut scores = vec![0f32; rows];
     const PART: usize = 1 << 14;
     let (mode, whole) = (crate::exec::Mode::current(), docs.len() == rows as u64);
-    scores.par_chunks_mut(PART).enumerate().for_each(|(p, out)| {
+    // (a score may not be below zero; asked of each part while it is at hand, without a branch for each score)
+    let sound = |out: &[f32]| out.iter().fold(true, |ok, s| ok & (*s >= 0.0));
+    let all = scores.par_chunks_mut(PART).enumerate().map(|(p, out)| {
         mode.run(|| {
             let from = p * PART;
             if whole {
                 for (i, s) in out.iter_mut().enumerate() {
                     *s = one(from + i);
                 }
-                return;
+                return sound(out);
             }
             for row in docs.range(from as u32..(from + out.len()) as u32) {
                 out[row as usize - from] = one(row as usize);
             }
+            sound(out)
         })
     });
-    if scores.iter().any(|s| *s < 0.0 || s.is_nan()) {
-        return None;
-    }
-    Some(scores)
+    let all = all.reduce(|| true, |a, b| a & b);
+    all.then_some(scores)
 }
 
 /// `script_score`: the score is what the script returns for the document (`_score` is the query's score).

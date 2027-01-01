@@ -20,14 +20,16 @@ clients and queries and change only the address.
 - **Fast.** [On a 16 vCPU Linux server](https://github.com/ryntar/bench/tree/develop/external/servertest-2026-12-28) text queries run
   1.95× as fast as in Elasticsearch 9.5.7 and those of ClickBench 1.69×, in the geometric mean.
 - **Small.** 6 MB of memory when idle, 318 MB against 907 MB after loading 500,000 documents, runs from 256 MB. One binary, no JVM, a 45 MB Docker image.
-- **Capable.** Full text, aggregations, geo, vectors, ES|QL, snapshots, clusters with replicas.
+- **Capable.** Full text, aggregations, geo, vectors, ES|QL, transforms, snapshots, clusters with replicas.
+- **Reads files and meaning.** Text out of [PDF, Word and other files](https://ryntar.com/docs/attachments/), and
+  [semantic search](https://ryntar.com/docs/semantic-search/) with an embedding service of your choice, such as Ollama.
 - **More than search.** Optional [Redis protocol](https://ryntar.com/docs/redis/) and
   [MCP for AI agents](https://ryntar.com/docs/mcp/) in the same process.
 
 ## Quick start
 
 ```bash
-docker run --stop-timeout 130 -p 127.0.0.1:9200:9200 -v ryntar-data:/data ryntar/ryntar:1.5.2
+docker run --stop-timeout 130 -p 127.0.0.1:9200:9200 -v ryntar-data:/data ryntar/ryntar:1.6.0
 ```
 
 A stop waits up to 120 seconds for running requests; Docker alone kills the server after 10.
@@ -83,7 +85,7 @@ is nested queries: 20.5 ms against 18.7 ms.
 | | |
 |---|---|
 | **Start** | [Quick start](https://ryntar.com/docs/quickstart/) · [Migrate from Elasticsearch](https://ryntar.com/docs/migrate-from-elasticsearch/) · [FAQ](https://ryntar.com/docs/faq/) |
-| **Use** | [Search](https://ryntar.com/docs/search/) · [Aggregations](https://ryntar.com/docs/aggregations/) · [Vectors](https://ryntar.com/docs/vector-search/) · [Redis](https://ryntar.com/docs/redis/) · [MCP](https://ryntar.com/docs/mcp/) |
+| **Use** | [Search](https://ryntar.com/docs/search/) · [Aggregations](https://ryntar.com/docs/aggregations/) · [Vectors](https://ryntar.com/docs/vector-search/) · [Semantic search](https://ryntar.com/docs/semantic-search/) · [Files](https://ryntar.com/docs/attachments/) · [Redis](https://ryntar.com/docs/redis/) · [MCP](https://ryntar.com/docs/mcp/) |
 | **Operate** | [Configuration](https://ryntar.com/docs/configuration/) · [Memory](https://ryntar.com/docs/memory/) · [Monitoring](https://ryntar.com/docs/monitoring/) · [Snapshots](https://ryntar.com/docs/snapshots/) · [Upgrades](https://ryntar.com/docs/upgrades/) |
 | **Develop** | [Build and crates](docs/development.md) · [Embed in a Rust program](https://ryntar.com/docs/embedding/) · [Design decisions](docs/adr/) |
 

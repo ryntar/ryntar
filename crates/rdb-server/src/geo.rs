@@ -1182,6 +1182,7 @@ impl SloppyFrom {
 }
 
 struct Sloppy {
+    tabs: &'static crate::sloppy::Tabs,
     asin_max: f64,
     asin_delta: f64,
     asin_indexer: f64,
@@ -1208,6 +1209,7 @@ fn sloppy_tables() -> &'static Sloppy {
             tabs[4][i] = (5.0 + 2.0 * x * (2.0 + x * (5.0 - 2.0 * x))) * inv35 * 0.041666666666666664;
         }
         Sloppy {
+            tabs: crate::sloppy::tabs(),
             asin_max,
             asin_delta,
             asin_indexer: 1.0 / asin_delta,
@@ -1219,7 +1221,7 @@ fn sloppy_tables() -> &'static Sloppy {
 impl Sloppy {
     #[inline]
     fn cos(&self, a: f64) -> f64 {
-        crate::sloppy::cos(a)
+        self.tabs.cos(a)
     }
 
     #[inline]

@@ -617,6 +617,10 @@ fn return_number(v: &V) -> EsResult<()> {
     Err(EsError::new(500, "class_cast_exception", format!("class {java} cannot be cast to class java.lang.Number ({java} and java.lang.Number are in module java.base of loader 'bootstrap')")))
 }
 
+/// The places of texts in a dictionary. (They are chosen by who sends the script or the documents: where they lie in the
+/// table is not to be foreseen.)
+type Known = std::collections::HashMap<Arc<str>, u32, foldhash::fast::RandomState>;
+
 /// The columns of the values as they come.
 enum Values {
     I(Vec<i64>, Vec<(u32, i64)>),
@@ -625,8 +629,7 @@ enum Values {
         codes: Vec<u32>,
         more: Vec<(u32, u32)>,
         dict: Vec<Arc<str>>,
-        // (the texts are chosen by who sends the script: their places are not to be foreseen)
-        known: std::collections::HashMap<Arc<str>, u32>,
+        known: Known,
     },
 }
 
@@ -830,7 +833,7 @@ fn spread(v: V, text: bool, out: &mut Vec<V>) -> EsResult<()> {
 }
 
 /// The code of a text, which may be a new one.
-fn coded(text: &str, dict: &mut Vec<Arc<str>>, known: &mut std::collections::HashMap<Arc<str>, u32>) -> EsResult<u32> {
+fn coded(text: &str, dict: &mut Vec<Arc<str>>, known: &mut Known) -> EsResult<u32> {
     if let Some(c) = known.get(text) {
         return Ok(*c);
     }

@@ -1914,11 +1914,11 @@ dependencies = [
 
 [[package]]
 name = "rdb-alloc"
-version = "1.5.2"
+version = "1.6.0"
 
 [[package]]
 name = "rdb-cli"
-version = "1.5.2"
+version = "1.6.0"
 dependencies = [
  "crc32fast",
  "libc",
@@ -1932,7 +1932,7 @@ dependencies = [
 
 [[package]]
 name = "rdb-client"
-version = "1.5.2"
+version = "1.6.0"
 dependencies = [
  "axum",
  "bytes",
@@ -1944,7 +1944,7 @@ dependencies = [
 
 [[package]]
 name = "rdb-codec"
-version = "1.5.2"
+version = "1.6.0"
 dependencies = [
  "criterion",
  "lz4_flex",
@@ -1955,7 +1955,7 @@ dependencies = [
 
 [[package]]
 name = "rdb-common"
-version = "1.5.2"
+version = "1.6.0"
 dependencies = [
  "criterion",
  "libc",
@@ -1965,7 +1965,7 @@ dependencies = [
 
 [[package]]
 name = "rdb-engine"
-version = "1.5.2"
+version = "1.6.0"
 dependencies = [
  "crc32fast",
  "criterion",
@@ -1984,7 +1984,7 @@ dependencies = [
 
 [[package]]
 name = "rdb-format"
-version = "1.5.2"
+version = "1.6.0"
 dependencies = [
  "crc32fast",
  "criterion",
@@ -2000,7 +2000,7 @@ dependencies = [
 
 [[package]]
 name = "rdb-kv"
-version = "1.5.2"
+version = "1.6.0"
 dependencies = [
  "foldhash 0.2.0",
  "indexmap",
@@ -2016,7 +2016,7 @@ dependencies = [
 
 [[package]]
 name = "rdb-server"
-version = "1.5.2"
+version = "1.6.0"
 dependencies = [
  "base64 0.22.1",
  "bincode",

@@ -52,20 +52,22 @@ const SIN_COS_FIXES: &[(u8, usize, u64)] = &[
     (1, 1951, 0x3fee97ec36016b32),
 ];
 
-struct Tabs {
+pub struct Tabs {
     delta_hi: f64,
     delta_lo: f64,
     indexer: f64,
     max_for_modulo: f64,
-    sin: Vec<f64>,
-    cos: Vec<f64>,
+    // (of this length, not vectors: a masked index needs no check)
+    sin: [f64; SIN_COS_TABS_SIZE],
+    cos: [f64; SIN_COS_TABS_SIZE],
     asin_max: f64,
     asin_delta: f64,
     asin_indexer: f64,
     asin: [Vec<f64>; 5],
 }
 
-fn tabs() -> &'static Tabs {
+/// The tables: who takes many cosines asks for them once.
+pub fn tabs() -> &'static Tabs {
     static T: OnceLock<Tabs> = OnceLock::new();
     T.get_or_init(|| {
         let pio2_hi = f64::from_bits(0x3ff921fb54400000);
@@ -74,8 +76,8 @@ fn tabs() -> &'static Tabs {
         let delta_hi = twopi_hi / 2048.0;
         let delta_lo = twopi_lo / 2048.0;
         let indexer = 1.0 / (delta_hi + delta_lo);
-        let mut sin = vec![0.0; SIN_COS_TABS_SIZE];
-        let mut cos = vec![0.0; SIN_COS_TABS_SIZE];
+        let mut sin = [0.0; SIN_COS_TABS_SIZE];
+        let mut cos = [0.0; SIN_COS_TABS_SIZE];
         for i in 0..SIN_COS_TABS_SIZE {
             let angle = i as f64 * delta_hi + i as f64 * delta_lo;
             let mut s = libm::sin(angle);
@@ -123,18 +125,20 @@ fn tabs() -> &'static Tabs {
     })
 }
 
-/// Lucene's `SloppyMath.cos`.
-pub fn cos(a: f64) -> f64 {
-    let t = tabs();
-    let a = a.abs();
-    if a > t.max_for_modulo {
-        return libm::cos(a);
+impl Tabs {
+    /// Lucene's `SloppyMath.cos`.
+    #[inline]
+    pub fn cos(&self, a: f64) -> f64 {
+        let a = a.abs();
+        if a > self.max_for_modulo {
+            return libm::cos(a);
+        }
+        let mut index = (a * self.indexer + 0.5) as i32;
+        let delta = (a - index as f64 * self.delta_hi) - index as f64 * self.delta_lo;
+        index &= (SIN_COS_TABS_SIZE - 2) as i32;
+        let (c, s) = (self.cos[index as usize], self.sin[index as usize]);
+        c + delta * (-s + delta * (-c * ONE_DIV_F2 + delta * (s * ONE_DIV_F3 + delta * c * ONE_DIV_F4)))
     }
-    let mut index = (a * t.indexer + 0.5) as i32;
-    let delta = (a - index as f64 * t.delta_hi) - index as f64 * t.delta_lo;
-    index &= (SIN_COS_TABS_SIZE - 2) as i32;
-    let (c, s) = (t.cos[index as usize], t.sin[index as usize]);
-    c + delta * (-s + delta * (-c * ONE_DIV_F2 + delta * (s * ONE_DIV_F3 + delta * c * ONE_DIV_F4)))
 }
 
 /// Lucene's `SloppyMath.asin`.
@@ -183,11 +187,12 @@ pub fn asin(a: f64) -> f64 {
 
 /// Lucene's `SloppyMath.haversinSortKey`.
 pub fn haversin_sort_key(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    let t = tabs();
     let x1 = lat1.to_radians();
     let x2 = lat2.to_radians();
-    let h1 = 1.0 - cos(x1 - x2);
-    let h2 = 1.0 - cos((lon1 - lon2).to_radians());
-    let h = h1 + cos(x1) * cos(x2) * h2;
+    let h1 = 1.0 - t.cos(x1 - x2);
+    let h2 = 1.0 - t.cos((lon1 - lon2).to_radians());
+    let h = h1 + t.cos(x1) * t.cos(x2) * h2;
     f64::from_bits(h.to_bits() & 0xFFFF_FFFF_FFFF_FFF8)
 }
 
@@ -219,7 +224,8 @@ mod tests {
         // 31-polynomial over the bits of sinTab, cosTab, asinTab and the four derivative tables, in that order
         let t = super::tabs();
         let mut h: u64 = 0;
-        for tab in [&t.sin, &t.cos].into_iter().chain(t.asin.iter()) {
+        let asin = t.asin.iter().map(Vec::as_slice);
+        for tab in [&t.sin[..], &t.cos[..]].into_iter().chain(asin) {
             for v in tab.iter() {
                 h = h.wrapping_mul(31).wrapping_add(v.to_bits());
             }
