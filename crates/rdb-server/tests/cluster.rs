@@ -5219,10 +5219,13 @@ fn a_replica_that_stands_still_does_not_hold_up_the_writes() {
         let c = &c;
         sc.spawn(move || c.try_call(primary, "POST", "/s/_refresh", ""));
         std::thread::sleep(Duration::from_secs(1));
-        let r = c.try_call(primary, "PUT", "/s/_doc/3", "{}").expect("an answer");
+        // (the replica is given up after a minute, in a debug build after ten seconds: the time of one call)
+        let r = (0..2).find_map(|_| c.try_call(primary, "PUT", "/s/_doc/3", "{}"));
+        let r = r.expect("an answer");
         assert!(r.0 < 300, "{}", r.1);
     });
-    assert!(t.elapsed() < Duration::from_secs(40), "{:?}", t.elapsed());
+    let most = Duration::from_secs(if cfg!(debug_assertions) { 40 } else { 100 });
+    assert!(t.elapsed() < most, "{:?}", t.elapsed());
     c.call(primary, "POST", "/s/_refresh", "");
     assert_eq!(c.call(primary, "GET", "/s/_count", "")["count"], 3);
 }

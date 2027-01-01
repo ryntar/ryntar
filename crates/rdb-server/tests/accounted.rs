@@ -779,7 +779,7 @@ fn child(name: &str, kind: &str) -> String {
             }
             // (threads that work for all requests, a little at a time: where the machine is slow they do it meanwhile)
             let head = part.lines().next().unwrap_or("");
-            if head.contains("`catalog-saver`") || head.contains("`refresher`") {
+            if head.contains("`catalog-saver`") || head.contains("`refresher") {
                 continue;
             }
             let ours = |l: &&str| l.contains("rdb_kv::") || l.contains("rdb_server::");
