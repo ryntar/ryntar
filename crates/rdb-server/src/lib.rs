@@ -176,6 +176,10 @@ mod lattice;
 mod layout;
 mod longest;
 #[cfg(test)]
+mod low_agg_tests;
+#[cfg(test)]
+mod low_index_tests;
+#[cfg(test)]
 mod low_search_tests;
 mod mapcheck;
 #[cfg(test)]

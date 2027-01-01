@@ -216,7 +216,14 @@ pub fn files(storage: &dyn Storage, dir: &str) -> EsResult<Vec<String>> {
 /// Puts the files out of the way of a start, without deleting them.
 pub fn set_aside(storage: &dyn Storage, dir: &str) -> EsResult<()> {
     for f in files(storage, dir)? {
-        storage.rename(&f, &format!("{f}.stale"))?;
+        // (one that was put aside before, under the same number, stays too)
+        let names = std::iter::once(format!("{f}.stale")).chain((1..).map(|n| format!("{f}.{n}.stale")));
+        for to in names {
+            if !storage.exists(&to)? {
+                storage.rename(&f, &to)?;
+                break;
+            }
+        }
     }
     Ok(())
 }
@@ -343,6 +350,10 @@ impl Journal {
                 len: r.valid,
                 upto: r.upto,
             });
+        }
+        // (what was read may be in the hands of the system only, and the next file will say that it is on the disk)
+        if let Some(last) = old.iter().rev().find(|c| c.len > 0) {
+            storage.sync(&last.path)?;
         }
         let next = paths.last().and_then(|p| generation(p)).map_or(1, |g| g + 1);
         let j = Journal {
@@ -717,6 +728,32 @@ pub fn wait(index: &Arc<crate::index::Index>) -> bool {
     })
 }
 
+/// So many journals are synced side by side.
+const TOGETHER: usize = 8;
+
+/// Syncs the journals of these indices. Each waits for the disk, which takes many syncs at once.
+fn sync_all(all: &[Arc<crate::index::Index>]) -> EsResult<()> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let some = || {
+        crate::memgov::step(|| {
+            let mine = std::iter::from_fn(|| all.get(next.fetch_add(1, Ordering::Relaxed)));
+            mine.map(|i| i.sync_journal()).fold(Ok(()), Result::and)
+        })
+    };
+    if all.len() < 2 {
+        return some();
+    }
+    rdb_common::thread::scope(|s| {
+        let others: Vec<_> = (1..all.len().min(TOGETHER)).map(|_| s.spawn(some)).collect();
+        let mine = some();
+        let lost = |_| Err(refused("the thread that synced it panicked"));
+        others
+            .into_iter()
+            .map(|h| h.join().unwrap_or_else(lost))
+            .fold(mine, Result::and)
+    })
+}
+
 /// Runs a request: what it writes is synced once per index, before its answer goes out. One within another belongs to
 /// the outer one.
 pub fn held<T>(f: impl FnOnce() -> EsResult<T>) -> EsResult<T> {
@@ -735,7 +772,7 @@ pub fn held<T>(f: impl FnOnce() -> EsResult<T>) -> EsResult<T> {
         if all.is_empty() {
             return Ok(());
         }
-        crate::memgov::step(|| all.iter().map(|i| i.sync_journal()).fold(Ok(()), Result::and))
+        sync_all(&all)
     }
     WAITING.set(Some(Vec::new()));
     let end = End;
@@ -900,6 +937,18 @@ mod tests {
     }
 
     #[test]
+    fn a_journal_that_was_set_aside_stays_when_another_is() {
+        let st = MemStorage::new();
+        for text in ["one", "two", "three"] {
+            st.put("u/journal-1.log", text.as_bytes()).unwrap();
+            set_aside(&st, "u").unwrap();
+        }
+        let mut all: Vec<Vec<u8>> = st.list("u").unwrap().iter().map(|p| st.read_all(p).unwrap()).collect();
+        all.sort();
+        assert_eq!(all, [&b"one"[..], b"three", b"two"]);
+    }
+
+    #[test]
     fn requests_that_wait_are_synced_together() {
         struct Slow(MemStorage, Arc<AtomicU64>);
         struct SlowAppend(Box<dyn Append>, Arc<AtomicU64>);
@@ -914,6 +963,10 @@ mod tests {
             }
         }
         impl Storage for Slow {
+            fn sync(&self, _: &str) -> rdb_common::Result<()> {
+                self.1.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
             fn append(&self, p: &str) -> rdb_common::Result<Box<dyn Append>> {
                 Ok(Box::new(SlowAppend(self.0.append(p)?, self.1.clone())))
             }
@@ -941,6 +994,17 @@ mod tests {
         }
         let syncs = Arc::new(AtomicU64::new(0));
         let st: Arc<dyn Storage> = Arc::new(Slow(MemStorage::new(), syncs.clone()));
+        // (a file that is found is synced before another one says how far it goes)
+        let (j, _) = open(&st).unwrap();
+        assert_eq!(syncs.load(Ordering::SeqCst), 0);
+        j.add(op(0, 0, "x", Some("{}")));
+        j.commit(false, &|| Ok(())).unwrap();
+        j.keep_files(true);
+        drop(j);
+        assert_eq!(syncs.load(Ordering::SeqCst), 0);
+        let (j, found) = open(&st).unwrap();
+        assert_eq!((found.len(), syncs.swap(0, Ordering::SeqCst)), (1, 1));
+        drop(j);
         let (j, _) = open(&st).unwrap();
         rdb_common::thread::scope(|s| {
             for t in 0..16u64 {

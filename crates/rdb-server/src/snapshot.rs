@@ -2902,7 +2902,7 @@ pub fn cat_repositories(srv: &Server) -> Vec<Vec<String>> {
 }
 
 /// Rows of `_cat/snapshots`.
-pub fn cat_snapshots(srv: &Server, req: &Request, rexpr: &str) -> EsResult<Vec<Vec<String>>> {
+pub fn cat_snapshots(srv: &Server, req: &Request, rexpr: &str) -> EsResult<Vec<Vec<crate::cat::Cell>>> {
     let ignore = param_bool(req, "ignore_unavailable", false)?;
     let mut rows = Vec::new();
     for r in match_repos(srv, rexpr)? {
@@ -2918,7 +2918,7 @@ pub fn cat_snapshots(srv: &Server, req: &Request, rexpr: &str) -> EsResult<Vec<V
                 let now = util::now_ms() as u64;
                 let end = if in_progress(&v) { now } else { e };
                 let took = end.saturating_sub(s);
-                vec![
+                let texts = [
                     v["snapshot"].as_str().unwrap_or("").to_string(),
                     r.clone(),
                     v["state"].as_str().unwrap_or("").to_string(),
@@ -2926,12 +2926,14 @@ pub fn cat_snapshots(srv: &Server, req: &Request, rexpr: &str) -> EsResult<Vec<V
                     clock(s),
                     (e / 1000).to_string(),
                     clock(e),
-                    crate::ilmrun::human(took),
                     v["indices"].as_array().map_or(0, Vec::len).to_string(),
                     n("successful"),
                     n("failed"),
                     n("total"),
-                ]
+                ];
+                let mut row: Vec<crate::cat::Cell> = texts.into_iter().map(Into::into).collect();
+                row.insert(7, crate::cat::took(took, crate::ilmrun::human(took)));
+                row
             })
         });
         match found {

@@ -264,13 +264,30 @@ fn null_value(ty: &str, v: &J, o: &Map<String, J>) -> EsResult<()> {
         "boolean" => crate::mapcheck::flag_value(v).map(|_| ()),
         "long" | "integer" | "short" | "byte" | "token_count" => {
             let n = text.parse::<f64>().map_err(|_| no_number(&text))?;
-            match n.fract() == 0.0 {
-                true => Ok(()),
-                false => Err(EsError::illegal(format!("Value [{text}] has a decimal part"))),
+            if n.fract() != 0.0 && n.is_finite() {
+                return Err(EsError::illegal(format!("Value [{text}] has a decimal part")));
+            }
+            let (bits, a) = match ty {
+                "byte" => (8, "a byte"),
+                "short" => (16, "a short"),
+                "long" => (64, "a long"),
+                _ => (32, "an integer"),
+            };
+            let most = 1i128 << (bits - 1);
+            match crate::util_fmt::whole_part(&text) {
+                Some(n) if (-most..most).contains(&n) => Ok(()),
+                _ => Err(EsError::illegal(format!("Value [{text}] is out of range for {a}"))),
             }
         }
         "double" | "float" | "half_float" | "scaled_float" | "rank_feature" => {
             let n = text.parse::<f64>().map_err(|_| no_number(&text))?;
+            let n = if ty == "float" { f64::from(n as f32) } else { n };
+            if !n.is_finite() {
+                let shown = crate::util_fmt::java_double_string(n);
+                return Err(EsError::illegal(format!(
+                    "[{ty}] supports only finite values, but got [{shown}]"
+                )));
+            }
             if ty == "rank_feature" && (n as f32) < f32::MIN_POSITIVE {
                 return Err(EsError::illegal(format!(
                     "[null_value] must be a positive normal float for field of type [rank_feature], got {n:?} which is less than the minimum positive normal float: 1.1754944E-38"
@@ -278,7 +295,8 @@ fn null_value(ty: &str, v: &J, o: &Map<String, J>) -> EsResult<()> {
             }
             Ok(())
         }
-        "date" => {
+        "unsigned_long" => crate::index::unsigned_long(text.trim()).map(|_| ()),
+        "date" | "date_nanos" => {
             let format = o.get("format").and_then(J::as_str).unwrap_or("");
             match crate::index::parse_date_as(&J::String(text.clone()), format) {
                 Some(_) => Ok(()),

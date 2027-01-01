@@ -1041,6 +1041,9 @@ impl ObjectStore for GcsStore {
                     out.push((n.to_string(), size));
                 }
             }
+            if matches!((&token, v["nextPageToken"].as_str()), (Some(Page::Token(had)), Some(new)) if had == new) {
+                return Err(unavailable(format!("list {prefix}: the same page again")));
+            }
             token = match (v["nextPageToken"].as_str(), last) {
                 (Some(t), _) => Some(Page::Token(t.to_string())),
                 (None, Some(l)) if self.emulator && items.len() >= PAGE => Some(Page::After(l)),

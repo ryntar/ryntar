@@ -200,6 +200,10 @@ impl Reader {
 
     /// The record for an address (its 4 or 16 bytes) and the bits of the network it is for.
     pub fn find(&self, address: &[u8]) -> Result<Option<(J, u32)>, String> {
+        // (the bits of an IPv6 address would lead to the network of another one)
+        if !self.v6 && address.len() == 16 {
+            return Ok(None);
+        }
         let mut last = None;
         let mut at = if self.v6 && address.len() == 4 { self.v4 } else { 0 };
         let mut bits = 0;
@@ -512,6 +516,11 @@ mod tests {
             make::reader(&four).unwrap().find(&[9, 1, 1, 1]).unwrap(),
             Some((json!("nine"), 8))
         );
+        // (an address of 128 bits is in no network of 32)
+        let four = make::database("T", false, 24, &[("32.0.0.0", 8, json!("other"))]);
+        let mut six = [0; 16];
+        six[..4].copy_from_slice(&[0x20, 1, 0xd, 0xb8]);
+        assert_eq!(make::reader(&four).unwrap().find(&six).unwrap(), None);
     }
 
     #[test]

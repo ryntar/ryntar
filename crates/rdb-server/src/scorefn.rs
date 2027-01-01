@@ -1247,8 +1247,11 @@ pub fn eval_distance_feature(
             }
         }
         FType::GeoPoint => {
-            let o = crate::geo::parse_point(origin)
-                .ok_or_else(|| EsError::illegal("failed to parse [origin] of [distance_feature] as a geo point"))?;
+            let o = crate::geo::read_point(origin).map_err(|why| {
+                EsError::illegal(format!(
+                    "failed to parse [origin] of [distance_feature] as a geo point: {why}"
+                ))
+            })?;
             if let Some(why) = crate::geo::invalid_point(o.0, o.1) {
                 let why = format!("failed to create query: {why}");
                 return Err(EsError::new(400, "query_shard_exception", why));

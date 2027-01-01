@@ -26,7 +26,7 @@ const LEAST: u32 = if cfg!(test) { 1 } else { 4096 };
 const ONE: usize = 4 << 20;
 const ALL: usize = 16 << 20;
 
-type Kept = Mutex<Vec<(Source, Arc<Found>)>>;
+type Kept = Mutex<std::collections::HashMap<Source, Arc<Found>>>;
 
 /// What `find` finds for the pattern `of` in the column `col` of the file, which has `n` values to look at; it gives the
 /// bytes of that too.
@@ -46,8 +46,8 @@ where
     let key = (file, 23, col);
     if let Some(all) = STRUCTS.get::<Kept>(key) {
         let all = all.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(x) = all.iter().find(|x| x.0 == *of) {
-            return Ok(x.1.clone());
+        if let Some(x) = all.get(of) {
+            return Ok(x.clone());
         }
     }
     let (found, bytes) = find()?;
@@ -62,11 +62,7 @@ where
     let all = STRUCTS.get_or_build(key, || Ok((Kept::default(), 64)))?;
     let new = {
         let mut all = all.lock().unwrap_or_else(|p| p.into_inner());
-        let new = all.iter().all(|x| x.0 != *of);
-        if new {
-            all.push((of.clone(), found.clone()));
-        }
-        new
+        all.insert(of.clone(), found.clone()).is_none()
     };
     // (told of outside the lock: it may push others out)
     if new {

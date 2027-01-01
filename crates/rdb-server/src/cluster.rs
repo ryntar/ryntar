@@ -3244,6 +3244,8 @@ impl Node {
             }
         }
         let below = m.below();
+        // (until they are open: the last request that reads a copy this node had before may end now)
+        let _held: Vec<_> = m.segs.iter().map(|f| crate::index::hold_files(&f.base)).collect();
         for f in &m.segs {
             self.download(index, shard, &f.base, &f.files, there)?;
         }
@@ -5368,7 +5370,7 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
             let sh = b["shard"].as_u64().unwrap_or(0) as u32;
             n.index_by_uuid(b["uuid"].as_str().unwrap_or(""))
                 .and_then(|i| {
-                    i.forcemerge_shard(sh, Forced::read(&b))?;
+                    i.forcemerge_shard(sh, Forced::read(&b), &|| n.is_local_primary(&i.uuid, sh))?;
                     publish_everywhere(n, &i, sh)
                 })
                 .and_then(|_| ok(json!({"ok": true})))
@@ -6026,7 +6028,7 @@ fn put_mapping(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
     let b = crate::api::mapping_body(req)?;
     let list = n.server.cat().resolve(expr, false)?;
     for i in &list {
-        i.check_metadata_block()?;
+        i.check_mapping_block()?;
     }
     crate::api::check_copies(&b, list.len())?;
     list.iter()

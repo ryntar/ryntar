@@ -36,11 +36,15 @@ struct Done {
     text: String,
     error: Option<J>,
     at: u64,
+    /// how the names in it are typed, if who asks for it wants them so
+    names: Option<crate::typedkeys::Kept>,
 }
 
 impl Done {
     fn bytes(&self) -> usize {
-        self.text.len() + self.error.as_ref().map_or(0, crate::util::json_heap)
+        self.names.as_ref().map_or(0, |n| n.bytes())
+            + self.text.len()
+            + self.error.as_ref().map_or(0, crate::util::json_heap)
     }
 
     /// An error that is as long as what the client sent stays for days: its beginning is enough then.
@@ -188,7 +192,8 @@ impl Job {
     }
 
     /// What the client gets. `id`: under which it is kept, if it is.
-    fn answer(&self, id: Option<&str>, done: Option<&Done>) -> EsResult<Response> {
+    /// `typed`: whether the names of aggregations and suggestions are, if that was said anew.
+    fn answer(&self, id: Option<&str>, done: Option<&Done>, typed: Option<bool>) -> EsResult<Response> {
         let expires = self.expires.load(Ordering::Relaxed);
         let mut head = String::from("{");
         if let Some(id) = id {
@@ -216,7 +221,8 @@ impl Job {
                 head.push_str(&format!(
                     "\"is_partial\":false,\"is_running\":false,{times},\"completion_time_in_millis\":{at},\"response\":"
                 ));
-                head.push_str(&d.text);
+                let other = typed.zip(d.names.as_ref()).and_then(|(t, n)| n.shown(&d.text, t));
+                head.push_str(other.as_ref().unwrap_or(&d.text));
                 head.push('}');
             }
             Some(cause) => {
@@ -352,6 +358,7 @@ pub(crate) fn search(srv: &Server, req: &Request, target: Option<&str>) -> EsRes
             body: req.body.clone(),
         },
         asked,
+        target.map(String::from),
     )
 }
 
@@ -388,6 +395,7 @@ pub(crate) fn esql(srv: &Server, req: &Request) -> EsResult<Response> {
             body,
         },
         asked,
+        None,
     )
 }
 
@@ -400,7 +408,7 @@ fn while_running(e: &EsError) -> bool {
         )
 }
 
-fn start(srv: &Server, kind: Kind, req: Request, asked: Asked) -> EsResult<Response> {
+fn start(srv: &Server, kind: Kind, req: Request, asked: Asked, target: Option<String>) -> EsResult<Response> {
     expire();
     let Some(srv) = srv.shared() else {
         return Err(EsError::new(500, "exception", "the server has not started"));
@@ -480,7 +488,14 @@ fn start(srv: &Server, kind: Kind, req: Request, asked: Asked) -> EsResult<Respo
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             // (an error quotes what was sent, more than once: where there is no room for that, the answer says so)
             let _one = crate::rewrite::OneRequest::new();
-            crate::memgov::job(|| Ok(outcome(kind, &req, srv.route_own(&req))))
+            crate::memgov::job(|| {
+                let mut done = outcome(kind, &req, srv.route_own(&req));
+                // (an answer that only its sender gets has the names as that one wants them)
+                if kind == Kind::Search && done.error.is_none() {
+                    done.names = crate::typedkeys::Kept::of(&srv, &req, target.as_deref());
+                }
+                Ok(done)
+            })
         }))
         .unwrap_or_else(|_| Err(EsError::new(500, "exception", "the search panicked")));
         j.finish(r.unwrap_or_else(|e| outcome(kind, &req, Err(e))));
@@ -504,7 +519,7 @@ fn start(srv: &Server, kind: Kind, req: Request, asked: Asked) -> EsResult<Respo
             job.cancelled.store(true, Ordering::Relaxed);
             jobs().remove(&id);
         }
-        return job.answer(Some(&id), None);
+        return job.answer(Some(&id), None, None);
     };
     // (a request that is wrong was never a search)
     if d.error.is_some() && (kind == Kind::Esql || d.at == 0) {
@@ -515,7 +530,7 @@ fn start(srv: &Server, kind: Kind, req: Request, asked: Asked) -> EsResult<Respo
     if !kept {
         jobs().remove(&id);
     }
-    job.answer(kept.then_some(id.as_str()), Some(&d))
+    job.answer(kept.then_some(id.as_str()), Some(&d), None)
 }
 
 /// What the answers kept on this node may take together (as the results cache).
@@ -544,6 +559,7 @@ fn outcome(kind: Kind, req: &Request, r: EsResult<Response>) -> Done {
             text: String::from_utf8(r.body).unwrap_or_default(),
             error: None,
             at: now(),
+            names: None,
         },
         Ok(r) => Done {
             status: r.status,
@@ -552,6 +568,7 @@ fn outcome(kind: Kind, req: &Request, r: EsResult<Response>) -> Done {
                 .map(|mut v| v["error"].take()),
             text: String::from_utf8(r.body).unwrap_or_default(),
             at: now(),
+            names: None,
         },
         Err(mut e) => {
             e.place(&req.body);
@@ -563,6 +580,7 @@ fn outcome(kind: Kind, req: &Request, r: EsResult<Response>) -> Done {
                 text: v.to_string(),
                 error: Some(J::Object(e.cause())),
                 at: if begun { now() } else { 0 },
+                names: None,
             }
         }
     }
@@ -580,6 +598,7 @@ pub(crate) fn act(srv: &Server, req: &Request, kind: Kind, op: Op, id: &str) -> 
     let time = |name: &str| req.param(name).map(|v| duration(name, v)).transpose();
     let wait = time("wait_for_completion_timeout")?.unwrap_or(Duration::ZERO);
     let keep = time("keep_alive")?;
+    let typed = crate::typedkeys::wanted(&req.query);
     let missing = || EsError::new(404, "resource_not_found_exception", id);
     let owner = crate::scope::owner();
     let owner = owner.as_deref();
@@ -596,13 +615,13 @@ pub(crate) fn act(srv: &Server, req: &Request, kind: Kind, op: Op, id: &str) -> 
         return Err(EsError::illegal(format!("invalid id: [{id}]")));
     };
     if node == srv.node_name_of_ids() {
-        return act_here(kind, op, id, (owner, any), wait, keep);
+        return act_here(kind, op, id, (owner, any), (wait, keep), typed);
     }
     let Some(n) = srv.node.get() else { return Err(missing()) };
     let wait = wait.min(Duration::from_secs(3600));
     let body = json!({
         "esql": kind == Kind::Esql, "op": format!("{op:?}"), "id": id, "owner": owner, "wait": millis(wait),
-        "keep": keep.map(millis), "any": any
+        "keep": keep.map(millis), "any": any, "typed": typed
     });
     let r = crate::cluster::async_search_of(n, node, &body, wait + Duration::from_secs(30))?.ok_or_else(missing)?;
     let mut out = Response::json(
@@ -631,8 +650,9 @@ pub(crate) fn act_for(b: &J) -> EsResult<Response> {
         op,
         b["id"].as_str().unwrap_or(""),
         (b["owner"].as_str(), b["any"] == true),
-        wait,
-        b["keep"].as_u64().map(Duration::from_millis),
+        (wait, b["keep"].as_u64().map(Duration::from_millis)),
+        // (a node of 1.6 does not say)
+        b["typed"] == true,
     )?;
     let body = String::from_utf8(r.body).unwrap_or_default();
     ok(json!({"status": r.status, "body": body, "headers": r.headers}))
@@ -643,8 +663,8 @@ fn act_here(
     op: Op,
     id: &str,
     (owner, any): (Option<&str>, bool),
-    wait: Duration,
-    keep: Option<Duration>,
+    (wait, keep): (Duration, Option<Duration>),
+    typed: bool,
 ) -> EsResult<Response> {
     expire();
     let missing = || EsError::new(404, "resource_not_found_exception", id);
@@ -682,7 +702,7 @@ fn act_here(
         }
         Op::Get => {
             let d = job.wait(wait);
-            job.answer(Some(id), d.as_deref())
+            job.answer(Some(id), d.as_deref(), Some(typed))
         }
     }
 }
@@ -722,6 +742,7 @@ mod tests {
             text: "x".repeat(n),
             error: None,
             at: 1,
+            names: None,
         }
     }
 

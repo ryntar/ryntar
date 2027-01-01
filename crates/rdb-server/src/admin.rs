@@ -19,6 +19,11 @@ pub fn mark_started() {
     let _ = &*STARTED;
 }
 
+/// When the server began to run, in milliseconds.
+pub(crate) fn started_ms() -> i64 {
+    STARTED.1 as i64
+}
+
 /// How long the server has been running.
 pub(crate) fn up() -> std::time::Duration {
     STARTED.0.elapsed()
@@ -447,15 +452,13 @@ pub(crate) fn stats_with(
 
 /// The segments of a shard: `{"n", "docs", "deleted", "bytes"}` each.
 pub(crate) fn segment_rows(s: &crate::index::Shard) -> Vec<J> {
-    s.snapshot()
-        .segs
-        .iter()
-        .enumerate()
-        .map(|(n, st)| {
-            json!({"n": n, "docs": st.live_count(), "deleted": st.deletes.as_ref().map_or(0, |d| d.len()),
-                   "bytes": st.seg.store_bytes(None)})
-        })
-        .collect()
+    let snap = s.snapshot();
+    let bytes = snap.store_bytes();
+    let segs = snap.segs.iter().zip(bytes).enumerate();
+    segs.map(|(n, (st, bytes))| {
+        json!({"n": n, "docs": st.live_count(), "deleted": st.deletes.as_ref().map_or(0, |d| d.len()), "bytes": bytes})
+    })
+    .collect()
 }
 
 /// One shard of `_segments`, from its `segment_rows`.

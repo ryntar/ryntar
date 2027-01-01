@@ -72,19 +72,56 @@ pub(crate) fn route(srv: &Server, req: &Request, names: Option<&str>, close: boo
     Ok(Response::json(200, crate::util_fmt::to_vec(&answer)))
 }
 
-/// The indices named: by their names, their aliases or a wildcard. A data stream is none.
+/// The indices named: by their names, their aliases or a wildcard. A data stream is none, and a wildcard that finds one
+/// does not stand for its indices.
 fn these(srv: &Server, names: &str) -> EsResult<Vec<Arc<Index>>> {
     let cat = srv.cat();
     let stream = |n: &&str| crate::datastream::is_in(&cat.meta, n);
+    let resolve = |names: &str| -> EsResult<Vec<Arc<Index>>> {
+        let mut all = cat.resolve(names, true)?;
+        let parts: Vec<&str> = names.split(',').map(str::trim).collect();
+        all.retain(|i| {
+            let of_stream = || i.names().iter().any(|n| stream(&n.as_str()));
+            let own = || {
+                parts
+                    .iter()
+                    .any(|p| !p.starts_with('-') && crate::util::named(p, &i.name))
+            };
+            own() || !of_stream()
+        });
+        Ok(all)
+    };
     if let Some(name) = names.split(',').map(str::trim).find(stream) {
         if crate::ixopts::now().ignore_unavailable {
             let rest: Vec<&str> = names.split(',').map(str::trim).filter(|n| !stream(n)).collect();
             let rest = Some(rest.join(",")).filter(|r| !r.is_empty());
-            return rest.map_or(Ok(Vec::new()), |r| cat.resolve(&r, true));
+            return rest.map_or(Ok(Vec::new()), |r| resolve(&r));
         }
         let mut e = EsError::index_not_found(name);
         e.extra.insert(1, ("excluded_ds".into(), json!("true")));
         return Err(e);
     }
-    cat.resolve(names, true)
+    resolve(names)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::medium_tests::good;
+
+    #[test]
+    fn a_wildcard_leaves_the_indices_of_streams_alone() {
+        let s = crate::oracle::server();
+        good(
+            &s,
+            "PUT /_index_template/t",
+            r#"{"index_patterns":["logs-s*"],"data_stream":{}}"#,
+        );
+        good(&s, "PUT /_data_stream/logs-s", "");
+        good(&s, "PUT /logs-i", "");
+        let names = |e: &str| these(&s, e).unwrap().iter().map(|i| i.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names("logs*"), ["logs-i"]);
+        let own = s.cat().resolve("logs-s", true).unwrap()[0].name.clone();
+        assert!(names(&own).iter().eq([&own]));
+    }
 }

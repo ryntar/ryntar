@@ -1188,7 +1188,7 @@ pub(crate) fn health_asked(req: &Request) -> EsResult<Option<&'static str>> {
 
 /// How long `_cluster/health` waits for what it was asked to wait for.
 pub(crate) fn health_timeout(req: &Request) -> EsResult<std::time::Duration> {
-    let given = req.param("timeout").and_then(util::parse_duration);
+    let given = util::time_param(req, "timeout")?;
     let hour = std::time::Duration::from_secs(3600);
     Ok(given.unwrap_or(std::time::Duration::from_secs(30)).min(hour))
 }
@@ -1469,7 +1469,9 @@ impl Server {
                 crate::http::refusal(&e)
             }
         };
-        if let Some(fp) = req.param("filter_path").filter(|f| !f.is_empty()) {
+        // (an error is whole, as in Elasticsearch)
+        let refused = resp.status >= 400 && resp.body.starts_with(b"{\"error\"");
+        if let Some(fp) = req.param("filter_path").filter(|f| !f.is_empty() && !refused) {
             let trace = crate::obs::current();
             let _t = crate::obs::timer(&trace, 0, "filter_path", || J::Null);
             let filtered = guarded_reading(|| {
@@ -3087,6 +3089,23 @@ impl Server {
 
     fn put_alias(&self, idx: &str, name: &str, req: &Request) -> EsResult<Response> {
         let body = body_json(req)?;
+        for (k, v) in body.as_object().into_iter().flatten() {
+            let fits = match k.as_str() {
+                "is_write_index" if v.is_string() && crate::sparse::boolean(v).is_none() => {
+                    let v = v.as_str().unwrap_or_default();
+                    return Err(EsError::illegal(format!(
+                        "Failed to parse value [{v}] as only [true] or [false] are allowed."
+                    )));
+                }
+                "is_write_index" => v.is_null() || v.is_boolean() || v.is_string(),
+                "routing" | "index_routing" | "search_routing" | "index" | "alias" => !v.is_array() && !v.is_object(),
+                "filter" => v.is_null() || v.is_object(),
+                _ => false,
+            };
+            if !fits {
+                return Err(EsError::illegal(format!("Unsupported field [{k}]")));
+            }
+        }
         let meta = AliasMeta::from_def(&body);
         if let Some(f) = &meta.filter {
             check_alias_filter(name, f)?;
@@ -3567,7 +3586,7 @@ impl Server {
         let body = mapping_body(req)?;
         let list = self.cat().resolve(expr, false)?;
         for i in &list {
-            i.check_metadata_block()?;
+            i.check_mapping_block()?;
         }
         check_copies(&body, list.len())?;
         list.iter()
@@ -4123,7 +4142,7 @@ impl Server {
                     parsed.set_routing(routing.map(String::from))?;
                     return Ok(Update::Write {
                         source: bytes.into(),
-                        doc: parsed,
+                        doc: Box::new(parsed),
                         based_on: None,
                     });
                 }
@@ -4184,7 +4203,7 @@ impl Server {
                 }
                 Ok(Update::Write {
                     source: bytes.into(),
-                    doc: parsed,
+                    doc: Box::new(parsed),
                     based_on,
                 })
             }
@@ -4510,7 +4529,7 @@ impl Server {
         }
         Ok(Update::Write {
             source: bytes.into(),
-            doc: parsed,
+            doc: Box::new(parsed),
             based_on,
         })
     }
@@ -6707,7 +6726,7 @@ fn merge_json(a: &mut J, b: &J) -> bool {
 enum Update {
     Write {
         source: Arc<[u8]>,
-        doc: crate::index::ParsedDoc,
+        doc: Box<crate::index::ParsedDoc>,
         /// the version it was made from
         based_on: Option<(u64, u64)>,
     },
@@ -6719,7 +6738,7 @@ impl Update {
     fn run(self, index: &Index, id: &str, routing: Option<&str>) -> EsResult<crate::index::OpOutcome> {
         match self {
             Update::Write { source, doc, based_on } => {
-                index.index_doc(id.to_string(), source, doc, based_on.is_none(), based_on)
+                index.index_doc(id.to_string(), source, *doc, based_on.is_none(), based_on)
             }
             Update::Delete(cas) => index.delete_doc_cas(id, routing, Some(cas)),
             Update::Done(o) => Ok(o),
@@ -6781,7 +6800,7 @@ fn fp_step(paths: &[Vec<String>], at: &[FpAt], key: &str) -> (bool, Vec<FpAt>) {
                 i += 1;
                 continue;
             }
-            if util::wildcard(&path[i], key) {
+            if util::stars(&path[i], key) {
                 if last {
                     full = true;
                 } else {

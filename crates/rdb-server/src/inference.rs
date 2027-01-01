@@ -552,15 +552,8 @@ fn create(srv: &Server, req: &Request, task: &str, id: &str) -> EsResult<Respons
     if e.service() != Service::OpenAi {
         srv.masters_know(SERVICES, "an inference endpoint of another service than [openai]")?;
     }
-    if let Some(got) = try_out(&e)? {
-        match e.settings()["dimensions"].as_u64() {
-            Some(want) if want != got as u64 => {
-                return Err(bad(format!(
-                    "The retrieved embeddings size [{got}] does not match the size specified in the settings [{want}]. Please recreate the [{id}] configuration with the correct dimensions"
-                )))
-            }
-            _ => Arc::make_mut(&mut e.def)["service_settings"]["dimensions"] = json!(got),
-        }
+    if let Some(got) = tried(&e)? {
+        Arc::make_mut(&mut e.def)["service_settings"]["dimensions"] = json!(got);
     }
     let others = crate::semantic::with_others(srv, &e);
     if !others.is_empty() {
@@ -613,7 +606,7 @@ fn update(srv: &Server, req: &Request, task: Option<&str>, id: &str) -> EsResult
         if let (Some(given), Some(t)) = (&given, def["task_settings"].as_object_mut()) {
             t.extend(given.clone());
         }
-        try_out(&new)?;
+        tried(&new)?;
         if srv.meta_replace(SECTION, id, Some(&old.def), Some((*new.def).clone()))? {
             return answer(&new.shown());
         }
@@ -699,9 +692,7 @@ fn infer(srv: &Server, req: &Request, task: Option<&str>, id: &str) -> EsResult<
         _ => None,
     };
     let asked = known.as_ref().map(Endpoint::task).or(task).unwrap_or_default();
-    let time = req
-        .param("timeout")
-        .and_then(crate::util::parse_duration)
+    let time = crate::util::time_param(req, "timeout")?
         // (no time at all: the answer of the service is waited for all the same, as there)
         .filter(|t| !t.is_zero());
     match asked == RERANK {
@@ -1232,6 +1223,18 @@ impl From<EsError> for Unmade {
 
 /// The size of the vectors the service makes, if it makes such: whether it can be reached, and takes the key, is told by
 /// that, too.
+/// [`try_out`]; what it gives must have the number of dimensions the settings say.
+fn tried(e: &Endpoint) -> EsResult<Option<usize>> {
+    let got = try_out(e)?;
+    match (got, e.settings()["dimensions"].as_u64()) {
+        (Some(got), Some(want)) if want != got as u64 => Err(bad(format!(
+            "The retrieved embeddings size [{got}] does not match the size specified in the settings [{want}]. Please recreate the [{}] configuration with the correct dimensions",
+            e.id
+        ))),
+        _ => Ok(got),
+    }
+}
+
 fn try_out(e: &Endpoint) -> EsResult<Option<usize>> {
     if e.task() == RERANK {
         return rerank(e, "test query", &["how big"], None, None, None).map(|_| None);
@@ -1332,7 +1335,7 @@ fn send(e: &Endpoint, body: &J, limit: usize, time: Duration) -> Result<Vec<u8>,
         let left = end
             .saturating_duration_since(Instant::now())
             .max(Duration::from_millis(100));
-        let agent = crate::remote::agent(CONNECT.min(left), left, None);
+        let agent = crate::remote::agent(CONNECT.min(left), left, true, None);
         let sent = Instant::now();
         let failed = match crate::remote::exchange(&agent, "POST", &url, &headers, Some(body), limit, "<inference>") {
             Ok(b) => return Ok(b),

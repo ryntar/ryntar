@@ -12,14 +12,17 @@ pub fn stars(pattern: &str, s: &str) -> bool {
     compare::<false>(pattern.as_bytes(), s.as_bytes()).0
 }
 
-/// Whether the pattern `p` matches `t`, and the steps it took; `ONE`: a `?` stands for any byte.
+/// Whether the pattern `p` matches `t`, and the steps it took; `ONE`: a `?` stands for any character.
 #[inline]
 fn compare<const ONE: bool>(p: &[u8], t: &[u8]) -> (bool, usize) {
     let mut steps = 0;
     let (mut pi, mut ti, mut star, mut mark) = (0usize, 0usize, usize::MAX, 0usize);
     while ti < t.len() {
         steps += 1;
-        if pi < p.len() && p[pi] != b'*' && (ONE && p[pi] == b'?' || p[pi] == t[ti]) {
+        if ONE && pi < p.len() && p[pi] == b'?' {
+            pi += 1;
+            ti = after_char(t, ti);
+        } else if pi < p.len() && p[pi] != b'*' && p[pi] == t[ti] {
             pi += 1;
             ti += 1;
         } else if pi < p.len() && p[pi] == b'*' {
@@ -28,7 +31,7 @@ fn compare<const ONE: bool>(p: &[u8], t: &[u8]) -> (bool, usize) {
             pi += 1;
         } else if star != usize::MAX {
             pi = star + 1;
-            mark += 1;
+            mark = if ONE { after_char(t, mark) } else { mark + 1 };
             ti = mark;
         } else {
             return (false, steps);
@@ -38,6 +41,13 @@ fn compare<const ONE: bool>(p: &[u8], t: &[u8]) -> (bool, usize) {
         pi += 1;
     }
     (pi == p.len(), steps)
+}
+
+/// Where the character of the text `t` ends that begins at `i`.
+#[inline]
+pub(crate) fn after_char(t: &[u8], i: usize) -> usize {
+    let rest = t[i + 1..].iter();
+    i + 1 + rest.take_while(|b| **b & 0xC0 == 0x80).count()
 }
 
 /// The steps that the patterns of one request may take together, each compared with many names: less than a second.
@@ -509,6 +519,13 @@ pub fn without_end<T>(f: impl FnOnce() -> T) -> T {
     Clock::current().until(None).run(f)
 }
 
+/// Runs `f`, the last part of some work, which has `least` of time also when that of the work is over.
+pub fn with_time<T>(least: std::time::Duration, f: impl FnOnce() -> T) -> T {
+    let clock = Clock::current();
+    let least = std::time::Instant::now() + least;
+    clock.until(clock.0.map(|by| by.max(least))).run(f)
+}
+
 /// Ends the work of [`finished_by`] on this thread when its time is over, and that of [`for_client`] when nobody waits for
 /// it any more.
 #[inline]
@@ -943,13 +960,32 @@ impl Groups {
     }
 }
 
-/// Parse an ES duration ("1s", "500ms", "1m"); "-1" and garbage → None.
+/// The time a parameter of a request gives (`-1` gives none).
+pub fn time_param(req: &crate::http::Request, name: &str) -> crate::error::EsResult<Option<std::time::Duration>> {
+    let Some(text) = req.param(name).filter(|t| *t != "-1") else {
+        return Ok(None);
+    };
+    parse_duration(text).map(Some).ok_or_else(|| {
+        crate::error::EsError::illegal(format!(
+            "failed to parse setting [{name}] with value [{text}] as a time value: unit is missing or unrecognized"
+        ))
+    })
+}
+
+/// Parse an ES duration ("1s", "500ms", "1m", "400 D", "0"; an `M` is no unit); "-1" and garbage → None.
 pub fn parse_duration(s: &str) -> Option<std::time::Duration> {
     let s = s.trim();
-    let pos = s.find(|c: char| !c.is_ascii_digit())?;
+    let Some(pos) = s.find(|c: char| !c.is_ascii_digit()) else {
+        // (nothing lasts as long in every unit)
+        return (!s.is_empty() && s.bytes().all(|b| b == b'0')).then_some(std::time::Duration::ZERO);
+    };
     let (n, u) = s.split_at(pos);
     let n: u64 = n.parse().ok()?;
-    let ms = match u {
+    let u = match u.trim_start() {
+        "M" => return None,
+        u => u.to_ascii_lowercase(),
+    };
+    let ms = match &u[..] {
         "nanos" => return Some(std::time::Duration::from_nanos(n)),
         "micros" => return Some(std::time::Duration::from_micros(n)),
         "ms" => n,
@@ -1202,7 +1238,59 @@ pub fn to_json_bytes(v: &serde_json::Value) -> Vec<u8> {
 /// Memory limit for concurrent indexing (analogous to ES indexing pressure): bytes of `_bulk` requests
 /// in flight. A request over the budget waits up to 30 s for room, then — 429 es_rejected_execution_exception.
 /// A single request larger than the budget is admitted if there are no others in flight.
+/// Who waits for room and is the next to have it: others, who would fit beside it again and again, wait for it.
+pub(crate) struct Line(std::sync::atomic::AtomicU64);
+
+/// A place in a [`Line`], left when this goes.
+pub(crate) struct Place<'a> {
+    line: &'a Line,
+    me: u64,
+    since: std::time::Instant,
+}
+
+impl Line {
+    pub(crate) const fn new() -> Line {
+        Line(std::sync::atomic::AtomicU64::new(0))
+    }
+
+    pub(crate) fn place(&self) -> Place<'_> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Place {
+            line: self,
+            me: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            since: std::time::Instant::now(),
+        }
+    }
+}
+
+impl Place<'_> {
+    /// Whether nobody else is the next.
+    pub(crate) fn may_pass(&self) -> bool {
+        [0, self.me].contains(&self.line.0.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// Who has waited long enough is the next, unless another is.
+    pub(crate) fn waits(&self) {
+        const LONG: std::time::Duration = std::time::Duration::from_millis(500);
+        if self.since.elapsed() >= LONG {
+            self.swap(0, self.me);
+        }
+    }
+
+    fn swap(&self, from: u64, to: u64) {
+        let order = std::sync::atomic::Ordering::SeqCst;
+        let _ = self.line.0.compare_exchange(from, to, order, order);
+    }
+}
+
+impl Drop for Place<'_> {
+    fn drop(&mut self) {
+        self.swap(self.me, 0);
+    }
+}
+
 pub struct Pressure {
+    line: Line,
     used: rdb_common::sync::Mutex<usize>,
     cv: rdb_common::sync::Condvar,
     pub limit: std::sync::atomic::AtomicUsize,
@@ -1210,6 +1298,7 @@ pub struct Pressure {
 }
 
 pub static PRESSURE: rdb_common::sync::LazyLock<Pressure> = rdb_common::sync::LazyLock::new(|| Pressure {
+    line: Line::new(),
     used: rdb_common::sync::Mutex::new(0),
     cv: rdb_common::sync::Condvar::new(),
     limit: std::sync::atomic::AtomicUsize::new(512 << 20),
@@ -1252,8 +1341,10 @@ impl Pressure {
     pub fn acquire(&self, bytes: usize) -> Result<PressureGuard, crate::error::EsError> {
         let limit = self.limit.load(std::sync::atomic::Ordering::Relaxed);
         let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let place = self.line.place();
         let mut u = self.used.lock().unwrap_or_else(|p| p.into_inner());
-        while *u > 0 && *u + bytes > limit {
+        while *u > 0 && (*u + bytes > limit || !place.may_pass()) {
+            place.waits();
             let now = std::time::Instant::now();
             if now >= end {
                 let all = *u + bytes;
@@ -1262,7 +1353,7 @@ impl Pressure {
             }
             u = self
                 .cv
-                .wait_timeout(u, end - now)
+                .wait_timeout(u, (end - now).min(std::time::Duration::from_millis(50)))
                 .map(|r| r.0)
                 .unwrap_or_else(|p| p.into_inner().0);
         }
@@ -1586,6 +1677,22 @@ mod tests {
         let v = serde_json::json!({"a\u{1}\"\\\n": ["я\u{1f}", 1, null, true, {}, []], "b": -1.5});
         assert_eq!(escaped("a\u{1}\"\\я"), 1 + 6 + 2 + 2 + 2);
         assert!(json_text(&v) >= v.to_string().len(), "{v}");
+    }
+
+    #[test]
+    fn a_question_mark_is_a_character() {
+        for (p, t, is) in [
+            ("x-?", "x-ж", true),
+            ("x-?", "x-", false),
+            ("x-??", "x-ж", false),
+            ("?*ж", "日本ж", true),
+            ("*?б", "аб", true),
+            ("*?б", "б", false),
+            ("?", "😀", true),
+        ] {
+            assert_eq!(wildcard(p, t), is, "{p} {t}");
+        }
+        assert!(stars("a?*", "a?b") && !stars("a?*", "axb"));
     }
 
     #[test]

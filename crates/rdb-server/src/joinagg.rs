@@ -113,6 +113,41 @@ pub fn rewrite(srv: &Server, body: &mut J, target: &str) -> EsResult<Vec<JoinAgg
     Ok(out)
 }
 
+/// The type a `children` or `parent` aggregation names; the definition has nothing else beside it that is not one of an
+/// aggregation.
+fn child_type(name: &str, kind: &str, def: &Map<String, J>) -> EsResult<String> {
+    let kinds = || {
+        def.keys()
+            .filter(|k| !matches!(k.as_str(), "aggs" | "aggregations" | "meta"))
+    };
+    if let (Some(first), Some(second)) = (kinds().next(), kinds().nth(1)) {
+        let why = format!("Found two aggregation type definitions in [{name}]: [{first}] and [{second}]");
+        return Err(EsError::parsing(why).at_value(second));
+    }
+    if def.contains_key("aggs") && def.contains_key("aggregations") {
+        let why = format!("Found two sub aggregation definitions under [{name}]");
+        return Err(EsError::parsing(why).at_value(name));
+    }
+    let Some(params) = def[kind].as_object() else {
+        let is = crate::vectors::token_name(&def[kind]);
+        let why = format!("Expected [START_OBJECT] under [{kind}], but got a [{is}] in [{name}]");
+        return Err(EsError::parsing(why).at_value(kind));
+    };
+    for (k, v) in params {
+        let why = match (k.as_str(), v) {
+            ("type", J::String(_)) => continue,
+            (_, J::String(_)) => format!("Unknown key for a VALUE_STRING in [{name}]: [{k}]."),
+            _ => format!("Unexpected token {} in [{name}].", crate::vectors::token_name(v)),
+        };
+        return Err(EsError::parsing(why).at_value(k));
+    }
+    let ty = params.get("type").and_then(|t| t.as_str()).map(String::from);
+    ty.ok_or_else(|| {
+        let why = format!("Missing [child_type] field for {kind} aggregation [{name}]");
+        EsError::parsing(why).at_end(&[name, kind])
+    })
+}
+
 fn walk(srv: &Server, v: &mut J, target: &str, out: &mut Vec<JoinAgg>, depth: usize) -> EsResult<()> {
     let Some(named) = v.as_object_mut() else { return Ok(()) };
     if depth > 64 {
@@ -131,11 +166,7 @@ fn walk(srv: &Server, v: &mut J, target: &str, out: &mut Vec<JoinAgg>, depth: us
             }
             continue;
         };
-        let ty = o[kind]
-            .get("type")
-            .and_then(|t| t.as_str())
-            .ok_or_else(|| EsError::parsing(format!("Missing [child_type] field for {kind} aggregation [{name}]")))?
-            .to_string();
+        let ty = child_type(name, kind, o)?;
         let (all, _) = crate::join::join_fields(srv, target)?;
         let subs = o.get("aggs").or_else(|| o.get("aggregations")).cloned();
         let meta = o.get("meta").cloned();

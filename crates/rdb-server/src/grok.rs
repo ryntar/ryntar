@@ -135,6 +135,15 @@ pub struct Grok {
     captures: Vec<Capture>,
 }
 
+/// The patterns with the names of fields of the Elastic Common Schema.
+pub const ECS_V1: [(&str, &str); 2] = [
+    ("SYSLOGPROG", r"%{PROG:process.name}(?:\[%{POSINT:process.pid:int}\])?"),
+    (
+        "SYSLOGFACILITY",
+        r"<%{NONNEGINT:log.syslog.facility.code:int}.%{NONNEGINT:log.syslog.priority:int}>",
+    ),
+];
+
 fn library() -> &'static HashMap<&'static str, &'static str> {
     static LIB: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
     LIB.get_or_init(|| LIBRARY.iter().copied().collect())

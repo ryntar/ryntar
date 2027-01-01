@@ -253,10 +253,11 @@ pub(crate) fn suggest(srv: &Server, req: &Request) -> EsResult<J> {
     let asked = words(body["name"].as_str().unwrap_or(""));
     let given = body["name"].as_str().is_some_and(|n| !n.trim().is_empty());
     let data = body["data"].as_str().or(req.param("data"));
-    let hinted: Vec<&str> = strings(&body["hint"]["uids"]).collect();
+    let hinted: std::collections::HashSet<&str> = strings(&body["hint"]["uids"]).collect();
     let labels = body["hint"]["labels"].as_object();
     let mut found = Vec::new();
     for (uid, p) in srv.meta(SECTION).iter() {
+        crate::util::paced(1 + asked.len() / 4);
         let user = &p["user"];
         let has: Vec<String> = ["username", "full_name", "email"]
             .iter()
@@ -275,7 +276,7 @@ pub(crate) fn suggest(srv: &Server, req: &Request) -> EsResult<J> {
         if p["enabled"] != J::Bool(true) || given && score == 0 {
             continue;
         }
-        let near = hinted.contains(&uid.as_str())
+        let near = hinted.contains(uid.as_str())
             || labels.is_some_and(|l| {
                 let all = |(k, v): (&String, &J)| {
                     let is = k.split('.').fold(&p["labels"], |at, k| &at[k]);

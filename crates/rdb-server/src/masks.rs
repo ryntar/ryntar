@@ -200,7 +200,10 @@ impl Automaton {
         let kept = self.caches.lock().unwrap_or_else(|p| p.into_inner()).pop();
         let mut cache = kept.unwrap_or_else(|| self.dfa.create_cache());
         if let Some(look) = self.walk(&mut cache, path) {
-            self.caches.lock().unwrap_or_else(|p| p.into_inner()).push(cache);
+            // (how often a cache was emptied is counted over its whole life, and is to be counted for a path)
+            if cache.clear_count() == 0 {
+                self.caches.lock().unwrap_or_else(|p| p.into_inner()).push(cache);
+            }
             return look;
         }
         if crate::memgov::may_raise() {

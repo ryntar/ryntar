@@ -468,19 +468,32 @@ thread_local! {
     static SCORES: RefCell<Option<Rc<[f32]>>> = const { RefCell::new(None) };
 }
 
-/// Runs `f`, in which `_score` of a script is one of `scores`.
-pub(super) fn with_scores<R>(ctx: &ShardCtx<'_>, scores: Option<&[f32]>, f: impl FnOnce() -> R) -> R {
-    struct Back(Option<Rc<[f32]>>);
-    impl Drop for Back {
-        fn drop(&mut self) {
-            SCORES.set(self.0.take());
+/// The scores that were there before.
+pub(super) struct Back(Option<Option<Rc<[f32]>>>);
+
+impl Drop for Back {
+    fn drop(&mut self) {
+        if let Some(before) = self.0.take() {
+            SCORES.set(before);
         }
     }
+}
+
+/// Runs `f`, in which `_score` of a script is one of `scores`.
+pub(super) fn with_scores<R>(ctx: &ShardCtx<'_>, scores: Option<&[f32]>, f: impl FnOnce() -> R) -> R {
     if !ctx.mapping.computed.as_ref().is_some_and(|c| c.scores) {
         return f();
     }
-    let _back = Back(SCORES.replace(scores.map(Rc::from)));
+    let _back = Back(Some(SCORES.replace(scores.map(Rc::from))));
     f()
+}
+
+/// As [`with_scores`], as long as what it gives is kept.
+pub(super) fn scores_are(ctx: &ShardCtx<'_>, scores: &[f32]) -> Back {
+    match ctx.mapping.computed.as_ref().is_some_and(|c| c.scores) {
+        true => Back(Some(SCORES.replace(Some(Rc::from(scores))))),
+        false => Back(None),
+    }
 }
 
 /// The rows of a segment whose script failed, for the aggregations they reach.
@@ -517,6 +530,16 @@ impl Failed {
 
     pub fn has(&self, row: u32) -> bool {
         self.rows.contains(row)
+    }
+
+    pub fn rows(&self) -> &RoaringBitmap {
+        &self.rows
+    }
+
+    /// Keeps of the rows that are not in `before` those of `docs`.
+    pub fn only_new(&mut self, before: &RoaringBitmap, docs: &RoaringBitmap) {
+        self.rows &= docs;
+        self.rows |= before;
     }
 
     pub fn first(&self, ctx: &ShardCtx<'_>, st: &SegState) -> EsError {

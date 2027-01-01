@@ -149,8 +149,10 @@ pub(crate) fn covers(outer: &str, inner: &str) -> bool {
     let (mut a, mut b) = (0, 0);
     let mut back: Option<(usize, usize)> = None;
     while b < i.len() {
-        let ok = a < o.len() && o[a] != b'*' && i[b] != b'*' && (o[a] == b'?' || o[a] == i[b]);
-        if ok {
+        if a < o.len() && o[a] == b'?' && i[b] != b'*' {
+            a += 1;
+            b = crate::util::after_char(i, b);
+        } else if a < o.len() && o[a] != b'*' && i[b] != b'*' && o[a] == i[b] {
             a += 1;
             b += 1;
         } else if a < o.len() && o[a] == b'*' {
@@ -159,8 +161,8 @@ pub(crate) fn covers(outer: &str, inner: &str) -> bool {
         } else if let Some((s, t)) = back {
             crate::util::paced(1);
             a = s + 1;
-            b = t + 1;
-            back = Some((s, t + 1));
+            b = crate::util::after_char(i, t);
+            back = Some((s, b));
         } else {
             return false;
         }

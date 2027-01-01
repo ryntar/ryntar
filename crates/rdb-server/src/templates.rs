@@ -966,7 +966,7 @@ impl Templates {
     fn winner(&self, index: &str) -> Option<(&String, &Arc<J>)> {
         self.index
             .iter()
-            .filter(|(_, b)| patterns(b).iter().any(|p| crate::util::wildcard(p, index)))
+            .filter(|(_, b)| patterns(b).iter().any(|p| crate::util::stars(p, index)))
             .max_by_key(|(n, b)| (priority(b), std::cmp::Reverse((*n).clone())))
     }
 
@@ -1054,7 +1054,7 @@ impl Templates {
         let mut legacy: Vec<(&String, &Arc<J>)> = self
             .legacy
             .iter()
-            .filter(|(_, b)| patterns(b).iter().any(|p| crate::util::wildcard(p, index)))
+            .filter(|(_, b)| patterns(b).iter().any(|p| crate::util::stars(p, index)))
             .collect();
         legacy.sort_by_key(|(n, b)| (b.get("order").and_then(whole).unwrap_or(0), (*n).clone()));
         let mut out = Layers::new(true);

@@ -5,7 +5,7 @@ use crate::medium_tests::{call, good, refused};
 use serde_json::{json, Value as J};
 
 /// An index with a document for each of `docs`, by their places.
-fn index(s: &Server, name: &str, mapping: J, docs: &[J]) {
+pub(crate) fn index(s: &Server, name: &str, mapping: J, docs: &[J]) {
     let body = json!({"mappings": {"properties": mapping}, "settings": {"number_of_shards": 1}});
     good(s, &format!("PUT /{name}"), &body.to_string());
     let line = |(i, d): (usize, &J)| format!("{}\n{d}\n", json!({"index": {"_id": i.to_string()}}));
@@ -14,11 +14,11 @@ fn index(s: &Server, name: &str, mapping: J, docs: &[J]) {
     assert_eq!(r["errors"], false, "{r}");
 }
 
-fn search(s: &Server, of: &str, body: J) -> J {
+pub(crate) fn search(s: &Server, of: &str, body: J) -> J {
     good(s, &format!("POST /{of}/_search"), &body.to_string())
 }
 
-fn agg(s: &Server, of: &str, a: J) -> J {
+pub(crate) fn agg(s: &Server, of: &str, a: J) -> J {
     search(s, of, json!({"size": 0, "aggs": {"z": a}}))["aggregations"]["z"].clone()
 }
 

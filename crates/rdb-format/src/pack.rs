@@ -309,6 +309,9 @@ impl<S: Storage> PackFs<S> {
 }
 
 impl<S: Storage> Storage for PackFs<S> {
+    fn sync(&self, path: &str) -> Result<()> {
+        self.inner.sync(path)
+    }
     fn append(&self, path: &str) -> Result<Box<dyn Append>> {
         self.inner.append(path)
     }

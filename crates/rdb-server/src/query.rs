@@ -2566,55 +2566,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
         "geo_bounding_box" => {
             let (field, p) = geo_field(name, body, &["validation_method", "type", "ignore_unmapped"])?;
             let bad = |what: &str| EsError::parsing(format!("failed to parse [geo_bounding_box] query. {what}"));
-            let pt = |k: &str| {
-                let (top, right) = (k.starts_with("top"), k.ends_with("ight"));
-                p.get(k).map(|x| {
-                    crate::geo::parse_corner(x, top, right).ok_or_else(|| bad(&format!("could not parse [{k}]")))
-                })
-            };
-            let num = |k: &str| {
-                let of = |x: &J| x.as_f64().or_else(|| crate::util_fmt::parse_java_double(x.as_str()?));
-                p.get(k)
-                    .map(|x| of(x).ok_or_else(|| bad(&format!("[{k}] must be a number"))))
-            };
-            // corners in any of the accepted spellings: two opposite corners, or the four edges
-            let (top, left, bottom, right) = match (
-                pt("top_left").or(pt("topLeft")),
-                pt("bottom_right").or(pt("bottomRight")),
-                pt("top_right").or(pt("topRight")),
-                pt("bottom_left").or(pt("bottomLeft")),
-            ) {
-                (Some(tl), Some(br), _, _) => {
-                    let (tl, br) = (tl?, br?);
-                    (tl.0, tl.1, br.0, br.1)
-                }
-                (_, _, Some(tr), Some(bl)) => {
-                    let (tr, bl) = (tr?, bl?);
-                    (tr.0, bl.1, bl.0, tr.1)
-                }
-                _ => match (num("top"), num("left"), num("bottom"), num("right")) {
-                    (Some(t), Some(l), Some(b), Some(r)) => (t?, l?, b?, r?),
-                    _ => match p.get("wkt").and_then(|x| x.as_str()) {
-                        Some(w) => {
-                            // BBOX (left, right, top, bottom)
-                            let inner = w
-                                .trim()
-                                .strip_prefix("BBOX")
-                                .map(str::trim)
-                                .and_then(|x| x.strip_prefix('('))
-                                .and_then(|x| x.strip_suffix(')'))
-                                .ok_or_else(|| bad("could not parse [wkt]"))?;
-                            let n: Option<Vec<f64>> = inner.split(',').map(|x| x.trim().parse().ok()).collect();
-                            let n = n.unwrap_or_default();
-                            if n.len() != 4 {
-                                return Err(bad("could not parse [wkt]"));
-                            }
-                            (n[2], n[0], n[3], n[1])
-                        }
-                        None => return Err(bad("bounding box corners are missing")),
-                    },
-                },
-            };
+            let [top, left, bottom, right] = crate::geo::parse_box(p).map_err(|e| bad(&e))?;
             if top < bottom {
                 let shown = crate::util_fmt::java_double_string;
                 return Err(EsError::illegal(format!(
@@ -2666,8 +2618,8 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                     "ignore_unmapped",
                 ],
             )?;
-            let (lat, lon) = crate::geo::parse_point(p)
-                .ok_or_else(|| EsError::parsing("failed to parse [geo_distance] query. could not parse the point"))?;
+            let (lat, lon) = crate::geo::read_point(p)
+                .map_err(|why| EsError::parsing(format!("failed to parse [geo_distance] query. {why}")))?;
             let distance = body
                 .get("distance")
                 .ok_or_else(|| EsError::parsing("geo_distance requires 'distance' to be specified"))?;
@@ -2731,16 +2683,9 @@ fn parse_plain(v: &J) -> EsResult<Q> {
             let shape = p
                 .get("shape")
                 .ok_or_else(|| EsError::parsing("[geo_shape] requires [shape] or [indexed_shape]"))?;
-            // a shape in WKT: as GeoJSON
-            let wkt;
-            let shape = match shape {
-                J::String(text) => {
-                    wkt = crate::esql::wkt_geojson(text)
-                        .ok_or_else(|| EsError::parsing("failed to parse geo_shape shape"))?;
-                    &wkt
-                }
-                other => other,
-            };
+            // a shape in WKT: as GeoJSON (several points or shapes are read below, from the text)
+            let wkt = shape.as_str().and_then(|s| crate::esql::wkt_geojson(s, true));
+            let shape = wkt.as_ref().unwrap_or(shape);
             let relation = p
                 .get("relation")
                 .and_then(|x| x.as_str())
@@ -2870,9 +2815,9 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                 .and_then(|x| x.as_array())
                 .ok_or_else(|| EsError::parsing("[geo_polygon] requires [points]"))?
                 .iter()
-                .map(|pt| crate::geo::parse_point(pt).map(|(lat, lon)| (lon, lat)))
-                .collect::<Option<_>>()
-                .ok_or_else(|| EsError::parsing("[geo_polygon] malformed point"))?;
+                .map(|pt| crate::geo::read_point(pt).map(|(lat, lon)| (lon, lat)))
+                .collect::<Result<_, _>>()
+                .map_err(|why| EsError::parsing(format!("[geo_polygon] malformed point: {why}")))?;
             let method = validation_of(body)?;
             for (lon, lat) in ring.iter_mut() {
                 match method {
@@ -3895,6 +3840,12 @@ impl<'a> ShardCtx<'a> {
     /// The runtime fields of the request, which its scripts may read wherever they run.
     pub(crate) fn with_runtime(mut self, fields: &[Arc<crate::runtime::RuntimeField>]) -> Self {
         self.runtime = fields.to_vec();
+        self
+    }
+
+    /// With the nearest vectors found by other contexts of this shard.
+    pub(crate) fn with_knn(mut self, of: &crate::vectors::KnnCtx) -> Self {
+        self.knn = of.shared();
         self
     }
 

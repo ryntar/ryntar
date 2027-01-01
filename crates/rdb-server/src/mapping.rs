@@ -547,6 +547,9 @@ pub struct Mapping {
     /// `nested` objects by path (empty for most mappings)
     #[serde(default)]
     pub nested: BTreeMap<String, NestedDef>,
+    /// root `dynamic` was given, and is shown even where it is what holds anyway
+    #[serde(default)]
+    pub dynamic_given: bool,
     /// root `date_detection` (ES default: true)
     #[serde(default)]
     pub date_detection: Option<bool>,
@@ -641,7 +644,10 @@ fn def_bytes(f: &FieldDef) -> usize {
 }
 
 /// ES's default `dynamic_date_formats`.
-const DEFAULT_DATE_FORMATS: [&str; 2] = ["strict_date_optional_time", "yyyy/MM/dd HH:mm:ss Z||yyyy/MM/dd Z"];
+const DEFAULT_DATE_FORMATS: [&str; 2] = [
+    "strict_date_optional_time",
+    "yyyy/MM/dd HH:mm:ss||yyyy/MM/dd||epoch_millis",
+];
 
 /// A dynamic template condition that is a pattern or a list of patterns (ES 8+).
 fn template_patterns(v: Option<&J>) -> Option<Vec<String>> {
@@ -720,7 +726,7 @@ fn check_dynamic_template(name: &str, t: &J) -> EsResult<()> {
             "match_pattern" => match v.as_str() {
                 Some("simple") => {}
                 Some("regex") => {
-                    for key in ["match", "unmatch"] {
+                    for key in ["match", "unmatch", "path_match", "path_unmatch"] {
                         for p in template_patterns(o.get(key)).unwrap_or_default() {
                             crate::ingest::cached_regex(&p).map_err(|e| {
                                 bad(format!("Pattern [{p}] of type [regex] is invalid. Cannot create dynamic template [{name}]: {e}"))
@@ -783,13 +789,13 @@ fn placed(v: &J, name: &str, own: &str) -> J {
 /// Whether a dynamic template matches a new field.
 fn template_matches(t: &J, name: &str, path: &str, mtype: &str) -> bool {
     let regex = t.get("match_pattern").and_then(|x| x.as_str()) == Some("regex");
-    let name_like = |p: &str| {
-        if regex {
-            crate::ingest::cached_regex(p).is_ok_and(|r| r.get().is_match(name))
-        } else {
-            crate::util::wildcard(p, name)
-        }
+    // (an expression has to match all of it)
+    let like = |p: &str, text: &str| match regex {
+        true => crate::ingest::cached_regex(&format!("^(?:{p})$")).is_ok_and(|r| r.get().is_match(text)),
+        false => crate::util::stars(p, text),
     };
+    let name_like = |p: &str| like(p, name);
+    let path_like = |p: &str| like(p, path);
     let any = |key: &str, f: &dyn Fn(&str) -> bool| template_patterns(t.get(key)).map(|ps| ps.iter().any(|p| f(p)));
     let type_ok = |p: &str| p == "*" || p == mtype;
     let has = |key: &str| t.get(key).is_some();
@@ -798,8 +804,8 @@ fn template_matches(t: &J, name: &str, path: &str, mtype: &str) -> bool {
         && !any("unmatch_mapping_type", &type_ok).unwrap_or(false)
         && any("match", &name_like).unwrap_or(true)
         && !any("unmatch", &name_like).unwrap_or(false)
-        && any("path_match", &|p: &str| crate::util::wildcard(p, path)).unwrap_or(true)
-        && !any("path_unmatch", &|p: &str| crate::util::wildcard(p, path)).unwrap_or(false)
+        && any("path_match", &path_like).unwrap_or(true)
+        && !any("path_unmatch", &path_like).unwrap_or(false)
 }
 
 /// A `nested` object: every element of its array is matched on its own.
@@ -1074,6 +1080,20 @@ impl Mapping {
         let c = self.next_col;
         self.next_col += n;
         c
+    }
+
+    /// The names [`Mapping::parse_type`] takes, but those of objects.
+    #[cfg(test)]
+    pub(crate) fn type_names() -> Vec<&'static str> {
+        let source = include_str!("mapping.rs");
+        let from = source.find("\n    pub(crate) fn parse_type(").unwrap() + 1;
+        let body = &source[from..from + source[from..].find("\n    }\n").unwrap()];
+        let arms = body
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with('"') && l.contains("=>"));
+        let names = arms.flat_map(|l| l[..l.find("=>").unwrap()].split('"').skip(1).step_by(2));
+        names.filter(|n| !matches!(*n, "object" | "nested" | "alias")).collect()
     }
 
     pub(crate) fn parse_type(path: &str, v: &J) -> EsResult<Option<FType>> {
@@ -1559,6 +1579,7 @@ impl Mapping {
         let mut aliases = Vec::new();
         self.merge_props(prefix, props, &mut aliases)?;
         for (path, name, target) in aliases {
+            self.same_level(&path, &target)?;
             let mut def = self.fields.get(&target).cloned().ok_or_else(|| {
                 EsError::mapper_parsing(format!(
                     "Invalid [path] value [{target}] for field alias [{name}]: an alias must refer to an existing field in the mappings."
@@ -1586,6 +1607,26 @@ impl Mapping {
             self.fields.insert(path, def);
         }
         Ok(())
+    }
+
+    /// An alias has to be at the level of nested objects of its field.
+    fn same_level(&self, alias: &str, target: &str) -> EsResult<()> {
+        let (own, of) = (self.nested_chain(alias), self.nested_chain(target));
+        if own == of || crate::memgov::is_acknowledged() || !self.fields.contains_key(target) {
+            return Ok(());
+        }
+        let says = match (own.last(), of.last()) {
+            (None, Some(t)) => format!("The alias is not nested, but the target's nested scope is [{t}]."),
+            (Some(a), None) => format!("The alias's nested scope is [{a}], but the target is not nested."),
+            (a, t) => format!(
+                "The alias's nested scope is [{}], but the target's nested scope is [{}].",
+                a.unwrap_or(&""),
+                t.unwrap_or(&"")
+            ),
+        };
+        Err(EsError::mapper_parsing(format!(
+            "Invalid [path] value [{target}] for field alias [{alias}]: an alias must have the same nested scope as its target. {says}"
+        )))
     }
 
     fn merge_props(
@@ -2208,6 +2249,7 @@ impl Mapping {
             self.routing_required = now;
         }
         if let Some(d) = m.get("dynamic") {
+            self.dynamic_given = true;
             self.dynamic = match json_word(d).as_str() {
                 "false" => Dynamic::False,
                 "true" => Dynamic::True,
@@ -2278,19 +2320,24 @@ impl Mapping {
             }
         }
         if let Some(v) = m.get("dynamic_date_formats") {
-            let list: Vec<String> = match v {
-                J::String(s) => vec![s.clone()],
-                J::Array(a) => a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect(),
-                _ => Vec::new(),
+            // (none at all: no string is a date)
+            let list: Vec<&J> = match v {
+                J::String(s) if s == "none" => Vec::new(),
+                J::Array(a) => a.iter().collect(),
+                one => vec![one],
             };
-            if list.is_empty() {
-                return Err(EsError::new(
-                    400,
-                    "mapper_parsing_exception",
-                    format!("Invalid format: [{v}]: expected string or array of strings"),
-                ));
+            // (a mapping of a version that left the others out is read as it did)
+            let firm = !crate::memgov::is_acknowledged();
+            if let Some(x) = list.iter().find(|x| firm && !x.is_string()) {
+                let why = format!("Invalid format: [{x}]: expected string value");
+                return Err(EsError::mapper_parsing(why));
             }
+            let list: Vec<String> = list.iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
             for f in &list {
+                if firm && matches!(f.as_str(), "epoch_millis" | "epoch_second") {
+                    let why = format!("Epoch [{f}] is not supported as dynamic date format");
+                    return Err(EsError::mapper_parsing(why));
+                }
                 for p in f.split("||") {
                     crate::datemath::check_format(p.trim())
                         .map_err(|e| EsError::new(400, "mapper_parsing_exception", e))?;
@@ -2624,6 +2671,9 @@ impl Mapping {
                     "cannot apply index sort to field [{field}] under nested object [{nested}]"
                 )));
             }
+            if let Some(why) = self.get(field).and_then(|f| no_index_sort(field, f)) {
+                return Err(EsError::illegal(why));
+            }
             match self.get(field).map(|f| &f.ty) {
                 Some(FType::Range(_)) => return Err(crate::ranges::no_sort(field)),
                 Some(FType::DenseVector(_)) => return Err(crate::vectors::no_sort(field)),
@@ -2720,13 +2770,13 @@ impl Mapping {
         if let Some(s) = self.source.shown() {
             m.insert("_source".into(), s);
         }
-        if self.dynamic != Dynamic::True {
+        if self.dynamic_given || self.dynamic != Dynamic::True {
             m.insert(
                 "dynamic".into(),
-                J::String(if self.dynamic == Dynamic::Strict {
-                    "strict".into()
-                } else {
-                    "false".into()
+                J::String(match self.dynamic {
+                    Dynamic::Strict => "strict".into(),
+                    Dynamic::True => "true".into(),
+                    _ => "false".into(),
                 }),
             );
         }
@@ -3145,6 +3195,31 @@ pub(crate) fn as_read_before(v: &J) -> J {
 
 /// The setting that says that an index is closed.
 pub const CLOSED: &str = "index.verified_before_close";
+
+/// Why the rows of an index cannot be in the order of a field, where its type does not tell already.
+fn no_index_sort(field: &str, f: &FieldDef) -> Option<String> {
+    if f.alias_of.is_some() {
+        return Some(format!("Cannot use alias [{field}] as an index sort field"));
+    }
+    let geo = |t: &str| format!("can't sort on {t} field without using specific sorting feature, like geo_distance");
+    Some(match f.type_name() {
+        "geo_point" => geo("geo_point or point"),
+        "geo_shape" => geo("geo_shape"),
+        "wildcard" | "constant_keyword" | "scaled_float" => format!("invalid index sort field:[{field}]"),
+        "rank_feature" | "rank_features" => {
+            format!(
+                "[{}] fields do not support sorting, scripting or aggregating",
+                f.type_name()
+            )
+        }
+        "histogram" => "can't sort on the [histogram] field".into(),
+        "binary" => format!(
+            "Can't load fielddata on [{field}] because fielddata is unsupported on fields of type [binary]. Use doc values instead."
+        ),
+        "completion" => format!("Fielddata is not supported on field [{field}] of type [completion]"),
+        _ => return None,
+    })
+}
 
 fn no_doc_values(field: &str) -> EsError {
     EsError::illegal(format!("docvalues not found for index sort field:[{field}]"))

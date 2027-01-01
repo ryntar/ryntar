@@ -410,7 +410,7 @@ pub fn source_fields_at(
     let has_nested = !mapping.nested.is_empty();
     // (a `binary` field has no definition among the others)
     let binaries = match has_nested && !doc_values {
-        true => crate::present::nested_binaries(mapping),
+        true => crate::present::nested_binaries(mapping, reqs),
         false => Vec::new(),
     };
     let mut grouped: Vec<(&FieldDef, Option<&str>)> = Vec::new();
@@ -482,7 +482,7 @@ pub fn source_fields_at(
             }
         }
         if scope.is_none() {
-            crate::present::kept(mapping, src, &r.pattern, doc_values, out)?;
+            crate::present::kept(mapping, src, &r.pattern, r.format.is_some(), doc_values, out)?;
             if r.unmapped && !doc_values {
                 unmapped(mapping, src, &r.pattern, &mut String::new(), out);
             }
@@ -586,11 +586,15 @@ impl HitFields {
         for name in names {
             if !fields
                 .iter()
-                .any(|r| r.pattern == **name || crate::util::wildcard(&r.pattern, name))
+                .any(|r| r.pattern == **name || crate::util::stars(&r.pattern, name))
             {
                 continue;
             }
             let field = mapping.get(name);
+            // (a shape the index did not take is named only)
+            if field.is_some_and(|f| matches!(f.ty, FType::GeoShape)) {
+                continue;
+            }
             let mut found = Vec::new();
             source_values(src, field.map_or(&**name, source_path), &mut found);
             // (the other values of the field are among its `fields`)

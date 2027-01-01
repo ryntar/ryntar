@@ -295,7 +295,8 @@ fn answers(def: &J, docs: &J, demand: &Demand) -> Vec<J> {
     // (a document without the field, too: a script gives it a value)
     let bodies = docs.iter().map(|d| json!({ "x": d })).chain([json!({"other": 1})]);
     for (i, d) in bodies.enumerate() {
-        let (status, _) = call(&s, &format!("PUT /p/_doc/{i}"), &d.to_string());
+        let (status, r) = call(&s, &format!("PUT /p/_doc/{i}"), &d.to_string());
+        assert!(status < 500, "{def} {d}: {r}");
         all.push(json!(status));
     }
     call(&s, "POST /p/_refresh", "");
@@ -304,6 +305,7 @@ fn answers(def: &J, docs: &J, demand: &Demand) -> Vec<J> {
         Get(what) => call(&s, what, ""),
         _ => return all,
     };
+    assert!(status < 500, "{def}: {v}");
     if let Some(o) = v.as_object_mut() {
         o.remove("took");
     }

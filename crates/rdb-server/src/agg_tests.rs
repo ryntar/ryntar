@@ -554,9 +554,9 @@ fn adding_to_a_state_is_planned() {
                 format!("state['x'].add({value})"),
                 format!("state.y.add({value})"),
             ] {
-                let before = crate::scriptdoc::PLANNED.load(std::sync::atomic::Ordering::Relaxed);
+                let _ = crate::scriptdoc::was_planned(&map);
                 let is = ask(state, &map);
-                let planned = crate::scriptdoc::PLANNED.load(std::sync::atomic::Ordering::Relaxed) > before;
+                let planned = crate::scriptdoc::was_planned(&map);
                 // (the same with a statement no plan has)
                 let want = ask(state, &format!("for (int i = 0; i < 1; i++) {{ {map} }}"));
                 if is["error"].is_null() && want["error"].is_null() {
@@ -640,9 +640,9 @@ fn grouping_in_a_state_is_planned() {
                 let value = ["doc['l'].value", "doc['k'].value", "doc['l'].size()"][(i + j) % 3];
                 let one = format!("{key} {}", way.replace('V', value));
                 for all in [false, true] {
-                    let before = crate::scriptdoc::PLANNED.load(Relaxed);
+                    let _ = crate::scriptdoc::was_planned(&one);
                     let is = ask(state, &one, all);
-                    let planned = crate::scriptdoc::PLANNED.load(Relaxed) > before;
+                    let planned = crate::scriptdoc::was_planned(&one);
                     crate::scriptdoc::NO_PLANS.store(true, Relaxed);
                     let want = ask(state, &one, all);
                     crate::scriptdoc::NO_PLANS.store(false, Relaxed);
@@ -847,9 +847,9 @@ fn plans_give_what_the_interpreter_gives() {
     };
     let (mut planned, mut wrong) = (0, Vec::new());
     for one in &scripts {
-        let before = crate::scriptdoc::PLANNED.load(Relaxed);
+        let _ = crate::scriptdoc::was_planned(one);
         let is = ask(one);
-        planned += (crate::scriptdoc::PLANNED.load(Relaxed) > before) as usize;
+        planned += crate::scriptdoc::was_planned(one) as usize;
         crate::scriptdoc::NO_PLANS.store(true, Relaxed);
         let want = ask(one);
         crate::scriptdoc::NO_PLANS.store(false, Relaxed);
@@ -948,7 +948,10 @@ fn painless_answers_as_elasticsearch_did() {
             },
             _ => json!({"status": status, "R": answered(&r)}),
         };
-        if !case[2].is_null() && !alike(&r, &case[2]) {
+        // (what only prepares has to be done, and what is known to differ is no failure of the server)
+        let prepares = !case[0].as_str().unwrap().contains("/_") && !case[0].as_str().unwrap().starts_with("DELETE");
+        let fails = case[2].is_null() && (status >= 500 || prepares && status >= 300);
+        if fails || !case[2].is_null() && !alike(&r, &case[2]) {
             wrong.push(format!("{} {}\n  ES {}\n  is {r}", case[0], case[1], case[2]));
         }
     }

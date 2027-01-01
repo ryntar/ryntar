@@ -39,12 +39,12 @@
 //! Root aggregations `terms` (keyword, numbers, dates, booleans), `histogram`, `date_histogram` (fixed and
 //! calendar intervals, time zones), `range`, `date_range`, `filter`, `filters`, with sub-aggregations `min`,
 //! `max`, `sum`, `avg`, `stats`, `value_count`, `cardinality`, bucket aggregations of those kinds below each
-//! other ([`Tree`]: rows grouped by bucket per block), `nested` at the root over such a tree (run on the
+//! other ([`Tree`]: rows grouped by bucket per block), `global` and `missing`, `nested` at the root over such a tree (run on the
 //! table of nested objects, every object of a selected document selected), `auto_date_histogram` at the
 //! root without sub-aggregations, and the metrics alone at the root. Not covered (legacy collector): scripts,
 //! runtime fields, multi-valued columns in the segment, `missing` on a cardinality, ip/version/range/geo
 //! fields, `terms` with `min_doc_count: 0` anywhere in the request, `top_hits`, percentiles, extended stats,
-//! composite, the aggregations of `ext` other than `auto_date_histogram`, `reverse_nested`, `global`.
+//! composite, the aggregations of `ext` other than `auto_date_histogram`, `reverse_nested`.
 
 use super::*;
 use crate::col::Col;
@@ -88,6 +88,7 @@ pub(crate) mod cov {
     pub static FLOAT_SUMS: AtomicU64 = AtomicU64::new(0);
     pub static PIECES: AtomicU64 = AtomicU64::new(0);
     pub static VIX_COUNTS: AtomicU64 = AtomicU64::new(0);
+    pub static VIX_LEFT: AtomicU64 = AtomicU64::new(0);
     pub static VIX_NO_ROWS: AtomicU64 = AtomicU64::new(0);
     pub static VIX_TERMS: AtomicU64 = AtomicU64::new(0);
     pub static AUTO_RANGE: AtomicU64 = AtomicU64::new(0);
@@ -1189,13 +1190,13 @@ impl Keyer {
     }
 
     /// The key of ordinal `o` in the state.
-    fn key(&self, o: u32) -> EsResult<GKey> {
+    fn key(&self, o: u32, words: &mut Words) -> EsResult<GKey> {
         Ok(match self {
             Keyer::Code { r, missing_key, .. } => {
                 if o >= r.col.dict().len() {
                     GKey::T(missing_key.clone().ok_or_else(|| internal("no missing key"))?)
                 } else {
-                    GKey::T(TKey::S(Arc::from(r.col.dict().get_str(o)?)))
+                    GKey::T(TKey::S(Arc::from(&*words.get(&r.col, o)?)))
                 }
             }
             Keyer::Few {
@@ -1205,7 +1206,7 @@ impl Keyer {
                 if c >= r.col.dict().len() {
                     GKey::T(missing_key.clone().ok_or_else(|| internal("no missing key"))?)
                 } else {
-                    GKey::T(TKey::S(Arc::from(r.col.dict().get_str(c)?)))
+                    GKey::T(TKey::S(Arc::from(&*words.get(&r.col, c)?)))
                 }
             }
             Keyer::Num { keys, .. } => GKey::T(keys[o as usize].clone()),
@@ -2312,7 +2313,7 @@ impl Table {
             cnt,
         } = self;
         // the buckets double accumulators continue from, by ordinal: looked up once, not once per accumulator
-        let known: std::cell::RefCell<FxHashMap<u32, Option<&Bucket>>> = Default::default();
+        let known: std::cell::RefCell<(FxHashMap<u32, Option<&Bucket>>, Words)> = Default::default();
         walk(docs, geo, blocks, &mut |b, sel| {
             let a = match keyer.as_mut() {
                 None => Assign::One(0),
@@ -2375,11 +2376,17 @@ impl Table {
         let Some(k) = &self.keyer else {
             return Ok(self.accs[0].fits(0, s));
         };
+        // (nothing to add to yet: no key is looked up)
+        if no_buckets(s) {
+            return Ok(true);
+        }
+        let mut words = Words::default();
         for (o, &c) in self.cnt.iter().enumerate() {
             if c == 0 {
                 continue;
             }
-            let Some(b) = bucket_of(s, &k.key(o as u32)?) else {
+            crate::util::paced(1);
+            let Some(b) = bucket_of(s, &k.key(o as u32, &mut words)?) else {
                 continue;
             };
             for (j, a) in self.accs.iter().enumerate() {
@@ -2402,6 +2409,7 @@ impl Table {
             {
                 if let St::Card(card) = s {
                     for &(_, bits) in seen {
+                        crate::util::paced(1);
                         card_add(card, r, *kw, *precision, bits)?;
                     }
                 }
@@ -2419,6 +2427,7 @@ impl Table {
         }
         // keyword codes the `include` rules out form no bucket anyway (the missing bucket is past the codes)
         let all = 0..self.cnt.len();
+        let mut words = Words::default();
         if let Keyer::Few { r, codes, .. } = k {
             // buckets are made in the order of their codes, as below
             let n = r.col.dict().len();
@@ -2428,7 +2437,7 @@ impl Table {
             by.sort_unstable();
             return by
                 .into_iter()
-                .try_for_each(|(_, o)| self.write_bucket(o, k, &mut cards, d, s));
+                .try_for_each(|(_, o)| self.write_bucket(o, k, &mut words, &mut cards, d, s));
         }
         let (head, tail) = match k {
             Keyer::Code { r, .. } => match code_range(d, r)? {
@@ -2441,7 +2450,7 @@ impl Table {
             _ => (all, 0..0),
         };
         head.chain(tail)
-            .try_for_each(|o| self.write_bucket(o, k, &mut cards, d, s))
+            .try_for_each(|o| self.write_bucket(o, k, &mut words, &mut cards, d, s))
     }
 
     /// Writes ordinal `o` back into its bucket, if a row fell into it.
@@ -2449,6 +2458,7 @@ impl Table {
         &self,
         o: usize,
         k: &Keyer,
+        words: &mut Words,
         cards: &mut [FxHashMap<u32, Vec<CardVal>>],
         d: &AggDef,
         s: &mut St,
@@ -2457,7 +2467,8 @@ impl Table {
         if c == 0 {
             return Ok(());
         }
-        let key = k.key(o as u32)?;
+        crate::util::paced(1);
+        let key = k.key(o as u32, words)?;
         // (counts from an index are of every key)
         if let (Kind::Terms { filter: Some(f), .. }, GKey::T(key)) = (&d.kind, &key) {
             if !f.accepts(key) {
@@ -2503,21 +2514,39 @@ impl CardVal {
     }
 }
 
-/// `f` of the dictionary values with the codes `codes` (ascending, repeats allowed), each chunk of the dictionary
-/// looked up once.
-fn for_codes(col: &Col, codes: impl Iterator<Item = u32>, mut f: impl FnMut(u32, &str)) -> EsResult<()> {
-    let (dict, per) = (col.dict(), rdb_format::SegmentReader::dict_chunk_len());
-    let mut at: Option<(usize, Arc<rdb_format::StrVec>)> = None;
-    for c in codes {
+/// The values of a dictionary: those of codes that ascend are read a chunk at a time, each looked up once.
+#[derive(Default)]
+struct Words {
+    at: Option<(usize, Arc<rdb_format::StrVec>)>,
+    /// the chunks looked up
+    #[cfg(test)]
+    chunks: usize,
+}
+
+impl Words {
+    fn get(&mut self, col: &Col, c: u32) -> EsResult<std::borrow::Cow<'_, str>> {
+        let per = rdb_format::SegmentReader::dict_chunk_len();
         let (ci, i) = (c as usize / per, c as usize % per);
-        let chunk = match &at {
-            Some((x, chunk)) if *x == ci => chunk,
-            _ => &at.insert((ci, dict.chunk(ci)?)).1,
-        };
-        if i >= chunk.len() {
-            return Err(internal("dictionary code out of range"));
+        if self.at.as_ref().is_none_or(|(x, _)| *x != ci) {
+            self.at = Some((ci, col.dict().chunk(ci)?));
+            #[cfg(test)]
+            {
+                self.chunks += 1;
+            }
         }
-        f(c, &String::from_utf8_lossy(chunk.get(i)));
+        match &self.at {
+            Some((_, chunk)) if i < chunk.len() => Ok(String::from_utf8_lossy(chunk.get(i))),
+            _ => Err(internal("dictionary code out of range")),
+        }
+    }
+}
+
+/// `f` of the dictionary values with the codes `codes` (ascending, repeats allowed).
+fn for_codes(col: &Col, codes: impl Iterator<Item = u32>, mut f: impl FnMut(u32, &str)) -> EsResult<()> {
+    let mut words = Words::default();
+    for c in codes {
+        crate::util::paced(1);
+        f(c, &words.get(col, c)?);
     }
     Ok(())
 }
@@ -2627,19 +2656,20 @@ fn carry_met<'s>(
     keyer: Option<&Keyer>,
     o: u32,
     base: Option<&'s St>,
-    known: &std::cell::RefCell<FxHashMap<u32, Option<&'s Bucket>>>,
+    known: &std::cell::RefCell<(FxHashMap<u32, Option<&'s Bucket>>, Words)>,
 ) -> EsResult<Met> {
     let Some(base) = base else {
         return Err(internal("a double sum without its state"));
     };
     let st = match keyer {
         None => Some(base),
+        Some(_) if no_buckets(base) => None,
         Some(k) => {
-            let mut known = known.borrow_mut();
+            let (known, words) = &mut *known.borrow_mut();
             let b = match known.get(&o) {
                 Some(b) => *b,
                 None => {
-                    let b = bucket_of(base, &k.key(o)?);
+                    let b = bucket_of(base, &k.key(o, words)?);
                     known.insert(o, b);
                     b
                 }
@@ -2651,6 +2681,15 @@ fn carry_met<'s>(
         Some(St::Met(m)) => m.clone(),
         _ => Met::default(),
     })
+}
+
+/// Whether no bucket of a bucket aggregation was made yet, where they are made for the keys met.
+fn no_buckets(s: &St) -> bool {
+    match s {
+        St::Terms { buckets, .. } => buckets.is_empty(),
+        St::Hist(h, _) => h.is_empty(),
+        _ => false,
+    }
 }
 
 /// The bucket of a key in a bucket aggregation's state, if made.
@@ -2707,9 +2746,9 @@ fn bitmap_counts(t: &mut Table, docs: &RoaringBitmap) -> bool {
     }
 }
 
-/// Collects a table over a segment: in parallel parts when its accumulators are order-free and the
-/// segment is large, then written back (again row by row in integers' place when a sum would not be
-/// exact).
+/// The pieces of a histogram [`vix_counts`] asks the index for, however few rows they have.
+const MANY_PIECES: u64 = 4096;
+
 /// Plan task 5.2: the counts of a histogram without sub-aggregations on an integer or date column, taken
 /// from the column's value index instead of the rows, when the selection is every live row of the segment
 /// or exactly the rows whose key is in `kr` (the query compiled for the segment, a range on that same
@@ -2849,6 +2888,7 @@ fn vix_counts(t: &mut Table, st: &SegState, sel: u64, kr: Option<crate::exec::Ke
     // single count however many keys it covers (outliers stretch a segment's range over many empty keys)
     let mut cuts: Vec<(i64, u32)> = Vec::new();
     let (n, ords) = (t.cnt.len(), &mut t.cnt);
+    let (mut asked, mut found) = (0u64, 0u64);
     if a0 <= z0 && np > 0 {
         let (pa, pz) = (piece_of(a0), piece_of(z0));
         let mut stack = vec![(pa, pz)];
@@ -2858,11 +2898,20 @@ fn vix_counts(t: &mut Table, st: &SegState, sel: u64, kr: Option<crate::exec::Ke
             if va > vz {
                 continue;
             }
+            crate::util::paced(8);
+            asked += 1;
+            // (pieces of few rows each: the walk over the blocks reads them sooner)
+            if asked > MANY_PIECES && asked * 8 > found {
+                bump!(VIX_LEFT);
+                ords.iter_mut().for_each(|c| *c = 0);
+                return Ok(false);
+            }
             let c = vx.count(Some(va), Some(vz));
             if c == 0 {
                 continue;
             }
             if x == y {
+                found += c;
                 let o = ord_of(x);
                 if (o as usize) >= n {
                     return Ok(false);
@@ -2885,6 +2934,7 @@ fn vix_counts(t: &mut Table, st: &SegState, sel: u64, kr: Option<crate::exec::Ke
     let mut dead_nulls = 0u64;
     let mut ok = true;
     for row in deletes.into_iter().flat_map(|x| x.iter()) {
+        crate::util::paced(1);
         let b = (row / br) as usize;
         r.load(b)?;
         let i = row % br;
@@ -2925,11 +2975,6 @@ fn vix_counts(t: &mut Table, st: &SegState, sel: u64, kr: Option<crate::exec::Ke
     Ok(true)
 }
 
-/// Plan task 5.2: the counts of a keyword `terms` aggregation without sub-aggregations over every live row
-/// of the segment (`sel` of them), from the value index of the column: the entries per dictionary code
-/// (`ValueIndex::keys`; the code is the bucket's ordinal), the rows without a value for `missing`. Deleted
-/// rows are read and taken out of their bucket. The counts must add up to the selection, otherwise nothing
-/// is kept and the block walk runs. `false`: not applicable here.
 /// The codes `[lo, hi)` of a keyword `terms` aggregation that its `include` can accept: the dictionary is
 /// sorted, so the terms with the pattern's literal start are one run of codes. `None`: all codes.
 fn code_range(d: &AggDef, r: &Reader) -> EsResult<Option<(u32, u32)>> {
@@ -2954,6 +2999,11 @@ fn code_range(d: &AggDef, r: &Reader) -> EsResult<Option<(u32, u32)>> {
     Ok(Some((lo, hi.max(lo))))
 }
 
+/// Plan task 5.2: the counts of a keyword `terms` aggregation without sub-aggregations over every live row
+/// of the segment (`sel` of them), from the value index of the column: the entries per dictionary code
+/// (`ValueIndex::keys`; the code is the bucket's ordinal), the rows without a value for `missing`. Deleted
+/// rows are read and taken out of their bucket. The counts must add up to the selection, otherwise nothing
+/// is kept and the block walk runs. `false`: not applicable here.
 fn vix_terms(t: &mut Table, d: &AggDef, st: &SegState, sel: u64) -> EsResult<bool> {
     use crate::vix::VxKind;
     if !t.accs.is_empty() {
@@ -2979,6 +3029,7 @@ fn vix_terms(t: &mut Table, d: &AggDef, st: &SegState, sel: u64) -> EsResult<boo
     let cnt = &mut t.cnt;
     let (lo, hi) = range.unwrap_or((0, u32::MAX));
     for (key, n) in vx.keys_from(lo as i64) {
+        crate::util::paced(1);
         if key >= hi as i64 {
             break;
         }
@@ -2996,6 +3047,7 @@ fn vix_terms(t: &mut Table, d: &AggDef, st: &SegState, sel: u64) -> EsResult<boo
     let mut dead_nulls = 0u64;
     let mut ok = true;
     for row in deletes.into_iter().flat_map(|x| x.iter()) {
+        crate::util::paced(1);
         r.load((row / br) as usize)?;
         let i = row % br;
         if !r.ok(i) {
@@ -3067,6 +3119,7 @@ fn root_keyword_cardinality(
         }
         None => {
             for row in docs {
+                crate::util::paced(1);
                 let r = row as usize;
                 if r < codes.len() && valid.as_ref().is_none_or(|v| v.get(r)) {
                     let c = codes[r] as usize;
@@ -3076,6 +3129,7 @@ fn root_keyword_cardinality(
         }
     }
     for (w, &word) in bits.iter().enumerate() {
+        crate::util::paced(1 + word.count_ones() as usize);
         let mut b = word;
         while b != 0 {
             let c = w * 64 + b.trailing_zeros() as usize;
@@ -3113,6 +3167,9 @@ fn few_keyword_cardinality(t: &mut Table, card: &mut Card, docs: &Rows, geo: &Ge
     for_codes(&r.col, codes.into_iter(), |_, s| card.add_str(precision, s))
 }
 
+/// Collects a table over a segment: in parallel parts when its accumulators are order-free and the
+/// segment is large, then written back (again row by row in integers' place when a sum would not be
+/// exact).
 fn run_table(
     mut t: Table,
     d: &AggDef,
@@ -3287,9 +3344,10 @@ impl Tree {
                 }
             }
         }
+        let mut words = Words::default();
         for (o, rows, all) in groups {
             crate::util::paced(1 + rows.len() * self.subs.len());
-            let key = self.keyer.key(o)?;
+            let key = self.keyer.key(o, &mut words)?;
             let bucket = bucket_mut(d, s, key)?;
             bucket.count += rows.len() as u64;
             let gsel = Sel { rows: &rows, all };
@@ -3419,6 +3477,7 @@ impl<'a> NestedPlan<'a> {
         } else {
             let mut at = 0usize;
             for p in docs {
+                crate::util::paced(1);
                 let start = at + join[at..].partition_point(|r| *r < p);
                 let len = join[start..].partition_point(|r| *r == p);
                 if len > 0 {
@@ -3516,6 +3575,8 @@ impl AutoPlan {
             }
             let (rl, rh) = geo.span(b);
             let n = (rh - rl) as usize;
+            crate::memgov::check_search("<agg>")?;
+            crate::util::paced(n);
             let dead = dels.map_or(0, |x| x.range_cardinality(rl..rh));
             if lo <= a && z <= hi && m.null_count == 0 && dead == 0 {
                 if monotone && run.many(a, z, n as u64)? {

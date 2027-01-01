@@ -392,16 +392,21 @@ fn weights<'v>(values: &[&'v J]) -> Vec<(&'v str, f32)> {
     out
 }
 
+/// A value and those of the lists it is made of, however deep.
+fn flat<'v>(v: &'v J, out: &mut Vec<&'v J>) {
+    match v {
+        J::Array(a) => a.iter().for_each(|x| flat(x, out)),
+        x => out.push(x),
+    }
+}
+
 /// The objects at `path` of a source.
 fn at_path<'v>(v: &'v J, path: &str, out: &mut Vec<&'v J>) {
     match v {
         J::Array(a) => a.iter().for_each(|x| at_path(x, path, out)),
         J::Object(o) => {
             if let Some(x) = o.get(path) {
-                match x {
-                    J::Array(a) => out.extend(a),
-                    x => out.push(x),
-                }
+                flat(x, out);
             }
             for i in crate::util::dots(path, o) {
                 if let Some(x) = o.get(&path[..i]) {
@@ -416,7 +421,11 @@ fn at_path<'v>(v: &'v J, path: &str, out: &mut Vec<&'v J>) {
 /// A value as it is read back from the index: the tokens in order with the weights the index holds.
 pub fn read_back(v: &J) -> Option<J> {
     let values: Vec<&J> = match v {
-        J::Array(a) => a.iter().collect(),
+        J::Array(_) => {
+            let mut all = Vec::new();
+            flat(v, &mut all);
+            all
+        }
         J::Object(_) => vec![v],
         _ => return None,
     };

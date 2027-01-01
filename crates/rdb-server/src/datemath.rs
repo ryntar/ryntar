@@ -639,6 +639,8 @@ pub fn resolve(v: &J, round_up: bool, o: &DateOpts) -> Result<i64, String> {
     // anchor: `now`, or a date before `||`; then the math expression
     let (mut utc, math) = if let Some(rest) = s.strip_prefix("now") {
         (o.now, rest)
+    } else if let Some((now, rest)) = pinned(s) {
+        (now, rest)
     } else if let Some((date, math)) = s.split_once("||") {
         let p = parse_absolute(date, o)?;
         in_range(p.local).ok_or_else(|| format!("failed to parse date field [{date}]"))?;
@@ -656,7 +658,7 @@ pub fn resolve(v: &J, round_up: bool, o: &DateOpts) -> Result<i64, String> {
         }
         (to_utc(&p, o), "")
     };
-    let bad = || format!("failed to parse date math expression [{s}]");
+    let bad = || format!("failed to parse date math expression [{}]", shown(s));
     let m = math.as_bytes();
     let mut i = 0;
     while i < m.len() {
@@ -691,6 +693,29 @@ pub fn resolve(v: &J, round_up: bool, o: &DateOpts) -> Result<i64, String> {
         }
     }
     Ok(utc)
+}
+
+/// What stands for `now` in an expression whose instant is taken already: then the milliseconds follow.
+const PINNED: char = '\u{1}';
+
+/// The expression `s` with the instant `now` in the place of its `now`, if that is what it begins with.
+pub fn pin(s: &str, now: i64) -> Option<String> {
+    let rest = s.trim().strip_prefix("now")?;
+    (rest.is_empty() || rest.starts_with(['+', '-', '/'])).then(|| format!("{PINNED}{}{rest}", now.max(0)))
+}
+
+fn pinned(s: &str) -> Option<(i64, &str)> {
+    let s = s.strip_prefix(PINNED)?;
+    let end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    Some((s[..end].parse().ok()?, &s[end..]))
+}
+
+/// An expression as it was given (see [`pin`]).
+pub fn shown(s: &str) -> std::borrow::Cow<'_, str> {
+    match pinned(s) {
+        Some((_, rest)) => format!("now{rest}").into(),
+        None => s.into(),
+    }
 }
 
 /// The named formats `format_date` prints by a pattern.

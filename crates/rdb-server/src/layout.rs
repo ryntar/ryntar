@@ -610,6 +610,19 @@ pub(crate) fn allocation_explain(srv: &Server, req: &Request) -> EsResult<Respon
         d
     });
     let decisions: Vec<J> = decisions.collect();
+    // (a copy that is gone went while this node ran at the latest; one that never was is missing since the index is there)
+    let at = match primary {
+        true => crate::admin::started_ms(),
+        false => {
+            let cat = srv.cat();
+            let made = cat
+                .indices
+                .get(&i.name)
+                .and_then(|i| i.settings.read().ok()?.creation.parse().ok());
+            made.unwrap_or_else(crate::admin::started_ms)
+        }
+    };
+    let at = crate::util_fmt::date_string(at);
     let (can, why) = match (primary, free) {
         (true, _) => ("no_valid_shard_copy", "Elasticsearch can't allocate this shard because all the copies of its data in the cluster are stale or corrupt. Elasticsearch will allocate this shard when a node containing a good copy of its data joins the cluster. If no such node is available, restore this index from a recent snapshot."),
         (_, true) => ("yes", "Elasticsearch can allocate the shard."),
@@ -617,7 +630,7 @@ pub(crate) fn allocation_explain(srv: &Server, req: &Request) -> EsResult<Respon
     };
     ok(json!({
         "index": i.name, "shard": sh, "primary": primary, "current_state": "unassigned",
-        "unassigned_info": {"reason": if primary { "NODE_LEFT" } else { "INDEX_CREATED" }, "last_allocation_status": "no_attempt"},
+        "unassigned_info": {"reason": if primary { "NODE_LEFT" } else { "INDEX_CREATED" }, "at": at, "last_allocation_status": "no_attempt"},
         "can_allocate": can, "allocate_explanation": why,
         "node_allocation_decisions": decisions
     }))
@@ -682,29 +695,43 @@ fn ask<'a>(srv: &Server, nodes: impl IntoIterator<Item = &'a Member>, what: Ask)
 fn pick<'a>(srv: &Server, all: &'a [Member], expr: Option<&str>) -> Vec<&'a Member> {
     let Some(expr) = expr else { return all.iter().collect() };
     let mut master = None;
+    // (`None`: no role of that name)
+    let role = |n: &Member, role: &str| match role {
+        "coordinating_only" => Some(n.roles().is_empty()),
+        "master" | "data" | "ingest" | "transform" | "remote_cluster_client" | "ml" | "voting_only" => {
+            Some(n.roles().contains(&role))
+        }
+        _ => None,
+    };
     let mut is = |n: &Member, x: &str| match x {
         "_all" => true,
         "_local" => n.id == crate::obs::node_id(),
         "_master" => *master.get_or_insert_with(|| elected(srv)) == Some(n.id.clone()),
         _ => match x.split_once(':') {
-            Some((role @ ("master" | "data" | "ingest" | "transform"), v)) => {
-                n.roles().contains(&role).to_string() == v
-            }
             Some(("zone", v)) => crate::util::named(v, &n.zone),
             _ => n.id == x || [&n.name, n.host(), &n.addr].iter().any(|v| crate::util::named(x, v)),
         },
     };
-    let mut out = Vec::new();
-    for n in all {
-        if expr.split(',').any(|x| is(n, x)) {
-            out.push(n);
+    // (one part after another: a role that is `false` takes away from those before it)
+    let mut picked = vec![false; all.len()];
+    for x in expr.split(',') {
+        for (n, picked) in all.iter().zip(&mut picked) {
+            let of_role = x
+                .split_once(':')
+                .and_then(|(r, v)| Some((role(n, r)?, v.parse::<bool>().ok()?)));
+            match of_role {
+                Some((has, wanted)) if has => *picked = wanted,
+                Some(_) => {}
+                None => *picked |= is(n, x),
+            }
         }
     }
-    out
+    all.iter().zip(picked).filter(|(_, p)| *p).map(|(n, _)| n).collect()
 }
 
 /// The parts of an answer by the names of metrics; the others are told always.
-const INFO: [&str; 11] = [
+const INFO: [&str; 12] = [
+    "remote_cluster_server",
     "settings",
     "os",
     "process",
@@ -717,7 +744,9 @@ const INFO: [&str; 11] = [
     "aggregations",
     "indices",
 ];
-const STATS: [&str; 15] = [
+const STATS: [&str; 17] = [
+    "repositories",
+    "allocations",
     "indices",
     "os",
     "process",

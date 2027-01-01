@@ -104,13 +104,7 @@ fn parse_double(s: &str) -> Option<f64> {
 
 /// The number [`double`] made this of.
 fn real(v: &J) -> Option<f64> {
-    match v.as_str() {
-        None => v.as_f64(),
-        Some("NaN") => Some(f64::NAN),
-        Some("Infinity") => Some(f64::INFINITY),
-        Some("-Infinity") => Some(f64::NEG_INFINITY),
-        Some(_) => None,
-    }
+    crate::util_fmt::json_double(v)
 }
 
 /// The field over the rows of a segment.
@@ -1068,7 +1062,7 @@ fn named<'n>(v: &J, names: &HashSet<&'n str>, place: bool, queries: bool, found:
                         };
                         for f in of.iter().filter_map(|f| f.as_str()) {
                             let f = f.split('^').next().unwrap_or(f);
-                            for n in names.iter().filter(|n| f != "*" && crate::util::wildcard(f, n)) {
+                            for n in names.iter().filter(|n| f != "*" && crate::util::stars(f, n)) {
                                 found(n);
                             }
                         }

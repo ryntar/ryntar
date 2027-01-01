@@ -670,13 +670,25 @@ pub struct Bound {
     /// the parameters, when the script reads the document through them (`params._source`)
     source: Option<V>,
     seg: Arc<crate::index::Seg>,
+    /// (tests: it is in [`was_planned`])
+    #[cfg(test)]
+    told: Cell<bool>,
 }
 
-/// (tests: every script by the interpreter alone; how many rows had an answer of a plan)
+/// (tests: every script by the interpreter alone; the scripts of which a row had an answer of a plan)
 #[cfg(test)]
 pub static NO_PLANS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 #[cfg(test)]
-pub static PLANNED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static PLANNED: rdb_common::sync::Mutex<Vec<String>> = rdb_common::sync::Mutex::new(Vec::new());
+
+/// Whether a row of the script `source` had an answer of a plan since this was asked last.
+#[cfg(test)]
+pub fn was_planned(source: &str) -> bool {
+    let mut all = PLANNED.lock().unwrap();
+    let n = all.len();
+    all.retain(|s| s != source);
+    all.len() < n
+}
 
 impl Bound {
     /// `plain`: see [`SegDoc`].
@@ -723,6 +735,8 @@ impl Bound {
             row,
             at,
             seg,
+            #[cfg(test)]
+            told: Default::default(),
         };
         out.also_in(&params)?;
         out.set(out.prog.name("params"), params);
@@ -796,8 +810,15 @@ impl Bound {
         }
         let v = self.plan.as_ref()?.as_ref()?.run(&self.row, &self.vars);
         #[cfg(test)]
-        PLANNED.fetch_add(v.is_some() as usize, std::sync::atomic::Ordering::Relaxed);
+        self.tell(v.is_some());
         v
+    }
+
+    #[cfg(test)]
+    fn tell(&self, planned: bool) {
+        if planned && !self.told.replace(true) {
+            PLANNED.lock().unwrap().push(self.prog.source().to_string());
+        }
     }
 
     /// Runs the script at the first of `rows`, as many as have a short way together ([`Plan::add_all`]), and gives how many.
@@ -823,7 +844,7 @@ impl Bound {
         let Some(Some(plan)) = &self.plan else { return 0 };
         let n = plan.add_all(&self.row, &self.vars, rows, |r| self.at.set(r));
         #[cfg(test)]
-        PLANNED.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        self.tell(n > 0);
         n
     }
 

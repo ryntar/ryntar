@@ -18,9 +18,9 @@
 //! Files are fsynced and renamed into place without a directory sync of their own: the shard manifest that
 //! publishes the segment syncs the directory.
 //!
-//! Merge: per column (columns in parallel), a k-way merge of the sources' indexes by key, with rows renumbered through the merge's `RowMap`
+//! Merge: per column (as many in parallel as the memory for merges allows), a k-way merge of the sources' indexes by key, with rows renumbered through the merge's `RowMap`
 //! (dropped rows left out). Dictionary codes are translated per source by a remap computed here: the column
-//! merge (`Index::merge_rows`) rebuilds the merged dictionary from strings and keeps no remap, so each source's
+//! merge (`merge_keyword`) had one, but those of all columns together would be held until the last is written, so each source's
 //! sorted dictionary is walked against the merged segment's sorted dictionary (one pass each, `u32` per source
 //! dictionary entry). Since both dictionaries are sorted, the remap is monotone and every source's stream stays
 //! in key order. With a monotone row map (no index sort) the rows of a key arrive in ascending order when the
@@ -113,7 +113,16 @@ pub(crate) fn open_vix(seg: &Seg, col: u32) -> EsResult<Option<Arc<ValueIndex>>>
     }
     let path = path_of(seg, col);
     let v = if seg.storage().exists(&path)? {
-        Some(Arc::new(ValueIndex::open(seg.storage(), &path)?)).filter(|v| !(seg.reader.one_zero(col) && two_zeros(v)))
+        match ValueIndex::open(seg.storage(), &path) {
+            Ok(v) => Some(Arc::new(v)).filter(|v| !(seg.reader.one_zero(col) && two_zeros(v))),
+            // (the column has all that is in it: the segment is as one without the index, and a merge makes a new one)
+            Err(e) if e.typ == "corrupt_index_exception" => {
+                rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Warn,
+                    "an index of values is damaged: the column is read instead"; file = path.as_str(), error = e.reason.as_str());
+                None
+            }
+            Err(e) => return Err(e),
+        }
     } else {
         None
     };
@@ -601,8 +610,9 @@ impl Src<'_> {
 }
 
 /// The rows of one key of a non-monotone merge.
-#[derive(Default)]
 struct Group {
+    /// from so many rows on they are in the bitmap
+    most: usize,
     v: Vec<u32>,
     bm: Option<RoaringBitmap>,
 }
@@ -616,7 +626,7 @@ impl Group {
             }
             None => {
                 self.v.push(r);
-                if self.v.len() >= GROUP_VEC {
+                if self.v.len() >= self.most {
                     self.bm = Some(self.v.drain(..).collect());
                 }
             }
@@ -716,7 +726,11 @@ fn merge_col(cx: &MergeCx<'_>, col: u32, kind: VxKind) -> EsResult<()> {
     }
     let mono = map.monotone();
     let mut w = VxWriter::of_segment(cx.storage, &path, kind)?;
-    let mut group = Group::default();
+    let mut group = Group {
+        most: GROUP_VEC,
+        v: Vec::new(),
+        bm: None,
+    };
     // (key, source) in (key, source) order: a source keeps the lead while its next key is still the smallest,
     // so runs of keys from one source cost no heap operation, and otherwise one sift (`peek_mut`)
     let mut cur = heap.pop().map(|Reverse(x)| x);
@@ -848,12 +862,7 @@ impl SegPart for VixPart {
         cx.row_map();
         // (with little memory a few at a time: each holds a number per value of the sources' dictionaries)
         let cols = columns(cx.defs, cx.reader);
-        let full = crate::memgov::Sizes::is_full();
-        let at_once = if full {
-            cols.len()
-        } else {
-            crate::memgov::sizes().merge_cols
-        };
+        let at_once = crate::memgov::cols_at_once(cols.len(), cx.sources.iter().map(|s| s.seg.rows as usize).sum());
         for wave in cols.chunks(at_once.max(1)) {
             crate::memgov::settle();
             wave.par_iter().try_for_each(|&(col, kind)| merge_col(cx, col, kind))?;
@@ -911,6 +920,64 @@ mod tests {
     use crate::oracle::http;
     use rdb_format::storage::MemStorage;
     use serde_json::{json, Map, Value as J};
+
+    /// The rows of a key come out in order, whether they are few or so many that they are kept in a bitmap.
+    #[test]
+    fn a_group_of_many_rows_is_kept_in_a_bitmap() {
+        let st: Arc<dyn Storage> = Arc::new(MemStorage::new());
+        let mut w = VxWriter::new(&st, "g.vx", VxKind::I64).unwrap();
+        let mut g = Group {
+            most: 8,
+            v: Vec::new(),
+            bm: None,
+        };
+        for (key, n) in [(1, 7u32), (2, 8), (3, 100), (4, 1)] {
+            (0..n).for_each(|i| g.add((i * 37) % 101));
+            assert_eq!(g.bm.is_some(), n >= 8);
+            g.drain_into(key, &mut w).unwrap();
+            assert!(g.v.is_empty() && g.bm.is_none());
+        }
+        w.finish().unwrap();
+        let vx = ValueIndex::open(&st, "g.vx").unwrap();
+        let counts: Vec<_> = vx.keys().collect();
+        assert_eq!(counts, [(1, 7), (2, 8), (3, 100), (4, 1)]);
+        let mut all = Vec::new();
+        vx.for_each(2, 2, |_, r| all.push(r));
+        assert_eq!(all, [0, 10, 20, 37, 47, 57, 74, 84]);
+    }
+
+    /// An index of values that is damaged is no loss: the column has them.
+    #[test]
+    fn a_damaged_index_of_values_is_passed_over() {
+        let st = Arc::new(MemStorage::new());
+        let s = server(st.clone());
+        ok(
+            &s,
+            "PUT",
+            "/i",
+            &json!({"mappings": {"properties": {"l": {"type": "long"}}}}),
+        );
+        for i in 0..50 {
+            ok(&s, "PUT", &format!("/i/_doc/{i}"), &json!({"l": i % 10}));
+        }
+        ok(&s, "POST", "/i/_flush", &J::Null);
+        drop(s);
+        let files: Vec<String> = st.list("").unwrap().into_iter().filter(|f| f.contains(".vx")).collect();
+        assert!(!files.is_empty());
+        for f in files {
+            let mut b = st.read_all(&f).unwrap().to_vec();
+            let n = b.len();
+            b[n - 16..].fill(0xff);
+            st.put(&f, &b).unwrap();
+        }
+        let s = server(st);
+        s.load_catalog().unwrap();
+        let q = json!({"query": {"range": {"l": {"gte": 3, "lt": 5}}}, "sort": [{"l": "desc"}]});
+        let r = ok(&s, "POST", "/i/_search", &q);
+        assert_eq!(r["hits"]["total"]["value"], 10, "{r}");
+        ok(&s, "POST", "/i/_forcemerge?max_num_segments=1", &J::Null);
+        assert_eq!(ok(&s, "POST", "/i/_search", &q)["hits"]["total"]["value"], 10);
+    }
 
     fn server(storage: Arc<dyn Storage>) -> Server {
         let budget = rdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, 256 << 20);

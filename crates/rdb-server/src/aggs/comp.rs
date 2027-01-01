@@ -190,7 +190,7 @@ impl<'a> Src<'a> {
                 })
             }
             (ColType::F64, CompKind::Terms) | (_, CompKind::Histogram { .. }) => {
-                of_float(a.as_f64().unwrap_or(f64::NEG_INFINITY))
+                of_float(crate::util_fmt::json_double(a).unwrap_or(f64::NEG_INFINITY))
             }
             _ => of_int(self.s.after_int(a)),
         };
@@ -482,6 +482,10 @@ pub(super) fn run(
     if !done {
         scripts::leave(ctx, st, made);
     }
+    #[cfg(test)]
+    if done {
+        tests::RUNS.lock().unwrap().push(d.name.clone());
+    }
     Ok(done)
 }
 
@@ -609,6 +613,9 @@ mod tests {
     use crate::oracle::{http, server};
     use serde_json::{json, Value as J};
 
+    /// The aggregations [`run`](super::run) collected, by their names: one for each segment.
+    pub(super) static RUNS: rdb_common::sync::Mutex<Vec<String>> = rdb_common::sync::Mutex::new(Vec::new());
+
     /// Pages over every kind of source, direction and place of the rows without a value, one after another by `after`
     /// and from values no document has, are those of the row-by-row collector.
     #[test]
@@ -624,7 +631,7 @@ mod tests {
         let body = json!({"settings": {"number_of_shards": 1}, "mappings": {"properties": {
             "k": {"type": "keyword"}, "n": {"type": "long"}, "d": {"type": "double"}, "f": {"type": "float"},
             "b": {"type": "boolean"}, "t": {"type": "date"}, "ip": {"type": "ip"}, "v": {"type": "version"},
-            "u": {"type": "long"}, "none": {"type": "keyword"}, "many": {"type": "keyword"}, "m": {"type": "long"}}}});
+            "u": {"type": "long"}, "x": {"type": "long"}, "none": {"type": "keyword"}, "many": {"type": "keyword"}, "m": {"type": "long"}}}});
         let (st, r) = http(&s, "PUT", "/c", body.to_string().as_bytes());
         assert_eq!(st, 200, "{r}");
         for part in 0..3u64 {
@@ -642,6 +649,11 @@ mod tests {
                 put("f", rnd(9) > 0, json!((rnd(90) as f64 - 40.0) / 10.0));
                 put("b", rnd(9) > 0, json!(rnd(2) == 0));
                 put("t", rnd(9) > 0, json!(1_600_000_000_000u64 + rnd(200) * 7_200_000));
+                put(
+                    "x",
+                    rnd(9) > 0,
+                    json!([i64::MIN, i64::MIN + 1, -1, 0, i64::MAX - 1, i64::MAX][rnd(6) as usize]),
+                );
                 put("ip", rnd(9) > 0, json!(format!("10.0.{}.{}", rnd(3), rnd(60))));
                 put("v", rnd(9) > 0, json!(format!("1.{}.{}", rnd(12), rnd(12))));
                 put(
@@ -668,7 +680,7 @@ mod tests {
                     let source = format!("doc['{f}'].size() == 0 ? null : {of}");
                     json!({"terms": {"script": {"source": source}, "value_type": kind}})
                 };
-                let (mut src, other) = match rnd(19) {
+                let (mut src, other) = match rnd(20) {
                     14 => (made("n", "doc['n'].value % 50 * 3", "long"), json!(7)),
                     15 => (made("d", "doc['d'].value / 4", "double"), json!(1.3)),
                     16 => (made("k", "doc['k'].value.substring(0, 2)", "string"), json!("k35x")),
@@ -677,6 +689,7 @@ mod tests {
                         json!({"histogram": {"script": {"source": "doc['m'].value * 1.5"}, "interval": 4}}),
                         json!(8.0),
                     ),
+                    19 => (json!({"terms": {"field": "x"}}), json!(i64::MAX - 1)),
                     0 | 1 => (json!({"terms": {"field": "k"}}), json!("k35x")),
                     2 => (json!({"terms": {"field": "n"}}), json!(-7)),
                     3 => (json!({"terms": {"field": "d"}}), json!(1.3)),
@@ -714,10 +727,10 @@ mod tests {
                 sources.push(json!({ name: src }));
             }
             let size = [1, 3, 40, 1000][rnd(4) as usize];
-            let mut body = json!({"size": 0, "aggs": {"c": {"composite": {
+            let mut body = json!({"size": 0, "aggs": {"paged": {"composite": {
                 "size": size, "sources": sources}}}});
             if rnd(2) == 0 {
-                body["aggs"]["c"]["aggs"] = json!({"a": {"sum": {"field": "m"}},
+                body["aggs"]["paged"]["aggs"] = json!({"a": {"sum": {"field": "m"}},
                     "h": {"top_hits": {"size": 1, "_source": false}}, "g": {"terms": {"field": "b"}}});
             }
             match rnd(3) {
@@ -726,7 +739,7 @@ mod tests {
                 _ => {}
             }
             if rnd(3) == 0 {
-                body["aggs"]["c"]["composite"]["after"] = J::Object(far);
+                body["aggs"]["paged"]["composite"]["after"] = J::Object(far);
             }
             for _ in 0..3 {
                 let b = body.to_string();
@@ -736,12 +749,15 @@ mod tests {
                 assert_eq!(st, 200, "{new}");
                 assert_eq!(new["aggregations"], old["aggregations"], "round {round}: {body}");
                 pages += 1;
-                match new["aggregations"]["c"].get("after_key") {
-                    Some(k) => body["aggs"]["c"]["composite"]["after"] = k.clone(),
+                match new["aggregations"]["paged"].get("after_key") {
+                    Some(k) => body["aggs"]["paged"]["composite"]["after"] = k.clone(),
                     None => break,
                 }
             }
         }
         assert!(pages > 250, "{pages}");
+        // (three segments; some sources and values are left to the other collector)
+        let runs = RUNS.lock().unwrap().iter().filter(|n| *n == "paged").count();
+        assert!(runs > pages, "{runs} segments of {pages} pages");
     }
 }

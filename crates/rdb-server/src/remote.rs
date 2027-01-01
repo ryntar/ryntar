@@ -294,7 +294,13 @@ enum Again {
 }
 
 /// What calls a server the operator allows.
-pub(crate) fn agent(connect: Duration, socket: Duration, tls: Option<&Arc<rustls::ClientConfig>>) -> ureq::Agent {
+/// It reads and writes each part within `socket`; with `whole`, all of a request and its answer have that time together.
+pub(crate) fn agent(
+    connect: Duration,
+    socket: Duration,
+    whole: bool,
+    tls: Option<&Arc<rustls::ClientConfig>>,
+) -> ureq::Agent {
     let mut agent = ureq::AgentBuilder::new()
         .timeout_connect(connect)
         .timeout_read(socket)
@@ -304,6 +310,10 @@ pub(crate) fn agent(connect: Duration, socket: Duration, tls: Option<&Arc<rustls
         // (ureq takes the timeouts off a connection it keeps: a source that stands still would keep us for ever)
         .max_idle_connections(0)
         .user_agent("ryntar");
+    if whole {
+        // (an answer that comes byte by byte would never let a read wait too long)
+        agent = agent.timeout(socket);
+    }
     if let Some(tls) = tls {
         agent = agent.tls_config(tls.clone());
     }
@@ -489,7 +499,7 @@ impl<'r> Client<'r> {
         };
         Ok(Client {
             remote,
-            agent: agent(remote.connect_timeout, remote.socket_timeout, a.tls.as_ref()),
+            agent: agent(remote.connect_timeout, remote.socket_timeout, false, a.tls.as_ref()),
             keep: "5m".into(),
         })
     }

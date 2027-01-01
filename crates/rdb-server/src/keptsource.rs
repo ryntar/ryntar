@@ -114,8 +114,16 @@ impl KeptSource {
         for n in path.split('.').rev() {
             v = json!({ n: v });
         }
-        let seen = self.of(v.to_string().as_bytes(), None).map(|s| s.contains(&b'0'));
-        !seen.unwrap_or(false)
+        fn has(v: &J) -> bool {
+            match v {
+                J::Object(o) => o.values().any(has),
+                v => v.is_number(),
+            }
+        }
+        let text = v.to_string();
+        let seen = self.of(text.as_bytes(), None);
+        let seen = seen.and_then(|s| crate::util::read_back(&s, "the source of a document"));
+        !seen.is_ok_and(|v| has(&v))
     }
 
     /// An error where a request names fields of the source that the mapping says is not there.

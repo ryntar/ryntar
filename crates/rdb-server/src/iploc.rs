@@ -551,6 +551,10 @@ fn open(file: &str) -> Option<Result<Arc<Database>, String>> {
         }))
     };
     let found = read();
+    // (what is wrong with the disk or the rights may pass, and the file looks the same then)
+    if std::fs::File::open(&path).is_err() {
+        return Some(found);
+    }
     let mut all = OPEN.write().unwrap_or_else(|e| e.into_inner());
     all.insert(file.to_string(), (now, found.clone()));
     Some(found)
@@ -876,6 +880,25 @@ mod tests {
             let nets = [("9.0.0.0", 104, json!({"domain": name}))];
             put("f1.mmdb", &make::database("GeoIP2-Domain", true, 24, &nets));
             assert_eq!(of("geoip", cfg.clone(), "9.0.0.1"), Ok(json!({"domain": name})));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // (a file that cannot be read for a while is the same file afterwards)
+            put(
+                "f2.mmdb",
+                &make::database("GeoIP2-Domain", true, 24, &[("9.0.0.0", 104, json!({"domain": "c"}))]),
+            );
+            let path = directory().unwrap().join("f2.mmdb");
+            let rights = |n| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(n)).unwrap();
+            let cfg = json!({"database_file": "f2.mmdb", "properties": ["domain"]});
+            rights(0o000);
+            // (nobody is refused to root)
+            if std::fs::File::open(&path).is_err() {
+                assert!(of("geoip", cfg.clone(), "9.0.0.1").is_err());
+            }
+            rights(0o644);
+            assert_eq!(of("geoip", cfg, "9.0.0.1"), Ok(json!({"domain": "c"})));
         }
         put("f1.mmdb", b"nothing");
         assert!(of("geoip", cfg.clone(), "9.0.0.1")

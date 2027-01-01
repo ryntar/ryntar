@@ -228,18 +228,7 @@ pub fn parse(kind: &str, v: &J) -> EsResult<Option<Pipe>> {
             let script = v
                 .get("script")
                 .ok_or_else(|| EsError::parsing("[bucket_selector] requires [script]"))?;
-            let paths = match v.get("buckets_path") {
-                Some(J::Object(m)) => m
-                    .iter()
-                    .map(|(k, p)| {
-                        p.as_str()
-                            .map(|p| (k.clone(), p.to_string()))
-                            .ok_or_else(|| EsError::parsing("[buckets_path] values must be strings"))
-                    })
-                    .collect::<EsResult<Vec<_>>>()?,
-                Some(J::String(p)) => vec![("_value".to_string(), p.clone())],
-                _ => return Err(EsError::parsing("[bucket_selector] requires [buckets_path]")),
-            };
+            let paths = paths_of(kind, v)?;
             let script = BucketScript::parse(script, &context::BUCKET_SELECTOR)
                 .map_err(|e| EsError::wrapped(e, "[bucket_selector] failed to parse field [script]"))?;
             return Ok(Some(Pipe {
@@ -458,6 +447,41 @@ pub fn apply_parent(p: &Pipe, name: &str, buckets: &mut Vec<Map<String, J>>) -> 
     Ok(())
 }
 
+/// The `buckets_path` of a script over buckets: paths by the names of their variables. One without a name is `_value`,
+/// several are `_value0`, `_value1` and so on.
+pub(crate) fn paths_of(kind: &str, v: &J) -> EsResult<Vec<(String, String)>> {
+    let wrong = |x: &J| {
+        let token = match x {
+            J::Array(_) => "START_ARRAY",
+            other => crate::vectors::token_name(other),
+        };
+        EsError::x_content(format!(
+            "[{{pos}}] [{kind}] buckets_path doesn't support values of type: {token}"
+        ))
+        .at_value("buckets_path")
+    };
+    let path = |x: &J| match x {
+        J::String(s) => Ok(s.clone()),
+        J::Number(n) => Err(EsError::new(
+            400,
+            "action_request_validation_exception",
+            format!("Validation Failed: 1: No aggregation found for path [{n}];"),
+        )),
+        other => Err(wrong(other)),
+    };
+    match v.get("buckets_path") {
+        Some(J::Object(m)) => m.iter().map(|(k, p)| Ok((k.clone(), path(p)?))).collect(),
+        Some(J::String(p)) => Ok(vec![("_value".to_string(), p.clone())]),
+        Some(J::Array(a)) => a
+            .iter()
+            .enumerate()
+            .map(|(i, p)| Ok((format!("_value{i}"), path(p)?)))
+            .collect(),
+        None | Some(J::Null) => Err(EsError::illegal("Required [buckets_path]")),
+        Some(other) => Err(wrong(other)),
+    }
+}
+
 /// The aggregation of one bucket in `b` that an element of a path names, or the bucket that `agg['key']` does.
 fn below<'a>(b: &'a Map<String, J>, element: &str) -> Option<&'a Map<String, J>> {
     let key = element.strip_suffix("']").and_then(|e| e.rsplit_once("['"));
@@ -504,7 +528,10 @@ pub(crate) fn bucket_value(b: &Map<String, J>, path: &str) -> Option<f64> {
         (_, Some(i)) => (&path[..i], Some(path[i + 1..].trim_end_matches(']'))),
         (_, None) => (path, None),
     };
-    let number = |x: &J| if x.is_null() { Some(f64::NAN) } else { x.as_f64() };
+    let number = |x: &J| match x.is_null() {
+        true => Some(f64::NAN),
+        false => crate::util_fmt::json_double(x),
+    };
     let v = b.get(name)?;
     let Some(s) = sub else {
         return v.get("value").and_then(number);
@@ -513,6 +540,8 @@ pub(crate) fn bucket_value(b: &Map<String, J>, path: &str) -> Option<f64> {
         .get(s)
         .or_else(|| v.get("values").and_then(|x| x.get(s)))
         .or_else(|| v.get("doc_count").filter(|_| s == "_count"))
+        // (of an `extended_stats`: `std_upper_sampling`)
+        .or_else(|| v.get("std_deviation_bounds")?.get(s.strip_prefix("std_")?))
         // a `top_metrics`: the metric of its first row
         .or_else(|| v.get("top")?.get(0)?.get("metrics")?.get(s));
     match x {

@@ -77,7 +77,7 @@ pub struct AutoDef {
     /// the finest rounding (`minimum_interval`)
     first: usize,
     zone: Option<crate::tz::Zone>,
-    missing: Option<J>,
+    pub(super) missing: Option<J>,
     /// the aggregation is below one with several buckets: the shard keeps one rounding per bucket of its
     /// parent and estimates where Elasticsearch does (set by [`ext::mark_many`])
     pub many: bool,

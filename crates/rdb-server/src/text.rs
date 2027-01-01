@@ -1295,12 +1295,7 @@ pub(crate) fn merge_indexes(cx: &crate::segparts::MergeCx<'_>) -> EsResult<()> {
         )
     };
     // the fields side by side; with little memory a few at a time
-    let full = crate::memgov::Sizes::is_full();
-    let at_once = if full {
-        fields.len()
-    } else {
-        crate::memgov::sizes().merge_cols
-    };
+    let at_once = crate::memgov::cols_at_once(fields.len(), rm.rows() as usize);
     for wave in fields.chunks(at_once.max(1)) {
         wave.par_iter().map(merge_one).collect::<EsResult<Vec<()>>>()?;
     }

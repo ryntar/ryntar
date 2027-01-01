@@ -83,6 +83,9 @@ const FILTERED_SOURCE: &[(&str, T)] = &[
 ];
 const PLAIN_SOURCE: &[(&str, T)] = &[("field", Text), ("missing", Missing), ("script", Script)];
 
+/// The flags of a heuristic of `significant_terms`.
+const AGAINST: &[(&str, T)] = &[("include_negatives", Flag), ("background_is_superset", Flag)];
+
 const SOURCE: &[(&str, T)] = &[
     ("field", Text),
     ("missing_bucket", Flag),
@@ -216,6 +219,11 @@ fn coerced(kind: &str) -> &'static [(&'static str, T)] {
             MIN_DOCS,
             SHARD_MIN_DOCS,
             ("filter_duplicate_text", Flag),
+            ("jlh", Object("jlh", &[])),
+            ("percentage", Object("percentage", &[])),
+            ("chi_square", Object("chi_square", AGAINST)),
+            ("mutual_information", Object("mutual_information", AGAINST)),
+            ("gnd", Object("gnd", &[("background_is_superset", Flag)])),
         ],
         "sampler" => &[("shard_size", Int(i64::MIN, ""))],
         "diversified_sampler" => &[
@@ -238,7 +246,8 @@ fn coerced(kind: &str) -> &'static [(&'static str, T)] {
             ("append_prefix_length", Flag),
             ("keyed", Flag),
         ],
-        "string_stats" => &[("show_distribution", Flag)],
+        "string_stats" => &[("show_distribution", Flag), ("field", Text), ("missing", Missing)],
+        "rate" => &[("field", Text), ("unit", Text), ("mode", Text), ("format", Text)],
         "top_hits" => &[
             ("size", Int(0, "size")),
             ("from", Int(0, "from")),
@@ -247,7 +256,16 @@ fn coerced(kind: &str) -> &'static [(&'static str, T)] {
             ("explain", Flag),
             ("track_scores", Flag),
         ],
-        "top_metrics" => &[("size", Int(i64::MIN, ""))],
+        "top_metrics" => &[
+            ("size", Int(i64::MIN, "")),
+            (
+                "metrics",
+                Objects(
+                    "field_config",
+                    &[("field", Text), ("missing", Missing), ("script", Any)],
+                ),
+            ),
+        ],
         "time_series" => &[("keyed", Flag), ("size", Int(i64::MIN, ""))],
         _ => &[],
     }
@@ -319,6 +337,11 @@ pub(super) fn failed(parser: &str, key: &str, cause: EsError) -> EsError {
 
 pub(super) fn not_a_number(s: &str) -> EsError {
     EsError::new(400, "number_format_exception", format!("For input string: \"{s}\""))
+}
+
+/// The number of a text, as `Double.parseDouble` reads it: `NaN` and `Infinity` are two, `inf` is none.
+pub(super) fn number_text(s: &str) -> EsResult<f64> {
+    crate::util_fmt::parse_java_double(s).ok_or_else(|| not_a_number(s))
 }
 
 /// The value `v` stands for, `None`: itself.

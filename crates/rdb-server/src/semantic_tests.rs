@@ -365,3 +365,73 @@ fn a_slow_service_gets_fewer_texts_at_a_time() {
     let found = call(&s, "POST /docs/_count", json!({"query": {"exists": {"field": "s"}}}));
     assert_eq!(found["count"], 16, "{found}");
 }
+
+#[test]
+fn a_text_without_words_finds_nothing() {
+    let (s, asked) = ready();
+    call(&s, "PUT /docs/_doc/1?refresh=true", json!({"s": "cat"}));
+    asked.lock().unwrap().clear();
+    for q in [
+        json!({"semantic": {"field": "s", "query": " "}}),
+        json!({"match": {"s": ""}}),
+    ] {
+        assert_eq!(found(&s, "docs", q), of(&[]));
+    }
+    assert!(asked.lock().unwrap().is_empty());
+}
+
+/// The text that the service refuses fails its own document, and not those it was asked for with.
+#[test]
+fn a_refused_text_fails_only_its_document() {
+    let (s, _) = ready();
+    let lines: String = ["cat", "bad", "dog"]
+        .iter()
+        .enumerate()
+        .map(|(i, t)| format!("{{\"index\":{{\"_id\":\"{i}\"}}}}\n{{\"s\":\"{t}\"}}\n"))
+        .collect();
+    let r = call(&s, "POST /docs/_bulk?refresh=true", J::from(lines));
+    let status: Vec<_> = r["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["index"]["status"].clone())
+        .collect();
+    assert_eq!(status, [201, 400, 201], "{r}");
+    assert_eq!(
+        found(&s, "docs", json!({"semantic": {"field": "s", "query": "dog"}}))[0].0,
+        "2"
+    );
+}
+
+/// The limit of nested objects is for the pieces too, and it is looked at before the service is asked.
+#[test]
+fn a_document_of_too_many_pieces_is_refused_before_it_is_asked_for() {
+    let (s, asked) = ready();
+    call(
+        &s,
+        "PUT /docs/_settings",
+        json!({"index.mapping.nested_objects.limit": 2}),
+    );
+    let (status, why) = refused(&s, "PUT /docs/_doc/1", json!({"s": ["cat", "dog", "sun"]}));
+    assert!(
+        status == 400 && why.contains("exceeded the allowed limit of [2]"),
+        "{why}"
+    );
+    assert!(asked.lock().unwrap().is_empty());
+    call(&s, "PUT /docs/_doc/1", json!({"s": ["cat", "dog"]}));
+}
+
+/// The graphs of a field that has vectors stay as they were made.
+#[test]
+fn the_index_options_of_a_semantic_field_with_vectors_stay() {
+    let (s, _) = ready();
+    call(&s, "PUT /docs/_doc/1?refresh=true", json!({"s": "cat"}));
+    let with = |o: J| json!({"properties": {"s": {"type": "semantic_text", "inference_id": "e", "index_options": o}}});
+    let other = with(json!({"dense_vector": {"type": "hnsw", "m": 32}}));
+    let (status, why) = refused(&s, "PUT /docs/_mapping", other);
+    assert!(status == 400 && why.contains("index_options"), "{why}");
+    assert_eq!(
+        found(&s, "docs", json!({"semantic": {"field": "s", "query": "cat"}})).len(),
+        1
+    );
+}

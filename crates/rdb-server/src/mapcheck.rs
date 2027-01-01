@@ -137,8 +137,17 @@ pub(crate) fn check(m: &J) -> EsResult<()> {
                         "Dynamic template syntax error. An array of named objects is expected.".into(),
                     ));
                 };
-                for (name, t) in all.iter().filter_map(J::as_object).flatten() {
-                    dynamic_template(name, t)?;
+                for one in all {
+                    crate::util::paced(1);
+                    let Some(one) = one.as_object() else {
+                        return Err(parsing(
+                            "Dynamic template syntax error. An array of named objects is expected.".into(),
+                        ));
+                    };
+                    match one.iter().next().filter(|_| one.len() == 1) {
+                        Some((name, t)) => dynamic_template(name, t)?,
+                        None => return Err(parsing("A dynamic template must be defined with a name".into())),
+                    }
                 }
             }
             "runtime" => {
@@ -346,8 +355,28 @@ fn parameters(name: &str, path: &str, o: &Map<String, J>) -> EsResult<()> {
 
 /// A template that can match gives a field its parameters: they have to be known, too.
 fn dynamic_template(name: &str, t: &J) -> EsResult<()> {
-    let Some(m) = t.get("mapping").and_then(J::as_object) else {
-        return Ok(());
+    const KINDS: [&str; 7] = ["object", "string", "long", "double", "boolean", "date", "binary"];
+    for key in ["match_mapping_type", "unmatch_mapping_type"] {
+        let given = t
+            .get(key)
+            .map(|v| v.as_array().map_or(std::slice::from_ref(v), |l| &l[..]));
+        let given = given.into_iter().flatten().filter_map(J::as_str);
+        if let Some(k) = given.into_iter().find(|k| *k != "*" && !KINDS.contains(k)) {
+            return Err(illegal(format!(
+                "No field type matched on [{k}], possible values are [{}]",
+                KINDS.join(", ")
+            )));
+        }
+    }
+    let m = match t.get("mapping") {
+        Some(J::Object(m)) => m,
+        // (what else is missing is refused by the mapping)
+        None => return Ok(()),
+        Some(_) => {
+            return Err(parsing(format!(
+                "dynamic template [{name}]: [mapping] must be an object"
+            )))
+        }
     };
     // (a field that a value makes has a value, which a field with a script refuses: no document would be taken)
     if m.contains_key("script") {
@@ -374,9 +403,30 @@ fn dynamic_template(name: &str, t: &J) -> EsResult<()> {
                 .find(|k| !known(k))
                 .map(|k| parsing(format!("unknown parameter [{k}] on mapper [{name}]")))
         }
-        Some(_) => None,
+        Some(ty) => Some(parsing(format!("No mapper found for type [{ty}]"))),
     };
+    // (a definition that does not depend on the field it is for is tried: the fields within it have to be right too)
+    let refused = refused.or_else(|| {
+        // (without a type it is that of the value)
+        if !m.contains_key("type") || !fixed(&t["mapping"]) {
+            return None;
+        }
+        let all = serde_json::json!({ "x": m });
+        fields(Some(&all), "", None)
+            .and_then(|()| crate::mapping::Mapping::from_json(&serde_json::json!({ "properties": all })).map(|_| ()))
+            .err()
+    });
     refused.map_or(Ok(()), |cause| Err(invalid_template(name, t, cause)))
+}
+
+/// Whether a definition has no place for the name or the type of the field.
+fn fixed(v: &J) -> bool {
+    match v {
+        J::String(s) => !s.contains('{'),
+        J::Array(l) => l.iter().all(fixed),
+        J::Object(o) => o.iter().all(|(k, v)| !k.contains('{') && fixed(v)),
+        _ => true,
+    }
 }
 
 /// The error of a dynamic template that could make no field.
@@ -491,28 +541,11 @@ mod tests {
     /// Every type a mapping can have is one whose parameters are known here.
     #[test]
     fn every_type_is_in_the_table() {
-        for ty in [
-            "text",
-            "keyword",
-            "long",
-            "date",
-            "ip",
-            "geo_point",
-            "geo_shape",
-            "dense_vector",
-            "sparse_vector",
-            "join",
-            "completion",
-            "histogram",
-            "version",
-            "date_range",
-            "flattened",
-            "binary",
-            "token_count",
-            "wildcard",
-            "semantic_text",
-        ] {
-            assert!(of_type(FIELDS, ty).is_some(), "{ty}");
+        let all = crate::mapping::Mapping::type_names();
+        assert!(all.len() > 30 && all.contains(&"rank_feature"), "{all:?}");
+        for ty in all {
+            let known = of_type(FIELDS, ty).is_some() || of_type(OBJECTS, ty).is_some();
+            assert!(known, "{ty}");
         }
     }
 }

@@ -27,7 +27,8 @@ a second, or after up to 30 for an index nobody searches. A crash lost those wri
 * *A failed write or sync* (a full disk): the requests get an error, the index takes no writes (429), and the file is not
   written to again. Once its buffers could be written into segments it goes on with a new file.
 * *Versions.* One without a journal ignores the files and writes manifests without `next`. When such a manifest is found
-  beside a journal, the journal is older than the segments and is set aside as `*.stale`.
+  beside a journal, the journal is older than the segments and is set aside as `*.stale` (`*.1.stale` and so on
+  where there is one already). The server never reads these files again and does not delete them: that is for who runs it.
 
 `async` hands the operations to the system before the answer and syncs every `sync_interval`: only a crash of the machine
 loses something.

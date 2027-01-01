@@ -60,6 +60,10 @@ pub trait Storage: Send + Sync + 'static {
             "{path}: this storage has no files to append to"
         )))
     }
+    /// What a file holds, written by whom it may be, outlives a loss of power after this (if the storage is durable).
+    fn sync(&self, _path: &str) -> Result<()> {
+        Ok(())
+    }
     /// Open an immutable file for repeated reads. `None` — the storage provides no separate handle,
     /// the reader will call `read_at(path, ..)`.
     fn open_read(&self, _path: &str) -> Result<Option<Arc<dyn ReadAt>>> {
@@ -468,6 +472,14 @@ impl ReadAt for LocalFile {
 }
 
 impl Storage for LocalFs {
+    fn sync(&self, path: &str) -> Result<()> {
+        if !self.durable {
+            return Ok(());
+        }
+        let full = self.full(path)?;
+        let file = io_ctx!(File::open(&full), "open {}", full.display())?;
+        io_ctx!(file.sync_all(), "fsync {}", full.display())
+    }
     fn append(&self, path: &str) -> Result<Box<dyn Append>> {
         let full = self.full(path)?;
         self.make_dir_of(&full)?;
@@ -957,6 +969,9 @@ impl StorageWrite for FullWriter {
 }
 
 impl Storage for FaultyStorage {
+    fn sync(&self, path: &str) -> Result<()> {
+        self.inner.sync(path)
+    }
     fn append(&self, path: &str) -> Result<Box<dyn Append>> {
         if !self.disk_full.load(Ordering::SeqCst) {
             self.check(1)?;

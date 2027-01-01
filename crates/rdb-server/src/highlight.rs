@@ -412,6 +412,7 @@ pub(crate) fn fragments(
     f: &FieldDef,
     query: &Q,
     opts: &Options,
+    read: &mut [Option<J>; 2],
 ) -> EsResult<Option<Vec<String>>> {
     let semantic = crate::semantic::is_semantic(f);
     if semantic && opts.semantic != Some(false) {
@@ -433,7 +434,7 @@ pub(crate) fn fragments(
     if !touched && opts.no_match == 0 {
         return Ok(None);
     }
-    let Some(mut vals) = st.seg.text_values(&f.source_path, row, f.is_stored())? else {
+    let Some(mut vals) = st.seg.text_values(&f.source_path, row, f.is_stored(), read)? else {
         return Ok(None);
     };
     // (as the index has them)

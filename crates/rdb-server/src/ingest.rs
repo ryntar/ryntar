@@ -1325,6 +1325,7 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
                     J::Array(a) => a.iter().map(text).collect::<Option<_>>().ok_or_else(wrong)?,
                     one => vec![text(one).ok_or_else(wrong)?],
                 };
+                let keep: Vec<String> = keep.iter().map(|k| render(k, doc)).collect::<EsResult<_>>()?;
                 if let Some(src) = doc["_source"].as_object_mut() {
                     keep_only(src, "", &keep);
                 }
@@ -1528,7 +1529,8 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
             };
             if let Some(l) = opt_str(cfg, "locale").filter(|l| l.contains("{{")) {
                 let l = render(l, doc)?;
-                if !crate::ingestcheck::english(&l) && formats.iter().any(|f| crate::ingestcheck::has_words(f)) {
+                let all = formats.iter().copied().chain(opt_str(cfg, "output_format"));
+                if !crate::ingestcheck::english(&l) && all.into_iter().any(crate::ingestcheck::has_words) {
                     return Err(failed(format!("the locale [{l}] is not supported, only English")));
                 }
             }
@@ -2774,10 +2776,15 @@ fn fp_digest(method: &str, data: &[u8]) -> EsResult<Vec<u8>> {
 }
 
 pub fn grok_definitions(cfg: &J) -> std::collections::HashMap<String, String> {
-    cfg.get("pattern_definitions")
-        .and_then(|d| d.as_object())
-        .map(|o| o.iter().map(|(k, v)| (k.clone(), text(v))).collect())
-        .unwrap_or_default()
+    let own = cfg.get("pattern_definitions").and_then(|d| d.as_object());
+    // (what the definitions of `v1` name otherwise, of those the library has)
+    let ecs: &[(&str, &str)] = match opt_str(cfg, "ecs_compatibility") {
+        Some("v1") => &crate::grok::ECS_V1,
+        _ => &[],
+    };
+    let ecs = ecs.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+    ecs.chain(own.into_iter().flatten().map(|(k, v)| (k.clone(), text(v))))
+        .collect()
 }
 
 fn uri_path(path: &str, out: &mut serde_json::Map<String, J>) {
@@ -2961,6 +2968,24 @@ fn validate(srv: &Server, def: &J) -> EsResult<()> {
                 "pipeline [{k}] doesn't support one or more provided configuration parameters [{k}]"
             )));
         }
+    }
+    let wrong = |k: &str, why: String| {
+        let mut e = bad(format!("[{k}] property {why}"));
+        e.extra.push(("property_name".into(), J::String(k.into())));
+        e
+    };
+    for (k, v) in o.iter().filter(|(_, v)| !v.is_null()) {
+        let expected = match k.as_str() {
+            "description" if !v.is_string() => "a string",
+            "_meta" if !v.is_object() => "a map",
+            "deprecated" if !v.is_boolean() => "a boolean",
+            "version" if int_of(v).is_none() => {
+                return Err(wrong(k, format!("cannot be converted to an int [{}]", text(v))))
+            }
+            _ => continue,
+        };
+        let is = type_name(v);
+        return Err(wrong(k, format!("isn't {expected}, but of type [{is}]")));
     }
     fn check(srv: &Server, list: Option<&J>, what: &str) -> EsResult<()> {
         let Some(list) = list.filter(|l| !l.is_null()) else {

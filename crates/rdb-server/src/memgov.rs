@@ -860,6 +860,8 @@ pub struct Gov {
     base: AtomicIsize,
     /// request bodies in memory
     bodies: Mutex<usize>,
+    /// who waits for room for one
+    line: crate::util::Line,
     cv: Condvar,
     /// writes refused, searches refused, caches evicted under pressure
     pub refused_writes: AtomicU64,
@@ -876,6 +878,7 @@ impl Gov {
             used: AtomicUsize::new(0),
             base: AtomicIsize::new(0),
             bodies: Mutex::new(0),
+            line: crate::util::Line::new(),
             cv: Condvar::new(),
             refused_writes: AtomicU64::new(0),
             refused_searches: AtomicU64::new(0),
@@ -992,8 +995,10 @@ impl Gov {
     fn body(&'static self, bytes: usize, room: usize, limit: Duration) -> Option<BodyRoom> {
         let end = Instant::now() + limit;
         let mut waits = false;
+        let place = self.line.place();
         let mut g = self.bodies.lock().unwrap_or_else(|p| p.into_inner());
-        while self.over(WAIT) || (*g > 0 && g.saturating_add(bytes) > room) {
+        while self.over(WAIT) || (*g > 0 && (g.saturating_add(bytes) > room || !place.may_pass())) {
+            place.waits();
             let now = Instant::now();
             // (one that was ended for the memory it holds gives it back now, and one whose client is gone)
             if now >= end || rdb_common::holders::is_over() {
@@ -1031,6 +1036,14 @@ impl Drop for BodyRoom {
         drop(g);
         self.gov.cv.notify_all();
     }
+}
+
+/// How many of `cols` columns are merged side by side, where each holds a number for each of the `rows` of the sources at
+/// most.
+pub fn cols_at_once(cols: usize, rows: usize) -> usize {
+    let s = sizes();
+    let most = if Sizes::is_full() { cols } else { s.merge_cols };
+    (s.merge_bytes / (4 * rows).max(1)).clamp(1, most.max(1))
 }
 
 /// Request bodies below this size are not counted.
@@ -1461,12 +1474,28 @@ impl Governor {
         })
     }
 
+    /// [`Governor::run`], again after a panic of what it asked for memory: without it nothing would be measured any more.
+    pub fn stay(self, relief: &impl Relief, end: &AtomicBool) {
+        let governor = Mutex::new(self);
+        rdb_common::thread::kept(
+            || governor.lock().unwrap_or_else(|p| p.into_inner()).run(relief, end),
+            |why| {
+                rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Error,
+                    "the thread that measures memory panicked, and goes on"; error = why);
+            },
+        );
+    }
+
     /// Measures and acts until `end`; nobody waits for memory after that.
     pub fn run(&mut self, relief: &impl Relief, end: &AtomicBool) {
         let live = LIVE.load(Ordering::Relaxed);
         GOV.measured(self.probe.used(), live);
         GOV.ceiling.store(ceiling(total_memory()), Ordering::Relaxed);
         let mut purged = Instant::now();
+        // (how long the next release waits, and what was in use before the last)
+        const OFTEN: Duration = Duration::from_millis(10);
+        const SELDOM: Duration = Duration::from_millis(250);
+        let (mut between, mut before) = (OFTEN, usize::MAX);
         let mut flushed = Instant::now();
         // (since when what gives way first has not been enough)
         let mut short: Option<Instant> = None;
@@ -1505,10 +1534,20 @@ impl Governor {
                     flushed = Instant::now();
                 }
             }
-            if over > 0 || purged.elapsed() >= Duration::from_millis(250) {
+            if wanted > 0 {
+                between = OFTEN;
+            }
+            if purged.elapsed() >= if over > 0 { between } else { SELDOM } {
                 if let Some(release) = self.release {
                     release();
                 }
+                // (where the last one gave nothing back, the next will not either)
+                between = if used < before {
+                    OFTEN
+                } else {
+                    (between * 2).min(SELDOM)
+                };
+                before = used;
                 purged = Instant::now();
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -1545,8 +1584,9 @@ pub fn total_memory() -> usize {
 /// Reads what the process uses.
 struct Probe {
     page: usize,
-    /// where the charges of the process are read (its own control group)
-    cgroup: Option<std::path::PathBuf>,
+    /// where the charges of the process are read (its own control group, and those above it that have a limit), with their
+    /// limits
+    cgroups: Vec<(std::path::PathBuf, Option<usize>)>,
 }
 
 impl Probe {
@@ -1556,16 +1596,17 @@ impl Probe {
         let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
         Some(Probe {
             page: usize::try_from(page).ok().filter(|p| *p > 0)?,
-            cgroup: rdb_common::sysinfo::cgroups()
-                .into_iter()
-                .find(|d| d.join("memory.max").exists()),
+            cgroups: limited(rdb_common::sysinfo::cgroups()),
         })
     }
 
     #[cfg(not(target_os = "linux"))]
     fn new() -> Option<Probe> {
         // (only a test measures there)
-        (PRETENDED.load(Ordering::Relaxed) != 0).then_some(Probe { page: 1, cgroup: None })
+        (PRETENDED.load(Ordering::Relaxed) != 0).then_some(Probe {
+            page: 1,
+            cgroups: Vec::new(),
+        })
     }
 
     /// Anonymous memory of the process or what its cgroup is charged without the page cache, whichever is more.
@@ -1575,13 +1616,38 @@ impl Probe {
         }
         let read = |p: &str| std::fs::read_to_string(p).unwrap_or_default();
         let own = anon_of_statm(&read("/proc/self/statm")).unwrap_or(0) * self.page;
-        let Some(d) = &self.cgroup else {
-            return own;
-        };
+        own.max(charged_of(&self.cgroups, total_memory()))
+    }
+}
+
+/// The control groups whose charges matter: the own one, the first of `all` with such a file, and those above it with a
+/// limit.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn limited(all: Vec<std::path::PathBuf>) -> Vec<(std::path::PathBuf, Option<usize>)> {
+    let limit = |d: &std::path::Path| {
+        let read = |f: &str| std::fs::read_to_string(d.join(f)).ok()?.trim().parse::<usize>().ok();
+        read("memory.max").into_iter().chain(read("memory.high")).min()
+    };
+    let there = all.into_iter().filter(|d| d.join("memory.max").exists());
+    let with = there.map(|d| (limit(&d), d)).enumerate();
+    with.filter(|(i, (l, _))| *i == 0 || l.is_some())
+        .map(|(_, (l, d))| (d, l))
+        .collect()
+}
+
+/// What is charged to the process, or as much of its `total` as others took of the limit of a group above it.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn charged_of(groups: &[(std::path::PathBuf, Option<usize>)], total: usize) -> usize {
+    let of = |(d, limit): &(std::path::PathBuf, Option<usize>)| {
         let read = |f: &str| std::fs::read_to_string(d.join(f)).unwrap_or_default();
         let current = read("memory.current").trim().parse().unwrap_or(0);
-        own.max(charged(current, &read("memory.stat")))
-    }
+        let taken = charged(current, &read("memory.stat"));
+        match limit {
+            Some(l) => total.saturating_sub(l.saturating_sub(taken)),
+            None => taken,
+        }
+    };
+    groups.iter().map(of).max().unwrap_or(0)
 }
 
 /// Pages of `/proc/self/statm` that are resident and not shared with files.
@@ -1607,6 +1673,46 @@ fn charged(current: usize, stat: &str) -> usize {
 mod tests {
     use super::*;
     const MB: usize = 1 << 20;
+
+    #[test]
+    fn what_others_take_of_a_limit_above_counts() {
+        let root = std::env::temp_dir().join(format!("ryntar-charges-{}", std::process::id()));
+        let own = root.join("slice/ryntar");
+        std::fs::create_dir_all(&own).unwrap();
+        for (d, max, current) in [(&own, "max", 100), (&root.join("slice"), "500", 450)] {
+            std::fs::write(d.join("memory.max"), max).unwrap();
+            std::fs::write(d.join("memory.current"), current.to_string()).unwrap();
+        }
+        let groups = limited(vec![own.clone(), root.join("slice"), root.clone()]);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(charged_of(&groups, 500), 450);
+        // (with a limit of its own that is lower: 50 are left of the one above)
+        assert_eq!(charged_of(&groups, 300), 250);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A large body gets in though small ones that overlap never leave the room empty.
+    #[test]
+    fn a_large_body_is_not_passed_for_ever() {
+        static ROOM: Gov = Gov::new();
+        let (room, end) = (10 * MB, AtomicBool::new(false));
+        rdb_common::thread::scope(|s| {
+            for i in 0..3u64 {
+                let end = &end;
+                s.spawn(move || {
+                    std::thread::sleep(Duration::from_millis(5 * i));
+                    while !end.load(Ordering::SeqCst) {
+                        let _held = ROOM.body(3 * MB, room, Duration::from_secs(10));
+                        std::thread::sleep(Duration::from_millis(15));
+                    }
+                });
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            let got = ROOM.body(50 * MB, room, Duration::from_secs(8)).is_some();
+            end.store(true, Ordering::SeqCst);
+            assert!(got);
+        });
+    }
 
     #[test]
     fn a_part_does_not_keep_that_the_request_is_cancelled() {

@@ -505,11 +505,15 @@ impl VwhSt {
         let num_buckets = initial_clusters(def.shard_size);
         // (`InPlaceMergeSorter`: stable)
         let mut sorted: Vec<usize> = (0..n).collect();
-        sorted.sort_by(|&a, &b| java_cmp(buffer[a], buffer[b]));
+        sorted.sort_by(|&a, &b| {
+            crate::util::paced(1);
+            java_cmp(buffer[a], buffer[b])
+        });
         let per_bucket = (n as f64 / num_buckets as f64).ceil() as i32 as usize;
         let per_bucket = per_bucket.max(1);
         let mut ord = 0usize;
         for (i, &slot) in sorted.iter().enumerate() {
+            crate::util::paced(1);
             let val = buffer[slot];
             if ord == self.clusters.len() {
                 self.clusters.push(Cluster {
@@ -557,14 +561,17 @@ impl VwhSt {
             .collect();
         let buckets = clusters
             .into_iter()
-            .map(|c| VBucket {
-                centroid: c.centroid,
-                min: c.min,
-                max: c.max,
-                bucket: Bucket {
-                    count: c.count,
-                    subs: d.subs.iter().map(super::new_state).collect(),
-                },
+            .map(|c| {
+                crate::util::paced(1);
+                VBucket {
+                    centroid: c.centroid,
+                    min: c.min,
+                    max: c.max,
+                    bucket: Bucket {
+                        count: c.count,
+                        subs: d.subs.iter().map(super::new_state).collect(),
+                    },
+                }
             })
             .collect();
         (buckets, ords)
@@ -604,6 +611,7 @@ impl VwhSt {
         }
         // `reduceBucket`: bounds of all, centroid weighted by the doc counts, sub-aggregations reduced in order
         let reduce_bucket = |group: Vec<VBucket>| -> VBucket {
+            crate::util::paced(group.len());
             let mut min = f64::INFINITY;
             let mut max = f64::NEG_INFINITY;
             let mut sum = 0.0f64;
@@ -959,6 +967,7 @@ fn merge_nearest(ranges: &mut Vec<(usize, usize, f64, u64)>, target: usize) {
     let mut pairs: BTreeSet<(u64, usize)> = (1..n).map(|i| (key(ranges[i - 1].2, ranges[i].2), i - 1)).collect();
     let mut left = n;
     while left > target {
+        crate::util::paced(1);
         let Some((_, i)) = pairs.pop_first() else { break };
         let j = next[i];
         let (before, after) = (prev[i], next[j]);

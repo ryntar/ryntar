@@ -29,7 +29,7 @@ with `icu_analyzer`, `smartcn`, `kuromoji`, `nori` and `thai`.
 | `Accept: application/vnd.elasticsearch+json;compatible-with=N` → same content-type in the response | yes |
 | content-type of a JSON answer from `format=json` or the JSON type of `Accept` with its parameters (`charset`, `pretty`, `compatible-with`); `_cat` tables as JSON when `Accept` asks for JSON | yes; YAML, CBOR and Smile answers are JSON |
 | `Accept` / `Content-Type` checked as Elasticsearch checks them: 400 `media_type_header_exception` for an empty or unparsable value and for compatible versions other than 8 and 9 or that do not agree; 406 for a body without a type Elasticsearch reads | yes, for the API (not for the routes of an embedding program); `compatible-with=x` is a 400 here, Elasticsearch closes the connection |
-| `typed_keys` of `_search`, `_msearch`, the template searches and `_security/_query/api_key` (names such as `sterms#colors`, which the Java client asks for) | yes; compared with Elasticsearch for every kind of aggregation and suggester here |
+| `typed_keys` of `_search`, `_msearch`, `GET _async_search/<id>` (whatever the search was sent with), the template searches and `_security/_query/api_key` (names such as `sterms#colors`, which the Java client asks for) | yes; compared with Elasticsearch for every kind of aggregation and suggester here |
 | `GET /` and `HEAD /` with version 9.5.7, `lucene_version`, `minimum_*_compatibility_version` | yes |
 | body limit (`--http-max-body`, default 100 MB) → 413; request line 16 KiB → 414; headers 64 KiB → 431 | yes |
 | slow clients: headers within 30 s, body at ≥ 16 KiB/s → 408 | yes (Elasticsearch has no such limit) |
@@ -120,7 +120,8 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 
 * index blocks (`scripts/compat/index-blocks.txt`): `index.blocks.write`, `read_only`, `read_only_allow_delete`,
   `metadata` as settings and through `PUT/DELETE <index>/_block/<block>`, with Elasticsearch's
-  `cluster_block_exception` on document writes, mapping and settings changes, metadata reads and index deletion.
+  `cluster_block_exception` on document writes, mapping and settings changes, metadata reads and index deletion (429 where
+  `read_only_allow_delete` is the only block in the way, else 403; that block leaves mappings to be changed).
   The `read` block is refused.
 * `POST <index>/_close` and `_open`, with the answers and errors of Elasticsearch: no document of a closed index is read
   or written (400 `index_closed_exception`; 403 `cluster_block_exception` for `_update`, `_query` and `_eql`), wildcards
@@ -224,6 +225,11 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
   `rank_feature` query), `sparse_vector` (the `sparse_vector` query with `query_vector`, or with `query` and `inference_id`), `semantic_text` (see "Inference and `semantic_text`"),
   `histogram`, `version`;
 * not supported — rejected at mapping time: the Cartesian `point`;
+* as in Elasticsearch since 1.7, for new requests (an index keeps the mapping it has, and its documents): a `rank_features` value
+  may hold nulls and come in a list of objects, and its names have no dots; `rank_feature` and `histogram` take one value in a document;
+  a `flattened` field takes objects only; the length of a term of a `keyword` field is that of the normalized text; a dynamic
+  template with an unknown type is refused when it is sent; `match_pattern: regex` fits the whole name; dates such as `2015/09/02`
+  are found by the dynamic mapping; `null_value` has to fit the type; a field alias cannot go into a nested object it is not in;
 * dynamic mapping as in ES (string → text + keyword(256), integer → long, fractional → float), `dynamic: false/strict`,
   `dynamic: runtime` is refused, for objects too; a field keeps its type and its analyzer once it is mapped (400, as in ES);
   `dynamic_templates` (`match`, `path_match`, `match_mapping_type`), with `{name}` and `{dynamic_type}` anywhere in them;
@@ -346,7 +352,8 @@ wildcards), `combined_fields`, `geo_bounding_box` (corners as two opposite point
 `geo_distance` (`distance` with units, `distance_type` arc / plane), `geo_shape` on shape and point fields
 (`intersects`, `disjoint`, `within`, `contains`; envelope / polygon / point; `indexed_shape`; a `circle` with a
 `radius` on point fields only), `geo_polygon`, `geo_grid` (`geohash`, `geotile` and `geohex` cells; H3 through the `h3o` crate). A `geo_shape` `shape` may be
-given as a WKT string.
+given as a WKT string, with a third coordinate (left out) and with rings that are not closed (the index closes those only with
+`coerce: true`).
 A point is accepted as `{lat, lon}`, `[lon, lat]`, `"lat,lon"`, a geohash, WKT `POINT` or GeoJSON. A point beyond the
 globe is refused by `geo_distance` and `geo_bounding_box`, as `validation_method` says (`STRICT`, `COERCE`,
 `IGNORE_MALFORMED`), and an `envelope` beyond it by `geo_shape`; what lies on an edge of a box is inside.
@@ -586,7 +593,7 @@ Differences from Elasticsearch:
   from the full vectors here; ES scores from the quantised ones unless it rescores, so its scores for such a
   field differ in the third or fourth digit;
 * **cluster mode**: the `knn` section of a search works (each clause finds its `k` nearest documents over all
-  shards first); only `profile` with it is refused; the dimensions a first document gives a field without `dims` are recorded per node and not
+  shards first), also with `profile`; the dimensions a first document gives a field without `dims` are recorded per node and not
   published in the cluster mapping;
 * not supported (refused): `element_type: bfloat16`, `copy_to` on a vector field,
   `query_vector_builder`, the retrievers `pinned`, `rule` and
@@ -654,6 +661,8 @@ Added on 2026-12-03 and compared with the reference request by request: `rare_te
 `geotile_grid` (both with `size`, `shard_size`, `bounds`). The geo aggregations read the points as the
 reference's doc values hold them (Lucene's 32-bit lattice). Differences: `auto_date_histogram` with
 `minimum_interval: year` answers where the reference fails with a 500; the geo grids take no `missing`;
+`bounds` of a geo grid without one of their corners, and with `top` below `bottom`, are refused; a range of `geo_distance` may have
+a text and a number for its ends (a null pointer in Elasticsearch);
 a point that lies within a rounding error of a tile edge may fall into the neighbouring tile
 of a `geotile_grid` (the reference computes the tile row with its own approximation of the cosine).
 
@@ -823,9 +832,9 @@ pipeline. Pipelines run on `_bulk` (request-level and per-action `pipeline`) and
 `?pipeline=`, `index.default_pipeline`, `index.final_pipeline`, `_none`; a pipeline may change `_index` and `_id`
 or drop the document. Stored in the cluster state in cluster mode.
 
-Processors: `set`, `remove` (`keep`), `rename`, `lowercase`, `uppercase`, `trim`, `convert`, `split`, `join`,
+Processors: `set`, `remove` (`keep`, with templates), `rename`, `lowercase`, `uppercase`, `trim`, `convert`, `split`, `join`,
 `append`, `gsub`, `sort`, `json`, `kv`, `urldecode`, `html_strip`, `bytes`, `date`, `dissect`, `csv`,
-`dot_expander`, `fail`, `drop`, `script`, `foreach`, `pipeline`, `grok`, `uri_parts`, `fingerprint`,
+`dot_expander`, `fail`, `drop`, `script`, `foreach`, `pipeline`, `grok` (`ecs_compatibility: v1` too), `uri_parts`, `fingerprint`,
 `community_id`, `registered_domain`, `user_agent`, `geoip`, `ip_location`, `attachment`, `enrich`, `redact`, `network_direction`, `terminate`, `date_index_name`, `reroute` (`destination`, or data stream
 `type` / `dataset` / `namespace` with field references and fallbacks; the target index's own pipelines run next,
 with index cycle detection); `if` conditions, `on_failure`, `ignore_failure`,
@@ -850,7 +859,7 @@ time in proportion to the text whatever the pattern. So these differ:
 As in Elasticsearch, `{{field}}` escapes the value for JSON; `{{{field}}}` or a `media_type` of `text/plain` does not.
 `html_strip` is a port of Lucene's `HTMLStripCharFilter`, `dissect` of Elasticsearch's parser. `date` reads names of
 months and days in English (another `locale` is refused where a format has such names), half days, days of the year,
-zone names, optional parts and `TAI64N`; a text without a year is in this one. Some 2,450 requests to `_simulate`,
+zone names, optional parts and `TAI64N`, and `output_format` writes those names in English; a text without a year is in this one. Some 2,450 requests to `_simulate`,
 `PUT` and the write path were compared with Elasticsearch 9.5.7 on 2026-12-25. What is left differs in the wording of
 errors, and in this: a bad `dissect` pattern or `script` configuration is a 400, where Elasticsearch answers with 500;
 `sort` takes values of mixed types; the keys of a printed object are in the order of the document.

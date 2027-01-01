@@ -564,6 +564,11 @@ fn random_levels(n: usize, m: usize) -> Vec<u8> {
 }
 
 /// Builds the graph of a field. `threads` — insertion threads (small graphs are built by one).
+/// Whether the links of a graph of `n` nodes can be counted in 32 bits, as its levels do.
+pub fn fits(n: usize, m: usize) -> bool {
+    n.saturating_mul(m.max(2) * 2) <= u32::MAX as usize
+}
+
 pub fn build<S: Space>(space: &S, params: Params, threads: usize) -> Graph {
     let wanted = WANTED.with_borrow(|w| w.clone());
     let n = space.len();
@@ -913,7 +918,7 @@ impl Graph {
                     return None;
                 }
                 nbrs.extend(get_sorted(b, &mut at, d, n)?);
-                off.push(nbrs.len() as u32);
+                off.push(u32::try_from(nbrs.len()).ok()?);
             }
             levels.push(Level { nodes, off, nbrs });
         }
@@ -1085,6 +1090,12 @@ mod tests {
         // (and the lists stay as short as they were)
         let lists = &g.levels[0].off;
         assert!(lists.windows(2).all(|w| w[1] - w[0] <= 34));
+    }
+
+    #[test]
+    fn a_graph_whose_links_cannot_be_counted_is_not_built() {
+        assert!(fits(1_000_000, 16) && fits(0, 16) && fits(4_194_303, 512));
+        assert!(!fits(4_194_305, 512) && !fits(usize::MAX, 16));
     }
 
     #[test]

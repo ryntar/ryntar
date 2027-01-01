@@ -458,12 +458,15 @@ fn cell_rect(ty: Ty, c: u64) -> Option<(f64, f64, f64, f64)> {
 }
 
 /// A WKT `POINT`, `POLYGON`, `MULTIPOLYGON` or `BBOX` as GeoJSON (`envelope` for a box).
-pub fn wkt_geojson(s: &str) -> Option<J> {
+/// `close`: a ring of a polygon that is not closed is closed, and not refused.
+pub fn wkt_geojson(s: &str, close: bool) -> Option<J> {
     let mut words = Wkt {
         s,
         i: 0,
         refused: false,
         over: true,
+        close,
+        high: false,
     };
     words.shape().ok().map(|sh| sh.geojson())
 }
@@ -476,6 +479,8 @@ fn read_wkt(s: &str) -> Result<Shape, String> {
         i: 0,
         refused: false,
         over: false,
+        close: false,
+        high: false,
     };
     let shape = words.shape();
     match shape {
@@ -492,6 +497,8 @@ fn parse_wkt(s: &str) -> Option<Shape> {
         i: 0,
         refused: false,
         over: false,
+        close: false,
+        high: false,
     }
     .shape()
     .ok()
@@ -505,6 +512,10 @@ struct Wkt<'a> {
     refused: bool,
     /// coordinates past the date line and the poles are taken, as a field of shapes takes them
     over: bool,
+    /// see [`wkt_geojson`]
+    close: bool,
+    /// each position has a height
+    high: bool,
 }
 
 impl<'a> Wkt<'a> {
@@ -523,7 +534,12 @@ impl<'a> Wkt<'a> {
     }
 
     fn closed(&mut self) -> Result<Rings, String> {
-        let rings = self.rings()?;
+        let mut rings = self.rings()?;
+        if self.close {
+            for r in rings.iter_mut().filter(|r| r.first() != r.last()) {
+                r.push(r[0]);
+            }
+        }
         if rings.iter().any(|r| r.len() < 4 || r.first() != r.last()) {
             return Err(self.not_here("a polygon with a ring that is not closed"));
         }
@@ -628,6 +644,9 @@ impl<'a> Wkt<'a> {
             }
             return Err(self.not_here("a position with a height"));
         }
+        if self.high {
+            return Err("When specifying 'Z' or 'M', coordinates must have three values".into());
+        }
         Ok((x, y))
     }
 
@@ -666,6 +685,10 @@ impl<'a> Wkt<'a> {
         ];
         if !KNOWN.contains(&kind.as_str()) {
             return Err(format!("Unknown geometry type: {kind}"));
+        }
+        if self.over && matches!(self.ahead(), Some("Z" | "M")) {
+            self.word();
+            self.high = true;
         }
         if self.empty()? {
             match kind.as_str() {

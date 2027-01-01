@@ -255,9 +255,6 @@ impl Core {
                 return r;
             }
         }
-        if mcp {
-            return crate::mcp::http(self, req, caller);
-        }
         if req.path == "/_prometheus/metrics" {
             let mut out = String::new();
             rdb_common::metrics::METRICS
@@ -270,6 +267,7 @@ impl Core {
         // request metrics by kind and status, trace (OpenTelemetry), slow log
         let t0 = Instant::now();
         let ep = match &own {
+            _ if mcp => "mcp",
             Found::Nothing => obs::endpoint(&req.method, &req.path),
             _ => "app",
         };
@@ -292,6 +290,7 @@ impl Core {
         let traced = Untraced;
         let _scope = crate::scope::enter(caller.clone());
         let mut resp = match own {
+_ if mcp => crate::mcp::http(self, req, caller),
             Found::Nothing => crate::dashboard::denied(req, self.api.handle(req)),
             Found::Route(route, path) => {
                 // without authentication every client may do everything, as over HTTP
@@ -315,7 +314,11 @@ impl Core {
             // `http.write` then has `ok` false): compression and the socket write are stages too, and the total
             // runs to the last byte
             let (method, path, status) = (req.method.clone(), req.path.clone(), resp.status);
-            let body = req.body[..req.body.len().min(4096)].to_vec();
+            // (a program may have secrets in it, and is no search)
+            let body = match mcp {
+                true => Vec::new(),
+                false => req.body[..req.body.len().min(4096)].to_vec(),
+            };
             let first = read_start.unwrap_or(t0);
             resp.on_sent = Some(Box::new(move |sent: http::Sent| {
                 t.span_at(
@@ -498,6 +501,15 @@ pub(crate) fn unpanicked<T>(f: impl FnOnce() -> crate::error::EsResult<T>) -> cr
             .or_else(|| p.downcast_ref::<&str>().copied())
             .unwrap_or("no message");
         Err(crate::error::EsError::new(500, "exception", format!("panic: {why}")))
+    })
+}
+
+/// A thread that has to be there as long as the server: a panic of one of its rounds does not end it.
+fn spawn_kept(name: &'static str, rounds: impl Fn() + Send + 'static) -> Result<JoinHandle<()>, Error> {
+    spawn(name, move || {
+        rdb_common::thread::kept(&rounds, |why| {
+            rdb_common::log!(Module::Core, Level::Error, "a background thread panicked and goes on"; thread = name, error = why);
+        })
     })
 }
 
@@ -808,10 +820,10 @@ impl Server {
             crate::attachment::read_with(program.clone());
         }
         // what is measured from here on keeps the process under its memory
-        if let Some(mut governor) = memgov::Governor::new(cfg.release_memory) {
+        if let Some(governor) = memgov::Governor::new(cfg.release_memory) {
             let (relief, quit) = (Relief(Arc::downgrade(&self.core)), self.quit.clone());
             self.threads
-                .push(spawn("memory", move || governor.run(&relief, &quit))?);
+                .push(spawn("memory", move || governor.stay(&relief, &quit))?);
         }
         let (tls, follow) = tls.unzip();
         if let Some(follow) = follow {
@@ -834,7 +846,7 @@ impl Server {
             }
             crate::percolate::sweep(&core.api);
             let (core, quit) = (core.clone(), self.quit.clone());
-            self.threads.push(spawn("catalog-saver", move || {
+            self.threads.push(spawn_kept("catalog-saver", move || {
                 while !nap(Duration::from_millis(500), &quit) {
                     if let Err(e) = core.api.save_catalog() {
                         rdb_common::log!(Module::Core, Level::Warn, "catalog save failed"; error = e.reason.as_str());
@@ -952,9 +964,21 @@ impl Server {
 
     /// The background work of a single node (a cluster node has loops of its own).
     fn background(&mut self) -> Result<(), Error> {
+        // the journals that are synced by the time: a refresh of another index may take longer than their interval
+        let (core, stop) = (self.core.clone(), self.stop.clone());
+        self.threads.push(spawn_kept("journals", move || {
+            while !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(100));
+                for i in core.api.indices() {
+                    if let Err(e) = unpanicked(|| i.sync_in_time()) {
+                        rdb_common::log!(Module::Ingest, Level::Warn, "the journal cannot be written"; index = i.name.as_str(), error = e.reason.as_str());
+                    }
+                }
+            }
+        })?);
         // refresh by index.refresh_interval
         let (core, stop) = (self.core.clone(), self.stop.clone());
-        self.threads.push(spawn("refresher", move || {
+        self.threads.push(spawn_kept("refresher", move || {
             let server = &core.api;
             let mut last: HashMap<String, Instant> = HashMap::new();
             while !stop.load(Ordering::Relaxed) {
@@ -988,7 +1012,7 @@ impl Server {
             return Ok(());
         }
         let (core, stop) = (self.core.clone(), self.stop.clone());
-        self.threads.push(spawn("merger", move || {
+        self.threads.push(spawn_kept("merger", move || {
             let server = &core.api;
             while !stop.load(Ordering::Relaxed) {
                 // the shards over their budget now: two of them are merged side by side (two merges each);

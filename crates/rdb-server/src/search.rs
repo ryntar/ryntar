@@ -411,15 +411,15 @@ fn parse_geo_sort(m: &Map<String, J>) -> EsResult<SortSpec> {
                 return Err(EsError::unsupported(format!("sort option [{k}]")));
             }
             name => {
+                let bad_point = |why: String| EsError::parsing(format!("[_geo_distance] malformed point: {why}"));
                 // one point, or an array of points; `[lon, lat]` is a single point
                 let mut pts: Vec<(f64, f64)> = match v {
                     J::Array(a) if !(a.len() == 2 && a.iter().all(|x| x.is_number())) => a
                         .iter()
-                        .map(crate::geo::parse_point)
-                        .collect::<Option<_>>()
-                        .ok_or_else(|| EsError::parsing("[_geo_distance] malformed point"))?,
-                    one => vec![crate::geo::parse_point(one)
-                        .ok_or_else(|| EsError::parsing("[_geo_distance] malformed point"))?],
+                        .map(crate::geo::read_point)
+                        .collect::<Result<_, _>>()
+                        .map_err(bad_point)?,
+                    one => vec![crate::geo::read_point(one).map_err(bad_point)?],
                 };
                 if pts.is_empty() {
                     return Err(EsError::parsing("[_geo_distance] requires at least one point"));
@@ -1148,11 +1148,16 @@ impl SearchReq {
         if let Some(pf) = &post_filter {
             has_nested |= crate::nested::collect_inner(pf, &mut inner);
         }
-        let aggs = o.get("aggs").or(o.get("aggregations"));
+        // (the later of the two, as Elasticsearch reads them)
+        let mut aggs = o.iter().filter(|(k, _)| matches!(k.as_str(), "aggs" | "aggregations"));
+        let aggs = aggs.next_back().map(|(_, a)| a);
         let empty_aggs = aggs.and_then(J::as_object).is_some_and(|a| a.is_empty());
         let mut aggs = aggs.filter(|a| a.as_object().is_none_or(|a| !a.is_empty())).cloned();
         let scripts = match &mut aggs {
-            Some(a) => aggs::scripts::take(a)?,
+            Some(a) => {
+                aggs::pin_now(a, crate::util::now_ms() as i64);
+                aggs::scripts::take(a)?
+            }
             None => None,
         };
         Ok(SearchReq {
@@ -1228,7 +1233,7 @@ impl SearchReq {
     fn index_boost(&self, index: &str) -> f32 {
         self.indices_boost
             .iter()
-            .find(|(p, _)| p == index || crate::util::wildcard(p, index))
+            .find(|(p, _)| p == index || crate::util::stars(p, index))
             .map_or(1.0, |(_, b)| *b)
     }
 
@@ -5440,6 +5445,8 @@ fn fetch_part(
         .map(|(t, m)| req.names.of(t.index, m))
         .collect();
     let likes: Vec<crate::query::Expanded> = targets.iter().map(|_| Default::default()).collect();
+    // (the places of clauses are good for as long as what they stand for, in `likes`)
+    let knns: Vec<_> = targets.iter().map(|_| crate::vectors::KnnCtx::of(req.size)).collect();
     // the scripts of `script_fields` over the segments of the hits
     let mut bound: std::collections::HashMap<(usize, usize, &str), crate::rowscript::SegScript> = Default::default();
     let mut named_rows: std::collections::HashMap<(usize, usize, usize), RoaringBitmap> =
@@ -5517,7 +5524,8 @@ fn fetch_part(
                     let mut ctx = ShardCtx::new(t.index, t.snap, &mapping, true)
                         .with_names(&found[c.shard_idx])
                         .with_runtime(&req.runtime)
-                        .with_expanded(&likes[c.shard_idx]);
+                        .with_expanded(&likes[c.shard_idx])
+                        .with_knn(&knns[c.shard_idx]);
                     // (the score is explained by the statistics it was made with)
                     if let Some(dfs) = &req.dfs {
                         ctx.stat_segs = dfs.0.get(&t.index.uuid).cloned();
@@ -5820,7 +5828,8 @@ fn fetch_part(
                 None => at(&ShardCtx::new(t.index, t.snap, &mapping, false)
                     .with_names(&found[c.shard_idx])
                     .with_runtime(&req.runtime)
-                    .with_expanded(&likes[c.shard_idx]))?,
+                    .with_expanded(&likes[c.shard_idx])
+                    .with_knn(&knns[c.shard_idx]))?,
             }
             if !matched.is_empty() {
                 h.insert("matched_queries".into(), J::Array(matched));
@@ -5830,13 +5839,17 @@ fn fetch_part(
         if let Some(hl) = &req.highlight {
             let mapping = t.index.mapping();
             let mut hm = Map::new();
+            // (the source of the document, for all of its fields)
+            let mut read = [None, None];
             let mut at = |ctx: &ShardCtx<'_>| -> EsResult<()> {
                 for (pat, opts) in &hl.fields {
                     // (a semantic field is highlighted when it is named)
                     let hidden = |f: &FieldDef| pat.contains('*') && crate::semantic::is_semantic(f);
                     for f in mapping.matching(pat).into_iter().filter(|f| !hidden(f)) {
                         crate::util::in_time();
-                        if let Some(frags) = crate::highlight::fragments(ctx, st, c.row, f, &req.query, opts)? {
+                        if let Some(frags) =
+                            crate::highlight::fragments(ctx, st, c.row, f, &req.query, opts, &mut read)?
+                        {
                             hm.insert(f.path.clone(), J::Array(frags.into_iter().map(J::String).collect()));
                         }
                     }
@@ -5848,7 +5861,8 @@ fn fetch_part(
                 None => at(&ShardCtx::new(t.index, t.snap, &mapping, false)
                     .with_names(&found[c.shard_idx])
                     .with_runtime(&req.runtime)
-                    .with_expanded(&likes[c.shard_idx])),
+                    .with_expanded(&likes[c.shard_idx])
+                    .with_knn(&knns[c.shard_idx])),
             };
             // (the shards may have used all of the time: the page has its fragments, which take a moment as a rule)
             match req.end().map(|end| end.max(began + HIGHLIGHT)) {

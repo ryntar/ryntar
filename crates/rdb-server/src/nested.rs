@@ -239,6 +239,10 @@ pub(crate) fn merge_tables(
     Ok(out)
 }
 
+/// The lists made for all the objects of a table: how many objects each has.
+#[cfg(test)]
+pub static JOINED: rdb_common::sync::Mutex<Vec<usize>> = rdb_common::sync::Mutex::new(Vec::new());
+
 /// For every row of table `ti` of a segment: the row of the object (or document) it is in at `scope` —
 /// `None` for the document, otherwise an enclosing nested path.
 pub(crate) fn join_rows<'s>(seg: &'s Seg, ti: usize, scope: Option<&str>) -> EsResult<Cow<'s, [u32]>> {
@@ -261,6 +265,8 @@ pub(crate) fn join_rows<'s>(seg: &'s Seg, ti: usize, scope: Option<&str>) -> EsR
             return Ok(rows);
         }
         let (next, up) = p.dir.parent.as_ref().ok_or_else(outside)?;
+        #[cfg(test)]
+        JOINED.lock().unwrap().push(rows.len());
         rows = Cow::Owned(rows.iter().map(|r| up[*r as usize]).collect());
         pt = *next;
     }
@@ -319,7 +325,7 @@ impl<'a> ShardCtx<'a> {
             None => self.stat_segs.clone(),
         };
         let mut ctx = ShardCtx::new(self.index, snap, self.mapping, self.scores);
-        ctx.knn.k = self.knn.k;
+        ctx.knn = self.knn.shared();
         ctx.new_exec = self.new_exec;
         ctx.until = self.until;
         ctx.term_lists = self.term_lists.clone();
@@ -354,13 +360,19 @@ impl<'a> ShardCtx<'a> {
         self.table_of(path, st, None)
     }
 
+    /// The context the objects of `path` of a segment are evaluated in, their table and its place among those of the
+    /// segment.
+    fn level(&self, path: &str, st: &SegState) -> Option<(Arc<ShardCtx<'a>>, SegState, usize)> {
+        let root = self.root_seg(st)?;
+        let ti = root.seg.nested.iter().position(|t| t.dir.path == path)?;
+        let seg = root.seg.nested[ti].seg.clone();
+        Some((self.child_ctx(path)?, SegState { seg, deletes: None }, ti))
+    }
+
     /// The same while a page is fetched.
     fn table_of(&self, path: &str, st: &SegState, cache: Option<&InnerCache>) -> EsResult<Option<Table<'a>>> {
         let Some(root) = self.root_seg(st) else { return Ok(None) };
-        let Some(ti) = root.seg.nested.iter().position(|t| t.dir.path == path) else {
-            return Ok(None);
-        };
-        let Some(ctx) = self.child_ctx(path) else {
+        let Some((ctx, objects, ti)) = self.level(path, st) else {
             return Ok(None);
         };
         // (a level further down than the next one: it is put together from those between)
@@ -379,14 +391,7 @@ impl<'a> ShardCtx<'a> {
                 join
             }
         };
-        Ok(Some(Table {
-            ctx,
-            st: SegState {
-                seg: root.seg.nested[ti].seg.clone(),
-                deletes: None,
-            },
-            join,
-        }))
+        Ok(Some(Table { ctx, st: objects, join }))
     }
 }
 
@@ -1665,15 +1670,41 @@ pub(crate) struct AggLevel<'a> {
     pub join: Join<'a>,
 }
 
-/// `nested` aggregation: the objects of `path` (`None` — the path is not nested, or the segment has none).
-pub(crate) fn agg_down<'a>(ctx: &ShardCtx<'a>, st: &SegState, path: &str) -> EsResult<Option<AggLevel<'a>>> {
+/// Whether a `nested` aggregation may go to the objects of `path`; `false`: the path is not nested.
+fn leads_down(ctx: &ShardCtx<'_>, path: &str) -> EsResult<bool> {
     if !ctx.mapping.nested.contains_key(path) {
-        return Ok(None);
+        return Ok(false);
     }
     if let Some(scope) = ctx.scope_path() {
         if !inside(path, Some(scope)) {
             return Err(not_inside("nested aggregation", path, scope));
         }
+    }
+    Ok(true)
+}
+
+/// [`agg_down`] and [`agg_up`] for who needs no more than the level: it is asked for again for every hit or bucket,
+/// and the rows its objects belong to are a list for all of them.
+pub(crate) fn agg_level<'a>(
+    ctx: &ShardCtx<'a>,
+    st: &SegState,
+    hop: &crate::aggs::Kind,
+    name: &str,
+) -> EsResult<Option<(Arc<ShardCtx<'a>>, SegState)>> {
+    Ok(match hop {
+        crate::aggs::Kind::Nested { path } if leads_down(ctx, path)? => ctx.level(path, st).map(|l| (l.0, l.1)),
+        crate::aggs::Kind::ReverseNested { path } => {
+            let up = leads_up(ctx, st, path.as_deref(), name)?;
+            Some((up.0, up.1))
+        }
+        _ => None,
+    })
+}
+
+/// `nested` aggregation: the objects of `path` (`None` — the path is not nested, or the segment has none).
+pub(crate) fn agg_down<'a>(ctx: &ShardCtx<'a>, st: &SegState, path: &str) -> EsResult<Option<AggLevel<'a>>> {
+    if !leads_down(ctx, path)? {
+        return Ok(None);
     }
     Ok(ctx.table(path, st)?.map(|t| AggLevel {
         ctx: t.ctx,
@@ -1685,6 +1716,21 @@ pub(crate) fn agg_down<'a>(ctx: &ShardCtx<'a>, st: &SegState, path: &str) -> EsR
 /// `reverse_nested` aggregation: from the objects of the level of `ctx` back to their documents, or to the
 /// objects of the enclosing nested `path` they are in.
 pub(crate) fn agg_up<'a>(ctx: &ShardCtx<'a>, st: &SegState, path: Option<&str>, name: &str) -> EsResult<AggLevel<'a>> {
+    let (ctx, st, root, ti) = leads_up(ctx, st, path, name)?;
+    Ok(AggLevel {
+        ctx,
+        st,
+        join: join_rows(&root.seg, ti, path)?.into(),
+    })
+}
+
+/// The context and the table [`agg_up`] leads to, the segment of the documents and the place of the table it comes from.
+fn leads_up<'a>(
+    ctx: &ShardCtx<'a>,
+    st: &SegState,
+    path: Option<&str>,
+    name: &str,
+) -> EsResult<(Arc<ShardCtx<'a>>, SegState, &'a SegState, usize)> {
     let Some(scope) = ctx.scope_path() else {
         return Err(EsError::illegal(format!(
             "Reverse nested aggregation [{name}] can only be used inside a [nested] aggregation"
@@ -1714,7 +1760,7 @@ pub(crate) fn agg_up<'a>(ctx: &ShardCtx<'a>, st: &SegState, path: Option<&str>, 
                 .with_names(ctx.names())
                 .with_runtime(&ctx.runtime);
             c.new_exec = ctx.new_exec;
-            c.knn.k = ctx.knn.k;
+            c.knn = ctx.knn.shared();
             c.until = ctx.until;
             c.agg_kept = ctx.agg_kept.clone();
             (c.dfs_stats, c.dfs_collect) = (ctx.dfs_stats.clone(), ctx.dfs_collect.clone());
@@ -1729,15 +1775,11 @@ pub(crate) fn agg_up<'a>(ctx: &ShardCtx<'a>, st: &SegState, path: Option<&str>, 
     let (up_ctx, up_st) = match path {
         None => (root_ctx, root.clone()),
         Some(p) => {
-            let t = root_ctx.table(p, root)?.ok_or_else(lost)?;
-            (t.ctx, t.st)
+            let t = root_ctx.level(p, root).ok_or_else(lost)?;
+            (t.0, t.1)
         }
     };
-    Ok(AggLevel {
-        ctx: up_ctx,
-        st: up_st,
-        join: join_rows(&root.seg, ti, path)?.into(),
-    })
+    Ok((up_ctx, up_st, root, ti))
 }
 
 /// A `top_hits` hit that is a nested object: `_id` of its document, its `_nested` position, and its

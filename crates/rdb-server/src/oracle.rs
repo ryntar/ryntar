@@ -550,9 +550,12 @@ impl Gen {
 
     /// The load as a list of steps: bulk bodies (NDJSON, explicit ids, some overwrites and deletes), each followed
     /// by a refresh so that every shard gets several segments, optionally a force merge in the middle.
-    /// 200–3000 documents (`max_docs` caps it for quick runs).
+    /// 200–3000 documents, or up to `max_docs` where that is more (less caps it, for quick runs).
     pub(crate) fn gen_docs(&mut self, max_docs: u64) -> Vec<Step> {
-        let n = self.r.range(200, 3000).min(max_docs.max(200) as i64) as u64;
+        let n = self
+            .r
+            .range(200, max_docs.max(3000) as i64)
+            .min(max_docs.max(200) as i64) as u64;
         let bulks = self.r.range(3, 8) as u64;
         let merge_at = self.r.chance(0.3).then(|| self.r.range(1, bulks as i64 - 1) as u64);
         let mut live: Vec<u64> = vec![];
@@ -2515,7 +2518,14 @@ pub(crate) fn server_on(storage: Arc<dyn rdb_format::storage::Storage>) -> Serve
 
 pub(crate) fn http(s: &Server, method: &str, path_q: &str, body: &[u8]) -> (u16, J) {
     let (status, text) = http_text(s, method, path_q, body);
-    (status, crate::util::read_deep(text.as_bytes()).unwrap_or(J::Null))
+    // (an answer that cannot be read is equal to no other)
+    let json = text.trim_start().starts_with(['{', '[']);
+    let read = crate::util::read_deep(text.as_bytes());
+    match read {
+        Ok(v) => (status, v),
+        Err(e) if json => panic!("{method} {path_q}: the answer is no JSON: {e:?}\n{text}"),
+        Err(_) => (status, J::Null),
+    }
 }
 
 /// The answer as the text a client gets.
@@ -2668,6 +2678,10 @@ pub(crate) fn assert_same(a: &(u16, J), b: &(u16, J)) -> Result<(), String> {
     if a.0 != b.0 {
         return Err(format!("status {} != {}", a.0, b.0));
     }
+    // (no request of a client, right or wrong, is answered so)
+    if a.0 >= 500 {
+        return Err(format!("both failed: {} {}", a.0, a.1));
+    }
     let strip = |v: &J| {
         let mut v = v.clone();
         if let Some(o) = v.as_object_mut() {
@@ -2695,6 +2709,9 @@ pub(crate) struct Stats {
     /// `_count` requests, scrolls and by-query requests (extended seeds)
     pub(crate) counts: u64,
     pub(crate) scrolls: u64,
+    /// segments whose indexes of values, and of points, were taken away
+    pub(crate) stripped: u64,
+    pub(crate) stripped_geo: u64,
     /// pages over a point in time
     pub(crate) pits: u64,
     pub(crate) by_query: u64,
@@ -2832,6 +2849,7 @@ fn run_gen(mut g: Gen, seed: u64, requests: u64, max_docs: u64, stats: &mut Stat
             .retain(|(k, _)| *k != key);
     }
     let stripped = if ext && seed % 3 == 1 { strip_vix(&s, seed) } else { 0 };
+    stats.stripped += stripped;
     // an alias whose filter every search through it applies
     // (one that fails, as some are made to, would fail each of them: the run would check little)
     let works = |q: &J| {
@@ -3097,8 +3115,7 @@ impl GeoGen {
         let mut d = Map::new();
         if !self.r.chance(0.1) {
             let v = if self.r.chance(0.3) {
-                // (an empty array is rejected by the server: see the progress notes)
-                let n = self.r.range(1, 3);
+                let n = self.r.range(0, 3);
                 J::Array(
                     (0..n)
                         .map(|_| {
@@ -3416,6 +3433,20 @@ impl GeoGen {
     }
 }
 
+/// Deletes the files `path_of` gives for the columns of a segment; whether there was one (1) or not (0).
+fn strip(seg: &crate::index::Seg, path_of: impl Fn(&crate::index::Seg, u32) -> String) -> u64 {
+    let mut files = 0;
+    for c in seg.reader.column_ids().collect::<Vec<u32>>() {
+        let p = path_of(seg, c);
+        if seg.storage().exists(&p).expect("looked for") {
+            seg.storage().delete(&p).expect("deleted");
+            files += 1;
+        }
+    }
+    seg.vix_cache.lock().expect("the cache").clear();
+    u64::from(files > 0)
+}
+
 /// Deletes the geo indexes of every other segment (by `seed`): those segments read the columns.
 fn strip_gix(s: &Server, seed: u64) -> u64 {
     let Ok(Some(index)) = s.cat().write_index(INDEX) else {
@@ -3430,16 +3461,7 @@ fn strip_gix(s: &Server, seed: u64) -> u64 {
                 continue;
             }
             let seg = &st.seg;
-            for c in seg.reader.column_ids().collect::<Vec<u32>>() {
-                let p = crate::gix::path_of(seg, c);
-                if seg.storage().exists(&p).unwrap_or(false) {
-                    let _ = seg.storage().delete(&p);
-                }
-            }
-            if let Ok(mut c) = seg.vix_cache.lock() {
-                c.clear();
-            }
-            n += 1;
+            n += strip(seg, crate::gix::path_of);
         }
     }
     n
@@ -3475,6 +3497,7 @@ pub(crate) fn run_seed_geo(seed: u64, requests: u64, stats: &mut Stats) {
             .retain(|(k, _)| *k != key);
     }
     let stripped = if seed % 3 == 1 { strip_gix(&s, seed) } else { 0 };
+    stats.stripped_geo += stripped;
     let (_, c) = http(&s, "GET", &format!("/{INDEX}/_count"), b"");
     eprintln!(
         "oracle geo seed {seed}: {} live docs, {stripped} segments without geo indexes",
@@ -3507,17 +3530,7 @@ fn strip_vix(s: &Server, seed: u64) -> u64 {
                 continue;
             }
             let seg = &st.seg;
-            let cols: Vec<u32> = seg.reader.column_ids().collect();
-            for c in cols {
-                let p = crate::vixpart::path_of(seg, c);
-                if seg.storage().exists(&p).unwrap_or(false) {
-                    let _ = seg.storage().delete(&p);
-                }
-            }
-            if let Ok(mut c) = seg.vix_cache.lock() {
-                c.clear();
-            }
-            n += 1;
+            n += strip(seg, crate::vixpart::path_of);
         }
     }
     n
@@ -3551,7 +3564,7 @@ fn pit_round(s: &Server, g: &mut Gen, req: &J, fail: &dyn Fn(&J, String) -> Stri
         if let Err(d) = assert_same(&a, &b) {
             panic!("{}", fail(&body, format!("pit: {d}")));
         }
-        stats.pits += 1;
+        stats.pits += u64::from(a.0 == 200);
         let Some(after) = a.1["hits"]["hits"]
             .as_array()
             .and_then(|h| h.last())
@@ -3615,11 +3628,12 @@ fn by_query_round(
         }
         stats.by_query += u64::from(ra.0 == 200);
         for check in [
-            json!({"size": 200, "sort": ["_doc"], "track_total_hits": true}),
+            json!({"size": 10_000, "sort": ["_doc"], "track_total_hits": true, "version": true, "seq_no_primary_term": true}),
             json!({"size": 0, "aggs": {"n": {"terms": {"field": "n_int", "size": 5}}}}),
         ] {
             for s in [&a, &b] {
                 let (x, y) = run_both(s, &check);
+                assert_eq!(x.0, 200, "after {path}: {}", x.1);
                 if let Err(d) = assert_same(&x, &y) {
                     panic!("{}", fail(&check, format!("after {path}: {d}")));
                 }
@@ -3648,6 +3662,97 @@ pub(crate) fn request(method: &str, path: &str, body: &str) -> crate::http::Requ
 mod tests {
     use super::*;
 
+    fn from_clock(n: u64) -> Vec<u64> {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        let now = now.expect("the time").as_nanos() as u64;
+        (0..n).map(|i| now.wrapping_add(i * 7919)).collect()
+    }
+
+    /// The seeds `a..b` of a variable, or `n` from the clock.
+    fn seeds(var: &str, n: u64) -> Vec<u64> {
+        let Ok(v) = std::env::var(var) else {
+            return from_clock(n);
+        };
+        let (a, b) = v.split_once("..").unwrap_or_else(|| panic!("{var}: a..b"));
+        let of = |x: &str| x.trim().parse::<u64>().unwrap_or_else(|e| panic!("{var}: {x}: {e}"));
+        let all: Vec<u64> = (of(a)..of(b)).collect();
+        assert!(!all.is_empty(), "{var} has no seed");
+        all
+    }
+
+    /// Whole numbers that are none as doubles, at the ends of their types.
+    #[test]
+    fn whole_numbers_keep_their_last_digit() {
+        let s = server();
+        let fields = json!({"l": {"type": "long"}, "u": {"type": "unsigned_long"}, "m": {"type": "long"}});
+        let (st, r) = http(
+            &s,
+            "PUT",
+            "/big",
+            json!({"mappings": {"properties": fields}}).to_string().as_bytes(),
+        );
+        assert_eq!(st, 200, "{r}");
+        const E: i64 = 1 << 53;
+        let l = [
+            i64::MIN,
+            i64::MIN + 1,
+            -E - 1,
+            -E,
+            -1,
+            0,
+            E - 1,
+            E,
+            E + 1,
+            E + 2,
+            i64::MAX - 1,
+            i64::MAX,
+        ];
+        let u = [
+            0,
+            1,
+            E as u64,
+            E as u64 + 1,
+            (1 << 62) + 1,
+            // (more is refused, and the last of a long is the missing value: see docs/compatibility.md)
+            (1 << 63) - 3,
+            (1 << 63) - 2,
+        ];
+        let mut text = String::new();
+        for i in 0..240 {
+            let d = json!({"l": l[i % l.len()], "u": u[i % u.len()], "m": [l[i % 5], l[i % 7 + 5]]});
+            text += &format!("{{\"index\":{{}}}}\n{d}\n");
+        }
+        let (st, r) = http(&s, "POST", "/big/_bulk?refresh=true", text.as_bytes());
+        assert!(st == 200 && r["errors"] == json!(false), "{r}");
+        let mut all = Vec::new();
+        for f in ["l", "m"] {
+            for x in l {
+                all.push((json!({"term": {f: x}}), None));
+                all.push((
+                    json!({"range": {f: {"gt": x}}}),
+                    Some(l.iter().filter(|y| **y > x).count()),
+                ));
+                all.push((json!({"range": {f: {"lte": x}}}), None));
+            }
+        }
+        for x in u {
+            all.push((json!({"term": {"u": x}}), None));
+            all.push((json!({"range": {"u": {"gte": x}}}), None));
+        }
+        for (q, n) in all {
+            for f in ["l", "u", "m"] {
+                let body = json!({"query": q, "size": 20, "sort": [{f: "desc"}, "_doc"],
+                    "aggs": {"t": {"terms": {"field": f, "size": 20}}, "m": {"min": {"field": f}}}});
+                let (a, b) = run_both_at(&s, "/big/_search", &body);
+                assert_eq!(a.0, 200, "{}", a.1);
+                assert_same(&a, &b).unwrap_or_else(|d| panic!("{body}\n{d}"));
+                if let (Some(n), true) = (n, q["range"].get("l").is_some()) {
+                    assert_eq!(a.1["hits"]["total"]["value"], json!(20 * n), "{body}");
+                }
+            }
+        }
+    }
+
     /// Checks of a run that prove the requests really execute.
     fn check_health(stats: &Stats) {
         let report = stats.report();
@@ -3655,6 +3760,7 @@ mod tests {
         eprintln!("{}", crate::exec::topk::cov::report());
         eprintln!("{}", crate::aggs::block_cov_report());
         eprintln!("{}", crate::exec::leaf_geo::cov::report());
+        assert!(stats.requests > 0, "nothing was asked");
         assert!(
             stats.ok * 100 >= stats.requests * 95,
             "too many failing requests\n{report}"
@@ -3689,6 +3795,8 @@ mod tests {
             ("scrolls", stats.scrolls, 100),
             ("point-in-time pages", stats.pits, 200),
             ("by-query requests", stats.by_query, 8),
+            ("segments without indexes of values", stats.stripped, 5),
+            ("segments without indexes of points", stats.stripped_geo, 2),
         ] {
             at_least(what, n, least);
         }
@@ -3728,8 +3836,20 @@ mod tests {
         assert!(few.is_empty(), "the test does not reach what it is for: {few:?}");
     }
 
+    /// In a process of its own: the counters of [`check_coverage`] are those of the process, and the other tests search too.
     #[test]
     fn oracle_smoke() {
+        const ALONE: &str = "ORACLE_SMOKE_ALONE";
+        if std::env::var_os(ALONE).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().expect("this program"))
+                .args(["--exact", "oracle::tests::oracle_smoke", "--nocapture"])
+                .env(ALONE, "1")
+                .output()
+                .expect("started");
+            let text = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success() && text.contains("oracle_smoke: "), "{text}");
+            return eprintln!("{text}");
+        }
         let t = std::time::Instant::now();
         let mut stats = Stats::default();
         // 18 650 generated requests (plus search_after pages, `_count`s, scrolls and by-query rounds)
@@ -3764,39 +3884,27 @@ mod tests {
         eprintln!("oracle_smoke: {:.1} s", t.elapsed().as_secs_f64());
     }
 
-    /// Term-matching seeds only (`ORACLE_TERMS_SEEDS=a..b`, default 26..40):
+    /// Term-matching seeds only (`ORACLE_TERMS_SEEDS=a..b`, default: 14 seeds from the clock, printed):
     /// `cargo test -p rdb-server oracle_terms -- --ignored`
     #[test]
     #[ignore]
     fn oracle_terms() {
-        let (a, b) = std::env::var("ORACLE_TERMS_SEEDS")
-            .ok()
-            .and_then(|v| {
-                v.split_once("..")
-                    .and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)))
-            })
-            .unwrap_or((26u64, 40u64));
         let mut stats = Stats::default();
-        for seed in a..b {
+        for seed in seeds("ORACLE_TERMS_SEEDS", 14) {
+            eprintln!("seed {seed}");
             run_seed_terms(seed, 300, 4000, &mut stats);
         }
         eprintln!("{}", stats.report());
         check_health(&stats);
     }
 
-    /// Geo seeds only (`ORACLE_GEO_SEEDS=a..b`, default 20..26): `cargo test -p rdb-server oracle_geo -- --ignored`
+    /// Geo seeds only (`ORACLE_GEO_SEEDS=a..b`, default: 6 seeds from the clock, printed): `cargo test -p rdb-server oracle_geo -- --ignored`
     #[test]
     #[ignore]
     fn oracle_geo() {
-        let (a, b) = std::env::var("ORACLE_GEO_SEEDS")
-            .ok()
-            .and_then(|v| {
-                v.split_once("..")
-                    .and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)))
-            })
-            .unwrap_or((20u64, 26u64));
         let mut stats = Stats::default();
-        for seed in a..b {
+        for seed in seeds("ORACLE_GEO_SEEDS", 6) {
+            eprintln!("seed {seed}");
             run_seed_geo(seed, 300, &mut stats);
         }
         eprintln!("{}", crate::exec::leaf_geo::cov::report());
@@ -3809,20 +3917,14 @@ mod tests {
     #[ignore]
     fn oracle_long() {
         let seeds: Vec<u64> = match std::env::var("ORACLE_SEEDS") {
-            Ok(s) => s.split(',').filter_map(|x| x.trim().parse().ok()).collect(),
-            Err(_) => {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos() as u64)
-                    .unwrap_or(0);
-                (0..8).map(|i| now.wrapping_add(i * 7919)).collect()
-            }
+            Ok(s) => s
+                .split(',')
+                .map(|x| x.trim().parse().expect("ORACLE_SEEDS: a list of numbers"))
+                .collect(),
+            Err(_) => from_clock(8),
         };
         assert!(!seeds.is_empty(), "ORACLE_SEEDS has no seed");
-        let total: u64 = std::env::var("ORACLE_REQUESTS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(10_000);
+        let total = std::env::var("ORACLE_REQUESTS").map_or(10_000, |v| v.parse().expect("ORACLE_REQUESTS: a number"));
         eprintln!("oracle_long: seeds {seeds:?}, {total} requests");
         let mut stats = Stats::default();
         for (i, &seed) in seeds.iter().enumerate() {
@@ -4189,7 +4291,10 @@ mod tests {
         let d = perturbed(&|v| {
             let sc = &mut v["hits"]["hits"][0]["_score"];
             let x = sc.as_f64().expect("score") as f32;
-            *sc = json!(f32::from_bits(x.to_bits() + 1));
+            // (written as the server writes it: the same score is no difference)
+            let of = |x: f32| crate::search::score_json(x);
+            assert_eq!(of(x).to_string(), sc.to_string());
+            *sc = of(f32::from_bits(x.to_bits() + 1));
         });
         assert!(d.contains("hits.hits[0]._score"), "{d}");
         let d = perturbed(&|v| v["hits"]["total"]["relation"] = json!("gte"));

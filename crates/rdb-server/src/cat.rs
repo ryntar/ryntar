@@ -2,15 +2,20 @@
 //! (`bytes`), as text or JSON.
 
 use serde_json::{Map, Value as J};
+use std::collections::HashMap;
+use std::sync::LazyLock;
 
 use crate::error::{EsError, EsResult};
 use crate::http::{Request, Response};
+use crate::util;
 
 /// A cell: what is shown, and the size it stands for.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Cell {
     text: String,
     size: Option<u64>,
+    /// milliseconds, of a cell that shows a time
+    took: Option<u64>,
     /// `null` in JSON
     unknown: bool,
 }
@@ -30,6 +35,7 @@ impl From<String> for Cell {
         Cell {
             text,
             size: None,
+            took: None,
             unknown: false,
         }
     }
@@ -46,7 +52,16 @@ pub fn size(bytes: u64) -> Cell {
     Cell {
         text: shown_bytes(bytes),
         size: Some(bytes),
+        took: None,
         unknown: false,
+    }
+}
+
+/// A time shown as `text`, sorted by its milliseconds.
+pub fn took(ms: u64, text: String) -> Cell {
+    Cell {
+        took: Some(ms),
+        ..Cell::from(text)
     }
 }
 
@@ -65,12 +80,46 @@ pub fn shown_bytes(bytes: u64) -> String {
 
 /// The short names of a column of a table (as `help` of Elasticsearch lists them).
 fn aliases(table: &str, col: &str) -> &'static str {
-    let all = include_str!("../data/cat/aliases.tsv").lines();
-    all.filter_map(|l| l.split_once('\t'))
-        .filter(|(t, _)| *t == table)
-        .filter_map(|(_, l)| l.split_once('\t'))
-        .find(|(c, _)| *c == col)
-        .map_or("", |(_, a)| a)
+    type Names = HashMap<(&'static str, &'static str), &'static str>;
+    static ALL: LazyLock<Names> = LazyLock::new(|| {
+        let lines = include_str!("../data/cat/aliases.tsv").lines().rev();
+        let parts = lines.filter_map(|l| {
+            let (table, rest) = l.split_once('\t')?;
+            let (col, names) = rest.split_once('\t')?;
+            Some(((table, col), names))
+        });
+        parts.collect()
+    });
+    ALL.get(&(table, col)).copied().unwrap_or("")
+}
+
+/// Whether a column has names, which are compared as texts also where they look like numbers.
+fn is_name(col: &str) -> bool {
+    matches!(
+        col,
+        "index"
+            | "alias"
+            | "id"
+            | "name"
+            | "node"
+            | "node_id"
+            | "node_name"
+            | "snapshot"
+            | "repository"
+            | "dest_index"
+            | "source_index"
+            | "ip"
+            | "host"
+            | "attr"
+            | "value"
+            | "component"
+            | "filter"
+            | "segment"
+            | "pipeline"
+            | "index_patterns"
+            | "description"
+            | "reason"
+    )
 }
 
 /// A table; the columns from `right` on are aligned to the right.
@@ -94,28 +143,33 @@ pub fn table<C: Into<Cell>>(req: &Request, cols: &[&str], right: usize, rows: Ve
         .map(|r| r.into_iter().map(Into::into).collect())
         .collect();
     let order = req.param("s").unwrap_or("").split(',').filter(|k| !k.is_empty());
-    let order: Vec<(usize, bool)> = order
-        .map(|k| {
+    // (a column decides once: the same one further on changes nothing)
+    let mut order_by: Vec<(usize, bool, bool)> = Vec::new();
+    for k in order {
+        {
             let (col, desc) = match (k.strip_suffix(":desc"), k.strip_suffix(":asc")) {
                 (Some(c), _) => (c, true),
                 (_, Some(c)) => (c, false),
                 _ => (k, false),
             };
             let i = cols.iter().position(|c| of(c, col));
-            i.map(|i| (i, desc))
-                .ok_or_else(|| EsError::illegal(format!("Unable to sort by unknown sort key `{k}`")))
-        })
-        .collect::<EsResult<_>>()?;
+            let i = i.ok_or_else(|| EsError::illegal(format!("Unable to sort by unknown sort key `{k}`")))?;
+            if order_by.iter().all(|o| o.0 != i) {
+                order_by.push((i, desc, is_name(cols[i])));
+            }
+        }
+    }
     rows.sort_by(|a, b| {
-        let by = order.iter().map(|(i, desc)| {
-            let o = compare(&a[*i], &b[*i]);
+        util::paced(1);
+        let mut by = order_by.iter().map(|(i, desc, names)| {
+            let o = compare(&a[*i], &b[*i], *names);
             if *desc {
                 o.reverse()
             } else {
                 o
             }
         });
-        by.fold(std::cmp::Ordering::Equal, |all, o| all.then(o))
+        by.find(|o| o.is_ne()).unwrap_or(std::cmp::Ordering::Equal)
     });
     // the columns to show, each under the name it was asked by; once
     let mut shown: Vec<(usize, &str)> = Vec::new();
@@ -201,15 +255,18 @@ pub fn table<C: Into<Cell>>(req: &Request, cols: &[&str], right: usize, rows: Ve
 }
 
 /// Sizes by their bytes, numbers by value, other texts by their characters; a cell with nothing comes first.
-fn compare(a: &Cell, b: &Cell) -> std::cmp::Ordering {
+fn compare(a: &Cell, b: &Cell, names: bool) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     let number = |c: &Cell| c.size.map(|n| n as f64).or_else(|| c.text.parse::<f64>().ok());
     match (a.text.is_empty(), b.text.is_empty()) {
         (false, false) => {}
         (x, y) => return y.cmp(&x),
     }
-    if let (Some(x), Some(y)) = (a.size, b.size) {
+    if let (Some(x), Some(y)) = (a.size.or(a.took), b.size.or(b.took)) {
         return x.cmp(&y);
+    }
+    if names {
+        return a.text.cmp(&b.text);
     }
     match (number(a), number(b)) {
         (Some(x), Some(y)) => x.total_cmp(&y),
@@ -265,6 +322,39 @@ mod tests {
         let j = ask(&[("h", "i,ss"), ("format", "json")]).unwrap();
         assert!(j.starts_with(r#"[{"i":"a","ss":"9.4kb"}"#), "{j}");
         assert!(ask(&[("help", "true")]).unwrap().contains("store.size | ss,storeSize"));
+    }
+
+    /// Names are texts whatever they look like (the order of Elasticsearch 9.5.7), times are ordered by how long they are.
+    #[test]
+    fn names_and_times_have_an_order_of_their_own() {
+        let sorted = |cells: Vec<Cell>, names: bool| -> Vec<String> {
+            let mut cells = cells;
+            cells.sort_by(|a, b| compare(a, b, names));
+            cells.into_iter().map(|c| c.text).collect()
+        };
+        let all = ["9", "nan", "1e2", "abc", "100", "10"].map(Cell::from).to_vec();
+        assert_eq!(sorted(all, true), ["10", "100", "1e2", "9", "abc", "nan"]);
+        let times = [(10_000, "10s"), (9_000, "9s"), (60_000, "1m"), (5, "5ms")];
+        let all = times.map(|(ms, t)| took(ms, t.into())).to_vec();
+        assert_eq!(sorted(all, false), ["5ms", "9s", "10s", "1m"]);
+        assert!(is_name("index") && !is_name("docs.count"));
+    }
+
+    /// A key that is named again costs nothing more.
+    #[test]
+    fn a_key_of_the_order_counts_once() {
+        let many = "i,".repeat(8_000);
+        let rows = (0..20_000).map(|n| vec![Cell::from((n % 7).to_string())]).collect();
+        let req = Request {
+            method: "GET".into(),
+            path: "/_cat/indices".into(),
+            query: vec![("s".into(), many), ("h".into(), "i".into())],
+            headers: vec![],
+            body: vec![],
+        };
+        let t = std::time::Instant::now();
+        assert_eq!(table(&req, &["index"], 1, rows).unwrap().status, 200);
+        assert!(t.elapsed().as_millis() < 1_500, "{:?}", t.elapsed());
     }
 
     #[test]

@@ -867,14 +867,13 @@ pub(crate) fn cat(srv: &Server, req: &Request, ids: Option<&str>) -> EsResult<Re
         let Some(doc) = srv.meta_doc(SECTION, &n) else { continue };
         let s = one_stats(srv, &n, &doc, &mut node);
         let (c, k) = (&s["checkpointing"], &s["stats"]);
-        let time = |key: &str| k[key].as_u64().map(time_text);
+        let time = |key: &str| k[key].as_u64().map(|ms| crate::cat::took(ms, time_text(ms)));
         let part = c["next"]["checkpoint_progress"]["percent_complete"].as_f64();
         let source: Vec<&str> = shape::texts(&doc["source"]["index"]);
         let average = |key: &str| k[key].as_f64().map(|f| format!("{f:.2}"));
-        let row: Vec<Option<String>> = cols
-            .iter()
-            .map(|col| match *col {
-                "id" | "state" | "reason" => text(&s[*col]),
+        let plain = |col: &str| -> Option<String> {
+            match col {
+                "id" | "state" | "reason" => text(&s[col]),
                 "checkpoint" => text(&c["last"]["checkpoint"]),
                 "documents_processed"
                 | "search_total"
@@ -882,12 +881,12 @@ pub(crate) fn cat(srv: &Server, req: &Request, ids: Option<&str>) -> EsResult<Re
                 | "documents_indexed"
                 | "documents_deleted"
                 | "trigger_count"
-                | "pages_processed" => text(&k[*col]),
+                | "pages_processed" => text(&k[col]),
                 "checkpoint_progress" => part.map(|p| format!("{p:.2}")),
                 "last_search_time" => day(&c["last_search_time"]),
                 "changes_last_detection_time" => day(&c["changes_last_detected_at"]),
                 "create_time" => doc["create_time"].as_i64().map(crate::util_fmt::date_string),
-                "version" | "description" => text(&doc[*col]),
+                "version" | "description" => text(&doc[col]),
                 "source_index" => Some(source.join(",")),
                 "dest_index" => text(&doc["dest"]["index"]),
                 "pipeline" => text(&doc["dest"]["pipeline"]),
@@ -900,18 +899,24 @@ pub(crate) fn cat(srv: &Server, req: &Request, ids: Option<&str>) -> EsResult<Re
                     .into(),
                 ),
                 "frequency" => text(&doc["frequency"]).or(Some("1m".into())),
-                "max_page_search_size" => text(&doc["settings"][*col]).or(Some(PAGE.to_string())),
-                "docs_per_second" => text(&doc["settings"][*col]).or(Some("-".into())),
+                "max_page_search_size" => text(&doc["settings"][col]).or(Some(PAGE.to_string())),
+                "docs_per_second" => text(&doc["settings"][col]).or(Some("-".into())),
                 "search_failure" => text(&k["search_failures"]),
                 "index_failure" => text(&k["index_failures"]),
-                "search_time" => time("search_time_in_ms"),
-                "index_time" => time("index_time_in_ms"),
-                "delete_time" => time("delete_time_in_ms"),
-                "processing_time" => time("processing_time_in_ms"),
                 "checkpoint_duration_time_exp_avg" => average("exponential_avg_checkpoint_duration_ms"),
                 "indexed_documents_exp_avg" => average("exponential_avg_documents_indexed"),
                 "processed_documents_exp_avg" => average("exponential_avg_documents_processed"),
                 _ => None,
+            }
+        };
+        let row: Vec<Option<crate::cat::Cell>> = cols
+            .iter()
+            .map(|col| match *col {
+                "search_time" => time("search_time_in_ms"),
+                "index_time" => time("index_time_in_ms"),
+                "delete_time" => time("delete_time_in_ms"),
+                "processing_time" => time("processing_time_in_ms"),
+                col => plain(col).map(Into::into),
             })
             .collect();
         rows.push(row);
@@ -919,12 +924,7 @@ pub(crate) fn cat(srv: &Server, req: &Request, ids: Option<&str>) -> EsResult<Re
     // (those that are not shown unless they are asked for)
     let all = req.param("h").is_some() || req.flag("help");
     let n = if all { cols.len() } else { SHOWN };
-    let cells = |r: Vec<Option<String>>| {
-        r.into_iter()
-            .take(n)
-            .map(|c| c.map(crate::cat::Cell::from).into())
-            .collect()
-    };
+    let cells = |r: Vec<Option<crate::cat::Cell>>| r.into_iter().take(n).map(Into::into).collect();
     let rows: Vec<Vec<crate::cat::Cell>> = rows.into_iter().map(cells).collect();
     crate::admin::table(req, &cols[..n], rows)
 }
