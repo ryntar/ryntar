@@ -3,11 +3,10 @@
 //! have taken at the failing place, in JavaCC's own order and with its quirks. This module reproduces the
 //! token manager (lexical errors) and the parser's bookkeeping: the masks of the choices that defaulted on
 //! the failing token, the token a `consume` expected, and the sequences found again by rescanning the
-//! syntactic lookaheads that reach the failing token. It only checks syntax; the query itself is built by
-//! `querystring`.
+//! syntactic lookaheads that reach the failing token. The query itself is built by `querystring` from the tokens.
 
 /// Token kinds, numbered as in Lucene's `QueryParserConstants`.
-mod k {
+pub(crate) mod k {
     pub const EOF: usize = 0;
     pub const AND: usize = 8;
     pub const OR: usize = 9;
@@ -80,9 +79,9 @@ pub struct SyntaxError {
 }
 
 #[derive(Clone, Debug)]
-struct Tok {
-    kind: usize,
-    image: String,
+pub(crate) struct Tok {
+    pub kind: usize,
+    pub image: String,
     /// column of the first character (from 0, in UTF-16 units, as Lucene's `FastCharStream` counts)
     col: usize,
 }
@@ -95,7 +94,7 @@ enum State {
     Default = 2,
 }
 
-fn is_ws(c: char) -> bool {
+pub(crate) fn is_ws(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{3000}')
 }
 
@@ -355,17 +354,23 @@ impl Lexer {
             (k::RANGEEX_END, self.word(i, "}", read)),
         ];
         // <RANGE_QUOTED: "\"" (~["\""] | "\\\"")+ "\"">
+        // (a quote after a backslash may be either the end or a part of the text: the longest one is taken)
         out.push((k::RANGE_QUOTED, {
             *read = (*read).max(i + 1);
             if self.ch(i) == Some('"') {
-                let mut j = i + 1;
+                let (mut j, mut found) = (i + 1, Match::None);
                 loop {
                     *read = (*read).max(j + 1);
                     match self.ch(j) {
-                        None => break Match::None,
-                        Some('"') if j > i + 1 => break Match::Len(j + 1 - i),
-                        Some('"') => break Match::None,
-                        Some('\\') if self.ch(j + 1) == Some('"') => j += 2,
+                        None => break found,
+                        Some('"') if j == i + 1 => break found,
+                        Some('"') => {
+                            found = Match::Len(j + 1 - i);
+                            if self.ch(j - 1) != Some('\\') {
+                                break found;
+                            }
+                            j += 1;
+                        }
                         Some(_) => j += 1,
                     }
                 }
@@ -514,7 +519,7 @@ impl Lexer {
 /// The length of the regular expression between slashes that `s` starts with, the slashes included; `None` without an
 /// end. The first slash that does not follow a backslash ends it. Where there is none, the last one does: a backslash
 /// may stand for itself, and the longest text is taken.
-pub(crate) fn regexp_len(s: &[char]) -> Option<usize> {
+fn regexp_len(s: &[char]) -> Option<usize> {
     s.first().filter(|c| **c == '/')?;
     let mut last = None;
     for (i, _) in s.iter().enumerate().skip(1).filter(|(_, c)| **c == '/') {
@@ -572,8 +577,9 @@ struct Parser {
     toks: Vec<Tok>,
     /// tokens consumed (JavaCC's `jj_gen`); the next token is `toks[gen]`
     gen: usize,
-    /// masks of the choices that took their default branch, by the generation they were at
-    la1: Vec<(usize, Vec<usize>)>,
+    /// the kinds of the choices that took their default branch, and the generation they were at (an error is told with
+    /// those of its own)
+    la1: (usize, [bool; 33]),
     /// saved lookaheads, per lookahead (0: the first clause of a query is several terms; 1: a field
     /// before a clause), as JavaCC keeps them
     calls: [Vec<Call>; 2],
@@ -676,7 +682,10 @@ impl Parser {
     }
 
     fn default(&mut self, mask: &[usize]) {
-        self.la1.push((self.gen, mask.to_vec()));
+        if self.la1.0 != self.gen {
+            self.la1 = (self.gen, [false; 33]);
+        }
+        mask.iter().for_each(|x| self.la1.1[*x] = true);
     }
 
     fn consume(&mut self, kind: Option<usize>) -> Result<(), Fail> {
@@ -920,16 +929,12 @@ impl Parser {
 
     /// JavaCC's `generateParseException`.
     fn parse_error(&self, kind: Option<usize>) -> SyntaxError {
-        let mut wanted = [false; 33];
+        let mut wanted = match self.la1 {
+            (gen, mask) if gen == self.gen => mask,
+            _ => [false; 33],
+        };
         if let Some(kind) = kind {
             wanted[kind] = true;
-        }
-        for (gen, mask) in &self.la1 {
-            if *gen == self.gen {
-                for x in mask {
-                    wanted[*x] = true;
-                }
-            }
         }
         let mut r = Rescan {
             gen: self.gen,
@@ -1001,8 +1006,6 @@ impl Parser {
     }
 }
 
-/// Checks the syntax of a `query_string` as Lucene's classic parser does; the error, worded as Lucene
-/// words it, or `None` when the syntax is valid.
 /// Whether parentheses nest deeper than the query parser accepts (64), which also bounds the
 /// recursion of this parser.
 fn too_deep(toks: &[Tok]) -> bool {
@@ -1020,65 +1023,61 @@ fn too_deep(toks: &[Tok]) -> bool {
     false
 }
 
-const MAX_TOKENS: usize = 16 * crate::query::limits::MAX_CLAUSE_COUNT;
-const MAX_TEXT: usize = 8 << 20;
+/// What the text of a `query_string` is.
+pub(crate) enum Read {
+    /// its tokens, whose syntax is valid
+    Tokens(Vec<Tok>),
+    /// the error as Lucene words it
+    Bad(SyntaxError),
+    /// it nests too deep to be looked at
+    Deep,
+}
 
-pub fn check(text: &str) -> Option<SyntaxError> {
-    // (the parser keeps some hundred bytes for each: a query of so many has more clauses than allowed)
-    if text.len() > MAX_TEXT {
-        return None;
-    }
+/// Reads a `query_string` as Lucene's classic parser does.
+pub(crate) fn read(text: &str) -> Read {
+    crate::memgov::made(text.len() * std::mem::size_of::<(char, usize)>(), "query_string");
     let mut lexer = Lexer::new(text);
     let mut toks = Vec::new();
-    loop {
+    // a lexical error after a syntax error is not reached: the parser reads tokens as it goes
+    let lexical = loop {
+        if toks.len() % 1024 == 0 {
+            crate::util::paced(1024);
+            crate::memgov::made((toks.len() + 1024) * (std::mem::size_of::<Tok>() + 16), "query_string");
+        }
         match lexer.next() {
             Ok(t) => {
                 let eof = t.kind == k::EOF;
                 toks.push(t);
                 if eof {
-                    break;
-                }
-                if toks.len() > MAX_TOKENS {
-                    return None;
+                    break None;
                 }
             }
-            // the parser reads tokens as it goes: a lexical error after a syntax error is not reached
-            Err(e) => {
-                if too_deep(&toks) {
-                    return Some(e);
-                }
-                let mut p = Parser {
-                    toks: toks.clone(),
-                    gen: 0,
-                    la1: Vec::new(),
-                    calls: [Vec::new(), Vec::new()],
-                };
-                // a sentinel past the tokens read: the parser fails before it, or reaches the lexical error
-                p.toks.push(Tok {
-                    kind: usize::MAX,
-                    image: String::new(),
-                    col: 0,
-                });
-                return match p.top_level() {
-                    Err(Fail(se)) if !p.reached_end() => Some(se),
-                    _ => Some(e),
-                };
-            }
+            Err(e) => break Some(e),
         }
-    }
-    // the recursive descent below has no depth bound; the query parser rejects deeper nesting itself
+    };
+    // the recursive descent below has no depth bound
     if too_deep(&toks) {
-        return None;
+        return lexical.map_or(Read::Deep, Read::Bad);
+    }
+    if lexical.is_some() {
+        // a sentinel past the tokens read: the parser fails before it, or reaches the lexical error
+        toks.push(Tok {
+            kind: usize::MAX,
+            image: String::new(),
+            col: 0,
+        });
     }
     let mut p = Parser {
         toks,
         gen: 0,
-        la1: Vec::new(),
+        la1: (0, [false; 33]),
         calls: [Vec::new(), Vec::new()],
     };
-    match p.top_level() {
-        Ok(()) => None,
-        Err(Fail(e)) => Some(e),
+    match (p.top_level(), lexical) {
+        (Ok(()), None) => Read::Tokens(p.toks),
+        (Err(Fail(e)), None) => Read::Bad(e),
+        (Err(Fail(e)), Some(_)) if !p.reached_end() => Read::Bad(e),
+        (_, Some(e)) => Read::Bad(e),
     }
 }
 
@@ -1091,15 +1090,21 @@ impl Parser {
 
 #[cfg(test)]
 mod tests {
+    use super::{read, Read, SyntaxError};
+
+    fn check(q: &str) -> Option<SyntaxError> {
+        match read(q) {
+            Read::Bad(e) => Some(e),
+            _ => None,
+        }
+    }
+
     #[test]
     fn deep_nesting_does_not_recurse() {
-        // (fewer tokens than MAX_TOKENS, so that the depth is what ends it)
         let q = format!("{}a{}", "(".repeat(30_000), ")".repeat(30_000));
         assert!(check(&q).is_none());
         assert!(check(&format!("{q} \"a")).is_some());
     }
-
-    use super::check;
 
     /// Compares with messages recorded from Elasticsearch: `QS_SAMPLES=file.json cargo test qsyntax -- --ignored`.
     #[test]
@@ -1125,9 +1130,19 @@ mod tests {
         assert_eq!(bad, 0);
     }
 
+    /// The syntax of a text of any length is looked at.
+    #[test]
+    fn a_long_text_is_read_to_its_end() {
+        let words = "a ".repeat(70_000);
+        assert!(matches!(read(&words), Read::Tokens(t) if t.len() == 70_001));
+        assert!(check(&format!("{words}AND AND b")).is_some());
+    }
+
     #[test]
     fn valid_syntax() {
         for q in [
+            r#"f:["a b\" TO c]"#,
+            r#"f:["a\"b" TO "c"]"#,
             "a",
             "a b c",
             "f:a AND (b OR c)",

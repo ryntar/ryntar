@@ -15,6 +15,7 @@
 
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use serde_json::{json, Map, Value as J};
@@ -42,7 +43,7 @@ type Rings = Vec<Vec<(f64, f64)>>;
 #[path = "esql_agg.rs"]
 mod agg;
 #[path = "esql_fun.rs"]
-mod fun;
+pub(crate) mod fun;
 pub(crate) use fun::java_f64;
 #[path = "esql_exec.rs"]
 pub(crate) mod native;
@@ -248,6 +249,104 @@ enum Shape {
     BBox(f64, f64, f64, f64),
 }
 
+/// A shape as a value. What comparing it with others needs is made once for all of its copies.
+#[derive(Clone, serde::Deserialize)]
+#[serde(from = "Shape")]
+struct Drawn(Arc<Sketch>);
+
+struct Sketch {
+    shape: Shape,
+    rings: rdb_common::sync::OnceLock<Vec<Rings>>,
+    /// how often it was compared
+    compared: std::sync::atomic::AtomicU32,
+    outline: rdb_common::sync::OnceLock<Outlined>,
+}
+
+/// The outline of a shape, and the bounds of its parts.
+struct Outlined {
+    whole: crate::geo::Outline,
+    parts: Vec<(f64, f64, f64, f64)>,
+}
+
+impl From<Shape> for Drawn {
+    fn from(shape: Shape) -> Drawn {
+        Drawn(Arc::new(Sketch {
+            shape,
+            rings: Default::default(),
+            compared: Default::default(),
+            outline: Default::default(),
+        }))
+    }
+}
+
+impl std::ops::Deref for Drawn {
+    type Target = Shape;
+    fn deref(&self) -> &Shape {
+        &self.0.shape
+    }
+}
+
+impl std::fmt::Debug for Drawn {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        self.0.shape.fmt(f)
+    }
+}
+
+impl serde::Serialize for Drawn {
+    fn serialize<S: serde::Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
+        self.0.shape.serialize(to)
+    }
+}
+
+impl Drawn {
+    /// So often a shape is compared as it is: the shape of a row is not compared more than that.
+    const AS_IT_IS: u32 = 4;
+
+    fn rings(&self) -> &[Rings] {
+        self.0.rings.get_or_init(|| self.0.shape.rings())
+    }
+
+    /// Its outline, if it is worth one.
+    fn outlined(&self) -> Option<&Outlined> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.0.compared.load(Relaxed) < Self::AS_IT_IS {
+            self.0.compared.fetch_add(1, Relaxed);
+            return None;
+        }
+        Some(self.0.outline.get_or_init(|| {
+            let rings = self.rings();
+            crate::memgov::made(128 * rings.iter().flatten().map(Vec::len).sum::<usize>(), "esql");
+            Outlined {
+                whole: crate::geo::Outline::new(rings),
+                parts: rings
+                    .iter()
+                    .map(|p| crate::geo::bbox(std::slice::from_ref(p)))
+                    .collect(),
+            }
+        }))
+    }
+}
+
+/// A point or a shape of an argument.
+#[derive(Clone, Copy)]
+enum Seen<'a> {
+    At(f64, f64),
+    Of(&'a Drawn),
+}
+
+impl Seen<'_> {
+    fn of(v: &V) -> Option<Seen<'_>> {
+        match v {
+            V::P(lat, lon) => Some(Seen::At(*lat, *lon)),
+            V::Shape(s) => Some(match **s {
+                Shape::Point(lat, lon) => Seen::At(lat, lon),
+                _ => Seen::Of(s),
+            }),
+            _ => None,
+        }
+    }
+}
+
 impl Shape {
     fn rings(&self) -> Vec<Rings> {
         match *self {
@@ -343,7 +442,7 @@ enum V {
     S(String),
     /// a geo point as written: (lat, lon)
     P(f64, f64),
-    Shape(Box<Shape>),
+    Shape(Drawn),
     /// a grid cell: geohash `(cell << 4) | length`, geotile `zoom << 58 | x << 29 | y`, geohex the H3 index
     Cell(u64),
     /// a range of dates, without its end
@@ -491,13 +590,13 @@ fn read_wkt(s: &str) -> Result<Shape, String> {
     }
 }
 
-fn parse_wkt(s: &str) -> Option<Shape> {
+fn parse_wkt(s: &str, close: bool) -> Option<Shape> {
     Wkt {
         s,
         i: 0,
         refused: false,
         over: false,
-        close: false,
+        close,
         high: false,
     }
     .shape()
@@ -1008,6 +1107,8 @@ struct Col {
     field: Option<search::Indexed>,
     /// how an index has its values, while a condition on it is one that Elasticsearch gives to the index
     kept: Option<Kept>,
+    /// why it has no values, if it has another name than the field it is
+    lacks: Option<Arc<Lacks>>,
 }
 
 impl Col {
@@ -1021,6 +1122,15 @@ impl Col {
             union: None,
             field: None,
             kept: None,
+            lacks: None,
+        }
+    }
+
+    /// Why it has no values, if it is a column of a type without them.
+    fn lacks<'a>(&'a self, missing: &'a Missing) -> Option<&'a Lacks> {
+        match self.ty {
+            Ty::Unsupported => self.lacks.as_deref().or(missing.get(&self.name)),
+            _ => None,
         }
     }
 }
@@ -1133,7 +1243,7 @@ impl Warnings {
 }
 
 /// Why a field has no values in ES|QL.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 enum Lacks {
     /// Elasticsearch has none for its type either
     Type(String),
@@ -1143,6 +1253,21 @@ enum Lacks {
     Ambiguous(String, Vec<String>),
     /// Elasticsearch reads it, this server does not
     Here(String),
+}
+
+impl Lacks {
+    /// What is said where its values are asked for; `None`: that it is this server that has none.
+    fn told(&self, name: &str) -> Option<String> {
+        Some(match self {
+            Lacks::Here(_) => return None,
+            Lacks::Type(t) => format!("Cannot use field [{name}] with unsupported type [{t}]"),
+            Lacks::Ambiguous(how, _) => how.clone(),
+            Lacks::Conflict(all) => {
+                let all = all.join(", ");
+                format!("Column [{name}] has conflicting data types in subqueries: [{all}]")
+            }
+        })
+    }
 }
 
 /// The fields without values, by name.
@@ -1377,6 +1502,7 @@ impl<'a> Ctx<'a> {
         }
         if let Place::Argument(_, made) = self.place {
             if let Some(k) = made.keys.iter().find(|k| k.1 == name) {
+                crate::memgov::made(held(&k.3), "esql");
                 return Ok((k.3.clone(), k.2));
             }
         }
@@ -1388,18 +1514,15 @@ impl<'a> Ctx<'a> {
             return Ok((E::Lit(v.copy()), cols[i].ty));
         }
         if cols[i].ty == Ty::Unsupported {
-            return Err(match self.missing.get(name) {
+            return Err(match cols[i].lacks(self.missing) {
                 Some(Lacks::Here(t)) => not_read(name, t),
-                Some(Lacks::Type(t)) => self.err(n, format!("Cannot use field [{name}] with unsupported type [{t}]")),
-                Some(Lacks::Ambiguous(how, _)) => self.err(n, how),
-                Some(Lacks::Conflict(all)) => self.err(
-                    n,
-                    format!(
-                        "Column [{name}] has conflicting data types in subqueries: [{}]",
-                        all.join(", ")
-                    ),
-                ),
-                None => self.err(n, format!("Cannot use field [{name}] with unsupported type")),
+                lacks => {
+                    let why = lacks.and_then(|l| l.told(name));
+                    self.err(
+                        n,
+                        why.unwrap_or_else(|| format!("Cannot use field [{name}] with unsupported type")),
+                    )
+                }
             });
         }
         if let Some(union) = &cols[i].union {
@@ -1454,11 +1577,16 @@ impl<'a> Ctx<'a> {
             Ty::Version => (Ok(V::S(crate::version::key(&s))), to),
             Ty::Boolean => (Ok(V::B(s.eq_ignore_ascii_case("true"))), to),
             Ty::Double => (number().map(V::D), to),
-            Ty::Long | Ty::Integer => (number().map(|d| V::I(d.round() as i64)), to),
+            Ty::Long | Ty::Integer => (
+                whole_of(&s, to)
+                    .ok_or_else(|| format!("Cannot parse number [{s}]"))
+                    .map(V::I),
+                to,
+            ),
             Ty::GeoPoint | Ty::GeoShape => (
                 match read_wkt(&s) {
                     Ok(Shape::Point(lat, lon)) if to == Ty::GeoPoint => Ok(V::P(lat, lon)),
-                    Ok(shape) if to == Ty::GeoShape => Ok(V::Shape(Box::new(shape))),
+                    Ok(shape) if to == Ty::GeoShape => Ok(V::Shape(shape.into())),
                     Ok(_) => {
                         return Err(unsupported(
                             "a [geo_point] that is another shape is not supported by this server",
@@ -1773,7 +1901,12 @@ impl<'a> Ctx<'a> {
         }
         // (all of them of the other kind of dates)
         let other = |u: Ty| u == Ty::Null || u.instant() && u != t;
-        let (x, t) = match t.instant() && args.iter().all(|a| other(a.1)) {
+        let mixed = t.instant() && args.iter().all(|a| other(a.1));
+        // (with a `null` beside them Elasticsearch finds none of the other kind)
+        if mixed && args.iter().any(|a| a.1 == Ty::Null) {
+            return Ok((E::Lit(V::Null), Ty::Boolean));
+        }
+        let (x, t) = match mixed {
             true => {
                 let ns = |e: E, of: Ty| match of {
                     Ty::Datetime => folded(E::Arith(
@@ -1986,7 +2119,7 @@ impl<'a> Ctx<'a> {
         agg.filter = made.filter.borrow().clone();
         let mut all = made.aggs.borrow_mut();
         crate::memgov::made(
-            std::mem::size_of::<Agg>() + agg.args.iter().map(held).sum::<usize>(),
+            std::mem::size_of::<Agg>() + agg.args.iter().chain(&agg.filter).map(held).sum::<usize>(),
             "esql",
         );
         let ty = agg.ty;
@@ -2606,15 +2739,8 @@ fn nanos_kept(ns: i64) -> fun::R {
 }
 
 /// The points and shapes of an argument.
-fn shapes(v: &V) -> Vec<Shape> {
-    v.each()
-        .iter()
-        .filter_map(|v| match v {
-            V::P(lat, lon) => Some(Shape::Point(*lat, *lon)),
-            V::Shape(s) => Some((**s).clone()),
-            _ => None,
-        })
-        .collect()
+fn shapes(v: &V) -> Vec<Seen<'_>> {
+    v.each().iter().filter_map(Seen::of).collect()
 }
 
 /// A function on shapes, with its arguments.
@@ -2651,27 +2777,37 @@ fn shaped(f: Fun, a: &[V], at: Src, w: &mut Warnings) -> V {
 
 /// (min_lat, max_lat, min_lon, max_lon) of all of the shapes, as doc values hold them.
 fn around(v: &V) -> Option<(f64, f64, f64, f64)> {
-    v.each()
-        .iter()
-        .filter_map(|v| match v {
-            V::P(lat, lon) => {
-                let (lat, lon) = quantized(*lat, *lon);
-                Some((lat, lat, lon, lon))
+    let mut all = crate::geo::Extent::default();
+    for v in v.each() {
+        add_extent(&mut all, v);
+    }
+    all.sides()
+}
+
+/// Adds a point or a shape to what is around all of them; `false`: it is none.
+fn add_extent(all: &mut crate::geo::Extent, v: &V) -> bool {
+    match v {
+        V::P(lat, lon) => {
+            let (lat, lon) = quantized(*lat, *lon);
+            all.add(lat, lon);
+        }
+        V::Shape(s) => match **s {
+            Shape::Point(lat, lon) => all.add(lat, lon),
+            Shape::BBox(minx, maxx, maxy, miny) => {
+                all.add(miny, minx);
+                all.add(maxy, maxx);
             }
-            // (one over the date line keeps its sides)
-            V::Shape(s) => Some(match **s {
-                Shape::BBox(minx, maxx, maxy, miny) => (miny, maxy, minx, maxx),
-                _ => crate::geo::bbox(&s.rings()),
-            }),
-            _ => None,
-        })
-        .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1), a.2.min(b.2), a.3.max(b.3)))
+            Shape::Polys(ref p) => p.iter().flatten().flatten().for_each(|&(lon, lat)| all.add(lat, lon)),
+        },
+        _ => return false,
+    }
+    true
 }
 
 /// A box with sides as doc values hold them.
 fn boxed(minx: f64, maxx: f64, miny: f64, maxy: f64) -> V {
     let ((low, west), (high, east)) = (quantized(miny, minx), quantized(maxy, maxx));
-    V::Shape(Box::new(Shape::BBox(west, east, high, low)))
+    V::Shape(Shape::BBox(west, east, high, low).into())
 }
 
 /// A cell of a grid as a shape.
@@ -2723,9 +2859,9 @@ fn shaped_one(f: Fun, a: &[V]) -> fun::R {
             v => v.clone(),
         },
         Fun::ToGeoshape(ty_of_cell) => match &a[0] {
-            V::P(lat, lon) => V::Shape(Box::new(Shape::Point(*lat, *lon))),
-            V::S(s) => V::Shape(Box::new(read_wkt(s).map_err(illegal)?)),
-            V::Cell(cell) => cell_shape(ty_of_cell, *cell).map_or(V::Null, |s| V::Shape(Box::new(s))),
+            V::P(lat, lon) => V::Shape(Shape::Point(*lat, *lon).into()),
+            V::S(s) => V::Shape(read_wkt(s).map_err(illegal)?.into()),
+            V::Cell(cell) => cell_shape(ty_of_cell, *cell).map_or(V::Null, |s| V::Shape(s.into())),
             v => v.clone(),
         },
         Fun::ToGeohash => match &a[0] {
@@ -2856,9 +2992,9 @@ fn shaped_one(f: Fun, a: &[V]) -> fun::R {
                 return Ok(relate(rel, &a[0], &a[1]).map_or(V::Null, V::B));
             }
             let (x, y) = (shapes(&a[0]), shapes(&a[1]));
-            let any = |rel: Rel, x: &Shape, y: &Shape| {
+            let any = |rel: Rel, x: &Seen, y: &Seen| {
                 crate::util::paced(1);
-                related(rel, x, y)
+                related(rel, *x, *y)
             };
             V::B(match rel {
                 Rel::Intersects => x.iter().any(|x| y.iter().any(|y| any(rel, x, y))),
@@ -2893,13 +3029,12 @@ fn shaped_one(f: Fun, a: &[V]) -> fun::R {
             };
             if let Some(b) = a.get(2) {
                 let V::Shape(s) = b else { return Ok(V::Null) };
+                // (a cell over the date line has a part on each side of it)
                 let cell_box = if ty == Ty::Geohex {
                     let Ok(c) = h3o::CellIndex::try_from(cell) else {
                         return Ok(V::Null);
                     };
-                    let mut ring: Vec<(f64, f64)> = c.boundary().iter().map(|p| (p.lng(), p.lat())).collect();
-                    ring.push(ring[0]);
-                    vec![vec![ring]]
+                    crate::geo::hex_rings(c)
                 } else {
                     let (minlat, maxlat, minlon, maxlon) = cell_rect(ty, cell).unwrap_or_default();
                     vec![vec![vec![
@@ -2910,12 +3045,17 @@ fn shaped_one(f: Fun, a: &[V]) -> fun::R {
                         (minlon, maxlat),
                     ]]]
                 };
+                let meets = |part: &Rings, bounds: &Rings| {
+                    let (part, bounds) = (std::slice::from_ref(part), std::slice::from_ref(bounds));
+                    let qb = crate::geo::bbox(bounds);
+                    // (a cell that only touches the bounds is outside)
+                    let (south, north, west, east) = crate::geo::bbox(part);
+                    let inside = west < qb.3 && east > qb.2 && south < qb.1 && north > qb.0;
+                    inside && crate::geo::shapes_intersect(part, bounds, qb)
+                };
                 let r = s.rings();
-                let qb = crate::geo::bbox(&r);
-                // (a cell that only touches the bounds is outside)
-                let (south, north, west, east) = crate::geo::bbox(&cell_box);
-                let inside = west < qb.3 && east > qb.2 && south < qb.1 && north > qb.0;
-                if !inside || !crate::geo::shapes_intersect(&cell_box, &r, qb) {
+                crate::util::paced(r.iter().flatten().map(Vec::len).sum());
+                if !cell_box.iter().any(|c| r.iter().any(|b| meets(c, b))) {
                     return Ok(V::Null);
                 }
             }
@@ -2930,30 +3070,36 @@ fn shaped_one(f: Fun, a: &[V]) -> fun::R {
             shapes(&a[0])
                 .iter()
                 .map(|s| match s {
-                    Shape::Point(..) => 1,
-                    Shape::BBox(..) => 5,
-                    Shape::Polys(p) => p.iter().flatten().map(Vec::len).sum::<usize>() as i64,
+                    Seen::At(..) => 1,
+                    Seen::Of(s) => match &***s {
+                        Shape::Polys(p) => p.iter().flatten().map(Vec::len).sum::<usize>() as i64,
+                        _ => 5,
+                    },
                 })
                 .sum(),
         ),
         Fun::StDimension => {
-            let of = |s: &Shape| match s {
-                Shape::Point(..) => 0,
-                Shape::Polys(p) if is_lines(p) => 1,
-                _ => 2,
+            let of = |s: &Seen| match s {
+                Seen::At(..) => 0,
+                Seen::Of(s) => match &***s {
+                    Shape::Polys(p) if is_lines(p) => 1,
+                    _ => 2,
+                },
             };
             shapes(&a[0]).iter().map(of).max().map_or(V::Null, V::I)
         }
         Fun::StType => match shapes(&a[0]).first() {
             None => V::Null,
-            Some(Shape::Point(..)) => V::S("ST_Point".into()),
-            Some(Shape::BBox(..)) => V::S("ST_Envelope".into()),
-            Some(Shape::Polys(p)) => V::S(
-                match (is_lines(p), p.len()) {
-                    (true, 1) => "ST_LineString",
-                    (true, _) => "ST_MultiLineString",
-                    (false, 1) => "ST_Polygon",
-                    (false, _) => "ST_MultiPolygon",
+            Some(Seen::At(..)) => V::S("ST_Point".into()),
+            Some(Seen::Of(s)) => V::S(
+                match &***s {
+                    Shape::Polys(p) => match (is_lines(p), p.len()) {
+                        (true, 1) => "ST_LineString",
+                        (true, _) => "ST_MultiLineString",
+                        (false, 1) => "ST_Polygon",
+                        (false, _) => "ST_MultiPolygon",
+                    },
+                    _ => "ST_Envelope",
                 }
                 .into(),
             ),
@@ -2981,10 +3127,10 @@ fn shaped_one(f: Fun, a: &[V]) -> fun::R {
                     if out.is_empty() {
                         V::Null
                     } else {
-                        V::Shape(Box::new(Shape::Polys(out)))
+                        V::Shape(Shape::Polys(out).into())
                     }
                 }
-                other => V::Shape(Box::new(other.clone())),
+                _ => a[0].clone(),
             },
             _ => V::Null,
         },
@@ -3037,86 +3183,79 @@ fn douglas_peucker(pts: &[(f64, f64)], tol: f64) -> Vec<(f64, f64)> {
 
 /// A spatial relation between two geometries, as the `geo_shape` query evaluates it for points.
 fn relate(rel: Rel, a: &V, b: &V) -> Option<bool> {
-    let shape_of = |v: &V| -> Option<Shape> {
-        match v {
-            V::P(lat, lon) => Some(Shape::Point(*lat, *lon)),
-            V::Shape(s) => Some((**s).clone()),
-            _ => None,
-        }
-    };
-    Some(related(rel, &shape_of(a)?, &shape_of(b)?))
+    Some(related(rel, Seen::of(a)?, Seen::of(b)?))
 }
 
 /// Whether all of `inner` lies in what the shapes of `outer` cover together.
-fn together(rel: Rel, inner: &[Shape], outer: &[Shape]) -> bool {
-    let point = |s: &&Shape| matches!(s, Shape::Point(..));
-    let within = |x: &Shape, y: &Shape| {
+fn together(rel: Rel, inner: &[Seen], outer: &[Seen]) -> bool {
+    let point = |s: &&Seen| matches!(s, Seen::At(..));
+    let within = |x: Seen, y: Seen| {
         crate::util::paced(1);
         match rel {
             Rel::Contains => related(rel, y, x),
             _ => related(rel, x, y),
         }
     };
-    let each = |x: &Shape| outer.iter().any(|y| within(x, y));
-    let areas = |all: &[Shape]| {
-        all.iter()
-            .filter(|s| !point(s))
-            .flat_map(|s| s.rings())
-            .collect::<Vec<_>>()
+    let each = |x: &Seen| outer.iter().any(|y| within(*x, *y));
+    let areas = |all: &[Seen]| {
+        let areas = all.iter().filter_map(|s| match s {
+            Seen::At(..) => None,
+            Seen::Of(s) => Some(s.rings()),
+        });
+        areas.flatten().cloned().collect::<Vec<Rings>>()
     };
     let (x, y) = (areas(inner), areas(outer));
     if x.is_empty() || y.is_empty() {
         return inner.iter().all(each);
     }
-    inner.iter().filter(point).all(each) && within(&Shape::Polys(x), &Shape::Polys(y))
+    let (x, y) = (Drawn::from(Shape::Polys(x)), Drawn::from(Shape::Polys(y)));
+    inner.iter().filter(point).all(each) && within(Seen::Of(&x), Seen::Of(&y))
 }
 
-fn related(rel: Rel, sa: &Shape, sb: &Shape) -> bool {
-    let point_in = |lat: f64, lon: f64, s: &Shape| -> bool {
-        match s {
-            Shape::Point(la, lo) => quantized(lat, lon) == quantized(*la, *lo),
-            Shape::BBox(minx, maxx, maxy, miny) => crate::geo::point_in_box(lat, lon, *maxy, *minx, *miny, *maxx),
-            Shape::Polys(r) => {
-                let (a, b, c, d) = crate::geo::bbox(r);
-                lat >= a && lat <= b && lon >= c && lon <= d && crate::geo::point_in_shape(lat, lon, r)
+fn related(rel: Rel, sa: Seen, sb: Seen) -> bool {
+    use crate::geo;
+    let point_in = |lat: f64, lon: f64, s: Seen| -> bool {
+        let s = match s {
+            Seen::At(la, lo) => return quantized(lat, lon) == quantized(la, lo),
+            Seen::Of(s) => s,
+        };
+        if let Shape::BBox(minx, maxx, maxy, miny) = **s {
+            return geo::point_in_box(lat, lon, maxy, minx, miny, maxx);
+        }
+        match s.outlined() {
+            Some(o) => o.whole.holds(lat, lon),
+            None => {
+                let (a, b, c, d) = geo::bbox(s.rings());
+                lat >= a && lat <= b && lon >= c && lon <= d && geo::point_in_shape(lat, lon, s.rings())
             }
         }
     };
-    let intersects = |x: &Shape, y: &Shape| -> bool {
-        match (x, y) {
-            (Shape::Point(lat, lon), s) | (s, Shape::Point(lat, lon)) => point_in(*lat, *lon, s),
-            _ => {
-                let (rx, ry) = (x.rings(), y.rings());
-                crate::geo::shapes_intersect(&rx, &ry, crate::geo::bbox(&ry))
+    // (a shape lies within a point only if it is that point)
+    let is_point = |s: &Drawn, p: Seen| (s.rings().iter().flatten().flatten()).all(|&(lo, la)| point_in(la, lo, p));
+    let intersects = || match (sa, sb) {
+        (Seen::At(lat, lon), s) | (s, Seen::At(lat, lon)) => point_in(lat, lon, s),
+        (Seen::Of(x), Seen::Of(y)) => {
+            let (rx, ry) = (x.rings(), y.rings());
+            match (x.outlined(), y.outlined()) {
+                (_, Some(o)) => geo::shapes_intersect_of(rx, ry, &o.parts, &o.whole),
+                (Some(o), None) => geo::shapes_intersect_of(ry, rx, &o.parts, &o.whole),
+                (None, None) => geo::shapes_intersect(rx, ry, geo::bbox(ry)),
             }
         }
+    };
+    let within = |x: Seen, y: Seen, border: bool| match (x, y) {
+        (Seen::At(lat, lon), s) => point_in(lat, lon, s),
+        (Seen::Of(x), p @ Seen::At(..)) => is_point(x, p),
+        (Seen::Of(x), Seen::Of(y)) => match y.outlined() {
+            Some(o) => geo::shape_within_of(x.rings(), y.rings(), Some(&o.whole), border),
+            None => geo::shape_within(x.rings(), y.rings(), border),
+        },
     };
     match rel {
-        Rel::Intersects => intersects(sa, sb),
-        Rel::Disjoint => !intersects(sa, sb),
-        Rel::Within => match (sa, sb) {
-            (Shape::Point(lat, lon), s) => point_in(*lat, *lon, s),
-            (x, Shape::Point(..)) => {
-                // a shape lies within a point only if it is that point
-                let r = x.rings();
-                r.iter()
-                    .flatten()
-                    .flatten()
-                    .all(|&(lo, la)| intersects(&Shape::Point(la, lo), sb))
-            }
-            (x, y) => crate::geo::shape_within(&x.rings(), &y.rings(), true),
-        },
-        Rel::Contains => match (sa, sb) {
-            (s, Shape::Point(lat, lon)) => point_in(*lat, *lon, s),
-            (Shape::Point(..), y) => {
-                let r = y.rings();
-                r.iter()
-                    .flatten()
-                    .flatten()
-                    .all(|&(lo, la)| intersects(sa, &Shape::Point(la, lo)))
-            }
-            (x, y) => crate::geo::shape_within(&y.rings(), &x.rings(), false),
-        },
+        Rel::Intersects => intersects(),
+        Rel::Disjoint => !intersects(),
+        Rel::Within => within(sa, sb, true),
+        Rel::Contains => within(sb, sa, false),
     }
 }
 
@@ -3185,6 +3324,19 @@ fn fold(e: E) -> E {
         e.over(&mut of).map(folded)
     }
     of(&e).unwrap_or(e)
+}
+
+/// The whole number of the type `to` next to the one a text stands for, if there is one.
+fn whole_of(s: &str, to: Ty) -> Option<i64> {
+    let i = match s.parse::<i64>() {
+        Ok(i) => i,
+        Err(_) => {
+            // (half of one goes up, as in Java)
+            let d = (fun::java_f64(s)? + 0.5).floor();
+            (d >= i64::MIN as f64 && d < i64::MAX as f64).then_some(d as i64)?
+        }
+    };
+    (to == Ty::Long || i32::try_from(i).is_ok()).then_some(i)
 }
 
 /// How an index has the values of a field that it can search: conditions Elasticsearch gives to the index compare what is
@@ -3295,7 +3447,8 @@ fn compared_there(op: &'static str, x: &E, kept: Kept, v: &V, at: Src) -> Option
 /// when a condition on it can be a part of the search, and how it is kept there), or an expression of earlier columns.
 #[derive(Clone)]
 enum Origin {
-    Field(String, Option<Ty>, Option<Kept>),
+    /// (the last one: whether a search can ask for the values, see [`Searched::asked`])
+    Field(String, Option<Ty>, Option<Kept>, bool),
     Expr(E),
 }
 
@@ -3520,15 +3673,15 @@ fn push(e: &E, origins: &[Origin]) -> Option<J> {
     let field = |e: &E| -> Option<String> {
         match e {
             E::Col(i) => match &origins[*i] {
-                Origin::Field(f, ..) => Some(f.clone()).filter(|f| !OPTIONS.split(' ').any(|o| o == f)),
-                Origin::Expr(_) => None,
+                Origin::Field(f, _, _, true) => Some(f.clone()).filter(|f| !OPTIONS.split(' ').any(|o| o == f)),
+                Origin::Field(..) | Origin::Expr(_) => None,
             },
             _ => None,
         }
     };
     let typed = |e: &E| match e {
         E::Col(i) => match &origins[*i] {
-            Origin::Field(f, Some(t), kept) => Some((f.as_str(), *t, *kept)),
+            Origin::Field(f, Some(t), kept, _) => Some((f.as_str(), *t, *kept)),
             _ => None,
         },
         _ => None,
@@ -3638,7 +3791,7 @@ fn push(e: &E, origins: &[Origin]) -> Option<J> {
                 _ => return None,
             };
             let s = match shape {
-                V::Shape(s) => *s,
+                V::Shape(s) => Shape::clone(&s),
                 V::P(lat, lon) => Shape::Point(lat, lon),
                 // a null shape: the relation is null, no row matches
                 V::Null => return Some(json!({"match_none": {}})),
@@ -3732,6 +3885,21 @@ fn push(e: &E, origins: &[Origin]) -> Option<J> {
     }
 }
 
+/// The conditions of a query that count against the limit of them: its parts that have none.
+fn clauses(q: &J) -> usize {
+    crate::util::paced(1);
+    let Some(b) = q.get("bool").and_then(J::as_object) else {
+        return 1;
+    };
+    b.values()
+        .map(|v| match v {
+            J::Array(all) => all.iter().map(clauses).sum(),
+            J::Object(_) => clauses(v),
+            _ => 0,
+        })
+        .sum()
+}
+
 // ---------------------------------------------------------------- plan and execution
 
 fn cmp_v(a: &V, b: &V) -> std::cmp::Ordering {
@@ -3808,7 +3976,7 @@ fn group_keys(values: &[V]) -> String {
 /// How `DISSECT` and `GROK` take a text apart.
 enum Dug {
     /// the pattern, what is put between values appended, and the names
-    Dissect(String, String, Vec<String>),
+    Dissect(crate::dissect::Dissect, String, Vec<String>),
     Grok(Vec<Arc<crate::grok::Grok>>, Vec<(String, Ty)>),
 }
 
@@ -3826,7 +3994,7 @@ impl Dug {
         crate::util::paced(1 + s.len() / 16);
         match self {
             Dug::Dissect(pattern, between, names) => {
-                let found = crate::dissect::Dissect::parse(pattern).and_then(|d| d.fields(s, between));
+                let found = pattern.fields(s, between);
                 for (name, v) in found.unwrap_or_default() {
                     if let Some(i) = names.iter().position(|n| *n == name) {
                         out[i].push(V::S(v));
@@ -3990,7 +4158,7 @@ impl Plan {
         }
         // from the last step to the first: what comes out of a step tells what has to go into it
         // (what is null for every document is not read; a field this server can not read has to be known to have nothing)
-        let unread = |c: &Col| matches!(self.missing.get(&c.name), Some(Lacks::Here(_)));
+        let unread = |c: &Col| matches!(c.lacks(&self.missing), Some(Lacks::Here(_)));
         let mut used: Vec<bool> = (self.cols.iter())
             // (of several types: the other query may make one of them)
             .map(|c| c.ty != Ty::Unsupported || unread(c) || self.needed.is_some() && c.union.is_some())
@@ -4220,20 +4388,34 @@ const METADATA: [(&str, Ty); 7] = [
     ("_index_mode", Ty::Keyword),
 ];
 
-/// The fields a condition on which can be a part of the search with the same result: one plain field in every index. And
-/// how they are kept, those that an index can search.
-fn searchable(srv: &Server, expr: &str, cols: &[Col]) -> EsResult<Vec<(bool, Option<Kept>)>> {
+/// What a search can do with a field.
+#[derive(Clone, Copy, Default)]
+struct Searched {
+    /// it is one plain field in every index: a condition on it can be a part of the search with the same result
+    plain: bool,
+    /// how it is kept, if an index can search it
+    kept: Option<Kept>,
+    /// whether every index that has it answers a query on it at all, be it slowly
+    asked: bool,
+}
+
+fn searchable(srv: &Server, expr: &str, cols: &[Col]) -> EsResult<Vec<Searched>> {
     use crate::mapping::FType;
     let mut out: Vec<bool> = (cols.iter())
         .map(|c| !matches!(c.ty, Ty::Unsupported | Ty::Flattened) && c.union.is_none())
         .collect();
     if crate::scope::is_limited() && crate::scope::is_nothing(expr) {
-        return Ok(vec![(false, None); cols.len()]);
+        return Ok(vec![Searched::default(); cols.len()]);
     }
     // (`None`: no index has it so far)
     let mut kept: Vec<Option<Option<Kept>>> = vec![None; cols.len()];
+    let mut asked = vec![true; cols.len()];
     for index in srv.cat().resolve(expr, true)? {
         let m = index.mapping();
+        // (only of places a search is asked for that is not about a plain field)
+        for (c, asked) in cols.iter().zip(&mut asked).filter(|(c, _)| c.ty.spatial()) {
+            *asked &= !m.get(&c.name).is_some_and(crate::fielddata::unsearchable);
+        }
         for ((c, ok), kept) in cols.iter().zip(&mut out).zip(&mut kept).filter(|((_, ok), _)| **ok) {
             // (a field an index does not have is null there)
             let Some(f) = m.get(&c.name) else { continue };
@@ -4274,7 +4456,14 @@ fn searchable(srv: &Server, expr: &str, cols: &[Col]) -> EsResult<Vec<(bool, Opt
                 );
         }
     }
-    Ok(out.into_iter().zip(kept).map(|(ok, k)| (ok, k.flatten())).collect())
+    let all = out.into_iter().zip(kept).zip(asked);
+    Ok(all
+        .map(|((plain, kept), asked)| Searched {
+            plain,
+            kept: kept.flatten(),
+            asked,
+        })
+        .collect())
 }
 
 /// The keys and columns of a `STATS`, compiled.
@@ -4324,6 +4513,7 @@ fn grouped(cx: &Ctx, cols: &[Col], aggs: &[Field], by: &[Field]) -> EsResult<Gro
             union: None,
             field: None,
             kept: None,
+            lacks: None,
             name: column_name(src, g),
             ty: t,
             fixed: None,
@@ -4369,6 +4559,8 @@ fn grouped(cx: &Ctx, cols: &[Col], aggs: &[Field], by: &[Field]) -> EsResult<Gro
         key_at.push(at);
     }
     let mut outs = Vec::with_capacity(aggs.len());
+    // (what is wrong with each of them is told together, names that stand for nothing before all else)
+    let (mut unknown, mut wrong) = (Vec::new(), Vec::new());
     for a in aggs {
         let filter = match &a.filter {
             None => None,
@@ -4377,7 +4569,18 @@ fn grouped(cx: &Ctx, cols: &[Col], aggs: &[Field], by: &[Field]) -> EsResult<Gro
         let filtered = filter.is_some();
         *made.filter.borrow_mut() = filter;
         let before = made.aggs.borrow().len();
-        let (e, t) = cx.at(Place::Aggregates(&made)).compile(&a.expr, cols)?;
+        let (e, t) = match cx.at(Place::Aggregates(&made)).compile(&a.expr, cols) {
+            Ok(x) => x,
+            Err(e) if e.reason.starts_with("Found 1 problem\n") => {
+                crate::memgov::made(2 * e.reason.len() + std::mem::size_of::<EsError>(), "esql");
+                match e.reason.contains(": Unknown ") {
+                    true => unknown.push(e),
+                    false => wrong.push(e),
+                }
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         let shown = &src[a.at..a.end];
         if made.aggs.borrow().len() == before {
             if filtered {
@@ -4407,6 +4610,8 @@ fn grouped(cx: &Ctx, cols: &[Col], aggs: &[Field], by: &[Field]) -> EsResult<Gro
         }
         outs.push((e, column_name(src, a), t));
     }
+    verifications(unknown)?;
+    verifications(wrong)?;
     let count = made.aggs.borrow().len();
     for (e, ..) in &mut outs {
         *e = settled(e, count, &key_at);
@@ -4769,7 +4974,7 @@ impl Planning {
     /// A condition that is denied is one question to the index, which tells of it as a whole.
     fn denied(&self, e: E) -> E {
         let field = |x: &E| match x {
-            E::Col(i) => matches!(self.origins.all[self.origins.now[*i]], Origin::Field(_, Some(_), _)),
+            E::Col(i) => matches!(self.origins.all[self.origins.now[*i]], Origin::Field(_, Some(_), ..)),
             _ => false,
         };
         let plain = |x: &E| matches!(x, E::Lit(_));
@@ -4866,7 +5071,7 @@ fn united(all: Vec<Plan>, missing: &mut Missing) -> (Vec<Col>, Vec<(Plan, Vec<Op
             });
             of.resize(cols.len(), None);
             of[k] = Some(i);
-            let lacks = p.missing.get(&c.name).filter(|_| c.ty == Ty::Unsupported);
+            let lacks = c.lacks(&p.missing);
             match lacks {
                 Some(Lacks::Ambiguous(_, all) | Lacks::Conflict(all)) => {
                     types[k].extend(all.iter().map(|t| (Ty::Unsupported, t.clone())))
@@ -4924,7 +5129,17 @@ const NO_FIELDS: &str = "<no-fields>";
 struct After {
     cols: Vec<String>,
     conditions: Vec<(Node, Src)>,
+    known: Known,
 }
+
+#[cfg(test)]
+thread_local! {
+    /// How many plans this thread has made.
+    pub(crate) static PLANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The columns of the queries of each [`Cmd::Union`], by its number: they are the same whatever comes after it.
+type Known = Rc<std::cell::RefCell<HashMap<u64, Rc<(Vec<Col>, Missing)>>>>;
 
 /// The plan but for the limit every query has, and whether the query has one itself.
 fn planned(
@@ -4935,6 +5150,8 @@ fn planned(
     extra_filter: Option<J>,
     after: &After,
 ) -> EsResult<(Plan, bool)> {
+    #[cfg(test)]
+    PLANNED.with(|n| n.set(n.get() + 1));
     // whether the query limits its rows itself
     let mut limited = false;
     let each_filter = extra_filter.clone();
@@ -4958,6 +5175,8 @@ fn planned(
         searches: search::Searches::default(),
     };
     p.native.extra_filter = !p.filter.is_empty();
+    // (the filter of the request)
+    let asked_first = p.filter.len();
     let mut missing = Missing::new();
     let mut s = Planning {
         p,
@@ -4967,6 +5186,8 @@ fn planned(
     };
     search::put_off();
     let first = it.next();
+    // whether the queries of this one take the conditions that come after it
+    let mut passed = false;
     let mut rest: Vec<(Cmd, Src)> = it.zip(spans.iter().skip(1).copied()).collect();
     // the commands before the one at hand, by name
     let mut before: Vec<&'static str> = first.iter().map(search::word).collect();
@@ -4981,13 +5202,13 @@ fn planned(
                 });
             }
             let plain = searchable(srv, &expr, &fc)?;
-            for (c, (_, kept)) in fc.iter_mut().zip(&plain) {
-                c.kept = *kept;
+            for (c, how) in fc.iter_mut().zip(&plain) {
+                c.kept = how.kept;
             }
             let mut origins: Vec<Origin> = fc
                 .iter()
                 .zip(plain)
-                .map(|(c, (ok, kept))| Origin::Field(c.name.clone(), ok.then_some(c.ty), kept))
+                .map(|(c, how)| Origin::Field(c.name.clone(), how.plain.then_some(c.ty), how.kept, how.asked))
                 .collect();
             for (name, at) in metas {
                 let Some((name, ty)) = METADATA.iter().find(|m| m.0 == name) else {
@@ -4995,7 +5216,7 @@ fn planned(
                 };
                 s.p.metas += 1;
                 fc.push(Col::new(*name, *ty));
-                origins.push(Origin::Field(name.to_string(), None, None));
+                origins.push(Origin::Field(name.to_string(), None, None, false));
             }
             s.p.unions = (fc.iter().filter(|c| c.union.is_some()).map(|c| c.name.clone())).collect();
             s.origins.now = (0..fc.len()).collect();
@@ -5004,9 +5225,12 @@ fn planned(
             s.cols = fc;
             s.pushable = true;
         }
-        Some(Cmd::Union(all)) => {
+        Some(Cmd::Union(id, all)) => {
             // the searches that come before anything but conditions and an order are those of each query
-            let mut own = After::default();
+            let mut own = After {
+                known: after.known.clone(),
+                ..After::default()
+            };
             let mut at = 0;
             while let Some((Cmd::Where(_) | Cmd::Sort(_), _)) = rest.get(at) {
                 match &rest[at].0 {
@@ -5025,25 +5249,47 @@ fn planned(
                 };
                 all.into_iter().map(one).collect::<EsResult<Vec<_>>>()
             };
-            let mut made = plans(all.clone(), &After::default())?;
-            if !own.conditions.is_empty() {
+            let alone = After {
+                known: after.known.clone(),
+                ..After::default()
+            };
+            let made = if own.conditions.is_empty() && (after.conditions.is_empty() || at < rest.len()) {
+                plans(all, &alone)?
+            } else {
                 // (what is wrong with one in itself is told of as it stands after all of them)
-                let mut without = Missing::new();
-                let (cols, _) = united(made.into_iter().map(|p| p.0).collect(), &mut without);
+                let known = after.known.borrow().get(&id).cloned();
+                let known = match known {
+                    Some(k) => k,
+                    None => {
+                        let mut without = Missing::new();
+                        let made = plans(all.clone(), &alone)?;
+                        let (cols, _) = united(made.into_iter().map(|p| p.0).collect(), &mut without);
+                        let k = Rc::new((cols, without));
+                        after.known.borrow_mut().insert(id, k.clone());
+                        k
+                    }
+                };
+                let (cols, without) = &*known;
                 let cx = Ctx {
                     src,
-                    missing: &without,
+                    missing: without,
                     place: Place::Row,
                     from: spans[0],
                 };
                 for (n, _) in &own.conditions {
-                    search::only_score(&cx, n, &cols)?;
-                    condition(&cx, n, &cols)?;
+                    search::only_score(&cx, n, cols)?;
+                    condition(&cx, n, cols)?;
                 }
                 search::put_off();
-                own.cols = cols.into_iter().map(|c| c.name).collect();
-                made = plans(all, &own)?;
-            }
+                own.cols = cols.iter().map(|c| c.name.clone()).collect();
+                own.cols.extend(after.cols.iter().cloned());
+                // (with nothing between them, the searches around this query are those of its own queries, too)
+                passed = at == rest.len();
+                if passed {
+                    own.conditions.extend(after.conditions.iter().cloned());
+                }
+                plans(all, &own)?
+            };
             let mut plans = Vec::with_capacity(made.len());
             for (mut p, limits) in made {
                 limited |= limits;
@@ -5117,7 +5363,7 @@ fn planned(
     let mut late: Vec<String> = Vec::new();
     // (those of the query around this one stand for themselves: they may come after what they could not, else)
     let own = rest.len();
-    if !after.conditions.is_empty() {
+    if !after.conditions.is_empty() && !passed {
         let absent = |n: &String| Field {
             name: Some(n.clone()),
             expr: Node {
@@ -5366,6 +5612,11 @@ fn planned(
                     if old == new {
                         continue;
                     }
+                    let lacks = s.cols[i].lacks(&missing).cloned();
+                    if let Some(why) = lacks.as_ref().and_then(|l| l.told(&old)) {
+                        return Err(verification(src, at, why));
+                    }
+                    s.cols[i].lacks = lacks.map(Arc::new);
                     if let Some(j) = s.cols.iter().position(|c| c.name == new) {
                         s.cols[i].name = new.clone();
                         s.project((0..s.cols.len()).filter(|&k| k != j).collect());
@@ -5381,9 +5632,6 @@ fn planned(
                             c.union = None;
                         }
                     });
-                    if let Some(l) = missing_of(&s.p.missing, &missing, &old) {
-                        s.p.missing.insert(new.clone(), l);
-                    }
                     gone.insert(old, new);
                 }
             }
@@ -5407,16 +5655,16 @@ fn planned(
                         "Reference keys not supported in dissect patterns: [{key}]"
                     )));
                 }
-                let names = crate::dissect::Dissect::parse(&pattern)
-                    .map(|d| d.names())
+                let pattern = crate::dissect::Dissect::parse(&pattern)
                     .map_err(|_| invalid(format!("Invalid pattern for dissect: [{pattern}]")))?;
+                let names = pattern.names();
                 s.dig(&cx, span, &input, "Dissect", Dug::Dissect(pattern, between, names))?;
             }
             Cmd::Grok(input, patterns, at) => {
                 let mut all = Vec::with_capacity(patterns.len());
                 let mut names: Vec<(String, Ty)> = Vec::new();
                 for pattern in &patterns {
-                    let g = crate::grok::Grok::compile(pattern, &HashMap::new())
+                    let g = crate::grok::Grok::compile(pattern, &Default::default())
                         .map_err(|why| parsing(src, at, format!("Invalid pattern [{pattern}] for grok: {why}")))?;
                     for (name, typ) in g.fields() {
                         let ty = match typ {
@@ -5443,7 +5691,7 @@ fn planned(
                 names.sort_by(|a, b| a.0.cmp(&b.0));
                 s.dig(&cx, span, &input, "Grok", Dug::Grok(all, names))?;
             }
-            Cmd::From(..) | Cmd::Row(_) | Cmd::Union(_) | Cmd::ShowInfo => {
+            Cmd::From(..) | Cmd::Row(_) | Cmd::Union(..) | Cmd::ShowInfo => {
                 return Err(unsupported("a source command after the first"))
             }
         }
@@ -5468,14 +5716,20 @@ fn planned(
         s.settled(&cx, i)?;
     }
     s.p.cols = s.cols;
-    let renamed = std::mem::replace(&mut s.p.missing, missing);
-    s.p.missing.extend(renamed);
+    s.p.missing = missing;
+    // (those pushed only spare rows: a search takes no more conditions than that, and the steps have them all)
+    let needed = s.p.filter[..asked_first].iter().chain(&s.p.searches.all);
+    let mut count: usize = needed.map(clauses).sum();
+    let mut at = 0;
+    s.p.filter.retain(|q| {
+        at += 1;
+        let n = if at > asked_first { clauses(q) } else { 0 };
+        let fits = count + n <= crate::query::limits::MAX_CLAUSE_COUNT || n == 0;
+        count += if fits { n } else { 0 };
+        fits
+    });
     search::settle(&mut s.p)?;
     Ok((s.p, limited))
-}
-
-fn missing_of(renamed: &Missing, missing: &Missing, name: &str) -> Option<Lacks> {
-    renamed.get(name).or(missing.get(name)).cloned()
 }
 
 fn no_match(src: &str, at: usize, pattern: &str) -> EsError {
@@ -5685,6 +5939,8 @@ enum State {
     /// `INLINE STATS`: the rows wait for the groups
     Inline(Groups, Vec<Vec<V>>),
     Rows(Vec<Vec<V>>),
+    /// the columns that are another one again ([`repeated`])
+    Places(Vec<(usize, usize)>),
 }
 
 /// Rows flowing through the steps. The steps that need all of their rows first keep them; [`Exec::finish`] lets them go
@@ -5720,6 +5976,7 @@ impl<'a> Exec<'a> {
             Step::Stats(..) => State::Groups(Groups::default()),
             Step::Inline(..) => State::Inline(Groups::default(), vec![]),
             Step::Sort(_) => State::Rows(vec![]),
+            Step::Project(keep) => State::Places(repeated(keep)),
             _ => State::None,
         };
         Exec {
@@ -5785,7 +6042,7 @@ impl<'a> Exec<'a> {
                     }
                 }
                 (Step::Score(c, e), _) => row[*c] = eval(e, &row, &mut self.w),
-                (Step::Project(keep), _) => row = project(row, keep),
+                (Step::Project(keep), State::Places(again)) => row = project(row, keep, again),
                 (Step::Limit(n), State::Taken(taken)) => {
                     if *taken < *n {
                         *taken += 1;
@@ -5958,17 +6215,24 @@ impl V {
     }
 }
 
-/// The columns `keep` of a row, in that order.
-fn project(mut row: Vec<V>, keep: &[usize]) -> Vec<V> {
-    let mut seen = crate::btree::BTreeMap::new();
-    let mut out: Vec<V> = Vec::with_capacity(keep.len());
-    for (i, &k) in keep.iter().enumerate() {
-        let v = match seen.insert(k, i) {
-            // (one key may be two columns)
-            Some(at) => out[at].copy(),
-            None => std::mem::replace(&mut row[k], V::Null),
-        };
-        out.push(v);
+/// Of the columns `keep` those that are there before (one key may be two columns): their places, and those of the
+/// first.
+fn repeated(keep: &[usize]) -> Vec<(usize, usize)> {
+    let mut first: HashMap<usize, usize> = HashMap::with_capacity(keep.len());
+    let again = keep.iter().enumerate().filter_map(|(i, k)| {
+        let at = *first.entry(*k).or_insert(i);
+        (at != i).then_some((i, at))
+    });
+    again.collect()
+}
+
+/// The columns `keep` of a row, in that order; `again`: [`repeated`].
+fn project(mut row: Vec<V>, keep: &[usize], again: &[(usize, usize)]) -> Vec<V> {
+    let mut out: Vec<V> = (keep.iter())
+        .map(|&k| std::mem::replace(&mut row[k], V::Null))
+        .collect();
+    for &(i, first) in again {
+        out[i] = out[first].copy();
     }
     out
 }
@@ -6282,8 +6546,8 @@ fn spatial_values(v: &J, f: &crate::mapping::FieldDef, ty: Ty, out: &mut Vec<V>)
                 .into_iter()
                 .map(|(lat, lon)| V::P(lat, lon)),
         ),
-        v => match shape_of_source(v) {
-            Some(sh) => out.push(V::Shape(Box::new(sh))),
+        v => match shape_of_source(v, crate::index::closes_rings(f)) {
+            Some(sh) => out.push(V::Shape(sh.into())),
             // (it was ignored when the document came)
             None if f.ignore_malformed && crate::index::parse_shape(v, false, false).is_none() => {}
             None => {
@@ -6298,15 +6562,22 @@ fn spatial_values(v: &J, f: &crate::mapping::FieldDef, ty: Ty, out: &mut Vec<V>)
 }
 
 /// A `geo_shape` source value (WKT or GeoJSON) as a shape.
-fn shape_of_source(v: &J) -> Option<Shape> {
+fn shape_of_source(v: &J, close: bool) -> Option<Shape> {
     if let J::String(t) = v {
-        return parse_wkt(t);
+        return parse_wkt(t, close);
     }
     let ty = v.get("type")?.as_str()?.to_ascii_lowercase();
     let c = v.get("coordinates")?;
     let pt = |x: &J| -> Option<(f64, f64)> { Some((x.get(0)?.as_f64()?, x.get(1)?.as_f64()?)) };
     let ring = |x: &J| -> Option<Vec<(f64, f64)>> { x.as_array()?.iter().map(pt).collect() };
-    let poly = |x: &J| -> Option<Rings> { x.as_array()?.iter().map(ring).collect() };
+    let closed = |x: &J| -> Option<Vec<(f64, f64)>> {
+        let mut r = ring(x)?;
+        if close && r.first() != r.last() {
+            r.push(r[0]);
+        }
+        Some(r)
+    };
+    let poly = |x: &J| -> Option<Rings> { x.as_array()?.iter().map(closed).collect() };
     Some(match ty.as_str() {
         "point" => {
             let (lon, lat) = pt(c)?;
@@ -6405,9 +6676,14 @@ fn meta_value(name: &str, hit: &J) -> V {
         },
         // (no condition gives a score here)
         "_score" => V::D(0.0),
-        "_ignored" => V::many(hit[name].as_array().into_iter().flatten().map(text).collect()),
-        _ => V::S("standard".into()),
+        _ => V::many(hit[name].as_array().into_iter().flatten().map(text).collect()),
     }
+}
+
+/// `_index_mode` of the documents of an index.
+fn mode_of(index: &Index) -> V {
+    let settings = Arc::clone(&index.settings.read().unwrap_or_else(|p| p.into_inner()));
+    V::S(crate::tseries::mode(&settings).unwrap_or_else(|| "standard".into()))
 }
 
 /// serde_json's text of an answer.
@@ -6549,7 +6825,10 @@ fn scrolled(srv: &Server, p: &Plan, mut search: J, ex: &mut Exec) -> EsResult<(u
                         continue;
                     }
                     if i >= plain {
-                        row.push(meta_value(name, h));
+                        row.push(match name.as_str() {
+                            "_index_mode" => mode_of(index),
+                            _ => meta_value(name, h),
+                        });
                         continue;
                     }
                     if seen[i] && !told.contains(&&*named(i)) && seen_by_index(mapping, name, *ty) {
@@ -6788,6 +7067,38 @@ fn ran(srv: &Server, p: &mut Plan, sink: Option<Sink>) -> EsResult<Ran> {
     })
 }
 
+/// An option of the body that is true or false, or the text of one of the two.
+fn flag(k: &str, v: &J) -> EsResult<bool> {
+    match v {
+        J::Bool(b) => Ok(*b),
+        J::String(s) => match s.as_str() {
+            "true" => Ok(true),
+            "false" => Ok(false),
+            _ => {
+                let why = format!("Failed to parse value [{s}] as only [true] or [false] are allowed.");
+                Err(unread(k, EsError::illegal(why)))
+            }
+        },
+        v => Err(unfit(k, v)),
+    }
+}
+
+/// The error of an option whose value is of another type.
+fn unfit(k: &str, v: &J) -> EsError {
+    let of = crate::templates::token(v);
+    EsError::x_content(format!(
+        "[{{pos}}] [esql/query] {k} doesn't support values of type: {of}"
+    ))
+    .at_value(k)
+}
+
+/// The error of an option whose value is not understood, and why.
+fn unread(k: &str, why: EsError) -> EsError {
+    let mut e = EsError::x_content(format!("[{{pos}}] [esql/query] failed to parse field [{k}]")).at_value(k);
+    e.extra.push(("caused_by".into(), J::Object(why.cause())));
+    e
+}
+
 fn answer(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http::Response> {
     if let Some(f) = req.param("format") {
         if f != "json" {
@@ -6805,23 +7116,42 @@ fn answer(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http::Res
         crate::jsonin::from_slice(&req.body)
             .map_err(|e| EsError::x_content(format!("Failed to parse request body: {e}")))?
     };
-    let o = body.as_object().cloned().unwrap_or_default();
+    let o = match body {
+        J::Object(o) => o,
+        J::Null => Map::new(),
+        v => {
+            let of = crate::templates::token(&v);
+            return Err(EsError::x_content(format!(
+                "[1:1] [esql/query] Expected START_OBJECT but was: {of}"
+            )));
+        }
+    };
     let mut zone = None;
     let mut params = Params::default();
     let mut told_of_buckets = false;
+    let (mut columnar, mut with_execution) = (false, false);
     for (k, v) in &o {
         match k.as_str() {
-            "query" | "columnar" | "filter" | "locale" | "include_ccs_metadata" | "include_execution_metadata" => {}
-            "profile" if v == &J::Bool(false) => {}
+            "query" | "locale" if !v.is_string() => return Err(unfit(k, v)),
+            "filter" if !v.is_object() => return Err(unfit(k, v)),
+            "query" | "filter" | "locale" => {}
+            "columnar" => columnar = flag(k, v)?,
+            "include_execution_metadata" => with_execution = flag(k, v)?,
+            // (there are no other clusters to tell of)
+            "include_ccs_metadata" => {
+                flag(k, v)?;
+            }
+            "profile" if !flag(k, v)? => {}
             "params" => params = Params::of(v)?,
             "time_zone" => {
-                let name = v.as_str().unwrap_or_default();
+                let name = crate::mapping::json_word(v);
                 zone = Some(
-                    crate::tz::Zone::parse(name)
-                        .ok_or_else(|| EsError::illegal(format!("Invalid time zone [{name}]")))?,
+                    crate::tz::Zone::parse(&name)
+                        .ok_or_else(|| unread(k, EsError::illegal(format!("Invalid time zone [{name}]"))))?,
                 );
             }
-            "settings" if v.is_object() => {
+            "settings" if !v.is_object() => return Err(unfit(k, v)),
+            "settings" => {
                 for (name, v) in v.as_object().into_iter().flatten() {
                     match name.as_str() {
                         // (says of the columns of BUCKET how wide it is)
@@ -6890,17 +7220,16 @@ fn answer(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http::Res
             (name, _) => return told(format!("Unknown setting [{name}]")),
         }
     }
-    let columnar = o.get("columnar").and_then(|c| c.as_bool()).unwrap_or(false);
     let _zone = crate::util::lend(&ZONE, zone.filter(|z| *z != crate::tz::Zone::UTC));
     let start = now_ms();
     let t0 = std::time::Instant::now();
     let _now = crate::util::lend(&NOW, Some(start));
     let mut parser = Parser::after(query, from, &params)?;
     let cmds = parser.query()?;
-    let deprecated = std::mem::take(&mut parser.deprecated);
+    let mut deprecated = std::mem::take(&mut parser.deprecated);
     let spans = std::mem::take(&mut parser.spans);
     drop(parser);
-    let (text, cmds, spans) = view::expand(srv, query, cmds, spans)?;
+    let (text, cmds, spans) = view::expand(srv, query, cmds, spans, &mut deprecated)?;
     let query = text.as_str();
     crate::obs::stage(&trace, 0, "parse", c, || json!({"part": "esql"}));
     let c = crate::obs::clock(&trace);
@@ -6917,7 +7246,7 @@ fn answer(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http::Res
     let column = |c: &Col| {
         let mut out = json!({"name": c.name, "type": c.ty.column()});
         if c.ty == Ty::Unsupported {
-            match p.missing.get(&c.name) {
+            match c.lacks(&p.missing) {
                 Some(Lacks::Here(t)) => out["type"] = json!(t),
                 Some(Lacks::Type(t)) => out["original_types"] = json!([t]),
                 Some(Lacks::Conflict(all)) => out["original_types"] = json!(all),
@@ -6966,8 +7295,7 @@ fn answer(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http::Res
     }
     out.insert("columns".into(), J::Array(columns));
     out.insert("values".into(), J::Array(values_json));
-    let told = |k: &str| o.get(k) == Some(&J::Bool(true));
-    if let Some(index) = indices.filter(|_| told("include_execution_metadata")) {
+    if let Some(index) = indices.filter(|_| with_execution) {
         let index = &index;
         let shards: usize = srv.cat().resolve(index, true)?.iter().map(|i| i.shards.len()).sum();
         let here = json!({
@@ -7041,18 +7369,21 @@ mod tests {
 
     #[test]
     fn wkt() {
-        assert!(parse_wkt("BBOX((-0.1, 15.0, 61.0, 48.0))").is_none());
+        assert!(parse_wkt("BBOX((-0.1, 15.0, 61.0, 48.0))", false).is_none());
         assert_eq!(
-            parse_wkt("BBOX(2.20, 2.40, 48.95, 48.75)").unwrap().wkt(),
+            parse_wkt("BBOX(2.20, 2.40, 48.95, 48.75)", false).unwrap().wkt(),
             "BBOX (2.2, 2.4, 48.95, 48.75)"
         );
         assert_eq!(
-            parse_wkt("POLYGON((-0.1 49.0, 5.0 48.0, 15.0 49.0, -0.1 49.0))")
+            parse_wkt("POLYGON((-0.1 49.0, 5.0 48.0, 15.0 49.0, -0.1 49.0))", false)
                 .unwrap()
                 .wkt(),
             "POLYGON ((-0.1 49.0, 5.0 48.0, 15.0 49.0, -0.1 49.0))"
         );
-        assert!(matches!(parse_wkt("POINT(7.0 55.0)"), Some(Shape::Point(55.0, 7.0))));
+        assert!(matches!(
+            parse_wkt("POINT(7.0 55.0)", false),
+            Some(Shape::Point(55.0, 7.0))
+        ));
     }
 
     #[test]

@@ -14,6 +14,7 @@
 //! `(precedence)`, `term~N` fuzziness, `"phrase"~N` slop.
 use crate::error::{EsError, EsResult};
 use crate::mapping::{FType, FieldDef, Mapping};
+use crate::qsyntax::{k, Read, Tok};
 use crate::query::{Fuzz, Q};
 use rdb_common::sync::Arc;
 use serde_json::{json, Value as J};
@@ -169,6 +170,8 @@ pub struct Opts {
     pub quote_field_suffix: Option<String>,
     /// a `simple_query_string` query
     pub simple: bool,
+    /// whether the request lists the fields itself
+    pub listed: bool,
     /// the query it is a part of
     pub whole: crate::query::OneQuery,
 }
@@ -297,19 +300,6 @@ pub(crate) fn java_float(s: &str) -> Option<f32> {
     format!("{}{digits}", &s[..s.len() - plain.len()]).parse().ok()
 }
 
-/// A pattern without wildcards as the text it stands for.
-fn unescaped(p: &str) -> String {
-    let mut out = String::with_capacity(p.len());
-    let mut it = p.chars();
-    while let Some(c) = it.next() {
-        match c {
-            '\\' => out.push(it.next().unwrap_or('\\')),
-            c => out.push(c),
-        }
-    }
-    out
-}
-
 impl Opts {
     /// Parameters shared by both query types. `name` — for messages.
     fn parse(name: &str, p: &J) -> EsResult<Opts> {
@@ -327,6 +317,7 @@ impl Opts {
                 false => format!("[{name}] query does not support [{k}]"),
             }));
         }
+        let text = |key: &str| text_param(name, p, key);
         let mut fields: Vec<(String, f32)> = Vec::new();
         let field = |s: &str| -> EsResult<(String, f32)> {
             match s.rsplit_once('^') {
@@ -340,17 +331,30 @@ impl Opts {
             }
         };
         match p.get("fields") {
+            None => {}
             Some(J::Array(a)) => {
+                let mut seen = std::collections::HashSet::new();
                 for f in a {
-                    fields.push(field(f.as_str().ok_or_else(|| {
-                        EsError::parsing(format!("[{name}] [fields] must be strings"))
-                    })?)?);
+                    let s = match f {
+                        J::Null | J::Array(_) | J::Object(_) => {
+                            return Err(EsError::parsing(format!("[{name}] [fields] must be strings")))
+                        }
+                        f => crate::query::json_text(f),
+                    };
+                    let (f, b) = field(&s)?;
+                    // (one named again has the boost that is given last)
+                    if seen.insert(f.clone()) || s.contains('^') {
+                        fields.push((f, b));
+                    }
                 }
+                fields = crate::query::each_once(fields);
             }
-            Some(J::String(s)) => fields.push(field(s)?),
-            _ => {}
+            Some(v @ (J::Null | J::Object(_))) => return Err(unknown_token(name, "fields", v)),
+            Some(_) if simple => return Err(EsError::parsing(format!("[{name}] unsupported field [fields]"))),
+            Some(_) => return Err(EsError::parsing(format!("[{name}] query does not support [fields]"))),
         }
-        if let Some(df) = p.get("default_field").and_then(|x| x.as_str()) {
+        let listed = !fields.is_empty();
+        if let Some(df) = &text("default_field")? {
             if !fields.is_empty() {
                 return Err(EsError::illegal(format!(
                     "[{name}] cannot use [fields] parameter in conjunction with [default_field]"
@@ -364,11 +368,8 @@ impl Opts {
             fields.push(("*".into(), 1.0));
         }
         // (simple_query_string adds up what the fields give)
-        let ty = p
-            .get("type")
-            .and_then(|x| x.as_str())
-            .unwrap_or(if simple { "most_fields" } else { "best_fields" });
-        match ty {
+        let ty = text("type")?.unwrap_or_else(|| (if simple { "most_fields" } else { "best_fields" }).into());
+        match ty.as_str() {
             "best_fields" | "phrase" | "most_fields" => {}
             "cross_fields" | "phrase_prefix" | "bool_prefix" => {
                 return Err(EsError::unsupported(format!("[{name}] type [{ty}]")))
@@ -408,9 +409,9 @@ impl Opts {
                 None => None,
                 Some(v) => Some(crate::multiterm::effort_of(v)?),
             },
-            analyzer: p.get("analyzer").and_then(|x| x.as_str()).map(String::from),
+            analyzer: text("analyzer")?,
             split_synonyms: crate::query::split_synonyms(name, p)?,
-            msm: p.get("minimum_should_match").cloned(),
+            msm: text("minimum_should_match")?.and(p.get("minimum_should_match").cloned()),
             tie_breaker: crate::query::float_option(name, p, "tie_breaker")?,
             most_fields: ty == "most_fields",
             phrase: ty == "phrase",
@@ -420,21 +421,34 @@ impl Opts {
             fuzzy_max_expansions: count("fuzzy_max_expansions", 50)? as usize,
             fuzzy_transpositions: flag("fuzzy_transpositions")?.unwrap_or(true),
             date: Arc::new(
-                crate::datemath::DateOpts::new(None, p.get("time_zone").and_then(|x| x.as_str()))
-                    .map_err(EsError::illegal)?,
+                crate::datemath::DateOpts::new(None, text("time_zone")?.as_deref()).map_err(EsError::illegal)?,
             ),
             boost: crate::query::boost_in(name, p)?,
-            quote_analyzer: p.get("quote_analyzer").and_then(|x| x.as_str()).map(String::from),
-            quote_field_suffix: p.get("quote_field_suffix").and_then(|x| x.as_str()).map(String::from),
+            quote_analyzer: text("quote_analyzer")?,
+            quote_field_suffix: text("quote_field_suffix")?,
             simple,
+            listed,
         })
     }
 }
 
-fn query_text<'a>(name: &str, p: &'a J) -> EsResult<&'a str> {
-    p.get("query")
-        .and_then(|x| x.as_str())
-        .ok_or_else(|| EsError::parsing(format!("[{name}] must be provided with a [query]")))
+fn unknown_token(name: &str, key: &str, v: &J) -> EsError {
+    let token = crate::query::token_name(v);
+    EsError::parsing(format!("[{name}] unknown token [{token}] after [{key}]"))
+}
+
+/// A parameter that is a text; a number and a boolean are what they are written as.
+fn text_param(name: &str, p: &J, key: &str) -> EsResult<Option<String>> {
+    match p.get(key) {
+        None => Ok(None),
+        Some(v @ (J::Null | J::Object(_))) => Err(unknown_token(name, key, v)),
+        Some(J::Array(_)) => Err(EsError::parsing(format!("[{name}] query does not support [{key}]"))),
+        Some(v) => Ok(Some(crate::query::json_text(v))),
+    }
+}
+
+fn query_text(name: &str, p: &J) -> EsResult<String> {
+    text_param(name, p, "query")?.ok_or_else(|| EsError::parsing(format!("[{name}] must be provided with a [query]")))
 }
 
 /// Lucene's `QueryParser.escape`: the text stands for itself, without operators.
@@ -453,18 +467,13 @@ pub(crate) fn escape(text: &str) -> String {
 pub fn parse_query_string(p: &J) -> EsResult<Q> {
     let text = query_text("query_string", p)?;
     let flag = |k: &str| crate::query::bool_option("query_string", p, k);
-    let escaped = (flag("escape")? == Some(true)).then(|| escape(text));
-    let text = escaped.as_deref().unwrap_or(text);
-    let opts = Opts::parse("query_string", p)?;
-    let allow_leading = flag("allow_leading_wildcard")?.unwrap_or(true);
-    let mut parser = Classic {
-        s: text.chars().collect(),
-        at: 0,
-        allow_leading,
-        depth: 0,
-        clauses: 0,
+    let text = match flag("escape")? {
+        Some(true) => escape(&text),
+        _ => text,
     };
-    let fail = |why: String| {
+    let opts = Arc::new(Opts::parse("query_string", p)?);
+    let allow_leading = flag("allow_leading_wildcard")?.unwrap_or(true);
+    let fail = |typ: &str, why: String| {
         let mut e = EsError::new(400, "query_shard_exception", format!("Failed to parse query [{text}]"));
         let cause = |typ: &str, reason: String, inner: Option<serde_json::Value>| {
             let mut m = serde_json::Map::new();
@@ -475,36 +484,34 @@ pub fn parse_query_string(p: &J) -> EsResult<Q> {
             }
             serde_json::Value::Object(m)
         };
-        // Lucene's own wording when its parser rejects the syntax too
-        let c = match crate::qsyntax::check(text) {
-            Some(se) => cause(
-                "parse_exception",
-                format!("Cannot parse '{text}': {}", se.message),
-                Some(cause(se.typ, se.message, None)),
-            ),
-            None => cause("parse_exception", format!("Cannot parse '{text}': {why}"), None),
-        };
+        let c = cause(
+            "parse_exception",
+            format!("Cannot parse '{text}': {why}"),
+            Some(cause(typ, why, None)),
+        );
         e.extra.push(("caused_by".into(), c));
         e
     };
-    let opts = Arc::new(opts);
-    if text.trim().is_empty() {
+    if text.chars().all(crate::qsyntax::is_ws) {
         return Ok(Q::QueryString {
             ast: Arc::new(Node::MatchNone),
             opts,
         });
     }
-    // Lucene's parser decides on the syntax; ours builds the query
-    if crate::qsyntax::check(text).is_some() {
-        return Err(fail(String::new()));
-    }
-    let node = parser.query(None).map_err(&fail)?;
-    if parser.at < parser.s.len() {
-        return Err(fail(format!(
-            "unexpected [{}] at position {}",
-            parser.s[parser.at], parser.at
-        )));
-    }
+    let toks = match crate::qsyntax::read(&text) {
+        Read::Tokens(toks) => toks,
+        Read::Bad(e) => return Err(fail(e.typ, e.message)),
+        Read::Deep => return Err(fail("parse_exception", "too many nested clauses".into())),
+    };
+    let mut parser = Classic {
+        toks,
+        at: 0,
+        allow_leading,
+        compares: !opts.listed,
+        depth: 0,
+        clauses: 0,
+    };
+    let node = parser.query(None).map_err(|why| fail("parse_exception", why))?;
     Ok(Q::QueryString {
         ast: Arc::new(node),
         opts,
@@ -530,7 +537,7 @@ pub fn parse_simple_query_string(p: &J) -> EsResult<Q> {
     opts.fuzziness = Fuzz::AUTO;
     let node = match text.trim() {
         "*" => Node::MatchAll,
-        _ => Simple::of(text, flag::parse(p.get("flags"))?).parse()?,
+        _ => Simple::of(&text, flag::parse(p.get("flags"))?).parse()?,
     };
     Ok(Q::QueryString {
         ast: Arc::new(node),
@@ -564,17 +571,15 @@ pub fn from_url(params: &[(String, String)]) -> Option<J> {
 // ------------------------------------------------------------------ query_string syntax
 
 struct Classic {
-    s: Vec<char>,
+    /// its syntax is valid: what has to follow a token does
+    toks: Vec<Tok>,
     at: usize,
     allow_leading: bool,
+    /// whether `>5` without a field is a comparison, as it is unless several fields are listed
+    compares: bool,
     depth: usize,
     /// clauses read so far, of all levels
     clauses: usize,
-}
-
-/// Characters that end a bare word.
-fn is_special(c: char) -> bool {
-    matches!(c, '(' | ')' | '"' | '^' | '[' | ']' | '{' | '}' | '~' | ':' | '/' | '!') || c.is_whitespace()
 }
 
 /// Words in parentheses are a query of their own, not clauses of the query around them.
@@ -585,42 +590,78 @@ fn grouped(node: Node) -> Node {
     }
 }
 
+/// The text a token stands for: Lucene's `discardEscapeChar`.
+fn unescaped(image: &str) -> Result<String, String> {
+    if !image.contains('\\') {
+        return Ok(image.to_string());
+    }
+    // (two escapes may be the halves of one character)
+    let mut out: Vec<u16> = Vec::with_capacity(image.len());
+    let mut it = image.chars();
+    while let Some(c) = it.next() {
+        let c = match c {
+            '\\' => it.next().ok_or("Term can not end with escape character.")?,
+            c => {
+                out.extend(c.encode_utf16(&mut [0; 2]).iter());
+                continue;
+            }
+        };
+        if c != 'u' {
+            out.extend(c.encode_utf16(&mut [0; 2]).iter());
+            continue;
+        }
+        let mut unit = 0;
+        for _ in 0..4 {
+            let h = it.next().ok_or("Truncated Unicode escape sequence.")?;
+            let digit = (h.to_digit(16)).ok_or_else(|| format!("Non-hex character in Unicode escape sequence: {h}"))?;
+            unit = unit * 16 + digit as u16;
+        }
+        out.push(unit);
+    }
+    Ok(String::from_utf16_lossy(&out))
+}
+
+/// A word with wildcards as the pattern matcher takes it: the only escapes left are those of the characters it knows.
+fn pattern_of(image: &str) -> String {
+    let mut out = String::with_capacity(image.len());
+    let mut it = image.chars();
+    while let Some(c) = it.next() {
+        match c {
+            '\\' => {
+                let Some(e) = it.next() else { break };
+                if matches!(e, '*' | '?' | '\\') {
+                    out.push('\\');
+                }
+                out.push(e);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 impl Classic {
-    fn peek(&self) -> Option<char> {
-        self.s.get(self.at).copied()
+    fn kind(&self, ahead: usize) -> usize {
+        self.toks.get(self.at + ahead).map_or(k::EOF, |t| t.kind)
     }
 
-    fn skip_ws(&mut self) {
-        while self.peek().is_some_and(char::is_whitespace) {
-            self.at += 1;
-        }
+    /// Takes the next token, if it is of the kind: its text.
+    fn eat(&mut self, kind: usize) -> Option<String> {
+        let t = self.toks.get_mut(self.at).filter(|t| t.kind == kind)?;
+        self.at += 1;
+        Some(std::mem::take(&mut t.image))
     }
 
-    fn eat(&mut self, c: char) -> bool {
-        if self.peek() == Some(c) {
-            self.at += 1;
-            true
-        } else {
-            false
-        }
+    fn next(&mut self) -> (usize, String) {
+        let kind = self.kind(0);
+        (kind, self.eat(kind).unwrap_or_default())
     }
 
-    /// A keyword such as AND at the cursor, followed by a boundary.
-    fn word(&mut self, w: &str) -> bool {
-        let n = w.chars().count();
-        let end = self.at + n;
-        if end <= self.s.len()
-            && self.s[self.at..end].iter().copied().eq(w.chars())
-            && self
-                .s
-                .get(end)
-                .is_none_or(|c| c.is_whitespace() || *c == '(' || *c == ')')
-        {
-            self.at = end;
-            true
-        } else {
-            false
-        }
+    /// Whether the next token is a word that stands beside others: one text for the analyzer. A word is a clause of its
+    /// own before a colon, an operator, `^`, `~` and `*`.
+    fn joins(&self) -> bool {
+        let alone = [k::COLON, k::STAR, k::CARAT, k::FUZZY_SLOP, k::AND, k::OR];
+        self.kind(0) == k::TERM && !alone.contains(&self.kind(1))
     }
 
     /// A sequence of clauses up to `)` or the end.
@@ -630,73 +671,26 @@ impl Classic {
             return Err("too many nested clauses".into());
         }
         let mut clauses: Vec<(Conj, Mods, Node)> = Vec::new();
-        // whether the last clause is a bare word that the next bare word may join
-        let mut joinable = false;
-        loop {
-            self.skip_ws();
-            if self.peek().is_none() || self.peek() == Some(')') {
-                break;
-            }
-            let conj = if self.word("AND") || self.two("&&") {
-                Conj::And
-            } else if self.word("OR") || self.two("||") {
-                Conj::Or
-            } else {
-                Conj::None
-            };
-            self.skip_ws();
-            let mods = if self.word("NOT") {
-                Mods::Not
-            } else {
-                match self.peek().filter(|_| !self.lone_sign()) {
-                    Some('+') => {
-                        self.at += 1;
-                        Mods::Req
-                    }
-                    Some('-') | Some('!') => {
-                        self.at += 1;
-                        Mods::Not
-                    }
-                    _ => Mods::None,
-                }
-            };
-            self.skip_ws();
-            if self.peek().is_none() || self.peek() == Some(')') {
-                return Err("an operator or modifier without a clause".into());
-            }
+        while !matches!(self.kind(0), k::EOF | k::RPAREN) {
             let before = self.clauses;
-            let (node, bare) = match self.lone_sign() {
-                true => {
-                    let text = self.s[self.at].to_string();
-                    self.at += 1;
-                    let field = field.cloned();
-                    (self.boost(Node::Text { field, text })?, false)
+            let clause = match self.words(field)? {
+                Some(words) => (Conj::None, Mods::None, words),
+                None => {
+                    let conj = match self.kind(0) {
+                        k::AND => Conj::And,
+                        k::OR => Conj::Or,
+                        _ => Conj::None,
+                    };
+                    self.at += usize::from(conj != Conj::None);
+                    let mods = match self.kind(0) {
+                        k::PLUS => Mods::Req,
+                        k::MINUS | k::NOT => Mods::Not,
+                        _ => Mods::None,
+                    };
+                    self.at += usize::from(mods != Mods::None);
+                    (conj, mods, self.clause(field)?)
                 }
-                false => self.clause(field)?,
             };
-            // Adjacent words with no operator between them are one piece of text for the analyzer
-            // (the classic parser with split_on_whitespace = false).
-            let plain = conj == Conj::None && mods == Mods::None;
-            if bare && plain && joinable {
-                if let (Some((_, _, last)), Node::Text { text: more, field: f1 }) = (clauses.last_mut(), &node) {
-                    match last {
-                        Node::Words { text, field } if field == f1 => {
-                            text.push(' ');
-                            text.push_str(more);
-                            continue;
-                        }
-                        Node::Text { text, field } if field == f1 => {
-                            *last = Node::Words {
-                                field: field.take(),
-                                text: format!("{text} {more}"),
-                            };
-                            continue;
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            joinable = bare && plain;
             // (each becomes a clause at least: more of them than a query may have are not kept until it is made. A
             // group is none of its own, its clauses are counted)
             if self.clauses == before {
@@ -705,7 +699,7 @@ impl Classic {
             if self.clauses > crate::query::limits::MAX_CLAUSE_COUNT {
                 return Err("too many boolean clauses".into());
             }
-            clauses.push((conj, mods, node));
+            clauses.push(clause);
         }
         self.depth -= 1;
         Ok(match clauses.len() {
@@ -715,305 +709,170 @@ impl Classic {
         })
     }
 
-    /// A sign with a space behind it: a word like others, not an operator (`a - b`).
-    fn lone_sign(&self) -> bool {
-        matches!(self.peek(), Some('+' | '-' | '!')) && self.s.get(self.at + 1).is_some_and(|c| c.is_whitespace())
+    /// Two words or more with no operator between them (`MultiTerm`, the parser with split_on_whitespace = false).
+    fn words(&mut self, field: Option<&Arc<str>>) -> Result<Option<Node>, String> {
+        self.at += 1;
+        let more = self.joins();
+        self.at -= 1;
+        if self.kind(0) != k::TERM || !more {
+            return Ok(None);
+        }
+        let mut text = unescaped(&self.next().1)?;
+        while self.joins() {
+            text.push(' ');
+            text.push_str(&unescaped(&self.next().1)?);
+        }
+        let field = field.cloned();
+        Ok(Some(match self.compared(&field, &text) {
+            Some(range) => range,
+            None => Node::Words { field, text },
+        }))
     }
 
-    fn two(&mut self, op: &str) -> bool {
-        let c: Vec<char> = op.chars().collect();
-        if self.s.get(self.at) == Some(&c[0]) && self.s.get(self.at + 1) == Some(&c[1]) {
-            self.at += 2;
-            true
-        } else {
-            false
+    /// `>5`, `>=5`, `<5` and `<=5`.
+    fn compared(&self, field: &Option<Arc<str>>, text: &str) -> Option<Node> {
+        if field.is_none() && !self.compares {
+            return None;
         }
+        let up = text.starts_with('>');
+        let of = text.strip_prefix(['>', '<']).filter(|v| !v.is_empty())?;
+        let (v, inclusive) = match of.strip_prefix('=').filter(|v| !v.is_empty()) {
+            Some(v) => (v, true),
+            None => (of, false),
+        };
+        let bound = Some((v.to_string(), inclusive));
+        let (lo, hi) = if up { (bound, None) } else { (None, bound) };
+        Some(Node::Range {
+            field: field.clone(),
+            lo,
+            hi,
+        })
     }
 
     /// `^2.5` after a clause.
-    fn boost(&mut self, node: Node) -> Result<Node, String> {
-        // (whitespace may come before `^`, as Lucene's token manager skips it)
-        let save = self.at;
-        while self.peek().is_some_and(char::is_whitespace) {
-            self.at += 1;
+    fn boost(&mut self) -> Result<Option<f32>, String> {
+        if self.eat(k::CARAT).is_none() {
+            return Ok(None);
         }
-        if !self.eat('^') {
-            self.at = save;
-            return Ok(node);
-        }
-        let start = self.at;
-        while self.peek().is_some_and(|c| c.is_ascii_digit() || c == '.') {
-            self.at += 1;
-        }
-        let b: f32 = self.s[start..self.at]
-            .iter()
-            .collect::<String>()
-            .parse()
-            .map_err(|_| "a number is expected after [^]".to_string())?;
-        if !b.is_finite() {
-            return Err("the number after [^] is too large".to_string());
-        }
-        Ok(Node::Boost(Box::new(node), b))
+        let number = self.eat(k::NUMBER).and_then(|n| n.parse::<f32>().ok());
+        let b = number.ok_or("a number is expected after [^]")?;
+        crate::query::valid_boost(b, "query").map(Some).map_err(|e| e.reason)
     }
 
-    /// An optional number after `~`: `None` — just `~`.
-    fn tilde(&mut self) -> Option<String> {
-        if !self.eat('~') {
-            return None;
+    /// `~` and what is after it, and the boost, in any order.
+    fn suffix(&mut self) -> Result<(Option<String>, Option<f32>), String> {
+        let mut near = self.eat(k::FUZZY_SLOP);
+        let boost = self.boost()?;
+        if near.is_none() && boost.is_some() {
+            near = self.eat(k::FUZZY_SLOP);
         }
-        let start = self.at;
-        // (all of the word: `~AUTO`, `~0.8`)
-        while self.peek().is_some_and(|c| !is_special(c)) {
-            self.at += 1;
-        }
-        Some(self.s[start..self.at].iter().collect())
+        Ok((near.map(|n| n[1..].to_string()), boost))
     }
 
-    /// Reads a bare word: its text and whether it has an unescaped `*` or `?`. Escapes are removed — except,
-    /// in a word that is a pattern, those of wildcard characters, which the pattern matcher needs.
-    fn bare(&mut self) -> (String, bool) {
-        let (mut plain, mut pattern) = (String::new(), String::new());
-        let mut wild = false;
-        while let Some(c) = self.peek() {
-            if c == '\\' {
+    fn clause(&mut self, field: Option<&Arc<str>>) -> Result<Node, String> {
+        // `field:` holds for the next word or group
+        let named: Option<Arc<str>> = match self.kind(1) {
+            k::COLON => {
+                let name = unescaped(&self.next().1)?;
                 self.at += 1;
-                if let Some(e) = self.peek() {
-                    if e == '*' || e == '?' || e == '\\' {
-                        pattern.push('\\');
-                    }
-                    pattern.push(e);
-                    plain.push(e);
-                    self.at += 1;
-                }
-                continue;
+                Some(name.into())
             }
-            if is_special(c) {
-                break;
-            }
-            wild |= c == '*' || c == '?';
-            pattern.push(c);
-            plain.push(c);
-            self.at += 1;
-        }
-        (if wild { pattern } else { plain }, wild)
-    }
-
-    /// One clause; the flag says whether it is a bare word (which adjacent bare words may join).
-    fn clause(&mut self, field: Option<&Arc<str>>) -> Result<(Node, bool), String> {
-        // `field:` prefix
-        let save = self.at;
-        if !matches!(self.peek(), Some('(' | '"' | '[' | '{' | '/')) {
-            let (name, _) = self.bare();
-            // (Lucene's token manager skips whitespace on both sides of the colon: `message: fox` is a field too)
-            self.skip_ws();
-            if !name.is_empty() && self.eat(':') {
-                let name: Arc<str> = name.into();
-                self.skip_ws();
-                if self.eat('(') {
-                    let inner = grouped(self.query(Some(&name))?);
-                    if !self.eat(')') {
-                        return Err("missing [)]".into());
-                    }
-                    return Ok((self.boost(inner)?, false));
-                }
-                let (n, _) = self.primary(Some(&name))?;
-                return Ok((n, false));
-            }
-            self.at = save;
-        }
-        if self.eat('(') {
+            _ => None,
+        };
+        let field = named.as_ref().or(field);
+        let (node, boost) = if self.eat(k::LPAREN).is_some() {
             let inner = grouped(self.query(field)?);
-            if !self.eat(')') {
-                return Err("missing [)]".into());
-            }
-            return Ok((self.boost(inner)?, false));
-        }
-        self.primary(field)
-    }
-
-    fn range_bound(&mut self) -> Result<Option<String>, String> {
-        self.skip_ws();
-        let from = self.at;
-        let v = if self.eat('"') {
-            let start = self.at;
-            while self.peek().is_some_and(|c| c != '"') {
-                self.at += 1;
-            }
-            let v: String = self.s[start..self.at].iter().collect();
-            if !self.eat('"') {
-                return Err("missing closing quote in a range".into());
-            }
-            v
+            self.eat(k::RPAREN).ok_or("missing [)]")?;
+            (inner, self.boost()?)
         } else {
-            let mut v = String::new();
-            while let Some(c) = self.peek() {
-                if c.is_whitespace() || c == ']' || c == '}' {
-                    break;
-                }
-                if c == '\\' {
-                    self.at += 1;
-                }
-                if let Some(c) = self.peek() {
-                    v.push(c);
-                    self.at += 1;
-                }
-            }
-            v
+            self.term(field.cloned())?
         };
-        if v.is_empty() {
-            return Err("a range bound is expected".into());
-        }
-        Ok((self.s[from..self.at] != ['*']).then_some(v))
+        Ok(match boost {
+            Some(b) => Node::Boost(Box::new(node), b),
+            None => node,
+        })
     }
 
-    fn primary(&mut self, field: Option<&Arc<str>>) -> Result<(Node, bool), String> {
-        let f = field.cloned();
-        let Some(c) = self.peek() else {
-            return Err("unexpected end of the query".into());
-        };
-        if c == '"' {
-            self.at += 1;
-            let mut text = String::new();
-            loop {
-                match self.peek() {
-                    None => return Err("missing closing quote".into()),
-                    Some('"') => break,
-                    Some('\\') => {
-                        self.at += 1;
-                        if let Some(e) = self.peek() {
-                            text.push(e);
-                            self.at += 1;
-                        }
-                    }
-                    Some(c) => {
-                        text.push(c);
-                        self.at += 1;
-                    }
-                }
-            }
-            self.at += 1;
-            let slop = self.tilde().and_then(|n| n.parse::<f32>().ok()).map(|n| n as u32);
-            return Ok((self.boost(Node::Phrase { field: f, text, slop })?, false));
+    /// A bound of a range; `None`: `*`.
+    fn range_bound(&mut self) -> Result<Option<String>, String> {
+        let (kind, image) = self.next();
+        match kind {
+            k::RANGE_GOOP if image == "*" => Ok(None),
+            k::RANGE_QUOTED => unescaped(&image[1..image.len() - 1]).map(Some),
+            _ => unescaped(&image).map(Some),
         }
-        if c == '[' || c == '{' {
-            self.at += 1;
+    }
+
+    fn term(&mut self, field: Option<Arc<str>>) -> Result<(Node, Option<f32>), String> {
+        let (kind, image) = self.next();
+        if matches!(kind, k::RANGEIN_START | k::RANGEEX_START) {
             let lo = self.range_bound()?;
-            self.skip_ws();
-            if !self.word("TO") {
-                return Err("[TO] is expected in a range".into());
-            }
+            self.eat(k::RANGE_TO).ok_or("[TO] is expected in a range")?;
             let hi = self.range_bound()?;
-            self.skip_ws();
-            let close = self
-                .peek()
-                .filter(|c| *c == ']' || *c == '}')
-                .ok_or("a range must end with ] or }")?;
-            self.at += 1;
+            let close = self.next().0;
             let node = Node::Range {
-                field: f,
-                lo: lo.map(|v| (v, c == '[')),
-                hi: hi.map(|v| (v, close == ']')),
+                field,
+                lo: lo.map(|v| (v, kind == k::RANGEIN_START)),
+                hi: hi.map(|v| (v, close == k::RANGEIN_END)),
             };
-            return Ok((self.boost(node)?, false));
+            return Ok((node, self.boost()?));
         }
-        if c == '/' {
-            let len = crate::qsyntax::regexp_len(&self.s[self.at..]);
-            let len = len.ok_or("missing closing [/] of a regular expression")?;
-            // (as it is written: the syntax of regular expressions knows `\\/`)
-            let pattern = self.s[self.at + 1..self.at + len - 1].iter().collect();
-            self.at += len;
-            return Ok((self.boost(Node::Regex { field: f, pattern })?, false));
-        }
-        // `field:>=10`
-        if field.is_some() && (c == '>' || c == '<') {
-            self.at += 1;
-            let inclusive = self.s.get(self.at + 1).is_some_and(|c| !is_special(*c)) && self.eat('=');
-            let (v, _) = self.bare();
-            if v.is_empty() {
-                let text = c.to_string();
-                return Ok((self.boost(Node::Text { field: f, text })?, false));
-            }
-            let bound = Some((v, inclusive));
-            let node = if c == '>' {
-                Node::Range {
-                    field: f,
-                    lo: bound,
-                    hi: None,
-                }
-            } else {
-                Node::Range {
-                    field: f,
-                    lo: None,
-                    hi: bound,
-                }
-            };
-            return Ok((self.boost(node)?, false));
-        }
-        let (text, wild) = self.bare();
-        if text.is_empty() {
-            return Err(format!("unexpected [{c}] at position {}", self.at));
-        }
-        if wild {
-            if !self.allow_leading && text.starts_with(['*', '?']) && text != "*" {
+        let (near, boost) = self.suffix()?;
+        // (a pattern has no use for what is after `~`)
+        let node = match kind {
+            k::QUOTED => Node::Phrase {
+                field,
+                text: unescaped(&image[1..image.len() - 1])?,
+                slop: near.and_then(|n| n.parse::<f32>().ok()).map(|n| n as u32),
+            },
+            k::STAR => match field {
+                Some(name) if &*name != "*" => Node::Exists(name),
+                Some(_) => Node::MatchAll,
+                None => Node::Wildcard { field, pattern: image },
+            },
+            k::PREFIXTERM => Node::Prefix {
+                field,
+                value: unescaped(&image[..image.len() - 1])?,
+            },
+            k::WILDTERM if !self.allow_leading && image.starts_with(['*', '?']) => {
                 return Err("'*' or '?' not allowed as first character in WildcardQuery".into());
             }
-            let node = if text == "*" {
-                match &f {
-                    Some(name) if &**name != "*" => Node::Exists(name.clone()),
-                    Some(_) => Node::MatchAll,
-                    None => Node::Wildcard {
-                        field: None,
-                        pattern: text,
+            k::WILDTERM => Node::Wildcard {
+                field,
+                pattern: pattern_of(&image),
+            },
+            // (as it is written: the syntax of regular expressions knows `\/`)
+            k::REGEXPTERM => Node::Regex {
+                field,
+                pattern: image[1..image.len() - 1].to_string(),
+            },
+            // (a sign with a space behind it is a word like others: `a - b`)
+            k::BAREOPER => Node::Text {
+                field,
+                text: image[..1].to_string(),
+            },
+            _ => {
+                let text = unescaped(&image)?;
+                match near.as_deref() {
+                    None => match self.compared(&field, &text) {
+                        Some(range) => range,
+                        None => Node::Text { field, text },
+                    },
+                    Some(n) => Node::Fuzzy {
+                        field,
+                        term: text,
+                        edits: match n {
+                            "" => None,
+                            n => match crate::query::parse_fuzz(Some(&json!(n))).map_err(|e| e.reason)? {
+                                Fuzz::Fixed(n) => Some(n),
+                                _ => None,
+                            },
+                        },
                     },
                 }
-            } else if text.ends_with('*') && !text.ends_with("\\*") && !text[..text.len() - 1].contains(['*', '?']) {
-                Node::Prefix {
-                    field: f,
-                    // (an escaped character stands for itself: a prefix has no pattern)
-                    value: unescaped(&text[..text.len() - 1]),
-                }
-            } else {
-                Node::Wildcard {
-                    field: f,
-                    pattern: text,
-                }
-            };
-            return Ok((self.boost(node)?, false));
-        }
-        if let Some(n) = self.tilde() {
-            let edits = match n.as_str() {
-                "" => None,
-                n => match crate::query::parse_fuzz(Some(&json!(n))).map_err(|e| e.reason)? {
-                    Fuzz::Fixed(n) => Some(n),
-                    _ => None,
-                },
-            };
-            let node = Node::Fuzzy {
-                field: f,
-                term: text,
-                edits,
-            };
-            return Ok((self.boost(node)?, false));
-        }
-        // (a word before `^`, `AND` or `OR` is a clause of its own, not the last of the words before it)
-        let mut next = self.at;
-        while self.s.get(next).is_some_and(|c| c.is_whitespace()) {
-            next += 1;
-        }
-        let rest = &self.s[next..];
-        let is = |op: &str| {
-            let n = op.chars().count();
-            rest.len() >= n && op.chars().zip(rest).all(|(a, b)| a == *b)
+            }
         };
-        let word = |op: &str| {
-            is(op)
-                && rest
-                    .get(op.len())
-                    .is_none_or(|c| c.is_whitespace() || matches!(c, '(' | ')'))
-        };
-        let alone = is("^") || is("&&") || is("||") || word("AND") || word("OR");
-        let node = self.boost(Node::Text { field: f, text })?;
-        Ok((node, !alone))
+        Ok((node, boost))
     }
 }
 
@@ -1328,6 +1187,11 @@ impl Out {
     }
 }
 
+/// Whether the name is of a field that each document has without a mapping.
+fn of_document(field: &str) -> bool {
+    matches!(field, "_id" | "_index" | "_ignored")
+}
+
 /// What a clause is for one of its fields.
 enum Leaf {
     /// nothing the field could hold
@@ -1376,19 +1240,23 @@ impl<'a> Expander<'a> {
                 }
                 // (named by several patterns: once, with the boosts multiplied)
                 match there.get(f.path.as_str()) {
-                    Some(&i) => out[i].1 *= boost,
+                    Some(&i) => {
+                        out[i].1 *= boost;
+                        crate::query::valid_boost(out[i].1, &f.path)?;
+                    }
                     None => {
                         there.insert(&f.path, out.len());
                         out.push((f, boost));
                     }
                 }
             }
+            Ok::<(), EsError>(())
         };
         match field {
-            Some(f) => add(f, 1.0),
+            Some(f) => add(f, 1.0)?,
             None => {
                 for (f, b) in &self.opts.fields {
-                    add(f, *b);
+                    add(f, *b)?;
                 }
             }
         }
@@ -1439,13 +1307,12 @@ impl<'a> Expander<'a> {
             // nothing is a term of a vector
             FType::DenseVector(_) => false,
             t if t.is_numeric() => {
-                let v = v.trim();
                 // (a lenient query passes over a number the type cannot hold)
                 let held = || {
                     let v = Some(json!(v));
                     crate::query::range_pred(f, &None, &v, &None, &None, &self.opts.date).is_ok()
                 };
-                v.parse::<f64>().is_ok() && (!self.opts.lenient || held())
+                crate::query::is_number(f, v) && (!self.opts.lenient || held())
             }
             _ => true,
         }
@@ -1547,7 +1414,46 @@ impl<'a> Expander<'a> {
         Err(EsError::new(400, "query_shard_exception", why))
     }
 
-    /// A clause for a field of the document itself (`_id`, `_index`), which no mapping has, or for the name
+    /// A clause without a field when fields of the document itself are among the default ones: `None` if none is.
+    fn meta_among(&self, n: &Node) -> EsResult<Option<Out>> {
+        let own: Vec<&(String, f32)> = self.opts.fields.iter().filter(|(f, _)| of_document(f)).collect();
+        if own.is_empty() {
+            return Ok(None);
+        }
+        let mut queries = Vec::new();
+        for (name, boost) in &own {
+            let mut n = n.clone();
+            if let Node::Text { field, .. }
+            | Node::Words { field, .. }
+            | Node::Phrase { field, .. }
+            | Node::Prefix { field, .. }
+            | Node::Wildcard { field, .. }
+            | Node::Regex { field, .. }
+            | Node::Fuzzy { field, .. }
+            | Node::Range { field, .. } = &mut n
+            {
+                *field = Some(name.as_str().into());
+            }
+            if matches!(&n, Node::Wildcard { pattern, .. } if pattern == "*") {
+                n = Node::Exists(name.as_str().into());
+            }
+            queries.extend(self.meta(&n)?.map(|out| Out { boost: *boost, ..out }));
+        }
+        if own.len() < self.opts.fields.len() {
+            queries.extend(self.expand_mapped(n)?);
+        }
+        Ok(Some(match queries.len() {
+            0 => Out::of(Q::MatchNone),
+            1 => queries.swap_remove(0),
+            _ => Out::of(Q::DisMax {
+                queries: queries.into_iter().map(Out::done).collect(),
+                tie: (self.opts.tie_breaker).unwrap_or(f32::from(u8::from(self.opts.most_fields))),
+                boost: 1.0,
+            }),
+        }))
+    }
+
+    /// A clause for a field of the document itself ([`of_document`]), which no mapping has, or for the name
     /// `_exists_`. `None`: none of them.
     fn meta(&self, n: &Node) -> EsResult<Option<Out>> {
         let (Node::Text { field, .. }
@@ -1563,12 +1469,19 @@ impl<'a> Expander<'a> {
                 // (each document has them)
                 Node::Exists(f) if matches!(&**f, "_id" | "_index") => Some(Out::of(Q::MatchAll(1.0))),
                 Node::Exists(f) if &**f == EXISTS => Some(Out::of(Q::MatchNone)),
+                Node::Exists(f) if &**f == "_ignored" => Some(Out::of(Q::Exists {
+                    field: f.to_string(),
+                    boost: 1.0,
+                })),
                 _ => None,
             });
         };
-        let Some(field) = field.as_deref().filter(|f| matches!(*f, "_id" | "_index" | EXISTS)) else {
-            return Ok(None);
+        let Some(field) = field.as_deref() else {
+            return self.meta_among(n);
         };
+        if !of_document(field) && field != EXISTS {
+            return Ok(None);
+        }
         let (kind, text) = match n {
             Node::Text { text, .. } | Node::Words { text, .. } | Node::Phrase { text, .. } if field == EXISTS => {
                 if text.contains('*') {
@@ -1584,6 +1497,15 @@ impl<'a> Expander<'a> {
                 })));
             }
             _ if field == EXISTS => return Ok(Some(Out::of(Q::MatchNone))),
+            Node::Range { lo, hi, .. } if field == "_ignored" => {
+                let mut of = serde_json::Map::new();
+                for (b, names) in [(lo, ["gt", "gte"]), (hi, ["lt", "lte"])] {
+                    if let Some((v, inclusive)) = b {
+                        of.insert(names[usize::from(*inclusive)].into(), json!(v));
+                    }
+                }
+                return Ok(Some(Out::of(crate::query::parse(&json!({"range": {field: of}}))?)));
+            }
             Node::Text { text, .. } | Node::Words { text, .. } | Node::Phrase { text, .. } => ("term", text),
             Node::Prefix { value, .. } => ("prefix", value),
             Node::Wildcard { pattern, .. } => ("wildcard", pattern),
@@ -1812,9 +1734,14 @@ impl<'a> Expander<'a> {
 
     fn expand(&self, n: &Node) -> EsResult<Option<Out>> {
         self.count(1)?;
-        if let Some(out) = self.meta(n)? {
-            return Ok(Some(out));
+        match self.meta(n)? {
+            Some(out) => Ok(Some(out)),
+            None => self.expand_mapped(n),
         }
+    }
+
+    /// What a clause is for the fields of the mapping.
+    fn expand_mapped(&self, n: &Node) -> EsResult<Option<Out>> {
         let o = self.opts;
         Ok(match n {
             // (`*` in named fields: the documents that have one of them)
@@ -1881,10 +1808,13 @@ impl<'a> Expander<'a> {
                     },
                 }))
             }
-            Node::Boost(inner, b) => self.expand(inner)?.map(|x| Out {
-                boost: x.boost * b,
-                ..x
-            }),
+            Node::Boost(inner, b) => match self.expand(inner)? {
+                Some(x) => Some(Out {
+                    boost: crate::query::valid_boost(x.boost * b, "query")?,
+                    ..x
+                }),
+                None => None,
+            },
             Node::Text { field, text } | Node::Words { field, text } if o.phrase => {
                 self.phrase(field, text, None, false)?
             }
@@ -2076,18 +2006,20 @@ mod tests {
     use super::*;
 
     fn qs(text: &str) -> Result<Node, String> {
+        let toks = match crate::qsyntax::read(text) {
+            Read::Tokens(toks) => toks,
+            Read::Bad(e) => return Err(e.message),
+            Read::Deep => return Err("too deep".into()),
+        };
         let mut p = Classic {
-            s: text.chars().collect(),
+            toks,
             at: 0,
             allow_leading: true,
+            compares: true,
             depth: 0,
             clauses: 0,
         };
-        let n = p.query(None)?;
-        if p.at < p.s.len() {
-            return Err("trailing input".into());
-        }
-        Ok(n)
+        p.query(None)
     }
 
     fn t(text: &str) -> Node {
@@ -2358,12 +2290,19 @@ mod tests {
             }
         );
         assert_eq!(qs(r"a\*b").unwrap(), t("a*b"));
-        // an escaped wildcard keeps the word a pattern for the matcher, which understands the escape
+        // an escaped wildcard is a character of a prefix; in a pattern the matcher understands the escape
         assert_eq!(
             qs(r"a\*b*").unwrap(),
+            Node::Prefix {
+                field: None,
+                value: "a*b".into()
+            }
+        );
+        assert_eq!(
+            qs(r"a\*\b?").unwrap(),
             Node::Wildcard {
                 field: None,
-                pattern: r"a\*b*".into()
+                pattern: r"a\*b?".into()
             }
         );
         // (which documents have any of the fields: those are known later)
@@ -2403,6 +2342,115 @@ mod tests {
         assert_eq!(classic(r"a\:b c\-d", false), "<a:b c-d>");
         // a boosted word does not join its neighbours
         assert_eq!(classic("a^2 b", false), "(+a)^2 b");
+    }
+
+    /// The words, operators, suffixes and escapes of a query, as Elasticsearch 9.5.7 reads them.
+    #[test]
+    fn tokens_are_those_of_lucene() {
+        for (text, same) in [
+            ("fox ~1", "fox~1"),
+            ("fox^2~1", "fox~1^2"),
+            ("fox^2 ~1", "fox~1^2"),
+            ("fo*~1", "fo*"),
+            ("f?x ~ ^3", "f?x^3"),
+            ("/fo./^2~1", "/fo./^2"),
+            (r#""quick fox" ~1"#, r#""quick fox"~1"#),
+            (r#""quick fox"^2~1"#, r#""quick fox"~1^2"#),
+            (r#""a" AND"b""#, r#""a" AND "b""#),
+            (r#"a NOT"b""#, r#"a NOT "b""#),
+            ("a OR[b TO c]", "a OR [b TO c]"),
+            ("a AND/b/", "a AND /b/"),
+            // (the longest token is taken)
+            ("a &&b", r"a \&\&b"),
+            ("a AND+b", "a AND\\+b"),
+            ("a\u{a0}b", "a\\\u{a0}b"),
+            ("a\u{b}b", "a\\\u{b}b"),
+            ("a\u{3000}b", "a b"),
+            (r"\u0041", "A"),
+            (r#""\u0041""#, r#""A""#),
+            (r"\uD83D\uDE00", "😀"),
+            (r"k\u003a:x", r"k\::x"),
+            (r"[\u0041 TO b]", "[A TO b]"),
+            (r#"[a\"b TO c]"#, r#"["a\"b" TO "c"]"#),
+            (">=10", "[10 TO *]"),
+            ("<10^3", "[* TO 10}^3"),
+            ("> 5", r#"{" 5" TO *]"#),
+            (">5 6 7", r#"{"5 6 7" TO *]"#),
+            ("k:>a b", "k:{a TO *] b"),
+            (r"k:\>5", "k:{5 TO *]"),
+            (r"k:>=\=5", "k:[=5 TO *]"),
+            ("(a) - b", r#"(a) "-" b"#),
+        ] {
+            let (a, b) = (qs(text).unwrap(), qs(same).unwrap());
+            // (`-` is a word there and a phrase here)
+            let shown = |n: Node| format!("{n:?}").replace("Phrase", "Text").replace(", slop: None", "");
+            assert_eq!(shown(a), shown(b), "{text}");
+        }
+        assert_eq!(qs(">").unwrap(), t(">"));
+        assert_eq!(classic(">5", false), ">5");
+        for (bad, why) in [
+            (r"\u41", "Truncated Unicode escape sequence."),
+            (r"\u00zz", "Non-hex character in Unicode escape sequence: z"),
+            (r#"t:["a b\" TO c]"#, "Term can not end with escape character."),
+            (r"[a\ TO b]", "Term can not end with escape character."),
+        ] {
+            assert_eq!(qs(bad).unwrap_err(), why, "{bad}");
+        }
+        // (a word before `*` is a clause of its own, as one before an operator)
+        for (text, clauses) in [
+            ("a b *", 3),
+            ("a b (c)", 2),
+            ("a b c*", 2),
+            ("- a b", 2),
+            ("a b - c d", 3),
+        ] {
+            assert!(
+                matches!(qs(text).unwrap(), Node::Group(all) if all.len() == clauses),
+                "{text}"
+            );
+        }
+    }
+
+    /// A parameter of another type is refused; a boost that two make is a number.
+    #[test]
+    fn parameters_are_of_their_types() {
+        let of = |more: J| {
+            let mut body = json!({"query": "fox"});
+            body.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            body
+        };
+        let why = |more: J| parse_query_string(&of(more)).err().map(|e| e.reason);
+        for key in [
+            "default_field",
+            "analyzer",
+            "quote_analyzer",
+            "quote_field_suffix",
+            "type",
+            "time_zone",
+        ] {
+            let no = format!("[query_string] query does not support [{key}]");
+            assert_eq!(why(json!({key: ["t"]})), Some(no), "{key}");
+            let no = format!("[query_string] unknown token [VALUE_NULL] after [{key}]");
+            assert_eq!(why(json!({key: null})), Some(no), "{key}");
+        }
+        for v in [json!(5), json!("t"), json!({})] {
+            assert!(
+                why(json!({"fields": v})).is_some() && parse_simple_query_string(&of(json!({"fields": v}))).is_err()
+            );
+        }
+        assert!(why(json!({"time_zone": 3})).is_some());
+        assert_eq!(why(json!({"query": 2024, "default_field": 5})), None);
+        assert!(parse_simple_query_string(&json!({"query": true})).is_ok());
+        assert!(why(json!({"query": null})).is_some() && why(json!({"query": ["a"]})).is_some());
+
+        let boosted = |fields: J| made("", json!({"query": "a", "fields": fields}));
+        assert_eq!(boosted(json!(["t^2", "t^3"])), "(+a)^3");
+        assert_eq!(boosted(json!(["t^3", "t"])), "(+a)^3");
+        assert_eq!(boosted(json!(["t^2", "t*^3"])), "((+a)^6 | (+title:a)^3)");
+        let infinite = "boost must be a positive float, got Infinity";
+        assert_eq!(boosted(json!(["t^1e30", "t*^1e30"])), infinite);
+        let big = format!("1{}", "0".repeat(30));
+        assert_eq!(classic(&format!("((a^0 b)^{big})^{big}"), false), infinite);
     }
 
     #[test]

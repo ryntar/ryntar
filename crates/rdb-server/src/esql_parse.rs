@@ -48,9 +48,10 @@ enum Mode {
     Expr,
 }
 
-pub(super) fn lex(src: &str) -> EsResult<Vec<Lx>> {
-    if src.len() > MAX_TEXT {
-        let n = src.chars().count();
+/// The words of a part of `src`; their places, and those of errors, are in the whole of it.
+pub(super) fn lex(src: &str, part: std::ops::Range<usize>) -> EsResult<Vec<Lx>> {
+    if part.len() > MAX_TEXT {
+        let n = src[part.clone()].chars().count();
         if n > MAX_TEXT {
             return Err(EsError::new(
                 400,
@@ -59,13 +60,14 @@ pub(super) fn lex(src: &str) -> EsResult<Vec<Lx>> {
             ));
         }
     }
+    let src = &src[..part.end];
     let b = src.as_bytes();
     let bad = |at: usize, what: &str| parsing(src, at, format!("token recognition error at: '{what}'"));
     let mut out: Vec<Lx> = Vec::new();
     let mut mode = Mode::Command;
     // the modes the parentheses opened in
     let mut outer: Vec<Mode> = Vec::new();
-    let mut i = 0;
+    let mut i = part.start;
     while i < b.len() {
         let c = b[i];
         if matches!(c, b' ' | b'\t' | b'\r' | b'\n') {
@@ -405,7 +407,8 @@ pub(super) enum Cmd {
     From(Vec<String>, Vec<Named>),
     Row(Vec<Field>),
     /// the rows of these queries, one after another: views together with others and with indices
-    Union(Vec<(Vec<Cmd>, Vec<Src>)>),
+    /// (with a number of its own, which its copies share)
+    Union(u64, Vec<(Vec<Cmd>, Vec<Src>)>),
     ShowInfo,
     /// what a query wants to know of the documents of a view: null where the view does not tell
     Absent(Vec<Named>),
@@ -741,12 +744,7 @@ impl<'a> Parser<'a> {
     }
 
     fn between(src: &'a str, part: std::ops::Range<usize>, params: &'a Params) -> EsResult<Parser<'a>> {
-        let from = part.start;
-        let mut toks = lex(&src[part])?;
-        for l in &mut toks {
-            l.at += from;
-            l.end += from;
-        }
+        let toks = lex(src, part)?;
         Ok(Parser {
             src,
             toks,
@@ -812,7 +810,10 @@ impl<'a> Parser<'a> {
     fn unexpected(&self, expecting: &str) -> EsError {
         let l = self.peek();
         let text = tok_text(self.src, l);
-        let what = if matches!(l.t, Tok::End) {
+        let what = if matches!(l.t, Tok::End) && self.src[l.at..].starts_with(';') {
+            // (a setting ends there, not the text)
+            "';'".to_string()
+        } else if matches!(l.t, Tok::End) {
             "<EOF>".to_string()
         } else {
             format!("'{text}'")
@@ -992,7 +993,8 @@ impl<'a> Parser<'a> {
                 if word == "inlinestats" {
                     let (line, col) = line_col(self.src, l.at);
                     self.deprecated.push(format!(
-                        "Line {line}:{col}: INLINESTATS is deprecated, use INLINE STATS instead"
+                        "Line {line}:{}: INLINESTATS is deprecated, use INLINE STATS instead",
+                        col.0
                     ));
                 }
                 if self.is_kw("by") {
@@ -1378,13 +1380,20 @@ impl<'a> Parser<'a> {
     }
 
     /// One more operator in a chain (`a + b + c`): every one makes the tree a level taller, and chains in
-    /// parentheses one in another add up. Counted for the whole of an expression.
+    /// parentheses one in another add up. `chained` is how tall the tree of what was read last is, above what it is in.
     fn chain(&mut self) -> EsResult<()> {
         self.chained += 1;
         if self.chained > MAX_CHAINED {
             return Err(self.too_deep(MAX_CHAINED));
         }
         Ok(())
+    }
+    /// Reads something beside what was read last, both of them in what was `base` tall: the taller one counts.
+    fn beside<T>(&mut self, base: usize, read: impl FnOnce(&mut Self) -> EsResult<T>) -> EsResult<T> {
+        let so_far = std::mem::replace(&mut self.chained, base);
+        let r = read(self)?;
+        self.chained = self.chained.max(so_far);
+        Ok(r)
     }
     fn too_deep(&self, limit: usize) -> EsError {
         parsing(
@@ -1398,21 +1407,21 @@ impl<'a> Parser<'a> {
         if self.depth == 0 {
             self.chained = 0;
         }
-        let at = self.peek().at;
+        let (at, base) = (self.peek().at, self.chained);
         let mut l = self.and()?;
         while self.eat_kw("or") {
+            let r = self.beside(base, Self::and)?;
             self.chain()?;
-            let r = self.and()?;
             l = self.node(Ast::Bin("or", Box::new(l), Box::new(r)), at);
         }
         Ok(l)
     }
     fn and(&mut self) -> EsResult<Node> {
-        let at = self.peek().at;
+        let (at, base) = (self.peek().at, self.chained);
         let mut l = self.not()?;
         while self.eat_kw("and") {
+            let r = self.beside(base, Self::not)?;
             self.chain()?;
-            let r = self.not()?;
             l = self.node(Ast::Bin("and", Box::new(l), Box::new(r)), at);
         }
         Ok(l)
@@ -1439,14 +1448,14 @@ impl<'a> Parser<'a> {
         self.cmp()
     }
     fn cmp(&mut self) -> EsResult<Node> {
-        let at = self.peek().at;
+        let (at, base) = (self.peek().at, self.chained);
         let mut l = self.add()?;
         if self.is_sym(":") {
             return self.sought(l, at, false);
         }
         for op in ["==", "!=", "<=", ">=", "<", ">"] {
             if self.eat_sym(op) {
-                let r = self.add()?;
+                let r = self.beside(base, Self::add)?;
                 l = self.node(Ast::Bin(op, Box::new(l), Box::new(r)), at);
                 break;
             }
@@ -1473,9 +1482,9 @@ impl<'a> Parser<'a> {
             if !column && (self.is_kw("from") || self.is_kw("row") || self.is_kw("ts")) {
                 return Err(unsupported("a subquery in IN is not supported by this server"));
             }
-            let mut list = vec![self.expr()?];
+            let mut list = vec![self.beside(base, Self::expr)?];
             while self.eat_sym(",") {
-                list.push(self.expr()?);
+                list.push(self.beside(base, Self::expr)?);
             }
             self.expect_sym(")")?;
             self.node(Ast::In(Box::new(l), list), at)
@@ -1577,7 +1586,7 @@ impl<'a> Parser<'a> {
         }
     }
     fn add(&mut self) -> EsResult<Node> {
-        let at = self.peek().at;
+        let (at, base) = (self.peek().at, self.chained);
         let mut l = self.mul()?;
         loop {
             let op = if self.eat_sym("+") {
@@ -1587,14 +1596,14 @@ impl<'a> Parser<'a> {
             } else {
                 break;
             };
+            let r = self.beside(base, Self::mul)?;
             self.chain()?;
-            let r = self.mul()?;
             l = self.node(Ast::Bin(op, Box::new(l), Box::new(r)), at);
         }
         Ok(l)
     }
     fn mul(&mut self) -> EsResult<Node> {
-        let at = self.peek().at;
+        let (at, base) = (self.peek().at, self.chained);
         let mut l = self.unary()?;
         loop {
             let op = if self.eat_sym("*") {
@@ -1606,8 +1615,8 @@ impl<'a> Parser<'a> {
             } else {
                 break;
             };
+            let r = self.beside(base, Self::unary)?;
             self.chain()?;
-            let r = self.unary()?;
             l = self.node(Ast::Bin(op, Box::new(l), Box::new(r)), at);
         }
         Ok(l)
@@ -1707,6 +1716,7 @@ impl<'a> Parser<'a> {
 
     /// `[1, 2]`, `["a", "b"]`, `[true, false]`, after the bracket.
     fn list(&mut self) -> EsResult<Ast> {
+        let at = self.peek().at;
         let mut all: Vec<(V, Ty)> = Vec::new();
         loop {
             let ast = match self.peek().t.clone() {
@@ -1744,14 +1754,20 @@ impl<'a> Parser<'a> {
             .find(|t| all.iter().any(|v| v.1 == *t))
             .or(all.first().map(|v| v.1))
             .unwrap_or(Ty::Null);
-        let values = all
-            .into_iter()
-            .map(|(v, _)| match (ty, v) {
+        let one = |(v, _): (V, Ty)| {
+            Ok(match (ty, v) {
                 (Ty::Double, v) => V::D(v.f64().unwrap_or(f64::NAN)),
-                (Ty::UnsignedLong, V::I(i)) => V::U(i as u64),
+                (Ty::UnsignedLong, V::I(i)) => V::U(u64::try_from(i).map_err(|_| {
+                    parsing(
+                        self.src,
+                        at,
+                        format!("Number [{i}] is out of the range of [unsigned_long]"),
+                    )
+                })?),
                 (_, v) => v,
             })
-            .collect();
+        };
+        let values = all.into_iter().map(one).collect::<EsResult<Vec<V>>>()?;
         Ok(Ast::Val(V::many(values), ty))
     }
 
@@ -1818,7 +1834,7 @@ impl<'a> Parser<'a> {
 
     /// The arguments of a call, after the parenthesis.
     fn arguments(&mut self) -> EsResult<Vec<Node>> {
-        let mut args = Vec::new();
+        let (mut args, base) = (Vec::new(), self.chained);
         if self.is_sym("*") {
             let a = self.next();
             args.push(Node {
@@ -1832,7 +1848,7 @@ impl<'a> Parser<'a> {
                     args.push(self.options()?);
                     break;
                 }
-                args.push(self.expr()?);
+                args.push(self.beside(base, Self::expr)?);
                 if !self.eat_sym(",") {
                     break;
                 }
@@ -1861,7 +1877,18 @@ impl<'a> Parser<'a> {
             self.expect_sym(":")?;
             let v = match self.is_sym("{") {
                 true => self.options()?,
-                false => self.primary()?,
+                false => {
+                    let v = self.primary()?;
+                    if matches!(v.ast, Ast::Col(_) | Ast::Call(..) | Ast::Star) {
+                        let text = &self.src[v.at..v.end];
+                        return Err(parsing(
+                            self.src,
+                            v.at,
+                            format!("no viable alternative at input '{text}'"),
+                        ));
+                    }
+                    v
+                }
             };
             if name.trim().is_empty() {
                 return Err(parsing(

@@ -1,11 +1,11 @@
 //! The source of `FROM` on the clause executor (plan stage 10), a child module of `esql.rs`.
 //!
-//! The legacy source scrolls over a search and parses every hit's `_source`. This one reads the same rows in the
-//! same order straight from the shards: segments in order, rows in order, the shards' rows merged by
-//! (shard-local doc, shard) as a `_doc` scroll returns them. Values come from the columns, which hold exactly
-//! what `_source` parses to for the fields it takes (see [`prepare`]); the pushed filter is compiled with
-//! `exec::compile` and read window by window, so a `LIMIT` stops after the first windows. Every row still goes
-//! through the steps (`Exec`): the result is the legacy one by construction.
+//! The other source, `esql_rows.rs`, reads the rows of a search from doc values, and from `_source` where a field has
+//! none. This one reads the same rows in the same order straight from the shards: segments in order, rows in order,
+//! the shards' rows merged by (shard-local doc, shard) as a `_doc` scroll returns them. Values come from the columns,
+//! which hold exactly what `_source` parses to for the fields it takes (see [`prepare`]); the pushed filter is compiled
+//! with `exec::compile` and read window by window, so a `LIMIT` stops after the first windows. Every row still goes
+//! through the steps (`Exec`): the result is that of the other source by construction.
 //!
 //! Where the steps before the first blocking one are fully understood, the rows are not built at all:
 //! - **exact conditions** ([`Exact`]): a `WHERE` conjunct that is a spatial relation of a `geo_point` field and a
@@ -20,8 +20,8 @@
 //!   walk of the geo index, ties included, go through the steps in row order (the sort is stable, so the rows
 //!   that can reach the page are exactly those).
 //!
-//! Anything else (other field types, multi-valued points, request filters, aliases, wildcards) stays on the
-//! legacy source: `prepare` says no and `esql.rs` scrolls.
+//! Anything else (other field types, multi-valued points, request filters, aliases, wildcards) is read by the other
+//! source: `prepare` says no. (`esql.rs` scrolls over a search only while a node of the cluster is too old for it.)
 
 use super::{geohash_value, quantized, shaped, AggKind, Exec, Fun, Plan, Rel, Shape, Step, Ty, Warnings, E, V};
 use crate::api::Server;
@@ -68,7 +68,7 @@ pub(super) struct Out {
 }
 
 /// Whether the native executor runs: always in a server (the `RYNTAR_ESQL_LEGACY` switch is gone, plan task
-/// 13.2; what `prepare` does not take still scrolls); a test may force the legacy source ([`with_legacy`]).
+/// 13.2; what `prepare` does not take is read by `esql_rows.rs`); a test may force the legacy source ([`with_legacy`]).
 pub(super) fn enabled() -> bool {
     #[cfg(test)]
     if let Some(v) = LEGACY.with(|l| l.get()) {
@@ -346,7 +346,7 @@ fn exact_of(e: &E, geo: &[bool], names: &[String]) -> Option<Vec<Exact>> {
             };
             let shape = match lit {
                 V::Null => return Some(vec![Exact::Never]),
-                V::Shape(s) if !matches!(**s, Shape::Point(..)) => (**s).clone(),
+                V::Shape(s) if !matches!(**s, Shape::Point(..)) => &**s,
                 _ => return None,
             };
             // the clause of what `push` sends for the relation (none for `contains`, `within` the other way)
@@ -363,7 +363,7 @@ fn exact_of(e: &E, geo: &[bool], names: &[String]) -> Option<Vec<Exact>> {
                 None
             };
             let geo_of = |mode: Mode| {
-                let shape = match shape {
+                let shape = match *shape {
                     Shape::BBox(minx, maxx, maxy, miny) => GeoShape::Box {
                         top: maxy,
                         left: minx,
@@ -387,7 +387,7 @@ fn exact_of(e: &E, geo: &[bool], names: &[String]) -> Option<Vec<Exact>> {
             return Some(match (rel, field_first) {
                 (Rel::Intersects, _) | (Rel::Within, true) | (Rel::Contains, false) => geo_of(Mode::Any),
                 (Rel::Disjoint, _) => geo_of(Mode::NotAny),
-                (Rel::Contains, true) | (Rel::Within, false) if never_contained(&shape) => vec![Exact::Never],
+                (Rel::Contains, true) | (Rel::Within, false) if never_contained(shape) => vec![Exact::Never],
                 _ => return None,
             });
         }
@@ -1332,9 +1332,15 @@ impl Ord for Node {
     }
 }
 
-/// The live rows of the index within the region's bounds whose distance is at most the `k`-th smallest
-/// among them (ties included): (distance, row).
-fn nearest(vx: &ValueIndex, reg: &DistRegion, k: usize, deletes: Option<&RoaringBitmap>) -> Vec<(f64, u32)> {
+/// The `k` nearest live rows of the index within the region's bounds: (distance, row). Of rows at one distance the first
+/// ones, or with `ties` also all that are as far as the last of them.
+fn nearest(
+    vx: &ValueIndex,
+    reg: &DistRegion,
+    k: usize,
+    deletes: Option<&RoaringBitmap>,
+    ties: bool,
+) -> Vec<(f64, u32)> {
     use std::collections::BinaryHeap;
     let mut heap = BinaryHeap::new();
     heap.push(Node {
@@ -1344,7 +1350,7 @@ fn nearest(vx: &ValueIndex, reg: &DistRegion, k: usize, deletes: Option<&Roaring
         before: 0,
         n: vx.count(None, None),
     });
-    let mut best: BinaryHeap<OrdF64> = BinaryHeap::new();
+    let mut best: BinaryHeap<(OrdF64, u32)> = BinaryHeap::new();
     let mut kth = f64::INFINITY;
     let mut out: Vec<(f64, u32)> = Vec::new();
     while let Some(nd) = heap.pop() {
@@ -1361,6 +1367,7 @@ fn nearest(vx: &ValueIndex, reg: &DistRegion, k: usize, deletes: Option<&Roaring
         }
         if nd.n <= gix::SCAN || nd.level >= 64 {
             vx.for_each(lo, hi, |key, row| {
+                crate::util::paced(1);
                 if deletes.is_some_and(|d| d.contains(row)) {
                     return;
                 }
@@ -1369,13 +1376,16 @@ fn nearest(vx: &ValueIndex, reg: &DistRegion, k: usize, deletes: Option<&Roaring
                 if !reg.ok(d) || d > kth {
                     return;
                 }
-                out.push((d, row));
-                best.push(OrdF64(d));
+                if ties {
+                    crate::memgov::grow(&out, 1, "esql");
+                    out.push((d, row));
+                }
+                best.push((OrdF64(d), row));
                 if best.len() > k {
                     best.pop();
                 }
                 if best.len() == k {
-                    kth = best.peek().map_or(f64::INFINITY, |x| x.0);
+                    kth = best.peek().map_or(f64::INFINITY, |x| x.0 .0);
                 }
             });
         } else {
@@ -1402,6 +1412,9 @@ fn nearest(vx: &ValueIndex, reg: &DistRegion, k: usize, deletes: Option<&Roaring
                 }
             }
         }
+    }
+    if !ties {
+        return best.into_iter().map(|(d, row)| (d.0, row)).collect();
     }
     out.retain(|(d, _)| *d <= kth);
     out
@@ -1477,6 +1490,8 @@ fn nearest_sort(src: &Src, p: &Plan, an: &Analysis, ex: &mut Exec) -> EsResult<O
         }));
     }
     let key = &key;
+    // (only another key tells those at one distance apart)
+    let ties = keys.len() > 1;
     let parts = per_segment(src, |sh, _, st| -> EsResult<Option<Vec<(f64, u32)>>> {
         let Some(col) = sh.cols[key.field] else {
             return Ok(Some(Vec::new()));
@@ -1484,7 +1499,13 @@ fn nearest_sort(src: &Src, p: &Plan, an: &Analysis, ex: &mut Exec) -> EsResult<O
         let Some(vx) = gix::open(&st.seg, col)? else {
             return Ok(None);
         };
-        Ok(Some(nearest(&vx, &DistRegion::new(key), k, st.deletes.as_deref())))
+        Ok(Some(nearest(
+            &vx,
+            &DistRegion::new(key),
+            k,
+            st.deletes.as_deref(),
+            ties,
+        )))
     })?;
     // (distance, doc, shard, segment, row)
     let mut cands: Vec<(f64, u64, usize, usize, u32)> = Vec::new();
@@ -1492,6 +1513,9 @@ fn nearest_sort(src: &Src, p: &Plan, an: &Analysis, ex: &mut Exec) -> EsResult<O
         for (j, c) in segs.into_iter().enumerate() {
             let Some(c) = c else { return Ok(None) };
             let base = src.shards[si].bases[j];
+            for _ in &c {
+                crate::memgov::made(std::mem::size_of::<(f64, u64, usize, usize, u32)>(), "esql");
+            }
             cands.extend(c.into_iter().map(|(d, r)| (d, base + r as u64, si, j, r)));
         }
     }
@@ -1499,7 +1523,10 @@ fn nearest_sort(src: &Src, p: &Plan, an: &Analysis, ex: &mut Exec) -> EsResult<O
         // rows without a point (a null distance) would fill the page
         return Ok(None);
     }
-    cands.sort_by(|x, y| x.0.total_cmp(&y.0));
+    cands.sort_by(|x, y| x.0.total_cmp(&y.0).then((x.1, x.2).cmp(&(y.1, y.2))));
+    if !ties {
+        cands.truncate(k);
+    }
     if cands.len() > k {
         let kth = cands[k - 1].0;
         cands.retain(|c| c.0 <= kth);
@@ -1507,9 +1534,17 @@ fn nearest_sort(src: &Src, p: &Plan, an: &Analysis, ex: &mut Exec) -> EsResult<O
     cands.sort_by_key(|c| (c.1, c.2));
     let mut documents = 0u64;
     let mut values = 0u64;
+    // (the rows of a shard come segment by segment)
+    let mut open: Vec<Option<(usize, Vec<Option<Block>>)>> = src.shards.iter().map(|_| None).collect();
     for (_, _, si, j, r) in cands {
-        let sh = &src.shards[si];
-        let row = row_values(src, sh, &sh.snap.segs[j], r, &mut values)?;
+        let blocks = match &mut open[si] {
+            Some((of, blocks)) if *of == j => blocks,
+            other => {
+                let sh = &src.shards[si];
+                &mut other.insert((j, Block::all(sh, &sh.snap.segs[j])?)).1
+            }
+        };
+        let row = row_values(blocks, r, &mut values)?;
         documents += 1;
         ex.push(row);
     }
@@ -1521,23 +1556,15 @@ fn nearest_sort(src: &Src, p: &Plan, an: &Analysis, ex: &mut Exec) -> EsResult<O
 }
 
 /// The source row of a segment row: every field's value from its columns.
-fn row_values(src: &Src, sh: &Shard, st: &SegState, r: u32, values: &mut u64) -> EsResult<Vec<V>> {
-    let mut row = Vec::with_capacity(src.geo.len());
-    for c in sh.cols.iter() {
-        let v = match c {
-            Some(col) => match (Col::open(&st.seg, *col)?, Col::open(&st.seg, col + 1)?) {
-                (Some(a), Some(b)) => match (a.cursor().f64(r)?, b.cursor().f64(r)?) {
-                    (Some(la), Some(lo)) => V::P(la, lo),
-                    _ => V::Null,
-                },
-                _ => V::Null,
-            },
-            None => V::Null,
+fn row_values(cols: &mut [Option<Block>], r: u32, values: &mut u64) -> EsResult<Vec<V>> {
+    let mut row = Vec::with_capacity(cols.len());
+    for c in cols {
+        let point = match c {
+            Some(b) => b.point(r)?,
+            None => None,
         };
-        if !v.is_null() {
-            *values += 1;
-        }
-        row.push(v);
+        *values += u64::from(point.is_some());
+        row.push(point.map_or(V::Null, |(la, lo)| V::P(la, lo)));
     }
     Ok(row)
 }
@@ -1589,6 +1616,26 @@ struct Block {
 }
 
 impl Block {
+    /// Those of every field of the source in a segment; `None`: it has no points there.
+    fn all(sh: &Shard, st: &SegState) -> EsResult<Vec<Option<Block>>> {
+        let open = |c: &Option<u32>| {
+            let Some(c) = c else { return Ok(None) };
+            let (Some(lat), Some(lon)) = (Col::open(&st.seg, *c)?, Col::open(&st.seg, c + 1)?) else {
+                return Ok(None);
+            };
+            Ok(Some(Block {
+                lat,
+                lon,
+                at: usize::MAX,
+                la: Vec::new(),
+                lo: Vec::new(),
+                va: Vec::new(),
+                vo: Vec::new(),
+            }))
+        };
+        sh.cols.iter().map(open).collect()
+    }
+
     fn point(&mut self, r: u32) -> EsResult<Option<(f64, f64)>> {
         let br = self.lat.block_rows();
         let b = r as usize / br;
@@ -1651,27 +1698,7 @@ impl<'a> ShardRows<'a> {
                     FIRST_WINDOW
                 };
                 self.tested = 0;
-                self.cols = self
-                    .sh
-                    .cols
-                    .iter()
-                    .map(|c| match c {
-                        Some(c) => match (Col::open(&st.seg, *c), Col::open(&st.seg, c + 1)) {
-                            (Ok(Some(lat)), Ok(Some(lon))) => Ok(Some(Block {
-                                lat,
-                                lon,
-                                at: usize::MAX,
-                                la: Vec::new(),
-                                lo: Vec::new(),
-                                va: Vec::new(),
-                                vo: Vec::new(),
-                            })),
-                            (Err(e), _) | (_, Err(e)) => Err(e),
-                            _ => Ok(None),
-                        },
-                        None => Ok(None),
-                    })
-                    .collect::<EsResult<_>>()?;
+                self.cols = Block::all(self.sh, st)?;
                 if let Some(xs) = self.exacts {
                     self.leaves = xs
                         .iter()
@@ -1790,21 +1817,7 @@ impl<'a> ShardRows<'a> {
     /// The next row's values.
     fn pop(&mut self, values: &mut u64) -> EsResult<Vec<V>> {
         let r = self.buf.pop_front().unwrap_or(0);
-        let mut row = Vec::with_capacity(self.cols.len());
-        for c in self.cols.iter_mut() {
-            let v = match c {
-                Some(b) => match b.point(r)? {
-                    Some((la, lo)) => V::P(la, lo),
-                    None => V::Null,
-                },
-                None => V::Null,
-            };
-            if !v.is_null() {
-                *values += 1;
-            }
-            row.push(v);
-        }
-        Ok(row)
+        row_values(&mut self.cols, r, values)
     }
 }
 
@@ -1821,20 +1834,22 @@ fn stream(
         .map(|sh| ShardRows::new(src, sh, upfront, exacts))
         .collect();
     let (mut documents, mut values) = (0u64, 0u64);
+    // the next row of each shard, the first of them on top
+    let mut next = std::collections::BinaryHeap::with_capacity(shards.len());
+    for (i, s) in shards.iter_mut().enumerate() {
+        next.extend(s.peek()?.map(|doc| std::cmp::Reverse((doc, i))));
+    }
     while !ex.done {
-        let mut best: Option<(u64, usize)> = None;
-        for (i, s) in shards.iter_mut().enumerate() {
-            if let Some(doc) = s.peek()? {
-                if best.is_none_or(|(d, _)| doc < d) {
-                    best = Some((doc, i));
-                }
-            }
-        }
-        let Some((_, i)) = best else { break };
-        crate::util::paced(shards.len());
+        let Some(std::cmp::Reverse((_, i))) = next.pop() else {
+            break;
+        };
+        crate::util::paced(1);
         let row = shards[i].pop(&mut values)?;
         documents += 1;
         ex.push(row);
+        if !ex.done {
+            next.extend(shards[i].peek()?.map(|doc| std::cmp::Reverse((doc, i))));
+        }
     }
     Ok(Out {
         documents,

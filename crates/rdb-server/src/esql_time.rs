@@ -176,9 +176,9 @@ impl Unit {
     fn local_floor(self, local: i64) -> i64 {
         let day = local.div_euclid(DAY);
         match self {
-            Unit::Day => day * DAY,
+            Unit::Day => day.wrapping_mul(DAY),
             // (1970-01-01 was a Thursday)
-            Unit::Week => (day - (day + 3).rem_euclid(7)) * DAY,
+            Unit::Week => (day - (day + 3).rem_euclid(7)).wrapping_mul(DAY),
             Unit::Months(n) => {
                 let (y, m, _, _) = civil_of(local);
                 let at = ((y - 1) * 12 + m - 1).div_euclid(n) * n;
@@ -188,7 +188,7 @@ impl Unit {
                 let (y, _, _, _) = civil_of(local);
                 civil_ms((y - 1).div_euclid(n) * n + 1, 1, 1)
             }
-            Unit::Fixed(by) => local.div_euclid(by) * by,
+            Unit::Fixed(by) => local.div_euclid(by).wrapping_mul(by),
         }
     }
 
@@ -578,19 +578,13 @@ pub(super) fn difference(p: usize, from: i128, to: i128, zone: &Zone) -> Result<
 fn between(p: usize, from: i128, to: i128, zone: &Zone) -> i128 {
     let ms = |n: i128| n.div_euclid(1_000_000) as i64;
     let time = |unit: i128| (to - from) / unit;
-    // whole months between the two, as java.time counts them
     let months = || {
-        let (a, b) = (zone.to_local(ms(from)), zone.to_local(ms(to)));
-        let ((y1, m1, d1, r1), (y2, m2, d2, r2)) = (civil_of(a), civil_of(b));
-        let whole = (y2 * 12 + m2) - (y1 * 12 + m1);
-        let past = (d2, r2, to.rem_euclid(1_000_000)).cmp(&(d1, r1, from.rem_euclid(1_000_000)));
-        if whole > 0 && past == std::cmp::Ordering::Less {
-            whole - 1
-        } else if whole < 0 && past == std::cmp::Ordering::Greater {
-            whole + 1
-        } else {
-            whole
-        }
+        let of = |n: i128| {
+            let local = zone.to_local(ms(n));
+            let rest = i128::from(local.rem_euclid(DAY)) * 1_000_000 + n.rem_euclid(1_000_000);
+            (local.div_euclid(DAY), rest)
+        };
+        crate::datemath::months_between(of(from), of(to))
     };
     // whole days on the clock of the zone
     let days = || {

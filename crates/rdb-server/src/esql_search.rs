@@ -630,7 +630,7 @@ fn indexed<'c>(n: &Node, ty: Ty, cols: &'c [Col]) -> Option<&'c Indexed> {
 /// Commands before one, by the words messages have for them.
 pub(super) fn word(cmd: &Cmd) -> &'static str {
     match cmd {
-        Cmd::From(..) | Cmd::Union(_) | Cmd::Absent(_) => "FROM",
+        Cmd::From(..) | Cmd::Union(..) | Cmd::Absent(_) => "FROM",
         Cmd::Row(_) => "ROW",
         Cmd::ShowInfo => "SHOW",
         Cmd::Where(_) => "WHERE",
@@ -841,33 +841,67 @@ pub(super) fn asked(e: &E) -> bool {
     matches!(e, E::Asked(..)) || e.parts().into_iter().any(asked)
 }
 
-/// Conditions compared with `true` and `false`, or denied twice, are themselves.
+/// Conditions compared with `true` and `false`, or denied twice, are themselves, where they ask the index something.
 pub(super) fn simplified(e: E) -> E {
-    if !asked(&e) {
-        return e;
-    }
-    let not = |e: E, at: Src| match e {
-        E::Not(x, _) => *x,
-        e => E::Not(Box::new(e), at),
-    };
-    match e {
-        E::And(a, b) => E::And(Box::new(simplified(*a)), Box::new(simplified(*b))),
-        E::Or(a, b) => E::Or(Box::new(simplified(*a)), Box::new(simplified(*b))),
-        E::Not(x, at) => not(simplified(*x), at),
-        E::Cmp(op @ ("==" | "!="), a, b, at) => match (*a, *b) {
-            (x, E::Lit(V::B(is))) | (E::Lit(V::B(is)), x) => match (op == "==") == is {
-                true => simplified(x),
-                false => not(simplified(x), at),
+    // (and whether it asks: to look for that at every level takes the square of the depth)
+    fn of(e: E) -> (E, bool) {
+        let not = |e: E, at: Src| match e {
+            E::Not(x, _) => *x,
+            e => E::Not(Box::new(e), at),
+        };
+        let both = |a: E, b: E| {
+            let ((a, x), (b, y)) = (of(a), of(b));
+            (Box::new(a), Box::new(b), x || y)
+        };
+        crate::util::paced(1);
+        match e {
+            E::And(a, b) => {
+                let (a, b, asks) = both(*a, *b);
+                (E::And(a, b), asks)
+            }
+            E::Or(a, b) => {
+                let (a, b, asks) = both(*a, *b);
+                (E::Or(a, b), asks)
+            }
+            E::Not(x, at) => match of(*x) {
+                (x, true) => (not(x, at), true),
+                (x, false) => (E::Not(Box::new(x), at), false),
             },
-            (a, b) => E::Cmp(op, Box::new(a), Box::new(b), at),
-        },
-        E::In(x, all, at) => match &all[..] {
-            [E::Lit(V::B(true))] => simplified(*x),
-            [E::Lit(V::B(false))] => not(simplified(*x), at),
-            _ => E::In(x, all, at),
-        },
-        e => e,
+            E::Cmp(op @ ("==" | "!="), a, b, at) => match (*a, *b) {
+                (x, E::Lit(V::B(is))) => match of(x) {
+                    (x, false) => (E::Cmp(op, Box::new(x), Box::new(E::Lit(V::B(is))), at), false),
+                    (x, true) if (op == "==") == is => (x, true),
+                    (x, true) => (not(x, at), true),
+                },
+                (E::Lit(V::B(is)), x) => match of(x) {
+                    (x, false) => (E::Cmp(op, Box::new(E::Lit(V::B(is))), Box::new(x), at), false),
+                    (x, true) if (op == "==") == is => (x, true),
+                    (x, true) => (not(x, at), true),
+                },
+                (a, b) => {
+                    let asks = asked(&a) || asked(&b);
+                    (E::Cmp(op, Box::new(a), Box::new(b), at), asks)
+                }
+            },
+            E::In(x, all, at) => match all[..] {
+                [E::Lit(V::B(is))] => match of(*x) {
+                    (x, false) => (E::In(Box::new(x), all, at), false),
+                    (x, true) if is => (x, true),
+                    (x, true) => (not(x, at), true),
+                },
+                _ => {
+                    crate::util::paced(all.len() / 8);
+                    let asks = asked(&x) || all.iter().any(asked);
+                    (E::In(x, all, at), asks)
+                }
+            },
+            e => {
+                let asks = asked(&e);
+                (e, asks)
+            }
+        }
     }
+    of(e).0
 }
 
 /// The parts of a chain of `AND` (or of `OR`).
@@ -977,17 +1011,20 @@ pub(super) fn scored(e: &E) -> Vec<E> {
     let of = |and| {
         let mut all = Vec::new();
         chain(e, and, &mut all);
+        crate::util::paced(all.len());
         let all: Vec<E> = all.into_iter().flat_map(scored).collect();
-        sum(all, true)
+        // (nothing in it has a score)
+        (!all.is_empty()).then(|| sum(all, true))
     };
     match e {
         E::Asked(..) => given(e),
-        _ if !asked(e) => vec![],
-        E::Or(..) => vec![of(false)],
-        E::And(..) => vec![E::Case(
-            vec![quiet(e.clone()), of(true), E::Lit(V::D(0.0))],
-            Src { at: 0, end: 0 },
-        )],
+        E::Or(..) => of(false).into_iter().collect(),
+        E::And(..) => {
+            let of = of(true).map(|all| vec![quiet(e.clone()), all, E::Lit(V::D(0.0))]);
+            of.map(|each| E::Case(each, Src { at: 0, end: 0 }))
+                .into_iter()
+                .collect()
+        }
         _ => vec![],
     }
 }

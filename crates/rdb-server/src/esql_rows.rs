@@ -466,6 +466,7 @@ impl Reader {
                     false => From::Same(V::D(0.0)),
                 },
                 "_index" if i >= asked.metas => From::Same(V::S(index.name.clone())),
+                "_index_mode" if i >= asked.metas => From::Same(super::mode_of(&index)),
                 _ if i >= asked.metas => From::Told,
                 // (of several types a value has that of its index)
                 _ if asked.own[i] => match mapping.get(name).map(|f| Ty::of_mapping(f.type_name())) {

@@ -48,6 +48,12 @@ pub(crate) fn name_taken(meta: &crate::index::MetaDocs, name: &str) -> EsResult<
     }
 }
 
+fn full() -> EsError {
+    EsError::illegal(format!(
+        "cannot add view, the maximum number of views is reached: {MOST}"
+    ))
+}
+
 /// Keeps a view, unless something else has its name by now: what that is.
 fn keep(srv: &Server, name: &str, query: &str) -> EsResult<Option<String>> {
     let body = json!({ "query": query });
@@ -57,7 +63,14 @@ fn keep(srv: &Server, name: &str, query: &str) -> EsResult<Option<String>> {
         let mut c = json!({"op": "meta_put", "section": SECTION, "name": name, "body": body});
         // (the masters look at the names)
         c["unique"] = true.into();
+        // (and count them, if they know how)
+        if n.masters_know(6) {
+            c["most"] = MOST.into();
+        }
         let r = n.propose_sync(c)?;
+        if r["error"] == "full" {
+            return Err(full());
+        }
         return Ok(r["what"].as_str().map(String::from));
     }
     let mut cat = srv.cat_mut();
@@ -67,6 +80,9 @@ fn keep(srv: &Server, name: &str, query: &str) -> EsResult<Option<String>> {
         () if crate::datastream::is_in(&cat.meta, name) => "data stream",
         () => {
             let of = cat.meta.entry(SECTION.to_string()).or_default();
+            if of.len() >= MOST && !of.contains_key(name) {
+                return Err(full());
+            }
             of.insert(name.to_string(), Arc::new(body));
             cat.put();
             return Ok(None);
@@ -76,27 +92,46 @@ fn keep(srv: &Server, name: &str, query: &str) -> EsResult<Option<String>> {
 }
 
 /// The query with the views its first command names put before it: the texts one after another, and the commands.
-pub(super) fn expand(srv: &Server, text: &str, cmds: Vec<Cmd>, spans: Vec<Src>) -> EsResult<Expanded> {
+/// `deprecated`: what is told of words in them that are no longer to be used.
+pub(super) fn expand(
+    srv: &Server,
+    text: &str,
+    cmds: Vec<Cmd>,
+    spans: Vec<Src>,
+    deprecated: &mut Vec<String>,
+) -> EsResult<Expanded> {
     let mut text = text.to_string();
     if !srv.with_meta(SECTION, |m| m.is_some_and(|m| !m.is_empty())) {
         return Ok((text, cmds, spans));
     }
-    let (cmds, spans) = opened(srv, &mut text, cmds, spans, &mut Vec::new(), &mut 0)?;
+    let mut open = Open {
+        seen: Vec::new(),
+        count: 0,
+        deprecated,
+    };
+    let (cmds, spans) = opened(srv, &mut text, cmds, spans, &mut open)?;
     Ok((text, cmds, spans))
 }
 
 pub(super) type Expanded = (String, Vec<Cmd>, Vec<Src>);
 
-/// `seen`: the views these commands are of, from the outermost one on. `count`: the views opened so far.
+/// What is known while views are opened.
+struct Open<'a> {
+    /// the views these commands are of, from the outermost one on
+    seen: Vec<String>,
+    /// the views opened so far
+    count: usize,
+    deprecated: &'a mut Vec<String>,
+}
+
 fn opened(
     srv: &Server,
     text: &mut String,
     mut cmds: Vec<Cmd>,
     mut spans: Vec<Src>,
-    seen: &mut Vec<String>,
-    count: &mut usize,
+    open: &mut Open,
 ) -> EsResult<(Vec<Cmd>, Vec<Src>)> {
-    let begun = seen.len();
+    let begun = open.seen.len();
     while let Some(Cmd::From(names, metas)) = cmds.first() {
         let Some((mut views, others)) = named(srv, names)? else {
             break;
@@ -109,26 +144,26 @@ fn opened(
             }
             for v in views {
                 let one = vec![Cmd::From(vec![v], metas.clone())];
-                arms.push(opened(srv, text, one, vec![spans[0]], seen, count)?);
+                arms.push(opened(srv, text, one, vec![spans[0]], open)?);
             }
-            cmds[0] = Cmd::Union(arms);
+            cmds[0] = Cmd::Union(next_same(), arms);
             break;
         }
         let Some(name) = views.pop() else { break };
-        let chain = || seen.join(" -> ");
-        if seen.contains(&name) {
+        let chain = || open.seen.join(" -> ");
+        if open.seen.contains(&name) {
             return Err(refused(format!("circular view reference '{name}': {}", chain())));
         }
         let Some(query) = query_of(srv, &name) else { break };
-        *count += 1;
-        if *count > MOST {
+        open.count += 1;
+        if open.count > MOST {
             return Err(refused(format!("The query has more than {MOST} views in it")));
         }
-        seen.push(name.clone());
-        if seen.len() > DEEPEST {
+        open.seen.push(name.clone());
+        if open.seen.len() > DEEPEST {
             return Err(refused(format!(
                 "The maximum allowed view depth of {DEEPEST} has been exceeded: {}",
-                seen.join(" -> ")
+                open.seen.join(" -> ")
             )));
         }
         let metas = metas.clone();
@@ -139,6 +174,11 @@ fn opened(
         let params = Params::default();
         let mut parser = Parser::after(text, from, &params)?;
         let mut all = parser.query()?;
+        for told in std::mem::take(&mut parser.deprecated) {
+            if !open.deprecated.contains(&told) {
+                open.deprecated.push(told);
+            }
+        }
         let mut places = std::mem::take(&mut parser.spans);
         // (what the view does not tell of its documents is not known after it)
         if !metas.is_empty() {
@@ -149,7 +189,7 @@ fn opened(
         places.extend(spans.drain(1..));
         (cmds, spans) = (all, places);
     }
-    seen.truncate(begun);
+    open.seen.truncate(begun);
     Ok((cmds, spans))
 }
 
@@ -304,9 +344,7 @@ pub(crate) fn route(srv: &Server, req: &Request, name: Option<&str>) -> EsResult
             }
             let all = srv.meta(SECTION);
             if !all.contains_key(name) && all.len() >= MOST {
-                return Err(EsError::illegal(format!(
-                    "cannot add view, the maximum number of views is reached: {MOST}"
-                )));
+                return Err(full());
             }
             let other = {
                 let cat = srv.cat();

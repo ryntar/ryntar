@@ -78,6 +78,53 @@ pub fn point_in_box(lat: f64, lon: f64, top: f64, left: f64, bottom: f64, right:
     }
 }
 
+/// The west and the east of points of which those with a longitude from 0 on are within `pos` and the others within
+/// `neg` (infinite: there are none). `wrap`: over the date line, if they are closer together there.
+pub fn narrowest(pos: (f64, f64), neg: (f64, f64), wrap: bool) -> (f64, f64) {
+    if pos.0.is_infinite() {
+        neg
+    } else if neg.0.is_infinite() {
+        pos
+    } else if wrap && (pos.1 - neg.0) > (180.0 - pos.0) + (neg.1 + 180.0) {
+        (pos.0, neg.1)
+    } else {
+        (neg.0, pos.1)
+    }
+}
+
+/// The narrowest box around points.
+#[derive(Clone, Copy, Debug)]
+pub struct Extent {
+    lat: (f64, f64),
+    pos: (f64, f64),
+    neg: (f64, f64),
+}
+
+impl Default for Extent {
+    fn default() -> Extent {
+        const NONE: (f64, f64) = (f64::INFINITY, f64::NEG_INFINITY);
+        Extent {
+            lat: NONE,
+            pos: NONE,
+            neg: NONE,
+        }
+    }
+}
+
+impl Extent {
+    pub fn add(&mut self, lat: f64, lon: f64) {
+        let wider = |of: &mut (f64, f64), x: f64| *of = (of.0.min(x), of.1.max(x));
+        wider(&mut self.lat, lat);
+        wider(if lon >= 0.0 { &mut self.pos } else { &mut self.neg }, lon);
+    }
+
+    /// South, north, west and east; `None`: it is around nothing.
+    pub fn sides(&self) -> Option<(f64, f64, f64, f64)> {
+        let (west, east) = narrowest(self.pos, self.neg, true);
+        (self.lat.0 <= self.lat.1).then_some((self.lat.0, self.lat.1, west, east))
+    }
+}
+
 pub fn bbox(polys: &[Rings]) -> (f64, f64, f64, f64) {
     let (mut a, mut b, mut c, mut d) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
     for p in polys {

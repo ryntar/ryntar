@@ -312,6 +312,18 @@ impl Cond {
 /// here alone: Elasticsearch puts a script in its place.
 pub const FILTER: &str = "_eql_condition";
 
+thread_local!(static OWN: std::cell::RefCell<bool> = const { std::cell::RefCell::new(false) });
+
+/// Runs `f`, in which [`FILTER`] is a query: a search of this server, not of a client.
+pub(crate) fn own<T>(f: impl FnOnce() -> T) -> T {
+    let _own = crate::util::lend(&OWN, true);
+    f()
+}
+
+pub(crate) fn is_own() -> bool {
+    OWN.with_borrow(|o| *o)
+}
+
 /// See [`FILTER`].
 #[derive(Clone, Debug)]
 pub struct Filter(Ex);
@@ -1457,12 +1469,8 @@ pub fn in_time(srv: &Server, target: &str, body: &J) -> EsResult<J> {
 
 /// The hits of a search.
 fn hits(srv: &Server, target: &str, req: &J) -> EsResult<J> {
-    crate::join::whole(srv.dispatch(
-        "POST",
-        &format!("/{}/_search", crate::util::url_encode(target)),
-        vec![],
-        req,
-    )?)
+    let path = format!("/{}/_search", crate::util::url_encode(target));
+    crate::join::whole(own(|| srv.dispatch("POST", &path, vec![], req))?)
 }
 
 /// A hit as an event is given.
@@ -1482,22 +1490,36 @@ pub fn search(srv: &Server, target: &str, body: &J) -> EsResult<J> {
             _ => return Err(EsError::unsupported(format!("_eql/search [{k}]"))),
         }
     }
-    let text = obj.get("query").and_then(|q| q.as_str()).ok_or_else(|| {
-        EsError::new(
-            400,
-            "action_request_validation_exception",
-            "Validation Failed: 1: query is null or empty;",
-        )
-    })?;
-    let size = obj.get("size").and_then(|s| s.as_u64()).unwrap_or(10) as usize;
-    let ts = obj
-        .get("timestamp_field")
-        .and_then(|s| s.as_str())
-        .unwrap_or("@timestamp");
-    let cat_field = obj
-        .get("event_category_field")
-        .and_then(|s| s.as_str())
-        .unwrap_or("event.category");
+    const NAME: &str = "eql/search";
+    let invalid = |why: &str| {
+        let why = format!("Validation Failed: 1: {why};");
+        EsError::new(400, "action_request_validation_exception", why)
+    };
+    let word = |key: &str, or: Option<&'static str>, what: &str| match obj.get(key) {
+        None => or
+            .map(String::from)
+            .ok_or_else(|| invalid(&format!("{what} is null or empty"))),
+        Some(J::String(s)) if s.is_empty() => Err(invalid(&format!("{what} is null or empty"))),
+        Some(J::String(s)) => Ok(s.clone()),
+        Some(v) => Err(crate::query::no_such_kind(NAME, key, v, "a text")),
+    };
+    let number = |key: &str, or: i32| match obj.get(key) {
+        None | Some(J::Number(_) | J::String(_)) => {
+            crate::query::int_option(NAME, body, key, or).map_err(|e| crate::query::bad_option(NAME, key, e))
+        }
+        Some(v) => Err(crate::query::no_such_kind(NAME, key, v, "numeric")),
+    };
+    let text = &word("query", None, "query")?;
+    let ts = &word("timestamp_field", Some("@timestamp"), "@timestamp field")?;
+    let cat_field = &word("event_category_field", Some("event.category"), "event category field")?;
+    let size = number("size", 10)?;
+    let size = usize::try_from(size).map_err(|_| invalid("size must be greater than or equal to 0"))?;
+    if number("fetch_size", 1_000)? <= 1 {
+        return Err(invalid("fetch size must be greater than 1"));
+    }
+    if let Some(f) = obj.get("filter").filter(|f| !f.is_object()) {
+        return Err(crate::query::no_such_kind(NAME, "filter", f, "an object"));
+    }
 
     let fields = fields_of(srv, target)?;
     if text.len() > crate::sql::MAX_QUERY_BYTES {
@@ -1732,8 +1754,10 @@ fn sequence(
     }
     for (q, _) in &all {
         crate::memgov::check_search("<eql>")?;
-        let mut filter = vec![q.clone()];
+        // (an event without a time is before and after none)
+        let mut filter = vec![q.clone(), json!({"exists": {"field": ts}})];
         filter.extend(obj.get("filter").cloned());
+        let _window = crate::join::wide();
         let req = json!({
             "size": MAX_STAGE_EVENTS,
             "query": {"bool": {"filter": filter}},
