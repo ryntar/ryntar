@@ -58,7 +58,7 @@ pub(crate) fn server(dir: &Path) -> Arc<Server> {
     server_with(dir, 256 << 20)
 }
 
-fn call(s: &Server, method: &str, path_q: &str, body: J) -> (u16, J) {
+pub(crate) fn call(s: &Server, method: &str, path_q: &str, body: J) -> (u16, J) {
     let (path, q) = path_q.split_once('?').unwrap_or((path_q, ""));
     let query = q
         .split('&')
@@ -91,7 +91,7 @@ pub(crate) fn good(s: &Server, method: &str, path_q: &str, body: J) -> J {
 }
 
 #[track_caller]
-fn bad(s: &Server, method: &str, path_q: &str, body: J) -> (u16, String, String) {
+pub(crate) fn bad(s: &Server, method: &str, path_q: &str, body: J) -> (u16, String, String) {
     let (st, v) = call(s, method, path_q, body);
     assert!(st >= 400, "{method} {path_q}: {st} {v}");
     (
@@ -572,7 +572,6 @@ fn snapshot_api_on_a_single_node() {
         ("POST", "/_snapshot/r/_verify_integrity"),
         ("PUT", "/_snapshot/r/one/_clone/two"),
         ("POST", "/_snapshot/r/one/_mount"),
-        ("GET", "/_slm/policy"),
     ] {
         assert!(bad(&s, m, p, J::Null).2.contains("not supported by this server"), "{p}");
     }

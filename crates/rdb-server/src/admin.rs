@@ -634,7 +634,7 @@ pub fn cluster_settings_get(srv: &Server, req: &Request) -> EsResult<Response> {
     };
     let mut out = json!({"persistent": section("persistent"), "transient": section("transient")});
     if req.flag("include_defaults") {
-        let defaults = json!({
+        let mut defaults = json!({
             "search.max_buckets": crate::query::limits::MAX_BUCKETS.to_string(),
             "search.default_search_timeout": "-1",
             "indices.query.bool.max_clause_count": crate::query::limits::MAX_CLAUSE_COUNT.to_string(),
@@ -642,6 +642,9 @@ pub fn cluster_settings_get(srv: &Server, req: &Request) -> EsResult<Response> {
             "action.destructive_requires_name": crate::util::destructive_requires_name().to_string(),
             "cluster.name": srv.conf.cluster_name
         });
+        for (k, v) in crate::slmrun::SETTINGS {
+            defaults[k] = json!(v);
+        }
         out["defaults"] = if req.flag("flat_settings") {
             defaults
         } else {
@@ -805,6 +808,9 @@ fn check_cluster_setting(section: &str, key: &str, value: &str, cluster: bool) -
                 "Failed to parse value [{value}] for setting [{key}]"
             ))),
         };
+    }
+    if let Some(checked) = crate::slmrun::check_setting(key, value) {
+        return checked;
     }
     let effective = match key {
         "action.destructive_requires_name" => crate::util::destructive_requires_name().to_string(),

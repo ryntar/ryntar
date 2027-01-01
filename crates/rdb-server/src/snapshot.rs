@@ -288,6 +288,8 @@ pub struct State {
     pub(crate) kv_seen: Mutex<HashMap<String, Instant>>,
     /// raised when the server stops: what is being copied is given up
     pub(crate) stop: OnceLock<Arc<AtomicBool>>,
+    /// the retention of the lifecycle policies goes on
+    pub(crate) retaining: AtomicBool,
     /// threads of [`in_background`]
     threads: AtomicUsize,
 }
@@ -868,7 +870,7 @@ pub fn route(srv: &Server, req: &Request, parts: &[&str]) -> Option<EsResult<Res
         ("POST", ["_snapshot", repo, snap, "_restore"]) => crate::snaprestore::restore(srv, req, repo, snap),
         (_, ["_snapshot", _, _, "_mount"]) => Err(EsError::unsupported("searchable snapshots (_mount)")),
         (_, ["_snapshot", _, _, "_clone", _]) => Err(EsError::unsupported("cloning of snapshots (_clone)")),
-        (_, ["_slm", ..]) => Err(EsError::unsupported("snapshot lifecycle management (_slm)")),
+        (_, ["_slm", ..]) => return crate::slm::route(srv, req, parts),
         _ => return None,
     })
 }
@@ -2197,14 +2199,38 @@ impl Drop for Registered<'_> {
 /// Snapshots a node makes at once: each has threads and holds on to the segments of its moment.
 const MOST_RUNNING: usize = 100;
 
+/// What a snapshot that a policy makes has in its description, beside what its request gives: by it, and by nothing a
+/// request can say, the retention of the policy knows its own snapshots ([`made_by_policies`]).
+pub(crate) struct ByPolicy<'a> {
+    pub policy: &'a str,
+    /// [`crate::slmrun::owner`]
+    pub owner: &'a str,
+    /// the id of the snapshot, which is known before it is begun
+    pub uuid: &'a str,
+}
+
 fn create(srv: &Server, req: &Request, rname: &str, snap: &str) -> EsResult<Response> {
     let wait = param_bool(req, "wait_for_completion", false)?;
-    let b = body_json(req)?;
+    match make(srv, &body_json(req)?, rname, snap, wait, None)? {
+        Some(done) => ok(json!({"snapshot": render(&done, None, &View::default())?})),
+        None => ok(json!({"accepted": true})),
+    }
+}
+
+/// Makes a snapshot as the body `b` of a request says; its description, if it is waited for (`wait`).
+pub(crate) fn make(
+    srv: &Server,
+    b: &J,
+    rname: &str,
+    snap: &str,
+    wait: bool,
+    by: Option<&ByPolicy>,
+) -> EsResult<Option<J>> {
     if !matches!(b, J::Null | J::Object(_)) {
         return Err(EsError::illegal("the request body must be an object"));
     }
-    let partial = body_bool(&b, "partial", false)?;
-    let global = body_bool(&b, "include_global_state", true)?;
+    let partial = body_bool(b, "partial", false)?;
+    let global = body_bool(b, "include_global_state", true)?;
     if !matches!(b["metadata"], J::Null | J::Object(_)) {
         return Err(EsError::illegal("malformed metadata, should be an object"));
     }
@@ -2241,15 +2267,15 @@ fn create(srv: &Server, req: &Request, rname: &str, snap: &str) -> EsResult<Resp
         Some(Err(_)) => return in_use(false),
         None => {}
     }
-    check_feature_states(&b)?;
+    check_feature_states(b)?;
     let running = locked(&srv.snaps.running).len();
     if running >= MOST_RUNNING {
         let why = format!("Cannot start another operation, already running [{running}] operations and the current limit for concurrent snapshot operations is set to [{MOST_RUNNING}]");
         return Err(concurrent(rname, snap, &why));
     }
-    let (list, streams) = resolve_indices(srv, &b)?;
+    let (list, streams) = resolve_indices(srv, b)?;
 
-    let uuid = util::uuid();
+    let uuid = by.map_or_else(util::uuid, |by| by.uuid.to_string());
     let start = util::now_ms() as u64;
     let names: Vec<&String> = list.iter().map(|i| &i.name).collect();
     let mut doc = json!({
@@ -2263,6 +2289,9 @@ fn create(srv: &Server, req: &Request, rname: &str, snap: &str) -> EsResult<Resp
     });
     if !b["metadata"].is_null() {
         doc["metadata"] = b["metadata"].clone();
+    }
+    if let Some(by) = by {
+        doc["slm"] = json!({"policy": by.policy, "owner": by.owner});
     }
     // claim the name: from here on nobody else can create it, or delete a file this snapshot uses. (Until the description
     // is written all of it may be ended: the claim, the registration and the pins are given back)
@@ -2362,7 +2391,7 @@ fn create(srv: &Server, req: &Request, rname: &str, snap: &str) -> EsResult<Resp
         after(srv, rname, &st, &def, res.is_ok());
         let done = res?;
         crate::memgov::commit();
-        return ok(json!({"snapshot": render(&done, None, &View::default())?}));
+        return Ok(Some(done));
     }
     crate::memgov::commit();
     reg.moved = true;
@@ -2401,7 +2430,7 @@ fn create(srv: &Server, req: &Request, rname: &str, snap: &str) -> EsResult<Resp
         drop(Registered { srv, run, moved: false });
         return Err(e);
     }
-    ok(json!({"accepted": true}))
+    Ok(None)
 }
 
 /// What a snapshot took at its moment: the copies of the shards and the keys of the kv module.
@@ -2631,6 +2660,101 @@ fn clear_away(srv: &Server, rname: &str, st: &Store, def: &J, created: bool) {
     if collect {
         collect_now(srv, rname, st);
     }
+}
+
+// ------------------------------------------------------------------ for the lifecycle policies
+
+/// A finished snapshot that a policy made.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Made {
+    pub name: String,
+    pub uuid: String,
+    pub policy: String,
+    pub start: i64,
+    /// whole, with every shard
+    pub success: bool,
+}
+
+/// The snapshots in a repository that policies of this cluster (`owner`) made, from the oldest to the newest. Only what
+/// the server itself wrote into the description counts: a snapshot somebody made with the name of a policy in its
+/// `metadata`, and one of another cluster that has the same repository, is none of them.
+pub(crate) fn made_by_policies(srv: &Server, rname: &str, owner: &str) -> EsResult<Vec<Made>> {
+    let (st, _) = open(srv, rname)?;
+    let mut all = repo::read_docs(&*st, |doc| made_by(&doc.head, owner))?;
+    all.sort_by(|a, b| (a.start, &a.name).cmp(&(b.start, &b.name)));
+    Ok(all)
+}
+
+fn made_by(v: &J, owner: &str) -> Option<Made> {
+    let text = |v: &J| v.as_str().filter(|s| !s.is_empty()).map(String::from);
+    let policy = text(&v["slm"]["policy"])?;
+    let own = !owner.is_empty() && v["slm"]["owner"] == owner && v["metadata"]["policy"] == policy.as_str();
+    if !own || in_progress(v) {
+        return None;
+    }
+    Some(Made {
+        name: text(&v["snapshot"])?,
+        uuid: text(&v["uuid"])?,
+        policy,
+        start: v["start_time_in_millis"].as_i64()?,
+        success: v["state"] == "SUCCESS",
+    })
+}
+
+/// Deletes these very snapshots, and tells which of them are gone. One that is being restored stays.
+pub(crate) fn remove(srv: &Server, rname: &str, snaps: &[&Made]) -> EsResult<HashSet<String>> {
+    let (st, def) = open(srv, rname)?;
+    check_writable(rname, &def)?;
+    let list: Vec<(String, Option<String>)> = snaps.iter().map(|m| (m.name.clone(), Some(m.uuid.clone()))).collect();
+    let stays = |_: &[&str]| being_restored(srv, rname, &st);
+    if repo::delete_snapshots(&st, rname, &list, &identity(srv), &stays)?.skipped {
+        locked(&srv.snaps.uncollected).insert(rname.into());
+    }
+    let mut gone = HashSet::new();
+    for m in snaps {
+        if !matches!(repo::read_doc(&*st, &m.name)?, Some(Ok(d)) if d.head["uuid"] == m.uuid.as_str()) {
+            gone.insert(m.uuid.clone());
+        }
+    }
+    Ok(gone)
+}
+
+/// What became of a snapshot.
+pub(crate) enum Fate {
+    /// it is being made still, as far as can be seen
+    Made,
+    /// its description
+    Done(J),
+    Nothing,
+}
+
+pub(crate) fn fate(srv: &Server, rname: &str, snap: &str, uuid: &str) -> EsResult<Fate> {
+    if !repos(srv).contains_key(rname) {
+        return Ok(Fate::Nothing);
+    }
+    Ok(match repo::read_doc(&*open(srv, rname)?.0, snap)? {
+        Some(Ok(d)) if d.head["uuid"] == uuid && !in_progress(&d.head) => Fate::Done(d.head),
+        Some(Ok(d)) if d.head["uuid"] == uuid && !is_stale(&d.head) => Fate::Made,
+        _ => Fate::Nothing,
+    })
+}
+
+/// Whether a whole snapshot holds this very index.
+pub(crate) fn holds(srv: &Server, rname: &str, snap: &str, uuid: &str, i: &Index) -> EsResult<bool> {
+    let doc = repo::read_doc(&*open(srv, rname)?.0, snap)?;
+    let Some(Ok(doc)) = doc.filter(|d| matches!(d, Ok(d) if d.head["uuid"] == uuid && d.head["state"] == "SUCCESS"))
+    else {
+        return Ok(false);
+    };
+    let same = doc.indices().any(|(name, of)| {
+        let of: J = crate::jsonin::from_slice(of).unwrap_or_default();
+        name == i.name && of["meta"]["uuid"] == i.uuid.as_str()
+    });
+    Ok(same)
+}
+
+pub(crate) fn has_repo(srv: &Server, name: &str) -> bool {
+    repos(srv).contains_key(name)
 }
 
 // ------------------------------------------------------------------ list

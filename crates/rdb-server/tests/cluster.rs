@@ -1842,6 +1842,105 @@ fn a_transform_survives_the_node_that_runs_it() {
     assert_eq!(docs("out"), whole);
 }
 
+/// Each time of a policy has one snapshot, whichever node leads as it comes and whoever is killed meanwhile; and the
+/// retention leaves what it did not make.
+#[test]
+fn a_snapshot_policy_runs_once_whoever_leads() {
+    let mut c = Cluster::start("slm");
+    c.call(
+        0,
+        "PUT",
+        "/src",
+        r#"{"settings":{"number_of_shards":2,"number_of_replicas":1}}"#,
+    );
+    c.call(0, "GET", "/_cluster/health?wait_for_status=green&timeout=30s", "");
+    c.call(1, "POST", "/src/_doc?refresh=true", r#"{"a":1}"#);
+    let def = json!({"type": "fs", "settings": {"location": c.dir.join("repo")}});
+    c.call(0, "PUT", "/_snapshot/r", &def.to_string());
+    let hand = r#"{"indices":"src","metadata":{"policy":"p"}}"#;
+    c.call(1, "PUT", "/_snapshot/r/mine?wait_for_completion=true", hand);
+    let least = r#"{"persistent":{"slm.minimum_interval":"1s","slm.retention_schedule":""}}"#;
+    c.call(0, "PUT", "/_cluster/settings", least);
+    // (every node asks for the same policy to be there, and it is one)
+    let p = |schedule: &str, retention: J| {
+        json!({"name": "s", "schedule": schedule, "repository": "r", "config": {"indices": "src"}, "retention": retention})
+            .to_string()
+    };
+    c.call(2, "PUT", "/_slm/policy/p", &p("0/4 * * * * ?", json!({})));
+    let shown = |c: &Cluster, node: usize| c.try_call(node, "GET", "/_slm/policy/p", "").map(|r| r.1["p"].clone());
+    let taken = |c: &Cluster, node: usize| {
+        let p = shown(c, node).unwrap_or(J::Null);
+        p["stats"]["snapshots_taken"].as_u64().unwrap_or(0)
+    };
+    let wait_taken = |c: &Cluster, node: usize, n: u64| {
+        let end = Instant::now() + Duration::from_secs(90);
+        while taken(c, node) < n {
+            assert!(Instant::now() < end, "not {n} snapshots: {:?}", shown(c, node));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    wait_taken(&c, 0, 2);
+    for _ in 0..2 {
+        let alive = (0..3).find(|n| c.try_call(*n, "GET", "/_cluster/state/master_node", "").is_some());
+        let s = c.call(alive.expect("a node"), "GET", "/_cluster/state/master_node", "");
+        let leads = s["master_node"]
+            .as_str()
+            .and_then(|n| n.strip_prefix('n')?.parse::<usize>().ok());
+        let leads = leads.expect("a master");
+        c.nodes[leads].kill().expect("kill");
+        c.nodes[leads].wait().expect("wait");
+        let other = (leads + 1) % 3;
+        let before = taken(&c, other);
+        wait_taken(&c, other, before + 2);
+        c.nodes[leads] = c.spawn(leads);
+        let all = "/_cluster/health?wait_for_status=green&wait_for_nodes=3&timeout=60s";
+        c.call(other, "GET", all, "");
+    }
+    c.call(
+        0,
+        "PUT",
+        "/_slm/policy/p",
+        &p("0 0 1 1 1 ? 2090", json!({"max_count": 1})),
+    );
+    let end = Instant::now() + Duration::from_secs(60);
+    while !shown(&c, 1).is_some_and(|p| p["version"] == 2 && p["in_progress"].is_null()) {
+        assert!(Instant::now() < end, "a run has no end: {:?}", shown(&c, 1));
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let list = |c: &Cluster, node: usize| -> Vec<(String, u64)> {
+        let all = c.call(node, "GET", "/_snapshot/r/_all", "");
+        let all = all["snapshots"].as_array().expect("a list").iter();
+        all.map(|s| {
+            (
+                s["snapshot"].to_string(),
+                s["start_time_in_millis"].as_u64().unwrap_or(0),
+            )
+        })
+        .collect()
+    };
+    // one for each of its times: none of them has two
+    let mut times: Vec<u64> = list(&c, 2).iter().filter(|s| s.0 != "\"mine\"").map(|s| s.1).collect();
+    times.sort();
+    let mut last = 0;
+    for t in &times {
+        // (one may begin a moment after the next time has come)
+        let late = t % 4000 < 1000 && t / 4000 - 1 > last;
+        let of = t / 4000 - u64::from(late);
+        assert!(of > last, "{times:?}");
+        last = of;
+    }
+    assert!(times.len() >= 6, "{times:?}");
+    // the retention, asked of any node
+    c.call(1, "POST", "/_slm/_execute_retention", "");
+    let end = Instant::now() + Duration::from_secs(60);
+    while list(&c, 0).len() != 2 {
+        assert!(Instant::now() < end, "{:?}", list(&c, 0));
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(list(&c, 0).iter().any(|s| s.0 == "\"mine\""));
+    assert!(list(&c, 0).iter().any(|s| Some(&s.1) == times.last()));
+}
+
 /// A step that somebody asks for runs at once, whichever node was asked, and not when the policies are next looked at
 /// (after ten minutes by default).
 #[test]

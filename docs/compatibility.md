@@ -114,7 +114,7 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 | data stream lifecycle (`lifecycle` of a template, `_data_stream/{name}/_lifecycle`, `_lifecycle/explain`), `_rollover?lazy` | yes: rollover and `data_retention`; `downsampling` — no |
 | `index.auto_expand_replicas` | yes |
 | parts this server does not have, asked what there is of them: `_remote/info`, `_xpack/usage`, `_streams/status`, `/{index}/_ccr/info`, `/{index}/_rollup/data`; `_monitoring/bulk` | an empty answer, as Elasticsearch has with none made; making one is refused |
-| ILM: policies, `index.lifecycle.*` settings, `_ilm/explain`, `retry`, `remove`, `move`, `start` / `stop` / `status` | yes on a single node (`ilmrun.rs`, `scripts/compat/ilm-run.txt`): phases by `min_age`, actions `rollover` (alias or data stream), `set_priority`, `readonly`, `forcemerge`, `allocate`, `migrate` (waits while replicas have nowhere to go, as on a one-node Elasticsearch), `delete`, `unfollow` / `freeze` (nothing to do); `shrink`, `downsample`, `searchable_snapshot`, `wait_for_snapshot` put the index in the `ERROR` step; a step that failed is done again at every poll; `forcemerge` runs beside the loop, two indices at a time, and is seen in `_tasks`, and its `index_codec` is taken and changes nothing. In cluster mode the leader runs the policies; `migrate` does not wait, the cluster places replicas. A new version of a policy reaches the indices that are in a phase already when the phase has the same steps in it, `_ilm/move` takes only steps the policy has, and a client that rolls over at the same moment does not make a second rollover |
+| ILM: policies, `index.lifecycle.*` settings, `_ilm/explain`, `retry`, `remove`, `move`, `start` / `stop` / `status` | yes on a single node (`ilmrun.rs`, `scripts/compat/ilm-run.txt`): phases by `min_age`, actions `rollover` (alias or data stream), `set_priority`, `readonly`, `forcemerge`, `allocate`, `migrate` (waits while replicas have nowhere to go, as on a one-node Elasticsearch), `delete`, `wait_for_snapshot`, `unfollow` / `freeze` (nothing to do); `shrink`, `downsample`, `searchable_snapshot` put the index in the `ERROR` step; a step that failed is done again at every poll; `forcemerge` runs beside the loop, two indices at a time, and is seen in `_tasks`, and its `index_codec` is taken and changes nothing. In cluster mode the leader runs the policies; `migrate` does not wait, the cluster places replicas. A new version of a policy reaches the indices that are in a phase already when the phase has the same steps in it, `_ilm/move` takes only steps the policy has, and a client that rolls over at the same moment does not make a second rollover |
 | `_sql`, `_eql` | in part, see the stopped-tasks list |
 | ES\|QL (`_query`, `_query/async`, `_query/view`) | most of it, see "ES\|QL"; the rest is refused with 400 |
 
@@ -297,7 +297,8 @@ and their `_cleanup` and deletions leave them where they are. A snapshot is not 
 | `_status` | `/_snapshot/_status`, `/_snapshot/{repo}/_status`, `/_snapshot/{repo}/{snapshot}/_status`, `ignore_unavailable` | files and sizes are those of ryntar's segments |
 | `DELETE /_snapshot/{repo}/{snapshot}` | names, lists, wildcards; a running snapshot is aborted | |
 | `_restore` | `wait_for_completion`, `indices`, `ignore_unavailable`, `allow_no_indices`, `rename_pattern`, `rename_replacement`, `include_aliases`, `include_global_state`, `partial`, `index_settings`, `ignore_index_settings` | `rename_pattern` with look-around or backreferences, changes of `index.sort.*` and `index.analysis.*`: refused. Data streams: refused in cluster mode. A closed index of the same number of shards is replaced, and is open then; it gets a new `uuid` |
-| `_clone`, `_mount`, `_slm/*` | | refused |
+| `_slm/policy` (`PUT`, `GET`, `DELETE`, `_execute`), `_slm/_execute_retention`, `_slm/stats`, `_slm/status`, `_slm/start`, `_slm/stop` | `schedule` (a cron expression in UTC or a time such as `1h`), `name` with date math, `repository`, `config`, `retention` (`expire_after`, `min_count`, `max_count`), `unhealthy_if_no_snapshot_within`; the settings `slm.minimum_interval`, `slm.retention_schedule`, `slm.retention_duration`, `slm.health.failed_snapshot_warn_threshold` | see [lifecycle policies](#snapshot-lifecycle-policies) below |
+| `_clone`, `_mount` | | refused |
 
 * A restored index appears when all of it is there. Without `wait_for_completion` the answer is `accepted` after the
   request, the snapshot and the presence of every file are checked; until the copy is finished the index does not
@@ -310,7 +311,7 @@ and their `_cleanup` and deletions leave them where they are. A snapshot is not 
   name, and `metadata` is returned in the order it was sent: in Elasticsearch both orders differ from one
   process to the next.
 * `include_global_state` covers the persistent cluster settings, index and component templates, legacy templates,
-  ingest pipelines, ILM policies, enrich policies and stored scripts. A restore puts each of the last four in the place
+  ingest pipelines, ILM policies, SLM policies, enrich policies and stored scripts. A restore puts each of the last five in the place
   of all there are: those the snapshot does not have are deleted.
 * A snapshot that is being restored cannot be deleted (503); retention leaves it for the next run.
 * An index that is being copied cannot be deleted (`snapshot_in_progress_exception`) unless the snapshot has
@@ -332,6 +333,25 @@ a multipart upload, 5–64 MB, 8 MB by default), `server_side_encryption`, `stor
 has to be allowed, see `docs/security.md`); `path_style_access` is true by default for endpoints that are not
 Amazon's. The service must support conditional writes (`If-None-Match: *`), which the verification checks. Not
 supported: credentials from instance metadata or a web identity, a certificate authority of one's own.
+
+### Snapshot lifecycle policies
+
+Policies, answers and errors were compared with Elasticsearch 9.5.7 (209 requests, 153 cron expressions, and what its
+retention left in 10 repositories). In a cluster the leader makes the snapshots. What is different:
+
+* The retention deletes only snapshots that the server itself has marked as made by this policy of this cluster.
+  Elasticsearch goes by `metadata.policy` alone: there a snapshot that somebody made with this field counts as one of the
+  policy, and so does one of another cluster that has the same repository. Here both stay, and do not count. So do the
+  snapshots that Elasticsearch has made.
+* A time that passed less than ten minutes ago while no server could make the snapshot (the master changed, a single
+  server was started again) is made up for, once. Elasticsearch leaves it out. Each time has one snapshot at most.
+* A snapshot that ended with its server counts as a failure; whether it was finished after all is looked up in the
+  repository.
+* `15W` in a cron expression is the weekday nearest to the 15th, as the documentation of Elasticsearch says; 9.5.7 itself
+  finds no time for most of them. Letters behind a value (`5x`) are refused, Elasticsearch does not read them.
+* There is no history index: `slm.history_index_enabled` can only be `false`.
+* A restore with `include_global_state` brings the policies back, without what they had done.
+* A policy is refused until every master of a cluster is of version 1.7.
 
 ## Visibility and refresh
 

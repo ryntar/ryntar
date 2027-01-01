@@ -4115,6 +4115,28 @@ const ATTACKS: &[Attack] = &[
             t.send("DELETE", &format!("/_ilm/policy/{i}-{k}"), "");
         }
     }),
+    ("snapshot policies with a large configuration", |t| {
+        let i = t.ix();
+        t.json("PUT", &format!("/{i}/_doc/1?refresh=true"), json!({"a": 1}));
+        let (r, _) = repository(t);
+        let r = r.trim_start_matches("/_snapshot/").to_string();
+        for (k, n) in [(0, t.n(6_000_000)), (1, 100)] {
+            let config = json!({"indices": i, "x": map(n / 60 + 1, |f| (format!("a{f}"), json!("v".repeat(40))))});
+            let policy = json!({"name": "s", "schedule": "0 0 1 1 1 ? 2090", "repository": r, "config": config,
+                "retention": {"max_count": 1}});
+            t.json("PUT", &format!("/_slm/policy/{i}-{k}"), policy);
+            for _ in 0..3 {
+                t.send("POST", &format!("/_slm/policy/{i}-{k}/_execute"), "");
+            }
+        }
+        t.send("GET", "/_slm/policy", "");
+        t.send("GET", "/_slm/stats", "");
+        t.send("POST", "/_slm/_execute_retention", "");
+        for k in 0..2 {
+            t.send("DELETE", &format!("/_slm/policy/{i}-{k}"), "");
+        }
+        t.wipe(&i);
+    }),
     ("scripts of many levels", |t| {
         t.few();
         for (more, times) in [(140, 5), (180, 5), (24, 24), (t.n(20_000), 5), (3, t.n(20_000))] {

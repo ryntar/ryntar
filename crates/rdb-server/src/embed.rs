@@ -906,6 +906,9 @@ impl Server {
         self.threads
             .push(spawn("transforms", move || crate::transform::runner(server, stop))?);
         snapshot::start(&self.core.api, self.stop.clone());
+        let (server, stop) = (self.core.api.clone(), self.stop.clone());
+        self.threads
+            .push(spawn("slm", move || crate::slmrun::runner(server, stop))?);
         let (core, stop) = (self.core.clone(), self.stop.clone());
         self.threads
             .push(spawn("snapshot-janitor", move || snapshot::janitor(&core.api, &stop))?);

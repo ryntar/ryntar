@@ -1005,10 +1005,12 @@ const GROWING: [&str; 10] = [
 const KV: &str = "kv";
 
 /// The documents the server keeps itself: with the state full, an index still gets its next step. A part of the limit is for them alone; they have none beyond it.
-const OWN: [&str; 4] = [
+const OWN: [&str; 6] = [
     crate::ilmrun::DEFS,
     crate::ilmrun::STATE,
     crate::ilmrun::STATUS,
+    crate::slmrun::STATE,
+    crate::slmrun::STATUS,
     crate::datastream::ROLLOVERS,
 ];
 
@@ -5753,7 +5755,7 @@ fn shown_state(s: &CState) -> J {
     let mut v = serde_json::to_value(s).unwrap_or(J::Null);
     // (what is not listed may hold a secret: users with the hashes of their passwords, roles, API keys, the keys of
     // inference services)
-    const SHOWN: [&str; 11] = [
+    const SHOWN: [&str; 14] = [
         "cluster_settings",
         "data_streams",
         "enrich_policies",
@@ -5765,6 +5767,9 @@ fn shown_state(s: &CState) -> J {
         "pipelines",
         "rollovers",
         "scripts",
+        "slm_policies",
+        "slm_state",
+        "slm_status",
     ];
     if let Some(m) = v["meta"].as_object_mut() {
         m.retain(|section, _| SHOWN.contains(&section.as_str()));

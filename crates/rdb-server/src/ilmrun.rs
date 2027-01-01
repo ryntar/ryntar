@@ -4,8 +4,8 @@
 //! An index enters a phase once its age (since creation, `index.lifecycle.origination_date` or its rollover)
 //! reaches the phase's `min_age`, then runs the phase's actions in Elasticsearch's order. Actions that wait
 //! (rollover conditions, shard copies of `migrate`) are checked again every `indices.lifecycle.poll_interval`.
-//! Actions this server cannot run (`shrink`, `downsample`, `searchable_snapshot`, `wait_for_snapshot`) put
-//! the index in the `ERROR` step with the reason.
+//! Actions this server cannot run (`shrink`, `downsample`, `searchable_snapshot`) put the index in the
+//! `ERROR` step with the reason.
 //!
 //! The state of each index is kept as a cluster-wide document of the section `ilm_state`, by index name.
 
@@ -434,6 +434,24 @@ enum Outcome {
     Deleted,
 }
 
+/// A moment as Java prints a `Date`.
+fn java_date(ms: i64) -> String {
+    const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let (days, s) = (ms.div_euclid(86_400_000), ms.div_euclid(1000).rem_euclid(86_400));
+    let (y, m, d) = crate::util_fmt::civil_from_days(days);
+    format!(
+        "{} {} {d:02} {:02}:{:02}:{:02} GMT {y}",
+        DAYS[days.rem_euclid(7) as usize],
+        MONTHS[(m - 1) as usize],
+        s / 3600,
+        s / 60 % 60,
+        s % 60
+    )
+}
+
 /// Runs an action on an index.
 fn run_action(
     srv: &Server,
@@ -555,6 +573,27 @@ fn run_action(
                 }
                 Err(e) => Err(e),
             }
+        }
+        "wait_for_snapshot" => {
+            use crate::slmrun::Saved;
+            let policy = p["policy"].as_str().unwrap_or_default();
+            let since = st.get("action_time").and_then(J::as_i64).unwrap_or(i64::MAX);
+            let why = match crate::slmrun::has_saved(srv, policy, since, i)? {
+                Saved::Yes => return Ok(Outcome::Done),
+                Saved::NotYet => format!(
+                    "waiting for policy '{policy}' to be executed since {}",
+                    java_date(since)
+                ),
+                // (with the next snapshot it may be there)
+                Saved::Without(last) => {
+                    format!("the last successful snapshot [{last}] of policy '{policy}' does not hold this index")
+                }
+                Saved::NoPolicy => {
+                    let why = format!("the snapshot lifecycle policy [{policy}] does not exist");
+                    return Err(EsError::new(500, "illegal_state_exception", why));
+                }
+            };
+            Ok(Outcome::Wait(first_step(action), Some(json!({ "message": why }))))
         }
         other => Err(EsError::unsupported(format!("the ILM action [{other}]"))),
     }

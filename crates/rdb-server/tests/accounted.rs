@@ -594,6 +594,10 @@ const REQUESTS: &[(&str, &str)] = &[
     ),
     ("", "PUT /_scripts/s {\"script\":{\"lang\":\"mustache\",\"source\":\"«60000^x»\"}}"),
     ("", "PUT /_ilm/policy/p {\"policy\":{\"_meta\":{«N*\"m#\":[1,{}]»},\"phases\":{}}}"),
+    (
+        "PUT /_snapshot/r {\"type\":\"fs\",\"settings\":{\"location\":\"REPO\"}}",
+        "PUT /_slm/policy/p {\"name\":\"s\",\"schedule\":\"0 0 1 1 1 ? 2090\",\"repository\":\"r\",\"config\":{«N*\"m#\":[1,{}]»}}",
+    ),
     ("", "PUT /_cluster/settings {\"persistent\":{\"logger\":{\"«10000^k»\":{«1000*\"a#\":1»}}}}"),
     ("", "PUT /_cluster/settings?flat_settings=true {\"persistent\":{\"logger\":{\"«10000^k»\":{«1000*\"a#\":1»}}}}"),
     ("", "PUT /_cluster/settings {\"persistent\":{\"logger\":{\"«10000^k»\":{«500*\"a#\":1»}}},\"transient\":{\"logger\":{\"«10000^k»\":{«500*\"a#\":1»}}}}"),
@@ -674,7 +678,6 @@ const NO_REQUEST: &[(&str, &str)] = &[
          _streams _tasks _validate _xpack",
         "they read, or change nothing that grows with the request",
     ),
-    ("_slm", "it is refused, or answers that there is none"),
     ("_open", "REQUESTS has it with an index before it"),
     (
         "_mapping _settings _alias _template",
@@ -758,7 +761,7 @@ fn every_kind_of_request_that_writes_is_there() {
 /// answer, gets longer than a path or the list of what there is.
 const NOT_ATTACKED: &str =
     "_cache _close _dashboard _flush _internal _license _monitoring _nodes _open _prometheus _recovery _remote \
-                            _resolve _ryntar _search_shards _segments _slm _streams _tasks _xpack";
+                            _resolve _ryntar _search_shards _segments _streams _tasks _xpack";
 
 #[test]
 fn every_part_of_the_api_is_attacked() {

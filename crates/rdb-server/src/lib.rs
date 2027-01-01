@@ -99,6 +99,7 @@ mod cjkfilters;
 mod client_tests;
 mod cluster;
 mod col;
+mod cron;
 mod dashboard;
 mod datastream;
 mod datefmt;
@@ -270,6 +271,10 @@ mod settings;
 #[cfg(test)]
 mod shape_tests;
 mod simpledate;
+mod slm;
+#[cfg(test)]
+mod slm_tests;
+mod slmrun;
 mod sloppy;
 mod smartcn;
 mod snaprepo;

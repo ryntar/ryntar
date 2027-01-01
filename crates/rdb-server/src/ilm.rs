@@ -507,7 +507,7 @@ fn normalize(body: &J, raw: &[u8]) -> EsResult<J> {
 }
 
 /// `line:col` just past the object that is the value of `key`.
-fn end_of(raw: &[u8], key: &str) -> String {
+pub(crate) fn end_of(raw: &[u8], key: &str) -> String {
     let Some((line, col)) = position(raw, key, Spot::Value) else {
         return "1:1".into();
     };
@@ -571,6 +571,15 @@ pub fn put(srv: &Server, name: &str, raw: &[u8]) -> EsResult<J> {
     check_name(name)?;
     let body: J = crate::jsonin::from_slice(raw).map_err(|e| EsError::parsing(e.to_string()))?;
     let policy = normalize(&body, raw)?;
+    for (phase, def) in policy["phases"].as_object().into_iter().flatten() {
+        let saved_by = def["actions"]["wait_for_snapshot"]["policy"].as_str();
+        if let Some(of) = saved_by.filter(|of| srv.meta_doc(crate::slm::POLICIES, of).is_none()) {
+            return Err(EsError::illegal(format!(
+                "no such snapshot lifecycle policy [{of}], the snapshot lifecycle policy referenced by the \
+                 [wait_for_snapshot] action in the [{phase}] phase must exist before it can be referenced by an ILM policy"
+            )));
+        }
+    }
     let stored = std::cell::RefCell::new(None);
     // (each change has a version of its own, and the same policy again is no change)
     crate::rights::changed(srv, SECTION, name, |old| {
