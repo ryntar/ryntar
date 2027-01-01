@@ -119,6 +119,21 @@ impl Reservation {
         self.bytes += more;
         Ok(())
     }
+    /// An empty reservation in the same pool: for what ends before this one does.
+    pub fn sibling(&self) -> Reservation {
+        Reservation {
+            budget: self.budget.clone(),
+            pool: self.pool,
+            bytes: 0,
+        }
+    }
+    /// What `from`, of the same pool, holds passes to this one, up to `bytes`. Nothing is asked for.
+    pub fn take_from(&mut self, from: &mut Reservation, bytes: usize) {
+        debug_assert!(self.pool == from.pool && Arc::ptr_eq(&self.budget, &from.budget));
+        let n = bytes.min(from.bytes);
+        from.bytes -= n;
+        self.bytes += n;
+    }
     pub fn shrink_to(&mut self, bytes: usize) {
         if bytes < self.bytes {
             self.budget.release(self.pool, self.bytes - bytes);
@@ -136,6 +151,21 @@ impl Drop for Reservation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reservation_passes_to_another() {
+        let b = MemoryBudget::new(1000, 1000, 1000, 1000);
+        let mut kept = b.reserve(Pool::Query, 100).unwrap();
+        let mut part = kept.sibling();
+        part.grow(300).unwrap();
+        kept.take_from(&mut part, 200);
+        assert_eq!((kept.bytes(), part.bytes(), b.used()), (300, 100, 400));
+        kept.take_from(&mut part, 500);
+        drop(part);
+        assert_eq!((kept.bytes(), b.used()), (400, 400));
+        drop(kept);
+        assert_eq!(b.used(), 0);
+    }
 
     #[test]
     fn quotas_and_total() {

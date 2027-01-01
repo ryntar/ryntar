@@ -254,8 +254,12 @@ fn disk_full_fails_cleanly_and_recovers() {
     )
     .unwrap();
     let mut model = HashMap::new();
+    // (two segments in a shard, or there is nothing to merge)
     let rows = gen_rows(1500, 1, "a-");
-    t.write(&batch(&rows)).unwrap();
+    let txn = t.begin();
+    txn.stage(&batch(&rows[..700])).unwrap();
+    txn.stage(&batch(&rows[700..])).unwrap();
+    txn.commit().unwrap();
     upsert(&mut model, &rows);
     let files = mem.list("t").unwrap();
     let more = gen_rows(3000, 2, "b-");
@@ -276,7 +280,10 @@ fn disk_full_fails_cleanly_and_recovers() {
         // merge and delete on a full disk also fail with an error, without harm
         if free < 5_000 {
             assert!(t.delete(&Pred::Eq(1, Value::str("alpha"))).is_err());
+            let e = t.compact_all().unwrap_err();
+            assert!(e.to_string().contains("no space left"), "{e}");
             assert_eq!(t.version(), 2);
+            assert_eq!(mem.list("t").unwrap(), files);
         }
     }
     // space has appeared — the same load succeeds
@@ -529,11 +536,11 @@ fn concurrent_load_query_merge_delete() {
                 s.spawn(move || {
                     let mut all = Vec::new();
                     for r in 0..rounds as u64 {
-                        // half of the round's rows are updates of its own earlier keys
+                        // 60 of the round's 150 rows are updates: their keys are of the last rows of the round before
                         let mut rows = gen_rows(150, l * 1000 + r, &format!("L{l}r{r:03}-"));
                         if r > 0 {
-                            let prev = gen_rows(150, l * 1000 + r - 1, &format!("L{l}r{:03}-", r - 1));
-                            for (row, p) in rows.iter_mut().zip(&prev).take(60) {
+                            for (row, p) in rows.iter_mut().zip(&all[all.len() - 60..]) {
+                                let p: &Vec<Value> = p;
                                 row[0] = p[0].clone();
                             }
                         }
@@ -606,6 +613,7 @@ fn concurrent_load_query_merge_delete() {
     for rows in &loaded {
         upsert(&mut model, rows); // loaders' keys do not overlap, order is preserved within a loader
     }
+    assert_eq!(model.len(), 3 * (150 + (rounds - 1) * 90), "each round updates 60 rows");
     model.retain(|_, r| r[2] != Value::str("owner-013"));
     assert_eq!(t.snapshot().live_rows(), model.len() as u64);
     check(&t, &model, "stress test result");
@@ -618,10 +626,13 @@ fn concurrent_load_query_merge_delete() {
 fn edge_shapes_match_naive() {
     let ctx = ExecCtx::for_tests(4);
     let (topn, aggs) = sample_queries();
+    let mut only_nulls = gen_rows(300, 9, "null-");
+    only_nulls.iter_mut().for_each(|r| r[1..].fill(Value::Null));
     for (label, rows) in [
         ("empty table", vec![]),
         ("one row", gen_rows(1, 7, "one-")),
         ("two rows", gen_rows(2, 8, "two-")),
+        ("only nulls beside the key", only_nulls),
     ] {
         let st: Arc<dyn Storage> = Arc::new(MemStorage::new());
         let t = Table::create(st, "t", schema(), opts(2), BlockCache::unbounded(1 << 20), ctx.clone()).unwrap();
@@ -668,7 +679,7 @@ fn edge_shapes_match_naive() {
     let mut b = Batch::new(nrows);
     for (ci, def) in schema.columns.iter().enumerate() {
         let vals: Vec<Value> = rows.iter().map(|r| r[ci].clone()).collect();
-        b = b.with(def.id, Array::from_values(&vals));
+        b = b.with(def.id, Array::from_values(&vals).unwrap());
     }
     let st: Arc<dyn Storage> = Arc::new(MemStorage::new());
     let t = Table::create(

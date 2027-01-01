@@ -139,6 +139,140 @@ fn reads_survive_node_failure() {
 }
 
 /// Write while a node is shut down: after it returns it downloads only what is missing and switches atomically.
+/// A damaged file of a replica comes again, though it is as long as it should be.
+#[test]
+fn a_damaged_file_of_a_replica_is_replaced() {
+    let (src, dst) = (Arc::new(MemStorage::new()), MemStorage::new());
+    let t = Table::create(
+        src.clone(),
+        "t",
+        schema(),
+        opts(1),
+        BlockCache::unbounded(1 << 20),
+        ExecCtx::for_tests(1),
+    )
+    .unwrap();
+    t.write(&to_batch(&schema(), &gen_rows(300, 1, "a-"))).unwrap();
+    replicate_shards(&*src, &dst, "t", &[0]).unwrap();
+    let seg = dst
+        .list("t")
+        .unwrap()
+        .into_iter()
+        .find(|f| f.contains("/seg-"))
+        .unwrap();
+    let good = dst.read_all(&seg).unwrap();
+    let mut bad = good.clone();
+    bad[good.len() / 2] ^= 1;
+    dst.put(&seg, &bad).unwrap();
+    t.write(&to_batch(&schema(), &gen_rows(300, 2, "b-"))).unwrap();
+    let stats = replicate_shards(&*src, &dst, "t", &[0]).unwrap();
+    assert_eq!((stats.files_copied, stats.files_present), (2, 0));
+    assert!(dst.read_all(&seg).unwrap() == good);
+}
+
+/// Reads go on beside writes and merges: the nodes get a new version one after another, and the one before it is there
+/// until all have it.
+#[test]
+fn reads_are_answered_while_versions_are_published() {
+    let c = InProcessCluster::create(3, "t", schema(), opts(3), 1, ExecCtx::for_tests(2)).unwrap();
+    c.write(&to_batch(&schema(), &gen_rows(300, 1, "a-"))).unwrap();
+    let done = AtomicBool::new(false);
+    let q = TopNQuery {
+        filter: Pred::All,
+        sort: sorts()[0].clone(),
+        offset: 0,
+        limit: 5,
+        columns: vec![1, 9],
+    };
+    rdb_common::thread::scope(|s| {
+        struct Done<'a>(&'a AtomicBool);
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let readers: Vec<_> = (0..2)
+            .map(|_| {
+                s.spawn(|| {
+                    let mut last = 0;
+                    while !done.load(Ordering::Relaxed) {
+                        let total = c.topn(&q).expect("a version is there").total;
+                        assert!(total >= last, "{total} rows after {last}");
+                        last = total;
+                    }
+                })
+            })
+            .collect();
+        {
+            let _done = Done(&done);
+            let writers: Vec<_> = (0..2u64)
+                .map(|w| {
+                    let c = &c;
+                    s.spawn(move || {
+                        for i in 0..20 {
+                            let rows = gen_rows(20, 100 * w + i, &format!("w{w}i{i:02}-"));
+                            c.write(&to_batch(&schema(), &rows)).unwrap();
+                            if i % 7 == 6 {
+                                c.compact_all().unwrap();
+                            }
+                        }
+                    })
+                })
+                .collect();
+            for w in writers {
+                w.join().unwrap();
+            }
+        }
+        for r in readers {
+            r.join().unwrap();
+        }
+    });
+    assert_eq!(c.topn(&q).unwrap().total, 300 + 2 * 20 * 20);
+    // what the nodes hold is what the last two versions need
+    c.compact_all().unwrap();
+    c.write(&to_batch(&schema(), &gen_rows(20, 999, "z-"))).unwrap();
+    c.write(&to_batch(&schema(), &gen_rows(20, 998, "y-"))).unwrap();
+    for n in &c.nodes {
+        let files = n.storage.list("t").unwrap();
+        let segments = files.iter().filter(|f| f.contains("/seg-")).count();
+        assert_eq!(segments, n.hosted().len() * 3, "{files:?}");
+    }
+}
+
+/// A node whose disk takes nothing does not stop the others.
+#[test]
+fn a_node_that_cannot_write_is_left_behind() {
+    use rdb_format::storage::FaultyStorage;
+    let bad = Arc::new(FaultyStorage::new(Arc::new(MemStorage::new()), i64::MAX / 4));
+    let storage = |id: u32| match id {
+        1 => bad.clone() as Arc<dyn Storage>,
+        _ => Arc::new(MemStorage::new()),
+    };
+    let ctx = ExecCtx::for_tests(2);
+    let c = InProcessCluster::create_on(3, "t", schema(), opts(3), 1, ctx, &storage).unwrap();
+    let mut rows = HashMap::new();
+    let first = gen_rows(300, 1, "a-");
+    c.write(&to_batch(&schema(), &first)).unwrap();
+    upsert(&mut rows, &first);
+    bad.set_disk_full_mode(true, 0);
+    let second = gen_rows(300, 2, "b-");
+    c.write(&to_batch(&schema(), &second)).unwrap();
+    upsert(&mut rows, &second);
+    check(&c, &rows, "one node is full");
+    assert!(!c.route().unwrap().1.contains(&1));
+    // without the other copy of a shard the version cannot be published, and the one before it is read
+    c.kill(2);
+    assert!(c.write(&to_batch(&schema(), &gen_rows(10, 3, "c-"))).is_err());
+    bad.set_disk_full_mode(true, i64::MAX / 4);
+    c.revive(2).unwrap();
+    c.revive(1).unwrap();
+    let fourth = gen_rows(10, 4, "d-");
+    c.write(&to_batch(&schema(), &fourth)).unwrap();
+    upsert(&mut rows, &gen_rows(10, 3, "c-"));
+    upsert(&mut rows, &fourth);
+    check(&c, &rows, "all nodes are back");
+}
+
 #[test]
 fn lagging_replica_catches_up_incrementally() {
     let c = InProcessCluster::create(3, "t", schema(), opts(3), 1, ExecCtx::for_tests(4)).unwrap();

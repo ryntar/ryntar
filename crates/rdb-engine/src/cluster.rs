@@ -10,7 +10,7 @@ use crate::batch::Batch;
 use crate::query::{exec_agg, exec_topn, AggQuery, AggResult, ExecCtx, TopNQuery, TopNResult};
 use crate::scan::{Pred, SegmentView};
 use crate::schema::TableSchema;
-use crate::table::{Table, TableOptions};
+use crate::table::{Table, TableOptions, TableState};
 use rdb_common::log::{Level, Module};
 use rdb_common::metrics::{METRICS, TABLES};
 use rdb_common::{log, Error, Result};
@@ -18,7 +18,7 @@ use rdb_format::manifest::{self, ShardManifest};
 use rdb_format::storage::{MemStorage, Storage};
 use rdb_format::BlockCache;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 pub type NodeId = u32;
 
@@ -150,7 +150,19 @@ pub struct ReplicationStats {
     pub files_present: u64,
 }
 
-/// Copy a file verifying size and CRC32; the file appears at the destination only after verification.
+/// CRC32 of a file as it is stored.
+fn stored_crc(st: &dyn Storage, file: &str, bytes: u64) -> Result<u32> {
+    let (mut hasher, mut off) = (crc32fast::Hasher::new(), 0);
+    while off < bytes {
+        let n = (bytes - off).min(4 << 20);
+        hasher.update(&st.read_at(file, off, n as usize)?);
+        off += n;
+    }
+    Ok(hasher.finalize())
+}
+
+/// Copy a file verifying size and CRC32; the file appears at the destination only after verification. One that is there
+/// already is read once (`known` — the files that were), and comes again if it is not what it should be.
 fn copy_verified(
     src: &dyn Storage,
     dst: &dyn Storage,
@@ -158,10 +170,16 @@ fn copy_verified(
     bytes: u64,
     crc32: u32,
     stats: &mut ReplicationStats,
+    known: &mut HashSet<String>,
 ) -> Result<()> {
     if dst.exists(file)? && dst.size(file)? == bytes {
-        stats.files_present += 1;
-        return Ok(()); // the immutable file has already been delivered
+        if known.contains(file) || stored_crc(dst, file, bytes).is_ok_and(|c| c == crc32) {
+            known.insert(file.to_string());
+            stats.files_present += 1;
+            return Ok(()); // the immutable file has already been delivered
+        }
+        METRICS.checksum_failures_total.inc();
+        log!(Module::Repl, Level::Warn, "a file of the replica is damaged and is fetched again"; file = file);
     }
     let tmp = format!("{file}.tmp");
     let mut hasher = crc32fast::Hasher::new();
@@ -184,6 +202,7 @@ fn copy_verified(
         )));
     }
     dst.rename(&tmp, file)?;
+    known.insert(file.to_string());
     stats.files_copied += 1;
     stats.bytes_copied += bytes;
     TABLES.replication_files_total.inc();
@@ -194,6 +213,17 @@ fn copy_verified(
 /// Bring a replica (`dst`) up to the source's (`src`) current version for the listed shards.
 /// Only what is missing is downloaded; the replica's `CURRENT` is switched atomically and at the very end.
 pub fn replicate_shards(src: &dyn Storage, dst: &dyn Storage, table: &str, shards: &[u32]) -> Result<ReplicationStats> {
+    replicate_known(src, dst, table, shards, &mut HashSet::new())
+}
+
+/// [`replicate_shards`], where the files of `known` have been verified at `dst` before.
+fn replicate_known(
+    src: &dyn Storage,
+    dst: &dyn Storage,
+    table: &str,
+    shards: &[u32],
+    known: &mut HashSet<String>,
+) -> Result<ReplicationStats> {
     let version =
         manifest::read_current(src, table)?.ok_or_else(|| Error::NotFound(format!("table '{table}' on source")))?;
     let tm = manifest::read_table_manifest(src, table, version)?;
@@ -219,9 +249,9 @@ pub fn replicate_shards(src: &dyn Storage, dst: &dyn Storage, table: &str, shard
             .ok_or_else(|| Error::invalid(format!("shard {shard} out of range")))?;
         let sm: ShardManifest = manifest::read_shard_manifest(src, table, shard, sv)?;
         for e in &sm.segments {
-            copy_verified(src, dst, &e.file, e.bytes, e.crc32, &mut stats)?;
+            copy_verified(src, dst, &e.file, e.bytes, e.crc32, &mut stats, known)?;
             if let Some(d) = &e.deletes {
-                copy_verified(src, dst, &d.file, d.bytes, d.crc32, &mut stats)?;
+                copy_verified(src, dst, &d.file, d.bytes, d.crc32, &mut stats, known)?;
             }
         }
         manifest::write_shard_manifest(dst, table, &sm)?;
@@ -238,7 +268,11 @@ pub struct Node {
     pub storage: Arc<dyn Storage>,
     cache: Arc<BlockCache>,
     hosted: Vec<u32>,
-    table: RwLock<Option<Arc<Table>>>,
+    /// The newest version, last, and before it those that are still read, or that the catalog names until all nodes
+    /// have the new one.
+    tables: RwLock<Vec<Arc<Table>>>,
+    /// Files whose checksum was verified here.
+    verified: Mutex<HashSet<String>>,
 }
 
 impl Node {
@@ -246,10 +280,38 @@ impl Node {
         &self.hosted
     }
     pub fn version(&self) -> Option<u64> {
-        self.table.read().ok().and_then(|t| t.as_ref().map(|t| t.version()))
+        self.tables.read().ok().and_then(|t| t.last().map(|t| t.version()))
     }
-    fn table(&self) -> Option<Arc<Table>> {
-        self.table.read().ok().and_then(|t| t.clone())
+    fn at(&self, version: u64) -> Option<Arc<TableState>> {
+        let tables = self.tables.read().ok()?;
+        tables.iter().map(|t| t.snapshot()).find(|t| t.version() == version)
+    }
+    /// Takes `table` as the newest version.
+    fn switch_to(&self, table: Arc<Table>) -> Result<()> {
+        self.tables.write().map_err(poisoned)?.push(table);
+        Ok(())
+    }
+    /// The catalog names `version`, or a later one: deletes what only older versions that nobody reads need. A node
+    /// that lags behind keeps the newest it has: it catches up from there.
+    fn release_before(&self, version: u64) -> Result<()> {
+        let mut tables = self.tables.write().map_err(poisoned)?;
+        let newest = tables.len().saturating_sub(1);
+        let mut i = 0;
+        tables.retain(|t| {
+            i += 1;
+            let state = t.snapshot();
+            let mut segs = state.shards.iter().flatten().flat_map(|s| s.segments.iter());
+            // (the table has one of them, and this is the second)
+            i > newest
+                || state.version() >= version
+                || Arc::strong_count(&state) > 2
+                || segs.any(|s| Arc::strong_count(&s.reader) > 1)
+        });
+        let kept: Vec<Arc<TableState>> = tables.iter().map(|t| t.snapshot()).collect();
+        if let Some(t) = tables.last() {
+            t.sweep(&kept.iter().map(|s| &**s).collect::<Vec<_>>())?;
+        }
+        Ok(())
     }
 }
 
@@ -264,6 +326,8 @@ pub struct InProcessCluster {
     primary: Arc<Table>,
     schema: Arc<TableSchema>,
     ctx: ExecCtx,
+    /// A version is committed and delivered before the next one: the nodes are sent the same one.
+    publishing: Mutex<()>,
 }
 
 impl InProcessCluster {
@@ -274,6 +338,20 @@ impl InProcessCluster {
         opts: TableOptions,
         replicas: u32,
         ctx: ExecCtx,
+    ) -> Result<Self> {
+        let in_memory = |_| Arc::new(MemStorage::new()) as Arc<dyn Storage>;
+        Self::create_on(n_nodes, table, schema, opts, replicas, ctx, &in_memory)
+    }
+
+    /// [`Self::create`] with a storage of its own choice for each node.
+    pub fn create_on(
+        n_nodes: u32,
+        table: &str,
+        schema: TableSchema,
+        opts: TableOptions,
+        replicas: u32,
+        ctx: ExecCtx,
+        storage: &dyn Fn(NodeId) -> Arc<dyn Storage>,
     ) -> Result<Self> {
         let ids: Vec<NodeId> = (0..n_nodes).collect();
         let catalog: Arc<dyn ClusterCatalog> = Arc::new(MemCatalog::new(ids.clone()));
@@ -300,10 +378,11 @@ impl InProcessCluster {
                     .collect();
                 Arc::new(Node {
                     id: *id,
-                    storage: Arc::new(MemStorage::new()) as Arc<dyn Storage>,
+                    storage: storage(*id),
                     cache: BlockCache::unbounded(64 << 20),
                     hosted,
-                    table: RwLock::new(None),
+                    tables: Default::default(),
+                    verified: Default::default(),
                 })
             })
             .collect();
@@ -316,9 +395,14 @@ impl InProcessCluster {
             schema: primary.schema().clone(),
             primary,
             ctx,
+            publishing: Mutex::new(()),
         };
-        c.publish()?;
+        c.publish(&c.turn()?)?;
         Ok(c)
+    }
+
+    fn turn(&self) -> Result<MutexGuard<'_, ()>> {
+        self.publishing.lock().map_err(poisoned)
     }
 
     /// Bring one node up to the source version and reopen the table on it.
@@ -328,53 +412,88 @@ impl InProcessCluster {
 
     /// Same, but from an arbitrary source (corruption-in-transfer tests).
     pub fn sync_node_from(&self, node: &Node, src: &dyn Storage) -> Result<ReplicationStats> {
-        let stats = replicate_shards(src, &*node.storage, &self.table, &node.hosted)?;
+        self.deliver(node, src, &self.turn()?)
+    }
+
+    fn deliver(&self, node: &Node, src: &dyn Storage, _turn: &MutexGuard<'_, ()>) -> Result<ReplicationStats> {
+        let mut known = node.verified.lock().map_err(poisoned)?;
+        let stats = replicate_known(src, &*node.storage, &self.table, &node.hosted, &mut known)?;
         if node.version() != Some(stats.version) {
-            let t = Table::open_shards(
+            let t = Table::open_node(
                 node.storage.clone(),
                 &self.table,
                 node.cache.clone(),
                 self.ctx.clone(),
-                Some(node.hosted.clone()),
+                node.hosted.clone(),
             )?;
-            *node
-                .table
-                .write()
-                .map_err(|_| Error::Unavailable("node lock poisoned".into()))? = Some(t);
+            node.switch_to(t)?;
         }
         Ok(stats)
     }
 
-    /// Send the current version to live nodes and publish it in the catalog.
-    fn publish(&self) -> Result<ReplicationStats> {
+    /// Send the current version to live nodes and publish it in the catalog. A node that cannot take it serves nothing
+    /// until it can, which is no failure while each shard has another copy.
+    fn publish(&self, turn: &MutexGuard<'_, ()>) -> Result<ReplicationStats> {
+        let version = self.primary.version();
         let mut total = ReplicationStats::default();
+        let mut failed = None;
         for n in &self.nodes {
             if self.detector.is_alive(n.id) {
-                let s = self.sync_node(n)?;
-                total.files_copied += s.files_copied;
-                total.bytes_copied += s.bytes_copied;
-                total.files_present += s.files_present;
-                total.version = s.version;
+                match self.deliver(n, &*self.primary_storage, turn) {
+                    Ok(s) => {
+                        total.files_copied += s.files_copied;
+                        total.bytes_copied += s.bytes_copied;
+                        total.files_present += s.files_present;
+                    }
+                    Err(e) => {
+                        log!(Module::Repl, Level::Warn, "a node did not take the new version"; table = &self.table, node = n.id, version = version, error = &e.to_string());
+                        failed = failed.or(Some(e));
+                    }
+                }
+            }
+        }
+        if let Some(e) = failed {
+            let has = |id: &NodeId| {
+                self.detector.is_alive(*id) && self.nodes.iter().any(|n| n.id == *id && n.at(version).is_some())
+            };
+            if !self
+                .catalog
+                .placement(&self.table)?
+                .shards
+                .iter()
+                .all(|r| r.iter().any(has))
+            {
+                return Err(e);
             }
         }
         // the version is announced to readers only after the replicas have received it
-        self.catalog.publish_version(&self.table, self.primary.version())?;
-        total.version = self.primary.version();
+        self.catalog.publish_version(&self.table, version)?;
+        for n in &self.nodes {
+            if let Err(e) = n.release_before(version) {
+                log!(Module::Repl, Level::Warn, "files of old versions are left"; table = &self.table, node = n.id, error = &e.to_string());
+            }
+        }
+        total.version = version;
         Ok(total)
     }
 
     pub fn write(&self, batch: &Batch) -> Result<ReplicationStats> {
-        self.primary.write(batch)?;
-        self.publish()
+        let txn = self.primary.begin();
+        txn.stage(batch)?;
+        let turn = self.turn()?;
+        txn.commit()?;
+        self.publish(&turn)
     }
     pub fn delete(&self, pred: &Pred) -> Result<u64> {
+        let turn = self.turn()?;
         let n = self.primary.delete(pred)?;
-        self.publish()?;
+        self.publish(&turn)?;
         Ok(n)
     }
     pub fn compact_all(&self) -> Result<ReplicationStats> {
+        let turn = self.turn()?;
         self.primary.compact_all()?;
-        self.publish()
+        self.publish(&turn)
     }
 
     /// "Shut down" a node: the failure detector stops considering it alive.
@@ -395,7 +514,19 @@ impl InProcessCluster {
     /// Segments for a query: for each shard — the first live replica with the published version.
     /// Also returns which node served each shard.
     pub fn route(&self) -> Result<(Vec<SegmentView>, Vec<NodeId>)> {
-        let version = self.catalog.table_version(&self.table)?;
+        let mut version = self.catalog.table_version(&self.table)?;
+        loop {
+            let routed = self.route_at(version);
+            // (a version may have been published since the catalog was asked, and the nodes let go of this one)
+            let now = self.catalog.table_version(&self.table)?;
+            if routed.is_ok() || now == version {
+                return routed;
+            }
+            version = now;
+        }
+    }
+
+    fn route_at(&self, version: u64) -> Result<(Vec<SegmentView>, Vec<NodeId>)> {
         let placement = self.catalog.placement(&self.table)?;
         let mut segs = Vec::new();
         let mut served = Vec::with_capacity(placement.shards.len());
@@ -408,11 +539,8 @@ impl InProcessCluster {
                 let Some(node) = self.nodes.iter().find(|n| n.id == *id) else {
                     continue;
                 };
-                let Some(t) = node.table() else { continue };
-                let snap = t.snapshot();
-                if snap.version() != version {
-                    continue; // a lagging replica does not take part in reads
-                }
+                // (a lagging replica does not take part in reads)
+                let Some(snap) = node.at(version) else { continue };
                 segs.extend(snap.segments(Some(&[shard as u32]))?);
                 served.push(*id);
                 found = true;

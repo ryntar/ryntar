@@ -3547,13 +3547,13 @@ fn ip_bound(f: &FieldDef, v: &J) -> EsResult<Option<Value>> {
 fn ip_terms_pred(f: &FieldDef, values: &[J]) -> EsResult<Pred> {
     let (mut keys, mut blocks) = (Vec::new(), Vec::new());
     for v in values {
-        match ip_term_pred(f, v)? {
-            Pred::Range {
-                lo: Some(lo),
-                hi: Some(hi),
-                ..
-            } => blocks.push((lo.value, lo.inclusive, hi.value, hi.inclusive)),
-            Pred::Eq(_, key) => keys.push(key),
+        match &mut ip_term_pred(f, v)? {
+            Pred::Range { lo, hi, .. } => {
+                if let (Some(lo), Some(hi)) = (lo.take(), hi.take()) {
+                    blocks.push((lo.value, lo.inclusive, hi.value, hi.inclusive));
+                }
+            }
+            Pred::Eq(_, key) => keys.push(std::mem::replace(key, Value::Null)),
             _ => {}
         }
     }

@@ -182,10 +182,19 @@ pub fn finalize(spec: &AggSpec, st: &AggState, int_col: bool) -> AggOut {
 }
 
 pub type GroupKey = Vec<Option<Vec<u8>>>;
+/// Groups by the code of their key, with the states of their aggregates.
+type ByCode = Vec<(u64, Vec<AggState>)>;
+
+/// The length of the strings of a key.
+pub fn key_bytes(k: &GroupKey) -> usize {
+    k.iter().flatten().map(|s| s.len()).sum()
+}
 
 /// Partial result of a segment: groups with string keys and states.
 pub struct Partial {
     pub groups: HashMap<GroupKey, Vec<AggState>>,
+    /// What the groups take.
+    pub mem: Reservation,
 }
 
 enum Arg {
@@ -198,7 +207,8 @@ enum Arg {
 
 const NULL_GROUP_BYTES: usize = 96;
 
-/// Aggregate the `sel` rows of a segment. `budget` — query memory reserve for the group table.
+/// Aggregate the `sel` rows of a segment. `budget` — the memory of the query: the tables of the segment are asked for
+/// beside it, and given back at the end.
 pub fn segment_agg(
     view: &SegmentView,
     sel: &RoaringBitmap,
@@ -208,6 +218,7 @@ pub fn segment_agg(
     unfiltered: bool,
 ) -> Result<Partial> {
     let reader = &view.reader;
+    let tables = Mutex::new(lock(budget)?.sibling());
     let mut args = Vec::with_capacity(aggs.len());
     for a in aggs {
         args.push(match &a.arg {
@@ -265,7 +276,7 @@ pub fn segment_agg(
     // Fast grouping path: one keyword column with a small dictionary and aggregates over double columns.
     // States live in flat arrays indexed by group code (sum, count, min, max), without hash tables and without
     // a common "fat" state struct — the inner loop boils down to `sum[code[i]] += v[i]`.
-    let fast: Option<Vec<(u64, Vec<AggState>)>> = match gcols.as_slice() {
+    let fast: Option<ByCode> = match gcols.as_slice() {
         [(Some(gm), card)]
             if *card <= 1 << 16
                 && args.iter().zip(aggs).all(|(a, s)| match a {
@@ -274,16 +285,7 @@ pub fn segment_agg(
                     _ => false,
                 }) =>
         {
-            Some(dense_group(
-                view,
-                sel,
-                gm,
-                *card as usize,
-                aggs,
-                &args,
-                &blocks,
-                budget,
-            )?)
+            dense_group(view, sel, gm, *card as usize, aggs, &args, &blocks, &tables)?
         }
         _ => None,
     };
@@ -309,46 +311,54 @@ pub fn segment_agg(
         hash: HashMap<u64, u32>,
         keys: Vec<u64>,
         states: Vec<AggState>,
+        /// Groups whose memory is asked for.
+        paid: usize,
     }
     impl Local {
         #[inline]
-        fn index(&mut self, key: u64, na: usize) -> u32 {
+        fn index(&mut self, key: u64, na: usize, pay: &dyn Fn(usize) -> Result<()>) -> Result<u32> {
             if !self.dense.is_empty() {
-                let slot = &mut self.dense[key as usize];
-                if *slot == 0 {
-                    self.keys.push(key);
-                    self.states.extend(std::iter::repeat_with(AggState::default).take(na));
-                    *slot = self.keys.len() as u32;
+                let slot = self.dense[key as usize];
+                if slot != 0 {
+                    return Ok(slot - 1);
                 }
-                *slot - 1
-            } else {
-                match self.hash.get(&key) {
-                    Some(i) => *i,
-                    None => {
-                        let i = self.keys.len() as u32;
-                        self.hash.insert(key, i);
-                        self.keys.push(key);
-                        self.states.extend(std::iter::repeat_with(AggState::default).take(na));
-                        i
-                    }
-                }
+            } else if let Some(i) = self.hash.get(&key) {
+                return Ok(*i);
             }
+            self.add(key, na, pay)
+        }
+        /// A new group: the memory of its states is asked for first, for some groups at a time.
+        #[cold]
+        fn add(&mut self, key: u64, na: usize, pay: &dyn Fn(usize) -> Result<()>) -> Result<u32> {
+            let i = self.keys.len();
+            if i == self.paid {
+                let more = (i / 4).clamp(16, 1 << 16);
+                pay(more)?;
+                self.paid += more;
+            }
+            self.keys.push(key);
+            self.states.extend(std::iter::repeat_with(AggState::default).take(na));
+            if !self.dense.is_empty() {
+                self.dense[key as usize] = i as u32 + 1;
+            } else {
+                self.hash.insert(key, i as u32);
+            }
+            Ok(i as u32)
         }
     }
     let na = aggs.len();
-    let chunk = crate::par::chunk_of_state(blocks.len(), 8);
+    let chunk = crate::par::chunk_of_state(view.par, blocks.len(), 8);
     let grow = |bytes: usize| -> Result<()> {
-        let mut res = budget
-            .lock()
-            .map_err(|_| Error::Unavailable("budget lock poisoned".into()))?;
+        let mut res = (tables.lock()).map_err(|_| Error::Unavailable("budget lock poisoned".into()))?;
         res.grow(bytes)
     };
     // a table per part and one for the merge; without the memory for them the groups are looked up by hash
-    let nparts = if view.par { blocks.len().div_ceil(chunk) } else { 1 };
+    let nparts = crate::par::parts_of(view.par, blocks.len(), chunk);
     let dense_ok = radix <= 1 << 20 && grow((nparts + 1) * radix as usize * 4).is_ok();
     // a group with all its states, and the registers of those that count distinct values
     let distinct = (aggs.iter().zip(&dict_only)).filter(|(a, dict)| a.func == AggFunc::CountDistinct && !**dict);
     let group_bytes = NULL_GROUP_BYTES + na * std::mem::size_of::<AggState>() + distinct.count() * crate::hll::M;
+    let pay = |groups: usize| grow(groups * group_bytes);
     let parts: Vec<Result<Local>> = crate::par::map_chunks(view.par, blocks, chunk, |part| {
         view.scope(|| {
             let mut local = Local {
@@ -360,6 +370,7 @@ pub fn segment_agg(
                 hash: HashMap::new(),
                 keys: Vec::new(),
                 states: Vec::new(),
+                paid: 0,
             };
             let mut gidx: Vec<u32> = Vec::new();
             let mut evals: Vec<Option<crate::expr::Evaluator<'_>>> = args
@@ -416,26 +427,21 @@ pub fn segment_agg(
                         mult = mult.wrapping_mul(*card);
                     }
                 }
-                let before = local.keys.len();
                 // dense group indexes for the selected rows; without grouping — the single group 0
                 if single {
-                    local.index(0, na);
+                    local.index(0, na, &pay)?;
                 } else {
                     gidx.clear();
                     gidx.resize(n, 0);
                     if full {
                         for i in 0..n {
-                            gidx[i] = local.index(gkeys[i], na);
+                            gidx[i] = local.index(gkeys[i], na, &pay)?;
                         }
                     } else {
                         for i in &rows_buf {
-                            gidx[*i as usize] = local.index(gkeys[*i as usize], na);
+                            gidx[*i as usize] = local.index(gkeys[*i as usize], na, &pay)?;
                         }
                     }
-                }
-                let added = local.keys.len() - before;
-                if added > 0 {
-                    grow(added * group_bytes)?;
                 }
 
                 for (ai, (spec, arg)) in aggs.iter().zip(&args).enumerate() {
@@ -649,7 +655,7 @@ pub fn segment_agg(
             }
             for (ai, seen) in kw_seen.iter().enumerate() {
                 if let (Some(seen), Arg::Kw(m)) = (seen, &args[ai]) {
-                    let g = local.index(0, na) as usize;
+                    let g = local.index(0, na, &pay)? as usize;
                     match reader.dict_hashes(m)? {
                         Some(hashes) => {
                             for code in seen.iter_ones() {
@@ -681,11 +687,12 @@ pub fn segment_agg(
         hash: HashMap::new(),
         keys: Vec::new(),
         states: Vec::new(),
+        paid: 0,
     };
     for p in parts {
         let p = p?;
         for (gi, k) in p.keys.iter().enumerate() {
-            let t = total.index(*k, na) as usize;
+            let t = total.index(*k, na, &pay)? as usize;
             for ai in 0..na {
                 total.states[t * na + ai].merge(&p.states[gi * na + ai]);
             }
@@ -695,7 +702,7 @@ pub fn segment_agg(
     for (ai, arg) in args.iter().enumerate() {
         if let (true, Arg::Kw(m)) = (dict_only[ai], arg) {
             if !sel.is_empty() {
-                let t = total.index(0, na) as usize;
+                let t = total.index(0, na, &pay)? as usize;
                 let known = reader.dict_hashes(m).ok().flatten().unwrap_or_default();
                 known.iter().for_each(|h| total.states[t * na + ai].add_hash(*h));
                 for code in known.len() as u32..m.kw.map_or(0, |k| k.dict_count) {
@@ -705,7 +712,7 @@ pub fn segment_agg(
         }
     }
     let mut it = total.states.into_iter();
-    let merged: Vec<(u64, Vec<AggState>)> = match fast {
+    let merged: ByCode = match fast {
         Some(m) => m,
         None => total
             .keys
@@ -713,6 +720,12 @@ pub fn segment_agg(
             .map(|k| (*k, it.by_ref().take(na).collect()))
             .collect(),
     };
+    // what leaves the segment: the groups with their states, and the strings of their keys
+    let mut kept = lock(budget)?.sibling();
+    kept.take_from(&mut *lock(&tables)?, merged.len() * group_bytes);
+    kept.grow((merged.len() * group_bytes).saturating_sub(kept.bytes()))?;
+    // (the code of a single column comes once)
+    let cached = gcols.len() > 1;
     // group codes → strings (each dictionary string is read once)
     let mut dict_cache: Vec<HashMap<u64, Vec<u8>>> = gcols.iter().map(|_| HashMap::new()).collect();
     let mut groups: HashMap<GroupKey, Vec<AggState>> = HashMap::with_capacity(merged.len());
@@ -723,10 +736,17 @@ pub fn segment_agg(
             k /= card;
             key.push(match m {
                 Some(m) if c < card - 1 => Some(match dict_cache[gi].get(&c) {
-                    Some(v) => v.clone(),
+                    Some(v) => {
+                        kept.grow(v.len())?;
+                        v.clone()
+                    }
                     None => {
                         let v = reader.dict_get(m, c as u32)?;
-                        dict_cache[gi].insert(c, v.clone());
+                        kept.grow(v.len())?;
+                        if cached {
+                            grow(NULL_GROUP_BYTES + v.len())?;
+                            dict_cache[gi].insert(c, v.clone());
+                        }
                         v
                     }
                 }),
@@ -735,7 +755,13 @@ pub fn segment_agg(
         }
         groups.insert(key, states);
     }
-    Ok(Partial { groups })
+    Ok(Partial { groups, mem: kept })
+}
+
+fn lock(budget: &Mutex<Reservation>) -> Result<std::sync::MutexGuard<'_, Reservation>> {
+    budget
+        .lock()
+        .map_err(|_| Error::Unavailable("budget lock poisoned".into()))
 }
 
 /// Flat accumulators of one aggregate indexed by group code.
@@ -747,7 +773,7 @@ struct DenseAcc {
 }
 
 /// Grouping by a single keyword column with dense state arrays (see the call site).
-/// Group `card - 1` — rows with null in the grouping column.
+/// Group `card - 1` — rows with null in the grouping column. `None` — no memory for the arrays.
 #[allow(clippy::too_many_arguments)]
 fn dense_group(
     view: &SegmentView,
@@ -758,7 +784,7 @@ fn dense_group(
     args: &[Arg],
     blocks: &[(usize, u64)],
     budget: &Mutex<Reservation>,
-) -> Result<Vec<(u64, Vec<AggState>)>> {
+) -> Result<Option<ByCode>> {
     let reader = &view.reader;
     let na = aggs.len();
     let br = reader.block_rows() as u32;
@@ -766,16 +792,14 @@ fn dense_group(
         .iter()
         .map(|a| matches!(a.func, AggFunc::Min | AggFunc::Max | AggFunc::Stats))
         .collect();
-    let chunk = crate::par::chunk_of_state(blocks.len(), 16);
-    let nchunks = if view.par {
-        blocks.len().div_ceil(chunk).max(1)
-    } else {
-        1
-    };
-    budget
-        .lock()
-        .map_err(|_| Error::Unavailable("budget lock poisoned".into()))?
-        .grow(nchunks * card * (8 + na * 32))?;
+    let chunk = crate::par::chunk_of_state(view.par, blocks.len(), 16);
+    // (a set per part and one they are merged into)
+    let nchunks = crate::par::parts_of(view.par, blocks.len(), chunk) + 1;
+    let arrays = card * (8 + na * 32);
+    let before = lock(budget)?.bytes();
+    if lock(budget)?.grow(nchunks * arrays).is_err() {
+        return Ok(None);
+    }
     type Part = (Vec<u64>, Vec<DenseAcc>);
     let parts: Vec<Result<Part>> = crate::par::map_chunks(view.par, blocks, chunk, |part| {
         view.scope(|| {
@@ -1008,7 +1032,11 @@ fn dense_group(
             }
         }
     }
-    let mut out = Vec::new();
+    // (the arrays of the parts are merged and gone)
+    lock(budget)?.shrink_to(before + arrays);
+    let found = rows_cnt.iter().filter(|n| **n > 0).count();
+    lock(budget)?.grow(found * (NULL_GROUP_BYTES + na * std::mem::size_of::<AggState>()))?;
+    let mut out = Vec::with_capacity(found);
     for g in 0..card {
         if rows_cnt[g] == 0 {
             continue;
@@ -1030,5 +1058,5 @@ fn dense_group(
             .collect();
         out.push((g as u64, states));
     }
-    Ok(out)
+    Ok(Some(out))
 }

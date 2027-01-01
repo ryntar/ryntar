@@ -95,7 +95,7 @@ pub fn to_batch(schema: &TableSchema, rows: &[Vec<Value>]) -> Batch {
         if vals.iter().all(|v| v.is_null()) {
             continue; // the column is absent from the batch
         }
-        b = b.with(def.id, Array::from_values(&vals));
+        b = b.with(def.id, Array::from_values(&vals).unwrap());
     }
     b
 }

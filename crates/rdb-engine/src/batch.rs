@@ -5,8 +5,9 @@
 //! * strings: `offsets` + `data` (Arrow Utf8) or a dictionary array: `u32` codes + a shared dictionary.
 //!
 //! This is enough to later hand buffers to the Arrow C Data Interface without copying.
-use crate::schema::Value;
+use crate::schema::{exact_i64, Value};
 use rdb_codec::Bitmap;
+use rdb_common::{Error, Result};
 use rdb_format::StrVec;
 use std::sync::Arc;
 
@@ -75,8 +76,37 @@ impl Array {
                 Array::F64 { values, .. } => values.capacity() * 8,
                 Array::I64 { values, .. } => values.capacity() * 8,
                 Array::Str { values, .. } => values.heap_bytes(),
-                Array::Dict { codes, .. } => codes.capacity() * 4,
+                Array::Dict { codes, dict, .. } => codes.capacity() * 4 + dict.heap_bytes(),
             }
+    }
+    /// The entries of the dictionary that rows use (`None` — not a dictionary array). A row whose code is outside the
+    /// dictionary is an error: there is no value to store for it.
+    pub fn used_entries(&self) -> Result<Option<Bitmap>> {
+        let Array::Dict { codes, dict, validity } = self else {
+            return Ok(None);
+        };
+        let mut used = Bitmap::new(dict.len(), false);
+        for (i, c) in codes.iter().enumerate() {
+            if validity.as_ref().is_some_and(|v| !v.get(i)) {
+                continue;
+            }
+            if *c as usize >= dict.len() {
+                return Err(Error::invalid(format!(
+                    "row {i}: code {c} is outside the dictionary of {} entries",
+                    dict.len()
+                )));
+            }
+            used.set(*c as usize);
+        }
+        Ok(Some(used))
+    }
+    /// What the strings of a dictionary array take written out row by row, 0 for other arrays.
+    pub fn written_out(&self) -> usize {
+        let Array::Dict { codes, dict, .. } = self else {
+            return 0;
+        };
+        let strings = (0..codes.len()).filter(|i| self.is_valid(*i));
+        strings.map(|i| dict.get(codes[i] as usize).len()).sum::<usize>() + codes.len() * 4
     }
     /// Select rows by indexes (gather).
     pub fn take(&self, idx: &[u32]) -> Array {
@@ -118,31 +148,41 @@ impl Array {
         }
     }
 
-    /// Build an array from values (type — from the first non-null; empty / all null → F64).
-    pub fn from_values(vals: &[Value]) -> Array {
+    /// Build an array from values (type — from the first non-null; empty / all null → F64). Values of different types
+    /// are an error, but for whole numbers beside doubles, which go together as doubles where that is exact.
+    pub fn from_values(vals: &[Value]) -> Result<Array> {
         let n = vals.len();
         let validity = Bitmap::from_fn(n, |i| !vals[i].is_null());
         let validity = (!validity.all()).then_some(validity);
-        match vals.iter().find(|v| !v.is_null()) {
-            Some(Value::Str(_)) => {
-                let mut s = StrVec::with_capacity(n, 0);
-                for v in vals {
-                    s.push(v.as_bytes().unwrap_or(&[]));
+        let mixed = |i: usize| Error::invalid(format!("value {i} is of another type than those before it"));
+        let some = || vals.iter().filter(|v| !v.is_null());
+        if matches!(some().next(), Some(Value::Str(_))) {
+            let mut s = StrVec::with_capacity(n, 0);
+            for (i, v) in vals.iter().enumerate() {
+                match v {
+                    Value::Null => s.try_push(&[])?,
+                    _ => s.try_push(v.as_bytes().ok_or_else(|| mixed(i))?)?,
                 }
-                Array::Str { values: s, validity }
             }
-            Some(Value::I64(_)) => Array::I64 {
-                values: vals
-                    .iter()
-                    .map(|v| if let Value::I64(x) = v { *x } else { 0 })
-                    .collect(),
-                validity,
-            },
-            _ => Array::F64 {
-                values: vals.iter().map(|v| v.as_f64().unwrap_or(0.0)).collect(),
-                validity,
-            },
+            return Ok(Array::Str { values: s, validity });
         }
+        if some().next().is_some() && some().all(|v| matches!(v, Value::I64(_))) {
+            let whole = |v: &Value| if let Value::I64(x) = v { *x } else { 0 };
+            return Ok(Array::I64 {
+                values: vals.iter().map(whole).collect(),
+                validity,
+            });
+        }
+        let double = |(i, v): (usize, &Value)| match v {
+            Value::Null => Ok(0.0),
+            Value::F64(x) => Ok(*x),
+            Value::I64(x) if exact_i64(*x as f64) == Some(*x) => Ok(*x as f64),
+            _ => Err(mixed(i)),
+        };
+        Ok(Array::F64 {
+            values: vals.iter().enumerate().map(double).collect::<Result<_>>()?,
+            validity,
+        })
     }
 }
 
@@ -189,7 +229,7 @@ mod tests {
     /// The buffer layout follows the Arrow specification (columnar format).
     #[test]
     fn arrow_layout() {
-        let a = Array::from_values(&[Value::F64(1.5), Value::Null, Value::F64(-2.0)]);
+        let a = Array::from_values(&[Value::F64(1.5), Value::Null, Value::F64(-2.0)]).unwrap();
         let Array::F64 { values, validity } = &a else { panic!() };
         // validity: LSB-first, 1 = value is set → 0b101
         let mut bytes = Vec::new();
@@ -200,7 +240,7 @@ mod tests {
         assert_eq!(values.len(), 3);
         assert_eq!(a.null_count(), 1);
 
-        let s = Array::from_values(&[Value::str("ab"), Value::Null, Value::str("αβγδεζ")]);
+        let s = Array::from_values(&[Value::str("ab"), Value::Null, Value::str("αβγδεζ")]).unwrap();
         let Array::Str { values, .. } = &s else { panic!() };
         let (offsets, data) = values.arrow_buffers();
         assert_eq!(offsets, &[0, 2, 2, 14]); // n+1 offsets, null — an empty range
@@ -220,5 +260,36 @@ mod tests {
         assert_eq!(b.value(7, 2), Value::F64(-2.0));
         assert_eq!(b.value(8, 0), Value::Null);
         assert!(b.heap_bytes() > 0);
+    }
+
+    #[test]
+    fn values_of_two_types_are_not_lost() {
+        let (one, big) = (Value::I64(1), Value::I64((1 << 53) + 1));
+        let a = Array::from_values(&[one.clone(), Value::Null, Value::F64(2.5)]).unwrap();
+        assert_eq!((a.value(0), a.value(2)), (Value::F64(1.0), Value::F64(2.5)));
+        assert_eq!(a.value(1), Value::Null);
+        for bad in [
+            [one, Value::str("x")],
+            [Value::str("x"), big.clone()],
+            [Value::F64(0.5), big],
+        ] {
+            assert!(Array::from_values(&bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_dictionary_names_its_rows() {
+        let dict = |codes: Vec<u32>, validity| Array::Dict {
+            codes,
+            validity,
+            dict: Arc::new(StrVec::from_iter([b"x".as_slice(), b"yyyy".as_slice()])),
+        };
+        let used = dict(vec![1, 1], None).used_entries().unwrap().unwrap();
+        assert!(!used.get(0) && used.get(1));
+        assert_eq!(dict(vec![1, 1, 0], None).written_out(), 9 + 12);
+        assert!(dict(vec![0, 7], None).used_entries().is_err());
+        // (the code of a row without a value says nothing)
+        let one = Some(Bitmap::from_fn(2, |i| i == 0));
+        assert!(dict(vec![0, 7], one).used_entries().is_ok());
     }
 }

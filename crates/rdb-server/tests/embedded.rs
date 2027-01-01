@@ -585,8 +585,8 @@ fn limits_apply_to_routes_and_a_shutdown_waits_for_them() {
     })
     .route("POST", "/app/slow", move |req| {
         let (there, gate) = &*ends.lock().unwrap();
-        there.send(()).unwrap();
-        gate.recv().unwrap();
+        let _ = there.send(());
+        let _ = gate.recv_timeout(Duration::from_secs(60));
         // (the one place in flight is this request's own: a request inside needs none)
         req.database().request("PUT", "/late/_doc/1", "{}")
     })
@@ -595,7 +595,9 @@ fn limits_apply_to_routes_and_a_shutdown_waits_for_them() {
     assert_eq!(call(&server, None, "POST", "/app/slow", &"x".repeat(1001)).0, 413);
     rdb_common::thread::scope(|sc| {
         let slow = sc.spawn(|| call(&server, None, "POST", "/app/slow", "").0);
-        begun.recv().unwrap();
+        begun
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the request is there");
         assert_eq!(call(&server, None, "GET", "/", "").0, 429);
         // (longer than the slow log allows)
         std::thread::sleep(Duration::from_millis(600));
@@ -615,7 +617,9 @@ fn limits_apply_to_routes_and_a_shutdown_waits_for_them() {
         c.read_to_string(&mut out).unwrap();
         out
     });
-    begun.recv().unwrap();
+    begun
+        .recv_timeout(Duration::from_secs(60))
+        .expect("the request is there");
     let later = rdb_common::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(700));
         go.send(()).unwrap();

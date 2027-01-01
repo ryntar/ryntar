@@ -17,6 +17,16 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// What [`segment_topn`] holds while it looks for the best `k` of `rows` rows in `blocks` blocks: each part has a heap,
+/// a list of rows that share its worst value and one of nulls, none longer than the rows of the part.
+pub fn working_bytes(par: bool, blocks: usize, rows: usize, k: usize) -> usize {
+    let parts = crate::par::parts_of(par, blocks, crate::par::chunk_of_state(par, blocks, 8)) + 1;
+    let (kept, wait) = (std::mem::size_of::<(u64, u32)>(), 2 * std::mem::size_of::<u32>());
+    let of_parts = |k: usize| k.saturating_mul(parts).min(rows);
+    // (and the heap they are merged into)
+    of_parts(k).saturating_add(k.min(rows)).saturating_mul(kept) + of_parts(k.max(TIE_BUF)) * wait
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum SortBy {
     Col(u32),
@@ -63,10 +73,11 @@ pub struct TopK {
 }
 
 impl TopK {
-    pub fn new(k: usize) -> Self {
+    /// For the best `k` of no more than `rows` rows.
+    pub fn new(k: usize, rows: usize) -> Self {
         TopK {
             k,
-            heap: BinaryHeap::with_capacity(k + 1),
+            heap: BinaryHeap::with_capacity(k.min(rows) + 1),
             ties: Vec::new(),
             cut: None,
         }
@@ -320,7 +331,7 @@ pub fn segment_topn(
                         null_rows.compact(&dk)?;
                     }
                 }
-                return finish(&dk, TopK::new(k), null_rows, sort, k);
+                return finish(&dk, TopK::new(k, 0), null_rows, sort, k);
             };
             if meta.ty == ColType::Keyword {
                 return Err(Error::Unsupported(
@@ -382,12 +393,12 @@ pub fn segment_topn(
                 blocks.push((b, cnt, bound, start));
             }
             blocks.sort_unstable_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
-            let chunk = (blocks.len() / (rayon::current_num_threads() * 2).max(1)).clamp(1, 16);
+            let chunk = crate::par::chunk_of_state(view.par, blocks.len(), 16);
             // the best block is processed first and alone: it sets the threshold by which the other
             // blocks are pruned entirely or almost entirely
             let (head, tail) = blocks.split_at(blocks.len().min(1));
             let process = |part: &[(usize, u64, u64, usize)]| -> Result<(TopK, NullSet)> {
-                let mut tk = TopK::new(k);
+                let mut tk = TopK::new(k, part.iter().map(|x| x.1 as usize).sum());
                 let mut nulls = NullSet::new(k);
                 let (mut fv, mut iv) = (Vec::new(), Vec::new());
                 let mut idx: Vec<u32> = Vec::new();
@@ -400,7 +411,9 @@ pub fn segment_topn(
                     let thr = tk.threshold().unwrap_or(0).max(shared.load(Ordering::Relaxed));
                     let valueless = !bm.has_minmax && !bm.has_nan; // the block has only nulls
                     let prunable = !valueless && bound < thr;
-                    if (prunable || valueless) && !has_nulls {
+                    // (once k values are there, nulls that go last are not wanted)
+                    let need_nulls = sort.nulls_first || thr == 0;
+                    if (prunable || valueless) && !(has_nulls && need_nulls) {
                         rdb_common::metrics::METRICS.blocks_pruned_total.inc();
                         continue;
                     }
@@ -462,7 +475,8 @@ pub fn segment_topn(
                                         }
                                     }
                                 }
-                                None => nulls.push(row),
+                                None if need_nulls => nulls.push(row),
+                                None => {}
                             }
                             Ok(())
                         };
@@ -486,7 +500,9 @@ pub fn segment_topn(
                         })?;
                         let mut visit = |i: usize, row: u32| {
                             if validity.as_ref().is_some_and(|v| !v.get(i)) {
-                                nulls.push(row);
+                                if need_nulls {
+                                    nulls.push(row);
+                                }
                             } else {
                                 let key = if is_f64 { f64_key(fv[i]) } else { i64_key(iv[i]) };
                                 tk.offer(ord_of(key, sort.desc), row);
@@ -536,7 +552,7 @@ pub fn segment_topn(
             let mut parts: Vec<Result<(TopK, NullSet)>> =
                 crate::par::map_chunks(view.par, tail, chunk, |p| view.scope(|| process(p)));
             parts.insert(0, first);
-            let mut acc = TopK::new(k);
+            let mut acc = TopK::new(k, sel.len() as usize);
             for p in parts {
                 let (tk, nulls) = p?;
                 acc.merge_from(tk);
@@ -555,16 +571,17 @@ pub fn segment_topn(
             let blocks: Vec<usize> = (0..nblocks)
                 .filter(|b| sel.range_cardinality(block_range(*b)) > 0)
                 .collect();
-            let chunk = (blocks.len() / (rayon::current_num_threads() * 2).max(1)).clamp(1, 8);
+            let chunk = crate::par::chunk_of_state(view.par, blocks.len(), 8);
             let parts: Vec<Result<(TopK, NullSet)>> = crate::par::map_chunks(view.par, &blocks, chunk, |part| {
                 view.scope(|| {
                     let mut ev = ce.evaluator();
-                    let mut tk = TopK::new(k);
+                    let mut tk = TopK::new(k, part.len() * br as usize);
                     let mut nulls = NullSet::new(k);
                     let mut rows_in: Vec<u32> = Vec::new();
                     for &b in part {
                         let r = block_range(b);
                         let cnt = sel.range_cardinality(r.clone()) as usize;
+                        let need_nulls = sort.nulls_first || tk.threshold().is_none();
                         if cnt * 16 <= r.len() {
                             // sparse selection: the expression is computed only over the selected rows
                             rows_in.clear();
@@ -573,7 +590,7 @@ pub fn segment_topn(
                             for (k, ri) in rows_in.iter().enumerate() {
                                 if valid.is_none_or(|v| v.get(k)) {
                                     tk.offer(ord_of(f64_key(vals[k]), sort.desc), r.start + ri);
-                                } else {
+                                } else if need_nulls {
                                     nulls.push(r.start + ri);
                                 }
                             }
@@ -590,7 +607,7 @@ pub fn segment_topn(
                             let i = (row - r.start) as usize;
                             if valid.is_none_or(|v| v.get(i)) {
                                 tk.offer(ord_of(f64_key(vals[i]), sort.desc), row);
-                            } else {
+                            } else if need_nulls {
                                 nulls.push(row);
                             }
                         }
@@ -604,7 +621,7 @@ pub fn segment_topn(
                     Ok((tk, nulls))
                 })
             });
-            let mut acc = TopK::new(k);
+            let mut acc = TopK::new(k, sel.len() as usize);
             for p in parts {
                 let (tk, nulls) = p?;
                 acc.merge_from(tk);
@@ -688,7 +705,7 @@ mod tests {
 
     #[test]
     fn topk_keeps_boundary_ties() {
-        let mut t = TopK::new(3);
+        let mut t = TopK::new(3, 3);
         for (ord, row) in [(5, 0), (7, 1), (5, 2), (5, 3), (9, 4), (5, 5), (1, 6)] {
             t.offer(ord, row);
         }
@@ -699,7 +716,7 @@ mod tests {
         assert_eq!(all, vec![0, 2, 3, 5], "all rows with the threshold value are kept");
         assert_eq!(e.iter().filter(|x| x.0 > 5).count(), 2);
         // threshold grew → former ties are dropped
-        let mut t = TopK::new(2);
+        let mut t = TopK::new(2, 2);
         for (ord, row) in [(5, 0), (5, 1), (5, 2), (8, 3), (9, 4)] {
             t.offer(ord, row);
         }
@@ -710,11 +727,11 @@ mod tests {
         let data: Vec<(u64, u32)> = (0..500u32)
             .map(|i| (rdb_common::hash::hash_u64(i as u64) % 20, i))
             .collect();
-        let mut whole = TopK::new(10);
+        let mut whole = TopK::new(10, 10);
         data.iter().for_each(|(o, r)| whole.offer(*o, *r));
-        let mut merged = TopK::new(10);
+        let mut merged = TopK::new(10, 10);
         for part in data.chunks(37) {
-            let mut p = TopK::new(10);
+            let mut p = TopK::new(10, 10);
             part.iter().for_each(|(o, r)| p.offer(*o, *r));
             merged.merge_from(p);
         }
@@ -753,10 +770,10 @@ mod tests {
             want.sort_unstable_by(|a, b| b.0.cmp(&a.0).then((a.1, a.2).cmp(&(b.1, b.2))));
             want.truncate(k);
 
-            let mut merged = TopK::new(k);
+            let mut merged = TopK::new(k, k);
             let mut max_wait = 0;
             for part in data.chunks(7001) {
-                let mut tk = TopK::new(k);
+                let mut tk = TopK::new(k, k);
                 for (o, r) in part {
                     tk.offer(*o, *r);
                     if tk.needs_compact() {

@@ -47,6 +47,28 @@ impl Value {
     }
 }
 
+/// The double as a long, if it is one exactly.
+pub fn exact_i64(x: f64) -> Option<i64> {
+    // (-2^63 is a double, 2^63 is the first that no long equals)
+    let long = x.fract() == 0.0 && x >= i64::MIN as f64 && x < -(i64::MIN as f64);
+    long.then_some(x as i64)
+}
+
+/// A long against a double, by value: `None` against NaN.
+pub fn cmp_i64_f64(a: i64, b: f64) -> Option<std::cmp::Ordering> {
+    use std::cmp::Ordering;
+    if b.is_nan() {
+        None
+    } else if b >= -(i64::MIN as f64) {
+        Some(Ordering::Less)
+    } else if b < i64::MIN as f64 {
+        Some(Ordering::Greater)
+    } else {
+        let whole = b.trunc();
+        Some(a.cmp(&(whole as i64)).then(whole.total_cmp(&b)))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ColumnDef {
     pub id: u32,

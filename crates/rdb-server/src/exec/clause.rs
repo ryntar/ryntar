@@ -599,14 +599,15 @@ fn terms_pred_cached(ctx: &ShardCtx, f: &FieldDef, values: &Arc<Vec<J>>) -> EsRe
         return Ok(done.clone());
     }
     let mut keys = None;
-    let pred = terms_pred(f, values)?.map(|p| match p {
-        Pred::In(c, mut vs) if vs.iter().all(|v| v.as_bytes().is_some()) => {
-            sort_dedup_by_bytes(&mut vs, |v| v.as_bytes().unwrap_or_default());
-            // the same values packed for the dictionary walks of the segments
-            keys = SortedKeys::from_sorted(vs.iter().filter_map(|v| v.as_bytes())).map(Arc::new);
-            Arc::new(Pred::In(c, vs))
+    let pred = terms_pred(f, values)?.map(|mut p| {
+        if let Pred::In(_, vs) = &mut p {
+            if vs.iter().all(|v| v.as_bytes().is_some()) {
+                sort_dedup_by_bytes(vs, |v| v.as_bytes().unwrap_or_default());
+                // the same values packed for the dictionary walks of the segments
+                keys = SortedKeys::from_sorted(vs.iter().filter_map(|v| v.as_bytes())).map(Arc::new);
+            }
         }
-        p => Arc::new(p),
+        Arc::new(p)
     });
     *slot = Some((pred.clone(), keys.clone()));
     Ok((pred, keys))

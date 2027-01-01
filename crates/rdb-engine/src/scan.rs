@@ -3,7 +3,7 @@
 //! The filter result is a Roaring bitmap of segment row numbers. The other columns are read later and
 //! only for rows that passed the filter (late materialization).
 use crate::expr::{CompiledExpr, Expr};
-use crate::schema::Value;
+use crate::schema::{exact_i64, TableSchema, Value};
 use crate::segbuild::{f64_key, i64_key};
 use rdb_codec::{simd, Bitmap};
 use rdb_common::metrics::METRICS;
@@ -64,6 +64,52 @@ impl Pred {
             hi: hi.map(|(value, inclusive)| Bound { value, inclusive }),
         }
     }
+    /// How deep the conditions may be nested: they are evaluated one inside the other on the stack of a thread.
+    pub const MAX_DEPTH: usize = 500;
+
+    pub fn check_depth(&self) -> Result<()> {
+        self.each(|_| Ok(()))
+    }
+
+    /// Whether the schema has the columns of the predicate, and it is not nested too deep. Returns what the registers
+    /// of its largest expression take for a block of `block_rows` rows.
+    pub fn check(&self, schema: &TableSchema, block_rows: usize) -> Result<usize> {
+        let mut registers = 0;
+        self.each(|p| {
+            match p {
+                Pred::Eq(c, _) | Pred::In(c, _) | Pred::Exists(c) | Pred::Range { col: c, .. } => {
+                    schema.ty(*c)?;
+                }
+                Pred::Expr(e) => {
+                    registers = registers.max(CompiledExpr::compile_for(e, schema)?.memory_estimate(block_rows));
+                }
+                Pred::All | Pred::And(_) | Pred::Or(_) | Pred::Not(_) => {}
+            }
+            Ok(())
+        })?;
+        Ok(registers)
+    }
+
+    /// `f` for the predicate and all those in it, if they are not nested too deep.
+    fn each(&self, mut f: impl FnMut(&Pred) -> Result<()>) -> Result<()> {
+        let mut stack = vec![(self, 1)];
+        while let Some((p, depth)) = stack.pop() {
+            if depth > Self::MAX_DEPTH {
+                return Err(Error::invalid(format!(
+                    "the filter is nested deeper than {} levels",
+                    Self::MAX_DEPTH
+                )));
+            }
+            f(p)?;
+            match p {
+                Pred::And(ps) | Pred::Or(ps) => stack.extend(ps.iter().map(|p| (p, depth + 1))),
+                Pred::Not(p) => stack.push((p, depth + 1)),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     /// Cost estimate for conjunction evaluation order: index predicates first.
     fn cost(&self) -> u32 {
         match self {
@@ -74,6 +120,24 @@ impl Pred {
             Pred::Range { .. } => 4,
             Pred::And(_) | Pred::Or(_) | Pred::Not(_) => 5,
             Pred::Expr(_) => 9,
+        }
+    }
+}
+
+/// Without recursion, as for [`Expr`]: one that is refused for its depth is released as well.
+impl Drop for Pred {
+    fn drop(&mut self) {
+        fn take(p: &mut Pred, stack: &mut Vec<Pred>) {
+            match p {
+                Pred::And(ps) | Pred::Or(ps) => stack.append(ps),
+                Pred::Not(p) => stack.push(std::mem::replace(&mut **p, Pred::All)),
+                _ => {}
+            }
+        }
+        let mut stack = Vec::new();
+        take(self, &mut stack);
+        while let Some(mut p) = stack.pop() {
+            take(&mut p, &mut stack);
         }
     }
 }
@@ -387,6 +451,45 @@ impl SegmentView {
         Ok(sel.finish())
     }
 
+    /// Rows with one of the codes, given sorted and distinct.
+    fn rows_of_codes(
+        &self,
+        meta: &ColumnMeta,
+        codes: &[i64],
+        restrict: Option<&RoaringBitmap>,
+    ) -> Result<RoaringBitmap> {
+        if codes.is_empty() {
+            return Ok(RoaringBitmap::new());
+        }
+        if meta.kw.is_some_and(|k| k.has_inverted()) {
+            let mut sel = RoaringBitmap::new();
+            for c in codes {
+                if let Some(p) = self.reader.postings(meta, *c as u32)? {
+                    sel |= &*p;
+                }
+            }
+            return Ok(sel);
+        }
+        self.scan_codes(meta, codes, restrict)
+    }
+
+    /// Rows, deleted ones too, whose string is one of `keys`, given sorted and distinct.
+    pub(crate) fn rows_of_keys(&self, col: u32, keys: &[&[u8]]) -> Result<RoaringBitmap> {
+        let Some(meta) = self.reader.column(col)? else {
+            return Ok(RoaringBitmap::new());
+        };
+        // (most keys of a load are new, and the Bloom filter knows it without the dictionary)
+        let mut maybe: Vec<&[u8]> = Vec::new();
+        for k in keys {
+            if self.reader.bloom_may_contain(&meta, k)? != Some(false) {
+                maybe.push(k);
+            }
+        }
+        let codes = self.reader.dict_lookup_sorted(&meta, &maybe)?;
+        let codes: Vec<i64> = codes.into_iter().map(i64::from).collect();
+        self.rows_of_codes(&meta, &codes, None)
+    }
+
     fn eval_in(&self, col: u32, values: &[Value], restrict: Option<&RoaringBitmap>) -> Result<RoaringBitmap> {
         let Some(meta) = self.reader.column(col)? else {
             return Ok(RoaringBitmap::new());
@@ -414,26 +517,14 @@ impl SegmentView {
                 }
                 codes.sort_unstable();
                 codes.dedup();
-                if codes.is_empty() {
-                    return Ok(RoaringBitmap::new());
-                }
-                if meta.kw.is_some_and(|k| k.has_inverted()) {
-                    let mut sel = RoaringBitmap::new();
-                    for c in &codes {
-                        if let Some(p) = self.reader.postings(&meta, *c as u32)? {
-                            sel |= &*p;
-                        }
-                    }
-                    return Ok(sel);
-                }
-                self.scan_codes(&meta, &codes, restrict)
+                self.rows_of_codes(&meta, &codes, restrict)
             }
             ColType::I64 => {
                 let mut want: Vec<i64> = values
                     .iter()
                     .filter_map(|v| match v {
                         Value::I64(x) => Some(*x),
-                        Value::F64(x) if x.fract() == 0.0 && x.abs() < 9e18 => Some(*x as i64),
+                        Value::F64(x) => exact_i64(*x),
                         _ => None,
                     })
                     .collect();
@@ -571,31 +662,20 @@ impl SegmentView {
             }
             ColType::I64 => {
                 let conv = |b: &Bound, is_lo: bool| -> Result<Option<i64>> {
+                    let from = |x: i64| match (b.inclusive, is_lo) {
+                        (true, _) => Some(x),
+                        (false, true) => x.checked_add(1),
+                        (false, false) => x.checked_sub(1),
+                    };
                     Ok(match &b.value {
-                        Value::I64(x) => {
-                            if b.inclusive {
-                                Some(*x)
-                            } else if is_lo {
-                                x.checked_add(1)
-                            } else {
-                                x.checked_sub(1)
-                            }
-                        }
-                        Value::F64(x) => {
-                            if x.is_nan() {
-                                None
-                            } else if is_lo {
-                                let c = x.ceil();
-                                let c = if c == *x && !b.inclusive { c + 1.0 } else { c };
-                                (c < -(i64::MIN as f64)).then_some(c as i64)
-                            // `as` saturates below i64::MIN
-                            } else {
-                                let f = x.floor();
-                                let f = if f == *x && !b.inclusive { f - 1.0 } else { f };
-                                (f >= i64::MIN as f64).then_some(f as i64)
-                                // `as` saturates above i64::MAX
-                            }
-                        }
+                        Value::I64(x) => from(*x),
+                        Value::F64(x) => match exact_i64(*x) {
+                            Some(x) => from(x),
+                            None if x.is_nan() => None,
+                            // (`as` saturates: a bound past the longs on its own side takes them all)
+                            None if is_lo => (*x < -(i64::MIN as f64)).then_some(x.ceil() as i64),
+                            None => (*x >= i64::MIN as f64).then_some(x.floor() as i64),
+                        },
                         _ => return Err(Error::invalid("numeric range bound must be a number")),
                     })
                 };

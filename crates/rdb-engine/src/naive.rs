@@ -4,11 +4,22 @@ use crate::agg::{AggArg, AggFunc, AggOut, AggSpec, GroupKey};
 use crate::expr::{eval_scalar, ScalarVal};
 use crate::query::{AggQuery, AggResult, Row, TopNQuery, TopNResult};
 use crate::scan::{Bound, Pred};
-use crate::schema::{TableSchema, Value};
+use crate::schema::{cmp_i64_f64, TableSchema, Value};
 use crate::segbuild::{f64_key, i64_key};
 use crate::topn::SortBy;
 use rdb_format::ColType;
 use std::collections::{BTreeMap, HashSet};
+
+/// Two numbers by value.
+fn order(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
+    match (a, b) {
+        (Value::I64(x), Value::I64(y)) => Some(x.cmp(y)),
+        (Value::I64(x), Value::F64(y)) => cmp_i64_f64(*x, *y),
+        (Value::F64(x), Value::I64(y)) => cmp_i64_f64(*y, *x).map(|o| o.reverse()),
+        (Value::F64(x), Value::F64(y)) => x.partial_cmp(y),
+        _ => None,
+    }
+}
 
 /// In-memory table: rows with values in schema column order.
 #[derive(Clone, Debug)]
@@ -36,15 +47,9 @@ impl NaiveTable {
         let in_bound = |v: &Value, b: &Bound, is_lo: bool| -> bool {
             let ord = match (v, &b.value) {
                 (Value::Str(a), Value::Str(c)) => a.as_slice().cmp(c.as_slice()),
-                (a, c) => match (a.as_f64(), c.as_f64()) {
-                    (Some(x), Some(y)) => match (a, c) {
-                        (Value::I64(x), Value::I64(y)) => x.cmp(y),
-                        _ => match x.partial_cmp(&y) {
-                            Some(o) => o,
-                            None => return false,
-                        },
-                    },
-                    _ => return false,
+                (a, c) => match order(a, c) {
+                    Some(o) => o,
+                    None => return false,
                 },
             };
             use std::cmp::Ordering::*;
@@ -57,8 +62,7 @@ impl NaiveTable {
         let eq = |v: &Value, w: &Value| match (v, w) {
             (Value::Null, _) | (_, Value::Null) => false,
             (Value::Str(a), Value::Str(b)) => a == b,
-            (Value::I64(a), Value::I64(b)) => a == b,
-            (a, b) => matches!((a.as_f64(), b.as_f64()), (Some(x), Some(y)) if x == y),
+            (a, b) => order(a, b) == Some(std::cmp::Ordering::Equal),
         };
         match p {
             Pred::All => true,
