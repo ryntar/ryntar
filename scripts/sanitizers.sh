@@ -14,6 +14,8 @@ export PROPTEST_CASES="${PROPTEST_CASES:-16}"
 export RDB_FUZZ_ITERS="${RDB_FUZZ_ITERS:-300}"
 export RDB_SOAK_CYCLES="${RDB_SOAK_CYCLES:-60}"
 export RDB_STRESS_ROUNDS="${RDB_STRESS_ROUNDS:-8}"
+# (the limits of time of the tests: a program under a sanitizer is that many times as slow)
+export RDB_TEST_SLOW="${RDB_TEST_SLOW:-10}"
 FAILED=0
 run() { # name, command...
   local name=$1; shift
@@ -22,6 +24,8 @@ run() { # name, command...
     echo "   OK"
   else
     echo "   FAILED (see $LOG/$name.log)"
+    # (the last lines are of the last test only)
+    grep -aE 'panicked at|ERROR: |WARNING: Thread|SUMMARY: |\.\.\. FAILED|signal: ' "$LOG/$name.log" | sort -u | head -n 60 | sed 's/^/   > /'
     tail -n 40 "$LOG/$name.log" | sed 's/^/   | /'
     FAILED=$((FAILED + 1))
   fi

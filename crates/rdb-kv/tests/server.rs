@@ -401,7 +401,7 @@ fn scan_returns_every_key_once_the_cursor_ends() {
 fn until(what: &str, mut f: impl FnMut() -> bool) {
     let t0 = Instant::now();
     while !f() {
-        assert!(t0.elapsed() < Duration::from_secs(20), "timed out waiting for {what}");
+        assert!(t0.elapsed() < secs(20), "timed out waiting for {what}");
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -1200,7 +1200,7 @@ fn blocked_clients_wake_for_their_own_keys() {
     for i in 0..2000 {
         c.cmd(&["SET", "other", &i.to_string()]);
     }
-    assert!(t0.elapsed() < Duration::from_secs(20), "{:?}", t0.elapsed());
+    assert!(t0.elapsed() < secs(20), "{:?}", t0.elapsed());
     for (i, w) in waiting.iter_mut().enumerate() {
         let k = format!("q{i}");
         assert_eq!(c.cmd(&["RPUSH", &k, "x"]), V::I(1));
@@ -1364,7 +1364,7 @@ fn hostile_scripts_get_errors() {
     let t0 = Instant::now();
     let lib = "#!lua name=l\nwhile true do pcall(function() while true do end end) end";
     assert!(matches!(c.cmd(&["FUNCTION", "LOAD", lib]), V::E(_)));
-    assert!(t0.elapsed() < Duration::from_secs(10));
+    assert!(t0.elapsed() < secs(10));
     assert_eq!(
         c.cmd(&["EVAL", "local n = 0 for i = 1, 100000 do n = n + 1 end return n", "0"]),
         V::I(100_000)
@@ -1478,7 +1478,7 @@ fn hostile_searches_get_errors() {
     assert!(
         matches!(c.cmd(&["JSON.GET", "j", &format!("$[*]['{name}','{name}x']")]), V::E(e) if e.contains("too many"))
     );
-    assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
+    assert!(t0.elapsed() < secs(10), "{:?}", t0.elapsed());
     // a text is sorted by its lower case
     c.cmd(&["FT.CREATE", "s", "PREFIX", "1", "s:", "SCHEMA", "t", "TAG", "SORTABLE"]);
     for (k, t) in [("s:1", "b"), ("s:2", "A"), ("s:3", "C"), ("s:4", "a")] {
@@ -1590,7 +1590,7 @@ fn a_full_sync_ends_however_much_is_written_meanwhile() {
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let t0 = Instant::now();
     t.join().unwrap();
-    assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
+    assert!(t0.elapsed() < secs(10), "{:?}", t0.elapsed());
     r.stop();
     p.stop();
 }
@@ -2109,7 +2109,7 @@ fn a_watched_key_is_checked_where_the_first_command_runs() {
     all.extend(many.iter().map(|k| k.as_str()));
     let t = Instant::now();
     assert_eq!(c.cmd(&all), V::S("OK".into()));
-    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    assert!(t.elapsed() < secs(5), "{:?}", t.elapsed());
     c.cmd(&["MULTI"]);
     c.cmd(&["INFO", "server"]);
     c.cmd(&["CLIENT", "ID"]);
@@ -2452,7 +2452,9 @@ fn a_long_index_answers_where_there_is_no_room_to_keep_it() {
             c.cmd(&["HSET", &format!("{p}{i}"), "t", &t]);
         }
     };
-    write(&mut c, "d:", 6000);
+    // (built in a transaction, in the time that a query has)
+    let many = 6000 / slow() as usize;
+    write(&mut c, "d:", many);
     write(&mut c, "e:", 400);
     let found = |c: &mut Cli, i: &str, n: i64| match c.cmd(&["FT.SEARCH", i, "*", "LIMIT", "0", "0"]) {
         V::A(v) => assert_eq!(v[0], V::I(n)),
@@ -2462,16 +2464,16 @@ fn a_long_index_answers_where_there_is_no_room_to_keep_it() {
     c.cmd(&["CONFIG", "SET", "maxmemory", &max.to_string()]);
     for policy in ["noeviction", "allkeys-lru"] {
         c.cmd(&["CONFIG", "SET", "maxmemory-policy", policy]);
-        found(&mut c, "i", 6000);
+        found(&mut c, "i", many as i64);
         found(&mut c, "j", 400);
         c.cmd(&["MULTI"]);
         c.cmd(&["FT.SEARCH", "i", "*", "LIMIT", "0", "0"]);
         match c.cmd(&["EXEC"]) {
-            V::A(v) => assert!(matches!(&v[0], V::A(r) if r[0] == V::I(6000)), "{v:?}"),
+            V::A(v) => assert!(matches!(&v[0], V::A(r) if r[0] == V::I(many as i64)), "{v:?}"),
             o => panic!("{o:?}"),
         }
         assert_eq!(c.cmd(&["SET", "x", "1"]), V::S("OK".into()), "{policy}");
-        assert_eq!(c.cmd(&["DBSIZE"]), V::I(6401), "{policy}");
+        assert_eq!(c.cmd(&["DBSIZE"]), V::I(many as i64 + 401), "{policy}");
         assert!(s.kv.used_memory() <= max);
     }
     // writes and another index go on while it is built
@@ -2479,7 +2481,7 @@ fn a_long_index_answers_where_there_is_no_room_to_keep_it() {
         let long = t.spawn(|| {
             let mut c = Cli::new(s.addr);
             for _ in 0..3 {
-                found(&mut c, "i", 6000);
+                found(&mut c, "i", many as i64);
             }
         });
         while !long.is_finished() {
@@ -2530,7 +2532,7 @@ fn half_a_restore_is_none_after_a_restart() {
         // (nothing is taken until the files are written anew)
         let from = std::time::Instant::now();
         while !matches!(c.cmd(&["SET", "b", "1"]), V::S(_)) {
-            assert!(from.elapsed().as_secs() < 20);
+            assert!(from.elapsed() < secs(20));
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         s.stop();
@@ -3378,7 +3380,7 @@ fn keys_named_again_are_worth_one() {
     let t = Instant::now();
     assert_eq!(c.cmd(&[&["SINTERCARD", "100000"], &names[..]].concat()), V::I(20_000));
     assert_eq!(c.cmd(&[&["SUNIONSTORE", "to"], &names[..]].concat()), V::I(20_000));
-    assert!(t.elapsed() < Duration::from_secs(5));
+    assert!(t.elapsed() < secs(5));
     s.stop();
 }
 
@@ -3520,7 +3522,7 @@ fn clients_that_wait_for_other_things_are_not_in_the_way() {
         let t = Instant::now();
         while !matches!(c.cmd(&["INFO", "clients"]), V::B(i) if String::from_utf8_lossy(&i).contains(&format!("blocked_clients:{n}\r")))
         {
-            assert!(t.elapsed() < Duration::from_secs(5));
+            assert!(t.elapsed() < secs(5));
             std::thread::sleep(Duration::from_millis(5));
         }
     };
@@ -3772,7 +3774,7 @@ fn a_very_long_transaction_goes_through_a_proxy() {
         w.write_all(b"*1\r\n$4\r\nEXEC\r\n").unwrap();
     });
     let mut head = vec![0u8; 5 + 9 * N];
-    r.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+    r.set_read_timeout(Some(secs(60))).unwrap();
     r.read_exact(&mut head).unwrap();
     t.join().unwrap();
     let mut l = String::new();
@@ -3846,7 +3848,7 @@ fn commands_that_name_very_many_things_take_time_by_their_number() {
     let once = c.cmd(&["CONFIG", "GET", "*"]);
     let t0 = std::time::Instant::now();
     assert_eq!(c.cmd(&ask), once);
-    assert!(t0.elapsed() < std::time::Duration::from_secs(4), "{:?}", t0.elapsed());
+    assert!(t0.elapsed() < secs(4), "{:?}", t0.elapsed());
     let make = "for i = 0, 99999 do redis.call('XGROUP', 'CREATE', 'k' .. i, 'g', '0', 'MKSTREAM') end";
     c.cmd(&["EVAL", make, "0"]);
     let keys: Vec<String> = (0..100_000).map(|i| format!("k{i}")).collect();
@@ -3855,7 +3857,7 @@ fn commands_that_name_very_many_things_take_time_by_their_number() {
     ask.extend(std::iter::repeat_n(">", keys.len()));
     let t1 = std::time::Instant::now();
     assert_eq!(c.cmd(&ask), V::Nil);
-    assert!(t1.elapsed() < std::time::Duration::from_secs(4), "{:?}", t1.elapsed());
+    assert!(t1.elapsed() < secs(4), "{:?}", t1.elapsed());
     c.cmd(&["XADD", "k0", "1-1", "a", "1"]);
     // (a stream that is named again is read again: the second time there is nothing new)
     let mut ask = vec!["XREADGROUP", "GROUP", "g", "me", "STREAMS"];
@@ -3976,7 +3978,7 @@ fn one_command_does_not_take_hours() {
     }
     let sum = c.cmd(&["ZUNION", "3", "z", "z", "z", "WITHSCORES"]);
     assert!(matches!(&sum, V::A(l) if l[2] == b("m1") && l[3] == b("3")), "{sum:?}");
-    assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
+    assert!(t.elapsed() < secs(20), "{:?}", t.elapsed());
     s.stop();
 }
 
@@ -4006,7 +4008,7 @@ fn no_script_runs_for_ever() {
     assert!(matches!(c.cmd(&["SCRIPT", "KILL"]), V::E(e) if e.starts_with("UNKILLABLE")));
     let begun = std::time::Instant::now();
     s.stop();
-    assert!(begun.elapsed() < Duration::from_secs(10));
+    assert!(begun.elapsed() < secs(10));
 }
 
 /// A reply of tables in tables that hold each other is counted down to the last level.
@@ -4095,7 +4097,7 @@ fn what_is_on_disk_is_told_and_unknown_clients_leave() {
     }
     let t0 = std::time::Instant::now();
     assert!(matches!(c.cmd(&["EXEC"]), V::A(_)));
-    assert!(t0.elapsed() < Duration::from_secs(5));
+    assert!(t0.elapsed() < secs(5));
     s.stop();
     let _ = std::fs::remove_dir_all(&dir);
 

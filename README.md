@@ -19,7 +19,7 @@ clients and queries and change only the address.
 
 - **Fast.** [On a 16 vCPU Linux server](https://github.com/ryntar/bench/tree/develop/external/servertest-2026-12-28) text queries run
   1.95× as fast as in Elasticsearch 9.5.7 and those of ClickBench 1.69×, in the geometric mean.
-- **Small.** 6 MB of memory when idle, 318 MB against 907 MB after loading 500,000 documents, runs from 256 MB. One binary, no JVM, a 45 MB Docker image.
+- **Small.** 6 MB of memory when idle, 318 MB against 907 MB after loading 500,000 documents, runs from 256 MB. One binary, no JVM, a 49 MB Docker image.
 - **Capable.** Full text, aggregations, geo, vectors, ES|QL, transforms, snapshots, clusters with replicas.
 - **Reads files and meaning.** Text out of [PDF, Word and other files](https://ryntar.com/docs/attachments/), and
   [semantic search](https://ryntar.com/docs/semantic-search/) with an embedding service of your choice, such as Ollama.
