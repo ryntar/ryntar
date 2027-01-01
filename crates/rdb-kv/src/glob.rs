@@ -1,12 +1,58 @@
 //! Glob patterns of `KEYS`, `SCAN MATCH` and `PSUBSCRIBE`, as Redis matches them (`stringmatchlen`).
 use std::borrow::Cow;
 
+/// For a short text, or a pattern that the server itself has.
 pub fn matches(pat: &[u8], s: &[u8]) -> bool {
-    m(pat, s, false)
+    Work::default().matches(pat, s)
 }
 
-pub fn matches_nocase(pat: &[u8], s: &[u8]) -> bool {
-    m(pat, s, true)
+/// What the matches of one command may take. Nearly all need a few steps for a byte of the text, which are not counted:
+/// only a long part with `?` or classes in it, held against a long text that it nearly matches everywhere, needs as many as
+/// the one is long times the other, and holds up whoever waits for the command.
+pub struct Work {
+    left: usize,
+}
+
+/// (well below a second)
+const STEPS: usize = 1 << 28;
+/// The steps for a byte of the text that are not counted.
+const FREE: usize = 32;
+
+impl Default for Work {
+    fn default() -> Work {
+        Work { left: STEPS }
+    }
+}
+
+impl Work {
+    /// Whether `s` matches. False as well once [`Work::done`] is an error.
+    pub fn matches(&mut self, pat: &[u8], s: &[u8]) -> bool {
+        self.run(pat, s, false)
+    }
+
+    pub fn matches_nocase(&mut self, pat: &[u8], s: &[u8]) -> bool {
+        self.run(pat, s, true)
+    }
+
+    fn run(&mut self, pat: &[u8], s: &[u8], nocase: bool) -> bool {
+        if self.left == 0 {
+            return false;
+        }
+        let mut steps = s.len().saturating_mul(FREE).saturating_add(self.left);
+        let hit = m(pat, s, nocase, &mut steps);
+        self.left = self.left.min(steps);
+        hit && self.left > 0
+    }
+
+    /// An error if the matches took more than they may: what they said is not the answer then.
+    pub fn done(&self) -> Result<(), crate::resp::Reply> {
+        match self.left {
+            0 => Err(crate::resp::Reply::err(
+                "ERR the pattern takes too long to match against names this long",
+            )),
+            _ => Ok(()),
+        }
+    }
 }
 
 fn eq(a: u8, b: u8, nocase: bool) -> bool {
@@ -102,19 +148,66 @@ impl Part<'_> {
         })
     }
 
-    /// The first place in `s` where it matches.
-    fn find(&self, s: &[u8], nocase: bool) -> Option<usize> {
-        match &self.text {
-            Some(t) if !nocase => memchr::memmem::find(s, t),
-            _ => (0..=s.len().checked_sub(self.items)?).find(|i| self.begins(&s[*i..], nocase)),
+    /// [`Part::begins`], with the bytes of the pattern it looks at taken off `steps`. None: they are used up.
+    fn tried(&self, s: &[u8], nocase: bool, steps: &mut usize) -> Option<bool> {
+        let (mut p, mut took) = (self.p, 1);
+        let hit = s[..self.items].iter().all(|c| {
+            let (hit, n) = item(p, *c, nocase);
+            p = &p[n..];
+            took += n;
+            hit
+        });
+        *steps = steps.saturating_sub(took);
+        (*steps > 0).then_some(hit)
+    }
+
+    /// The longest run of plain characters in it, and the items before that.
+    fn run(&self) -> (usize, &[u8]) {
+        let (mut best, mut at, mut items) = ((0, &self.p[..0]), 0, 0);
+        let mut begun = (0, 0);
+        while at < self.p.len() {
+            let n = item(&self.p[at..], 0, false).1;
+            if matches!(self.p[at], b'?' | b'[') || n > 1 {
+                begun = (at + n, items + 1);
+            } else if at + 1 - begun.0 > best.1.len() {
+                best = (begun.1, &self.p[begun.0..=at]);
+            }
+            at += n;
+            items += 1;
         }
+        best
+    }
+
+    /// The first place in `s` where it matches. None as well when `steps` are used up.
+    fn find(&self, s: &[u8], nocase: bool, steps: &mut usize) -> Option<usize> {
+        if let (Some(t), false) = (&self.text, nocase) {
+            return memchr::memmem::find(s, t);
+        }
+        let last = s.len().checked_sub(self.items)?;
+        // (only where its longest text is can it be)
+        let (before, text) = if nocase { (0, &[][..]) } else { self.run() };
+        let text = (!text.is_empty()).then(|| memchr::memmem::Finder::new(text));
+        let mut i = 0;
+        while i <= last {
+            if let Some(t) = &text {
+                i += t.find(&s[i + before..])?;
+                if i > last {
+                    return None;
+                }
+            }
+            if self.tried(&s[i..], nocase, steps)? {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
     }
 }
 
 /// Every item but the star takes one byte. So the part after the last star can only match the end of the string, and of the
 /// places where one between two stars matches the first is as good as any: no star is tried again, however many there are,
 /// and a long text is looked for in one pass.
-fn m(p: &[u8], mut s: &[u8], nocase: bool) -> bool {
+fn m(p: &[u8], mut s: &[u8], nocase: bool, steps: &mut usize) -> bool {
     let (first, mut rest) = part(p);
     if !first.begins(s, nocase) {
         return false;
@@ -132,7 +225,7 @@ fn m(p: &[u8], mut s: &[u8], nocase: bool) -> bool {
                 .checked_sub(next.items)
                 .is_some_and(|at| next.begins(&s[at..], nocase));
         }
-        let Some(at) = next.find(s, nocase) else {
+        let Some(at) = next.find(s, nocase, steps) else {
             return false;
         };
         s = &s[at + next.items..];
@@ -175,7 +268,7 @@ mod tests {
             for s in &texts {
                 for nocase in [false, true] {
                     assert_eq!(
-                        m(&p, s, nocase),
+                        m(&p, s, nocase, &mut usize::MAX),
                         redis(&p, s, nocase, 0, &mut false),
                         "{} {} {nocase}",
                         String::from_utf8_lossy(&p),
@@ -196,6 +289,33 @@ mod tests {
         assert!(matches(&[b"*", &long[..], b"*a"].concat(), &s));
         assert!(!matches(&b"*a".repeat(500_000)[..], b"aaaa"));
         assert!(t.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    /// What would take a step for each byte of the one and each of the other ends, and says so.
+    #[test]
+    fn a_pattern_cannot_take_for_ever() {
+        let s = vec![b'a'; 1_000_000];
+        let long = vec![b'a'; 500_000];
+        // (found by its text)
+        let mut w = Work::default();
+        assert!(!w.matches(&[b"*?", &long[..], b"b*"].concat(), &s));
+        assert!(w.matches(&[b"*?", &long[..], b"*"].concat(), &s));
+        assert!(w.done().is_ok());
+        for hard in [
+            b"[a]".repeat(100_000),
+            [b"[", &long[..], b"]"].concat(),
+            b"?a".repeat(200_000),
+        ] {
+            let mut w = Work::default();
+            assert!(!w.matches(&[b"*", &hard[..], b"[b]*"].concat(), &s));
+            assert!(w.done().is_err());
+        }
+        // (many short names use nothing up)
+        let mut w = Work::default();
+        for _ in 0..100_000 {
+            assert!(!w.matches(b"*?[a-c]a[^b]?x*", b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+        }
+        assert!(w.left == STEPS);
     }
 
     /// `stringmatchlen` of Redis, step by step. `skip`: the rest of the pattern after a star matched nowhere in the rest of the string, so no earlier star

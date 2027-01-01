@@ -642,15 +642,18 @@ pub fn zscan(c: &mut Ctx, a: &[Bytes]) -> Reply {
     };
     match c.zset_of(&a[1]) {
         Ok(z) => {
-            let mut v = Vec::new();
+            let (mut v, mut work) = (Vec::new(), glob::Work::default());
             for (m, s) in z
                 .map(|z| z.iter().map(|(m, s)| (m.clone(), s)).collect::<Vec<_>>())
                 .unwrap_or_default()
             {
-                if o.pattern.as_ref().map(|p| glob::matches(p, &m)).unwrap_or(true) {
+                if o.pattern.as_ref().map(|p| work.matches(p, &m)).unwrap_or(true) {
                     v.push(Reply::Bulk(m));
                     v.push(Reply::str(&fmt_f64(s)));
                 }
+            }
+            if let Err(e) = work.done() {
+                return e;
             }
             Reply::Array(vec![Reply::str("0"), Reply::Array(v)])
         }

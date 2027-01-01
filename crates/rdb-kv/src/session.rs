@@ -3662,7 +3662,10 @@ fn admin_in(kv: &Arc<Kv>, a: &[Bytes], _client: bool) -> Option<Reply> {
         "pubsub" => {
             let sub = a.get(1).map(|x| cmd::word(x)).unwrap_or_default();
             match sub.as_str() {
-                "channels" => Reply::bulks(kv.ps.channels(a.get(2).map(|x| x.as_slice()))),
+                "channels" => kv
+                    .ps
+                    .channels(a.get(2).map(|x| x.as_slice()))
+                    .map_or_else(|e| e, Reply::bulks),
                 "numsub" => Reply::Map(
                     a[2..]
                         .iter()

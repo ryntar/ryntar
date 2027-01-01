@@ -4148,3 +4148,34 @@ fn half_a_restore_does_not_outlive_the_primary() {
     s.stop();
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// A pattern that nearly matches everywhere in a long name ends with an error, and holds nobody up for long.
+#[test]
+fn a_pattern_held_against_a_long_name_has_an_end() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    let name = "a".repeat(1_000_000);
+    let hard = format!("*{}[b]*", "[a]".repeat(200_000));
+    let of = |t: &str| ["SADD", "HSET", "ZADD"].contains(&t);
+    for (w, scan) in [("SET", "SCAN"), ("SADD", "SSCAN"), ("HSET", "HSCAN"), ("ZADD", "ZSCAN")] {
+        let key = if of(w) { w } else { &name };
+        match w {
+            "SET" => c.cmd(&[w, key, "1"]),
+            "SADD" => c.cmd(&[w, key, &name]),
+            "HSET" => c.cmd(&[w, key, &name, "1"]),
+            _ => c.cmd(&[w, key, "1", &name]),
+        };
+        let r = match scan {
+            "SCAN" => c.cmd(&[scan, "0", "MATCH", &hard, "COUNT", "10000"]),
+            _ => c.cmd(&[scan, key, "0", "MATCH", &hard]),
+        };
+        assert!(matches!(&r, V::E(e) if e.contains("pattern takes too long")), "{scan}");
+    }
+    assert!(matches!(c.cmd(&["KEYS", &hard]), V::E(_)));
+    assert!(matches!(c.cmd(&["KEYS", "*S[AB]DD"]), V::A(v) if v == [b("SADD")]));
+    let mut sub = Cli::new(s.addr);
+    sub.cmd(&["SUBSCRIBE", &name]);
+    assert!(matches!(c.cmd(&["PUBSUB", "CHANNELS", &hard]), V::E(_)));
+    assert!(matches!(c.cmd(&["PUBSUB", "CHANNELS", "*[a]"]), V::A(v) if v.len() == 1));
+    s.stop();
+}

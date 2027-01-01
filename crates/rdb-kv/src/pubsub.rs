@@ -436,33 +436,34 @@ impl PubSub {
         }
     }
 
-    /// The patterns that match `ch`, with their subscribers.
-    fn matching(&self, ch: &[u8]) -> Vec<(Pattern, Subscribers)> {
+    /// The patterns that match `ch`, with their subscribers. An error if that takes too long to say.
+    fn matching(&self, ch: &[u8]) -> Result<Vec<(Pattern, Subscribers)>, Reply> {
         let lock = || self.patterns.lock().unwrap_or_else(|p| p.into_inner());
         // (a pattern may take long: whoever subscribes, leaves or publishes meanwhile does not wait for it)
         let all = lock().list();
-        let hits: Vec<_> = all.iter().filter(|p| glob::matches(p, ch)).collect();
+        let mut work = glob::Work::default();
+        let hits: Vec<_> = all.iter().filter(|p| work.matches(p, ch)).collect();
+        work.done()?;
         if hits.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let g = lock();
-        hits.into_iter()
-            .filter_map(|p| Some((p.clone(), g.of.get(p)?.clone())))
-            .collect()
+        let of = |p: &Pattern| Some((p.clone(), g.of.get(p)?.clone()));
+        Ok(hits.into_iter().filter_map(of).collect())
     }
 
     /// Sends `msg` to the subscribers of `ch`; returns how many got it. It goes to all of them or, where there is no
     /// memory for it, to none.
     pub fn publish(&self, ch: &[u8], msg: &[u8]) -> Result<i64, Reply> {
-        crate::refuse::run(|| self.publish_in(ch, msg))
+        crate::refuse::run(|| self.publish_in(ch, msg))?
     }
 
     /// Says what is said once: it is not refused for want of memory.
     pub(crate) fn announce(&self, ch: &[u8], msg: &[u8]) {
-        rdb_common::sync::firm(|| self.publish_in(ch, msg));
+        let _ = rdb_common::sync::firm(|| self.publish_in(ch, msg));
     }
 
-    fn publish_in(&self, ch: &[u8], msg: &[u8]) -> i64 {
+    fn publish_in(&self, ch: &[u8], msg: &[u8]) -> Result<i64, Reply> {
         let direct: Vec<Arc<Conn>> = self
             .channels
             .lock()
@@ -470,7 +471,7 @@ impl PubSub {
             .get(ch)
             .cloned()
             .unwrap_or_default();
-        let mut pats = self.matching(ch);
+        let mut pats = self.matching(ch)?;
         // (a client gets the message once for each of its patterns: one that asked for more than may wait for it goes, and
         // the others do not wait for the copies)
         let each = msg.len() + ch.len();
@@ -488,7 +489,7 @@ impl PubSub {
         }
         let n = (direct.len() + pats.iter().map(|p| p.1.len()).sum::<usize>()) as i64;
         if n == 0 {
-            return 0;
+            return Ok(0);
         }
         // (a message is encoded once for each protocol that its subscribers speak, not once for each of them)
         let m = frames(&[b"message", ch, msg], direct.iter());
@@ -502,11 +503,11 @@ impl PubSub {
         for ((_, conns), m) in pats.iter().zip(&of) {
             send_all(conns, m);
         }
-        n
+        Ok(n)
     }
 
     /// Channels with subscribers, matching `pat` when given.
-    pub fn channels(&self, pat: Option<&[u8]>) -> Vec<Bytes> {
+    pub fn channels(&self, pat: Option<&[u8]>) -> Result<Vec<Bytes>, Reply> {
         // (a pattern may take long: whoever subscribes, leaves or publishes meanwhile does not wait for it)
         let all = || {
             self.channels
@@ -517,9 +518,11 @@ impl PubSub {
                 .collect()
         };
         let mut v: Vec<Bytes> = all();
-        v.retain(|k| pat.is_none_or(|p| glob::matches(p, k)));
+        let mut work = glob::Work::default();
+        v.retain(|k| pat.is_none_or(|p| work.matches(p, k)));
+        work.done()?;
         v.sort();
-        v
+        Ok(v)
     }
     pub fn numsub(&self, ch: &[u8]) -> i64 {
         self.channels

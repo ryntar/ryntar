@@ -210,18 +210,21 @@ pub fn hscan(c: &mut Ctx, a: &[Bytes]) -> Reply {
     };
     match c.hash_of(&a[1]) {
         Ok(h) => {
-            let mut out = Vec::new();
+            let (mut out, mut work) = (Vec::new(), glob::Work::default());
             let (part, next) = h.map_or((0..0, 0), |h| super::scan_part(at, h.map().len(), o.count, h.packed));
             for (k, v) in h
                 .into_iter()
                 .flat_map(|h| part.clone().filter_map(|i| h.map().get_index(i)))
             {
-                if o.pattern.as_ref().map(|p| glob::matches(p, k)).unwrap_or(true) {
+                if o.pattern.as_ref().map(|p| work.matches(p, k)).unwrap_or(true) {
                     out.push(Reply::bulk(k.clone()));
                     if !o.novalues {
                         out.push(Reply::bulk(v.clone()));
                     }
                 }
+            }
+            if let Err(e) = work.done() {
+                return e;
             }
             Reply::Array(vec![Reply::str(&next.to_string()), Reply::Array(out)])
         }

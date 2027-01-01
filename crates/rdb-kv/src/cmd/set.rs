@@ -402,11 +402,15 @@ pub fn sscan(c: &mut Ctx, a: &[Bytes]) -> Reply {
                 }
                 None => (Vec::new(), 0),
             };
+            let mut work = glob::Work::default();
             let v: Vec<Reply> = all
                 .into_iter()
-                .filter(|m| o.pattern.as_ref().map(|p| glob::matches(p, m)).unwrap_or(true))
+                .filter(|m| o.pattern.as_ref().map(|p| work.matches(p, m)).unwrap_or(true))
                 .map(Reply::Bulk)
                 .collect();
+            if let Err(e) = work.done() {
+                return e;
+            }
             Reply::Array(vec![Reply::str(&next.to_string()), Reply::Array(v)])
         }
         Err(e) => e,

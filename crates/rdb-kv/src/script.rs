@@ -2333,42 +2333,46 @@ impl Kv {
                 if let Err(e) = refuse::fits(e.funcs.values().map(told).sum::<usize>().saturating_mul(2)) {
                     return (Reply::Err(no_space(&e)), 0);
                 }
-                Reply::Array(
-                    e.libs
-                        .iter()
-                        .filter(|(_, l)| {
-                            pattern
-                                .as_ref()
-                                .is_none_or(|p| crate::glob::matches_nocase(p, l.name.as_bytes()))
-                        })
-                        .map(|(_, l)| {
-                            let fs = l
-                                .funcs
-                                .iter()
-                                .filter_map(|f| e.funcs.get(f))
-                                .map(|x| {
-                                    Reply::Map(vec![
-                                        (Reply::str("name"), Reply::str(&x.name)),
-                                        (
-                                            Reply::str("description"),
-                                            x.desc.as_ref().map(|d| Reply::str(d)).unwrap_or(Reply::Nil),
-                                        ),
-                                        (Reply::str("flags"), Reply::Set(flag_list(x.flags))),
-                                    ])
-                                })
-                                .collect();
-                            let mut m = vec![
-                                (Reply::str("library_name"), Reply::str(&l.name)),
-                                (Reply::str("engine"), Reply::str("LUA")),
-                                (Reply::str("functions"), Reply::Array(fs)),
-                            ];
-                            if code {
-                                m.push((Reply::str("library_code"), Reply::bulk(&*l.code)));
-                            }
-                            Reply::Map(m)
-                        })
-                        .collect(),
-                )
+                let mut work = crate::glob::Work::default();
+                let list = e
+                    .libs
+                    .iter()
+                    .filter(|(_, l)| {
+                        pattern
+                            .as_ref()
+                            .is_none_or(|p| work.matches_nocase(p, l.name.as_bytes()))
+                    })
+                    .map(|(_, l)| {
+                        let fs = l
+                            .funcs
+                            .iter()
+                            .filter_map(|f| e.funcs.get(f))
+                            .map(|x| {
+                                Reply::Map(vec![
+                                    (Reply::str("name"), Reply::str(&x.name)),
+                                    (
+                                        Reply::str("description"),
+                                        x.desc.as_ref().map(|d| Reply::str(d)).unwrap_or(Reply::Nil),
+                                    ),
+                                    (Reply::str("flags"), Reply::Set(flag_list(x.flags))),
+                                ])
+                            })
+                            .collect();
+                        let mut m = vec![
+                            (Reply::str("library_name"), Reply::str(&l.name)),
+                            (Reply::str("engine"), Reply::str("LUA")),
+                            (Reply::str("functions"), Reply::Array(fs)),
+                        ];
+                        if code {
+                            m.push((Reply::str("library_code"), Reply::bulk(&*l.code)));
+                        }
+                        Reply::Map(m)
+                    })
+                    .collect();
+                match work.done() {
+                    Ok(()) => Reply::Array(list),
+                    Err(e) => e,
+                }
             }
             "stats" if a.len() == 2 => {
                 // (answered while a script runs: from what was noted, not from the interpreter it holds)

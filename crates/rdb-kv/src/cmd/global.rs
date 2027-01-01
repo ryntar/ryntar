@@ -12,19 +12,22 @@ pub fn keys(c: &mut Ctx, a: &[Bytes]) -> Reply {
     let now = c.now;
     let db = c.db;
     let all = a[1] == b"*";
-    let mut out = Vec::new();
+    let (mut out, mut work) = (Vec::new(), glob::Work::default());
     for g in c.lk.shards() {
         for e in g.all() {
             if e.expired(now) || !dbs::is_of(db, &e.key) {
                 continue;
             }
             let k = dbs::user(&e.key);
-            if all || glob::matches(&a[1], k) {
+            if all || work.matches(&a[1], k) {
                 out.push(Reply::Bulk(k.to_vec()));
             }
         }
     }
-    Reply::Array(out)
+    match work.done() {
+        Ok(()) => Reply::Array(out),
+        Err(e) => e,
+    }
 }
 
 pub fn scan(c: &mut Ctx, a: &[Bytes]) -> Reply {
@@ -38,7 +41,7 @@ pub fn scan(c: &mut Ctx, a: &[Bytes]) -> Reply {
     };
     let now = c.now;
     let db = c.db;
-    let mut out = Vec::new();
+    let (mut out, mut work) = (Vec::new(), glob::Work::default());
     let mut visited = 0usize;
     let mut next = 0u64;
     let first = Db::shard_of(cur);
@@ -65,7 +68,7 @@ pub fn scan(c: &mut Ctx, a: &[Bytes]) -> Reply {
             }
             let k = dbs::user(&e.key);
             if let Some(p) = &o.pattern {
-                if !glob::matches(p, k) {
+                if !work.matches(p, k) {
                     continue;
                 }
             }
@@ -79,6 +82,9 @@ pub fn scan(c: &mut Ctx, a: &[Bytes]) -> Reply {
         if i + 1 == SHARDS {
             next = 0;
         }
+    }
+    if let Err(e) = work.done() {
+        return e;
     }
     Reply::Array(vec![Reply::Bulk(next.to_string().into_bytes()), Reply::Array(out)])
 }
