@@ -1790,7 +1790,7 @@ impl Node {
         send: impl FnOnce(ureq::Request) -> Asked + Send + 'static,
     ) -> EsResult<J> {
         let run = self.runs_at(addr);
-        let r = self.ask_while(addr, r, send, &|| self.still_runs(addr, &run));
+        let r = self.ask_while(addr, for_run(r, &run), send, &|| self.still_runs(addr, &run));
         answer_of(addr, r.map_err(|e| *e))
     }
 
@@ -1917,7 +1917,7 @@ impl Node {
     fn ask_part(&self, addr: &str, path: &str, text: String, time: Duration) -> Result<ureq::Response, ureq::Error> {
         let run = self.runs_at(addr);
         let goes_on = || self.still_runs(addr, &run) && !self.stop.load(Ordering::Relaxed);
-        let r = self.req(addr, path).timeout(time);
+        let r = for_run(self.req(addr, path).timeout(time), &run);
         let r = self.ask_while(addr, r, move |r| r.send_string(&text).map_err(Box::new), &goes_on);
         r.map_err(|e| *e)
     }
@@ -4474,6 +4474,8 @@ fn keep_place(e: &mut EsError, answer: &J) {
 
 /// Whom a request of the internal protocol is for: name and address.
 const MEANT_FOR: &str = "x-ryntar-to";
+/// Which start of that node it is for.
+const MEANT_FOR_RUN: &str = "x-ryntar-run";
 /// The answer of a node that is not the one a request is for, which has done nothing.
 pub(crate) const MISDIRECTED: u16 = 421;
 
@@ -4487,6 +4489,26 @@ pub(crate) fn meant_for(r: ureq::Request, id: Option<&str>, addr: &str) -> ureq:
         Some(id) => r.set(MEANT_FOR, &format!("{id} {addr}")),
         None => r,
     }
+}
+
+/// Says in the request which start of the node it is for. Who waits for the answer gives up once the masters see another
+/// start there, and sends it again, maybe to another copy: had the later one taken it, it would be done twice.
+fn for_run(r: ureq::Request, run: &Option<String>) -> ureq::Request {
+    match run {
+        Some(run) => r.set(MEANT_FOR_RUN, run),
+        None => r,
+    }
+}
+
+/// The refusal of a request that is for another start of this node.
+fn of_another_run(conf: &NodeConf, mine: &str, run: &str) -> Option<EsError> {
+    (run != mine).then(|| {
+        EsError::new(
+            MISDIRECTED,
+            "node_not_connected_exception",
+            format!("the request is for the node [{}] before it was started again", conf.id),
+        )
+    })
 }
 
 /// The refusal of a request for another node. (One that has the address the request is for, or the name, is the right one: a
@@ -5105,6 +5127,10 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
     }
     if parts.first() == Some(&"_internal") {
         if let Some(e) = req.header(MEANT_FOR).and_then(|to| misdirected(&n.conf, to)) {
+            return Some(Err(e));
+        }
+        let run = req.header(MEANT_FOR_RUN);
+        if let Some(e) = run.and_then(|run| of_another_run(&n.conf, &n.incarnation, run)) {
             return Some(Err(e));
         }
     }

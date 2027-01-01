@@ -5149,6 +5149,48 @@ fn a_node_that_falls_silent_is_not_waited_for() {
     assert!(took.iter().all(|t| *t < Duration::from_secs(25)), "{took:?}");
 }
 
+/// Who sends a request gives up when the node has been started again: the later start does not take it, or it would be
+/// done beside the same request sent once more.
+#[test]
+fn a_request_for_an_earlier_start_is_not_taken() {
+    let mut c = Cluster::start("starts");
+    let run = |c: &Cluster| {
+        let r = ureq::get(&format!("http://127.0.0.1:{}/_internal/state", c.ports[0]))
+            .set("x-ryntar-cluster-auth", "a secret of this test only")
+            .call()
+            .expect("the state");
+        serde_json::from_str::<J>(&r.into_string().unwrap()).unwrap()["nodes"]["n2"]["incarnation"]
+            .as_str()
+            .map(String::from)
+    };
+    let ask = |c: &Cluster, run: &str| {
+        let url = format!("http://127.0.0.1:{}/_internal/shard/steps", c.ports[2]);
+        let r = ureq::post(&url)
+            .set("x-ryntar-cluster-auth", "a secret of this test only")
+            .set("content-type", "application/json")
+            .set("x-ryntar-run", run);
+        match r.send_string("{}") {
+            Ok(r) => r.status(),
+            Err(ureq::Error::Status(code, _)) => code,
+            Err(e) => panic!("{e}"),
+        }
+    };
+    let first = run(&c).expect("a start");
+    assert_eq!(ask(&c, &first), 200);
+    c.nodes[2].kill().expect("kill");
+    c.nodes[2].wait().expect("wait");
+    c.nodes[2] = c.spawn(2);
+    let end = Instant::now() + Duration::from_secs(30);
+    let second = loop {
+        match run(&c).filter(|r| *r != first) {
+            Some(r) => break r,
+            None => assert!(Instant::now() < end, "no second start"),
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!((ask(&c, &first), ask(&c, &second)), (421, 200));
+}
+
 /// A replica that answers but does not get on with the segments it is to take is given up: until then it holds up the
 /// writes of the shard.
 #[test]
