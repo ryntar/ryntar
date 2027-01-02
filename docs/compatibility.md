@@ -1084,7 +1084,7 @@ Checked on 2026-12-19 against `develop` (`f467dde`), one request each: these Ela
 Basic licence, have no endpoint here: `_disk_usage` and
 `_field_usage_stats` of an index, `_data_stream/_modify`, `_cluster/reroute`, `_nodes/hot_threads`, `_nodes/usage`,
 the parts of `_security` not
-named in `security.md` (tokens, SAML, OIDC, role mappings, service accounts); `_ml/*` (this server runs no models; `_inference` calls services outside); cross-cluster search (`cluster:index` names are read as
+named in `security.md` (tokens of OAuth2, SAML, OIDC); `_ml/*` (this server runs no models; `_inference` calls services outside); cross-cluster search (`cluster:index` names are read as
 ordinary index names, no remote cluster can be set). Bodies in YAML, CBOR and SMILE are
 refused: JSON only. Also not served: the `plain` and `fvh`
 highlighters, the Cartesian `point` type, the `passthrough` type, failure stores of data streams.
@@ -1102,6 +1102,24 @@ Elasticsearch takes here. Compared by decoding the tiles of both. What differs:
 * With `with_labels` the label of a shape whose centre is outside of it is another point on the shape.
 * Shapes are ordered by size in a cluster only when all its masters are of 1.7; before that, tiles of `geo_shape` fields
   without a `sort` are refused.
+
+## Roles, service accounts and role mappings
+
+These are there when clients sign in ([security.md](security.md)). They were compared with Elasticsearch 9.5.7 with its
+security on, in its free licence. What differs:
+
+* The place in the text (`[1:20]`, `line`, `col`) is left out of the errors about a body, and a body that is no JSON has an
+  error of its own words.
+* `POST /_security/role` with many roles takes and refuses each for itself, as Elasticsearch does. A name that `PUT
+  /_security/role/{name}` refuses is refused here too (Elasticsearch takes any name there), and so are `remote_indices`,
+  `remote_cluster` and regular expressions as names of indices.
+* `GET /_security/service` tells the accounts and their roles word for word. What they may do here is in `security.md`.
+* A token of a service account is one of the index (`_service_account_index`); the file of tokens, `service_tokens`, is
+  not read: `file_tokens` is always empty. There can be 10,000 tokens.
+* Role mappings are checked and stored, and give nobody a role: there is no realm here they apply to. Their rules may be
+  nested 100 deep. A stored script in a template must be a mustache template.
+* `_clear_cache` has nothing to clear: a change counts from the next request on. `default_file` and `default_native` are
+  the realms there are; another one fails on every node, as in Elasticsearch.
 
 ## Query rules, search applications, templates
 

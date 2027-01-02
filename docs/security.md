@@ -159,7 +159,8 @@ Elasticsearch answers with an empty list or 404; there is no security by field o
 With client authentication on, an administrator of the credentials file can keep roles and users in the database, with
 the requests of Elasticsearch: `_security/role/{name}` and `_security/user/{name}` (`PUT`, `POST`, `GET`, `DELETE`),
 `_security/user/{name}/_password`, `_enable`, `_disable`, `_security/_authenticate`,
-`_security/user/_has_privileges` and `_privileges`, `_security/_query/role` and `_query/user`. Applications such as
+`_security/user/_has_privileges` and `_privileges`, `_security/_query/role` and `_query/user`; `POST` and `DELETE
+/_security/role` change many roles at once, each for itself. Applications such as
 Kibana also keep their privileges (`_security/privilege`) and the profiles of their users (`_security/profile`) here.
 Without client authentication these paths do not exist.
 
@@ -179,6 +180,11 @@ Without client authentication these paths do not exist.
 * A profile is made when an application signs a user in (`_security/profile/_activate`, for administrators); its data is
   at most 1 MB.
 * An asynchronous search and its result belong to the user who sent it; for another they do not exist (404).
+* Role mappings (`_security/role_mapping/{name}`) can be stored, and nothing reads them: they give roles to the users of
+  outside realms (LDAP, SAML, Kerberos, PKI ..), which this server has not. A TLS client certificate lets a client
+  connect and makes nobody a user. Give a user his roles with `_security/user`.
+* `_security/role/{names}/_clear_cache` and those of `realm`, `privilege`, `api_key` and the tokens of service accounts
+  answer as in Elasticsearch. There is nothing to clear: what is changed or deleted counts from the next request on.
 * Refused: field and document level security, index names given as regular expressions, realms other than these users.
   Tokens (`_security/oauth2/token`) are answered as by an Elasticsearch where they are turned off. `run_as` is kept with
   a role and has no effect.
@@ -211,6 +217,39 @@ POST /_security/api_key
 * Refused: `restriction`, `remote_indices` and `remote_cluster` in `role_descriptors`, `run_as` of a grant, keys for
   other clusters (`_security/cross_cluster/api_key`, which need a paid licence in Elasticsearch).
 * The Redis protocol does not take API keys; `/_kv` and `/_queue` take them, with the rights of the key.
+
+### Service accounts
+
+Kibana, the Fleet server and the other programs that belong to Elasticsearch can sign in as the service accounts it has
+for them, without a user and a password: `elastic/kibana`, `elastic/fleet-server`, `elastic/fleet-server-remote`,
+`elastic/auto-ops` (`GET /_security/service` tells all of them and their roles). An administrator makes a token,
+
+```
+POST /_security/service/elastic/kibana/credential/token/kibana-1
+```
+
+and the program sends it as `Authorization: Bearer <value>` (`elasticsearch.serviceAccountToken` in `kibana.yml`; not tried with Kibana itself yet).
+`GET /_security/service/elastic/kibana/credential` names the tokens, `DELETE .../credential/token/{name}` ends one.
+
+* The secret (128 random bits) is shown once. The server keeps its hash with SHA-256 and a salt of its own, and logs
+  neither.
+* A deleted token is refused from the next request on; in a cluster it is with it as with an API key that is invalidated
+  (see above). A token does not expire. API keys the account has made stay good when its token is deleted.
+* Tokens are made, named and deleted by administrators only.
+* The role of an account is turned into rights as any role is (see above). Beyond these an account may use what its
+  cluster privileges name one by one: templates of indices and components, pipelines, lifecycle policies, enrich policies,
+  inference endpoints, stored scripts, `_tasks/_cancel`, profiles, and the privileges of the applications that its role
+  names (`kibana-*`). Three are narrower than in Elasticsearch: a lifecycle policy that is in use is changed only by an
+  account that has `all` on the indices that use it, an enrich policy is made only over indices the account may read, and
+  transforms need the role `admin` to be changed (to see them `monitor` is enough).
+* What two accounts have in Elasticsearch and not here: `elastic/fleet-server` and `elastic/fleet-server-remote` may write
+  to `logs-*`, `metrics-*` and `traces-*` and not read them, and `write` without `read` gives nothing here, so a Fleet
+  server cannot store its data with such a token; `elastic/auto-ops` may see the numbers of every index, which here takes
+  the right to read it.
+* An API key of an account has the rights its roles are turned into, without what the account may use beyond them.
+* Privileges on what this server has not (Fleet secrets, connectors, other clusters) are told by `GET
+  /_security/service` and `_privileges`, and have no effect.
+* An account is not the user of the same name, if there is one: neither sees the searches or the keys of the other.
 
 ### Open endpoints
 
