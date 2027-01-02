@@ -771,7 +771,10 @@ fn a_view_waits_for_the_last_master_that_may_be_old() {
     };
     let view = ("PUT", "/_query/view/v", r#"{"query":"FROM x"}"#);
     let close = ("POST", "/x/_close", "");
-    for asked in [view, close] {
+    let own = ("PUT", "/_data_stream/s/_settings", r#"{"index.refresh_interval":"1s"}"#);
+    let change = r#"{"actions":[{"add_backing_index":{"data_stream":"s","index":"x"}}]}"#;
+    let change = ("POST", "/_data_stream/_modify", change);
+    for asked in [view, close, own, change] {
         let (_, r) = ask(&c, 0, asked, 400);
         let why = r["error"]["reason"].as_str().unwrap_or("").to_string();
         assert!(why.contains("older version"), "{r}");
@@ -1755,6 +1758,119 @@ fn a_data_stream_works_through_every_node() {
             std::thread::sleep(Duration::from_millis(50));
         }
     }
+}
+
+/// The indices of a stream are changed by several nodes at once, an alias becomes a stream, and the next index has the
+/// settings the stream was given through another node.
+#[test]
+fn a_data_stream_is_changed_through_every_node() {
+    let c = Cluster::start("streamchange");
+    let t = r#"{"index_patterns":["logs-*"],"data_stream":{},"template":{"settings":{"number_of_shards":2,"number_of_replicas":0}}}"#;
+    c.call(0, "PUT", "/_index_template/t", t);
+    c.call(1, "PUT", "/_data_stream/logs-a", "");
+    let timed = r#"{"settings":{"number_of_shards":2,"number_of_replicas":0},"mappings":{"properties":{"@timestamp":{"type":"date"}}}}"#;
+    for i in 0..9 {
+        c.call(i % 3, "PUT", &format!("/old-{i}"), timed);
+        let doc = r#"{"@timestamp":"2026-01-01"}"#;
+        c.call(i % 3, "PUT", &format!("/old-{i}/_doc/1?refresh=true"), doc);
+    }
+    c.call(
+        2,
+        "POST",
+        "/_aliases",
+        r#"{"actions":[{"add":{"index":"logs-a","alias":"al"}}]}"#,
+    );
+    let change = |kind: &str, i: usize| {
+        let of = json!({"data_stream": "logs-a", "index": format!("old-{i}")});
+        json!({"actions": [{ kind: of }]}).to_string()
+    };
+    rdb_common::thread::scope(|s| {
+        for i in 0..9 {
+            let (c, body) = (&c, change("add_backing_index", i));
+            s.spawn(move || c.call(i % 3, "POST", "/_data_stream/_modify", &body));
+        }
+    });
+    let until = |what: &str, f: &dyn Fn(usize) -> bool| {
+        let end = Instant::now() + Duration::from_secs(20);
+        while !(0..3).all(f) {
+            assert!(Instant::now() < end, "{what}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let count = |n: usize, of: &str| {
+        c.try_call(n, "GET", &format!("/{of}/_count"), "")
+            .map(|r| r.1["count"].clone())
+    };
+    until("every node has all indices", &|n| {
+        count(n, "logs-a") == Some(json!(9)) && count(n, "al") == Some(json!(9))
+    });
+    let d = c.call(1, "GET", "/_data_stream/logs-a", "")["data_streams"][0].clone();
+    assert_eq!(
+        (&d["generation"], d["indices"].as_array().map(Vec::len)),
+        (&json!(10), Some(10))
+    );
+    // one that cannot be done keeps the others from being done
+    let both = r#"{"actions":[{"remove_backing_index":{"data_stream":"logs-a","index":"old-1"}},{"add_backing_index":{"data_stream":"logs-a","index":"nope"}}]}"#;
+    let (status, r) = c.try_call(2, "POST", "/_data_stream/_modify", both).expect("an answer");
+    assert_eq!((status, count(2, "logs-a")), (400, Some(json!(9))), "{r}");
+    for i in 0..3 {
+        c.call(i, "POST", "/_data_stream/_modify", &change("remove_backing_index", i));
+    }
+    until("six are left", &|n| {
+        count(n, "logs-a") == Some(json!(6)) && count(n, "al") == Some(json!(6))
+    });
+    // an alias of two
+    let aliases = r#"{"actions":[{"add":{"index":"old-0","alias":"logs-m"}},{"add":{"index":"old-1","alias":"logs-m","is_write_index":true}}]}"#;
+    c.call(0, "POST", "/_aliases", aliases);
+    c.call(1, "POST", "/_data_stream/_migrate/logs-m", "");
+    until("the alias is a stream", &|n| {
+        let r = c.try_call(n, "GET", "/_data_stream/logs-m", "");
+        r.is_some_and(|r| r.1["data_streams"][0]["indices"][1]["index_name"] == "old-1")
+            && count(n, "logs-m") == Some(json!(2))
+    });
+    // what the stream says itself
+    let own = r#"{"index.number_of_shards":3,"index.refresh_interval":"7s"}"#;
+    let r = c.call(2, "PUT", "/_data_stream/logs-m/_settings", own);
+    assert_eq!(r["data_streams"][0]["applied_to_data_stream"], true, "{r}");
+    c.call(
+        0,
+        "PUT",
+        "/_data_stream/logs-m/_mappings",
+        r#"{"properties":{"own":{"type":"keyword"}}}"#,
+    );
+    c.call(1, "POST", "/logs-m/_rollover", "");
+    let d = c.call(1, "GET", "/_data_stream/logs-m", "");
+    let new = d["data_streams"][0]["indices"][2]["index_name"]
+        .as_str()
+        .expect("an index")
+        .to_string();
+    let i = c.call(1, "GET", &format!("/{new}"), "")[&new].clone();
+    assert_eq!(i["settings"]["index"]["number_of_shards"], "3", "{i}");
+    assert_eq!(i["mappings"]["properties"]["own"]["type"], "keyword", "{i}");
+    until("the indices there are have it, too", &|n| {
+        let r = c.try_call(n, "GET", "/old-0/_settings", "");
+        r.is_some_and(|r| r.1["old-0"]["settings"]["index"]["refresh_interval"] == "7s")
+    });
+    // the leader runs the lifecycle, and every node tells of it
+    c.call(
+        0,
+        "PUT",
+        "/_cluster/settings",
+        r#"{"persistent":{"data_streams.lifecycle.poll_interval":"1s"}}"#,
+    );
+    c.call(1, "PUT", "/old-0/_settings", r#"{"index.blocks.read_only":true}"#);
+    c.call(
+        2,
+        "PUT",
+        "/_data_stream/logs-m/_lifecycle",
+        r#"{"data_retention":"1ms"}"#,
+    );
+    until("the error of the lifecycle is told", &|n| {
+        let stats = c.try_call(n, "GET", "/_lifecycle/stats", "");
+        let told = c.try_call(n, "GET", "/old-0/_lifecycle/explain", "");
+        stats.is_some_and(|r| r.1["data_streams"][0]["backing_indices_in_error"] == 1)
+            && told.is_some_and(|r| r.1["indices"]["old-0"]["error"]["message"].is_string())
+    });
 }
 
 /// A lifecycle policy runs once for the cluster: the index rolls over on the documents of every node.

@@ -3987,6 +3987,45 @@ const ATTACKS: &[Attack] = &[
         t.send_from("=", "DELETE", &format!("/_data_stream/{i}-*"), "");
         t.send_from("=", "DELETE", &format!("/_index_template/{i}"), "");
     }),
+    ("data streams with settings and mappings of their own", |t| {
+        let i = t.ix();
+        let of = json!({"index_patterns": [format!("{i}-*")], "data_stream": {}, "priority": 901});
+        t.ok("PUT", &format!("/_index_template/{i}"), of);
+        let n = t.n(60).max(2);
+        for k in 0..n {
+            t.send_from("=", "PUT", &format!("/_data_stream/{i}-{k}"), "");
+        }
+        // (each stream keeps them, and the answer has them for each)
+        let fields: serde_json::Map<_, _> = (0..t.n(20_000).max(1))
+            .map(|k| (format!("f{k}"), json!({"type": "keyword"})))
+            .collect();
+        let all = json!({"_meta": {"long": "m".repeat(t.n(4_000_000))}, "properties": fields});
+        t.json("PUT", &format!("/_data_stream/{i}-*/_mappings"), all);
+        let long = json!({"index.lifecycle.name": "p".repeat(t.n(4_000_000))});
+        t.json("PUT", &format!("/_data_stream/{i}-*/_settings"), long);
+        for what in ["_mappings", "_settings", "_options"] {
+            t.send("GET", &format!("/_data_stream/{i}-*/{what}"), "");
+        }
+        t.send("GET", "/_data_stream", "");
+        t.send("GET", "/_lifecycle/stats", "");
+        // (an index that goes in and out all the time)
+        let timed = json!({"settings": {"number_of_replicas": 0}, "mappings": {"properties": {"@timestamp": {"type": "date"}}}});
+        t.ok("PUT", &format!("/x{i}"), timed);
+        let of = |kind: &str| json!({ kind: {"data_stream": format!("{i}-0"), "index": format!("x{i}")} });
+        let turns: Vec<Value> = (0..t.n(50_000))
+            .map(|k| {
+                of(if k % 2 == 0 {
+                    "add_backing_index"
+                } else {
+                    "remove_backing_index"
+                })
+            })
+            .collect();
+        t.json("POST", "/_data_stream/_modify", json!({ "actions": turns }));
+        t.send_from("=", "DELETE", &format!("/_data_stream/{i}-*"), "");
+        t.send_from("=", "DELETE", &format!("/x{i}"), "");
+        t.send_from("=", "DELETE", &format!("/_index_template/{i}"), "");
+    }),
     ("signed in as admin: keys with many rights", |t| {
         let i = t.ix();
         let some = vec![json!({"names": ["a*"], "privileges": ["read"]}); t.n(100_000)];
@@ -4054,6 +4093,10 @@ const ATTACKS: &[Attack] = &[
             ("POST", "/_query/async"),
             ("POST", "/few/_search/template"),
             ("PUT", "/_data_stream/w15/_lifecycle"),
+            ("PUT", "/_data_stream/w15/_settings"),
+            ("PUT", "/_data_stream/w15/_mappings"),
+            ("PUT", "/_data_stream/w15/_options"),
+            ("POST", "/_data_stream/_modify"),
             ("POST", "/_security/api_key"),
             ("POST", "/_mcp"),
             ("POST", "/_kv/_command"),
