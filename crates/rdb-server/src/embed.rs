@@ -894,6 +894,8 @@ impl Server {
             }
         };
         if single {
+            // (in a cluster the leader sees to it. Without it the loop below tries again)
+            let _ = crate::slmrun::ensure_owner(&self.core.api);
             self.background()?;
         }
         let (server, stop) = (self.core.api.clone(), self.stop.clone());

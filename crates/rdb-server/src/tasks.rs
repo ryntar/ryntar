@@ -161,7 +161,7 @@ fn enter(srv: &Server, action: &'static str, description: String, awaited: bool)
     let (id, control) = (NEXT.fetch_add(1, Ordering::Relaxed), Control::new());
     crate::memgov::commit();
     let task = Task {
-        server: srv.cluster_uuid.clone(),
+        server: srv.run_uuid.clone(),
         awaited,
         control: control.clone(),
         action,
@@ -733,7 +733,7 @@ pub(crate) fn act_here(srv: &Server, what: &J) -> EsResult<J> {
         let named = what["actions"].as_str().is_none_or(|a| action_matches(a, t.action));
         named && what["of_parent"] != true
     };
-    let runs = |t: &Task| t.server == srv.cluster_uuid && matches!(t.state, State::Running(_));
+    let runs = |t: &Task| t.server == srv.run_uuid && matches!(t.state, State::Running(_));
     let chosen: Vec<u64> = match what["id"].as_i64() {
         None => tasks
             .iter()
@@ -798,7 +798,7 @@ pub(crate) fn here(srv: &Server, actions: Option<&str>, detailed: bool) -> EsRes
     let mut running = Map::new();
     for (id, t) in lock()?.iter() {
         let named = actions.is_none_or(|a| action_matches(a, t.action));
-        if named && t.server == srv.cluster_uuid && matches!(t.state, State::Running(_)) {
+        if named && t.server == srv.run_uuid && matches!(t.state, State::Running(_)) {
             let name = format!("{node}:{id}");
             let shown = describe(&name, *id, t, detailed);
             running.insert(name, shown);

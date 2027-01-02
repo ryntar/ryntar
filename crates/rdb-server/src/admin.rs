@@ -968,10 +968,10 @@ pub(crate) fn cluster_state_with(
     let wanted = |m: &str| metrics.is_none_or(|x| x == "_all" || x.split(',').any(|p| p == m));
     let mut out = Map::new();
     out.insert("cluster_name".into(), json!(srv.conf.cluster_name));
-    out.insert("cluster_uuid".into(), json!(srv.cluster_uuid));
+    out.insert("cluster_uuid".into(), json!(srv.cluster_uuid()));
     if wanted("version") {
         out.insert("version".into(), json!(c.as_ref().map_or(1, |c| c.version)));
-        out.insert("state_uuid".into(), json!(srv.cluster_uuid));
+        out.insert("state_uuid".into(), json!(srv.cluster_uuid()));
     }
     if wanted("master_node") {
         let master = c.as_ref().map_or(Some(node), |c| c.master.as_deref());
@@ -1034,7 +1034,7 @@ pub(crate) fn cluster_state_with(
         out.insert(
             "metadata".into(),
             json!({
-                "cluster_uuid": srv.cluster_uuid, "cluster_uuid_committed": true,
+                "cluster_uuid": srv.cluster_uuid(), "cluster_uuid_committed": true,
                 "cluster_coordination": {"term": 1, "last_committed_config": masters, "last_accepted_config": masters, "voting_config_exclusions": crate::voting::listed(srv)},
                 "templates": templates.get(crate::templates::Kind::Legacy, None).unwrap_or_else(|_| json!({})),
                 "indices": indices,
@@ -1198,7 +1198,7 @@ pub(crate) fn cluster_stats_with(srv: &Server, c: Option<ClusterNumbers>) -> EsR
     };
     ok(json!({
         "_nodes": {"total": nodes, "successful": nodes, "failed": 0},
-        "cluster_name": srv.conf.cluster_name, "cluster_uuid": srv.cluster_uuid,
+        "cluster_name": srv.conf.cluster_name, "cluster_uuid": srv.cluster_uuid(),
         "timestamp": crate::util::now_ms() as u64,
         "status": status,
         "indices": {
@@ -1303,7 +1303,7 @@ pub fn pending_tasks() -> EsResult<Response> {
 /// `GET /_license`, `/_xpack`: there is no licensing; clients that ask get the open tier.
 pub fn license(srv: &Server) -> EsResult<Response> {
     ok(json!({"license": {
-        "status": "active", "uid": srv.cluster_uuid, "type": "basic",
+        "status": "active", "uid": srv.cluster_uuid(), "type": "basic",
         "issue_date": crate::datemath::format_date(None, STARTED.1 as i64, &crate::tz::Zone::UTC),
         "issue_date_in_millis": STARTED.1 as u64, "max_nodes": 1000, "max_resource_units": null,
         "issued_to": srv.conf.cluster_name, "issuer": "ryntar", "start_date_in_millis": -1
@@ -1313,7 +1313,7 @@ pub fn license(srv: &Server) -> EsResult<Response> {
 pub fn xpack(srv: &Server) -> EsResult<Response> {
     ok(json!({
         "build": {"hash": "ryntar", "date": "2026-12-01T00:00:00.000Z"},
-        "license": {"uid": srv.cluster_uuid, "type": "basic", "mode": "basic", "status": "active"},
+        "license": {"uid": srv.cluster_uuid(), "type": "basic", "mode": "basic", "status": "active"},
         "features": crate::absent::features(),
         "tagline": "You know, for X"
     }))

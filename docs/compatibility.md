@@ -1163,13 +1163,20 @@ start, documents that went through pipelines (without `processors` and the sizes
 
 ## Not served
 
-Checked on 2026-12-19 against `develop` (`f467dde`), one request each: these Elasticsearch APIs, all in its free
-Basic licence, have no endpoint here: `_nodes/hot_threads`, `_nodes/usage`,
-the parts of `_security` not
-named in `security.md` (tokens of OAuth2, SAML, OIDC); `_ml/*` (this server runs no models; `_inference` calls services outside); cross-cluster search (`cluster:index` names are read as
-ordinary index names, no remote cluster can be set). Bodies in YAML, CBOR and SMILE are
-refused: JSON only. Also not served: the `plain` and `fvh`
-highlighters, the Cartesian `point` type, the `passthrough` type, failure stores of data streams.
+Checked on 2027-01-02, one request for each path of the specification of 9.5.7. These APIs of its free Basic licence have no
+endpoint here:
+
+* `_nodes/hot_threads` and `_nodes/usage`;
+* `_security/enroll/*`, `_security/settings` and `_security/stats`;
+* `_text_structure`, `_simulate/ingest`, `_ilm/migrate_to_data_tiers`, `_create_from` and `_migration/*`;
+* `_rollup/*`, which Elasticsearch itself has given up for downsampling;
+* data sources and datasets of ES|QL, behavioural analytics, `_connector/*`, `_features`, `_dangling`, `_fleet/*`;
+* streamed answers of `_inference`.
+
+Nor is there anything of the paid licences: sign-in with SAML, OpenID Connect and certificates, `_ml/*` (this server runs no models; `_inference` calls services outside),
+`_watcher`, `_ccr`, `_graph`, `_logstash`, searchable snapshots. There is no cross-cluster search: `cluster:index` names are
+read as ordinary index names, no remote cluster can be set. Bodies in YAML, CBOR and SMILE are refused: JSON only. Also not
+served: the `plain` and `fvh` highlighters, the Cartesian `point` type, the `passthrough` type, failure stores of data streams.
 Kibana 9.5.7 works in its main parts: see [kibana.md](kibana.md).
 
 ## Vector tiles

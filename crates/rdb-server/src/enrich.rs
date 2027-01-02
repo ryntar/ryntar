@@ -463,7 +463,7 @@ struct Running((String, String));
 impl Running {
     fn of(srv: &Server, policy: &str) -> EsResult<Running> {
         // (a server without a cluster is told by its own id of the cluster)
-        let node = format!("{}/{}", srv.node_name_of_ids(), srv.cluster_uuid);
+        let node = format!("{}/{}", srv.node_name_of_ids(), srv.run_uuid);
         let key = (node, policy.to_string());
         crate::memgov::commit();
         let mut all = running();
@@ -785,7 +785,7 @@ fn stats(srv: &Server) -> J {
         let c = cache();
         (c.found.len(), c.found.bytes())
     };
-    let here = format!("{node}/{}", srv.cluster_uuid);
+    let here = format!("{node}/{}", srv.run_uuid);
     let running: Vec<J> = running()
         .iter()
         .filter(|((n, _), _)| *n == here)

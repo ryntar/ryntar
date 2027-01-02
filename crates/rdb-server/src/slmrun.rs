@@ -143,7 +143,7 @@ pub(crate) fn set_mode(srv: &Server, run: bool) -> EsResult<J> {
     Ok(json!({"acknowledged": true}))
 }
 
-/// Who this cluster is in the snapshots its policies make. (The `cluster_uuid` is another one after every start.)
+/// Who this cluster is: its `cluster_uuid`, also in the snapshots its policies make.
 pub(crate) fn owner(srv: &Server) -> Option<String> {
     let id = srv.meta_doc(STATUS, "owner")?;
     id["id"].as_str().filter(|s| !s.is_empty()).map(String::from)
@@ -653,6 +653,9 @@ pub(crate) fn runner(srv: Arc<Server>, stop: Arc<AtomicBool>) {
             led = None;
             continue;
         };
+        if let Err(e) = crate::embed::unpanicked(|| ensure_owner(&srv)) {
+            warn("the cluster has no id yet", "", &e);
+        }
         let since = *led.get_or_insert_with(now);
         // (a repository that cannot be read now is asked again after a while)
         let look = unsettled.is_none_or(|t| t.elapsed() >= Duration::from_secs(30));

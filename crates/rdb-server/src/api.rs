@@ -181,7 +181,8 @@ pub struct Server {
     scrolls: Mutex<HashMap<String, Scroll>>,
     /// cluster node (cluster mode)
     pub node: rdb_common::sync::OnceLock<Arc<crate::cluster::Node>>,
-    pub cluster_uuid: String,
+    /// of this process
+    pub run_uuid: String,
     /// snapshots and restores under way
     pub snaps: crate::snapshot::State,
     /// the kv module, when it is on: snapshots with the global state include its keys
@@ -1655,7 +1656,7 @@ impl Server {
             scrolls: Mutex::new(HashMap::new()),
             node: rdb_common::sync::OnceLock::new(),
             kv: rdb_common::sync::OnceLock::new(),
-            cluster_uuid: util::uuid(),
+            run_uuid: util::uuid(),
             snaps: Default::default(),
             saved: Mutex::default(),
             saved_changes: Default::default(),
@@ -2674,11 +2675,16 @@ impl Server {
         }
     }
 
+    /// The same on every node and after every start; `_na_` until the cluster has one, as in Elasticsearch.
+    pub(crate) fn cluster_uuid(&self) -> String {
+        crate::slmrun::owner(self).unwrap_or_else(|| "_na_".into())
+    }
+
     fn info(&self) -> EsResult<Response> {
         ok(json!({
             "name": self.conf.node_name,
             "cluster_name": self.conf.cluster_name,
-            "cluster_uuid": self.cluster_uuid,
+            "cluster_uuid": self.cluster_uuid(),
             "version": {
                 "number": self.conf.version,
                 "build_flavor": "default",

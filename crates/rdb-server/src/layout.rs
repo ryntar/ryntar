@@ -841,6 +841,9 @@ const STATS: [&str; 17] = [
 
 /// `GET /_nodes[/{nodes}][/{metrics}]`, `/_nodes[/{nodes}]/stats[/{metrics}[/...]]`.
 pub(crate) fn nodes(srv: &Server, req: &Request, parts: &[&str]) -> EsResult<Response> {
+    if let [x @ ("hot_threads" | "usage")] | [_, x @ ("hot_threads" | "usage"), ..] = parts {
+        return Err(EsError::unsupported(format!("[_nodes/{x}]")));
+    }
     let metrics_only = |x: &str| x.split(',').all(|m| m == "_all" || INFO.contains(&m));
     let (what, nodes, metrics) = match parts {
         ["stats", rest @ ..] => (Ask::Stats, None, rest.first().copied()),

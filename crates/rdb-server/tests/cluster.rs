@@ -2102,6 +2102,12 @@ fn a_snapshot_policy_runs_once_whoever_leads() {
         }
     };
     wait_taken(&c, 0, 2);
+    let uuids = |c: &Cluster| [0, 1, 2].map(|n| c.call(n, "GET", "/", "")["cluster_uuid"].to_string());
+    let of_cluster = uuids(&c);
+    assert!(
+        of_cluster[0].len() > 20 && of_cluster.iter().all(|u| *u == of_cluster[0]),
+        "{of_cluster:?}"
+    );
     for _ in 0..2 {
         let alive = (0..3).find(|n| c.try_call(*n, "GET", "/_cluster/state/master_node", "").is_some());
         let s = c.call(alive.expect("a node"), "GET", "/_cluster/state/master_node", "");
@@ -2121,6 +2127,7 @@ fn a_snapshot_policy_runs_once_whoever_leads() {
         let all = "/_cluster/health?wait_for_status=green&wait_for_nodes=3&timeout=60s";
         c.call(other, "GET", all, "");
     }
+    assert_eq!(uuids(&c), of_cluster, "a cluster keeps its id");
     c.call(
         0,
         "PUT",

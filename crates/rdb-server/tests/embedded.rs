@@ -151,6 +151,8 @@ fn own_routes_next_to_the_api_and_data_after_a_restart() {
         .database(Role::Write)
         .request("PUT", "/goods/_doc/2", r#"{"name":"desk","parts":[{"n":1}]}"#);
     assert_eq!(r.status(), 201, "{}", String::from_utf8_lossy(r.body()));
+    let uuid = call(&server, None, "GET", "/", "").1["cluster_uuid"].clone();
+    assert!(uuid.as_str().is_some_and(|u| u.len() == 20), "{uuid}");
     let late = server.database(Role::Admin);
     let addr = server.addr();
     let idle = std::net::TcpStream::connect(addr).unwrap();
@@ -161,6 +163,7 @@ fn own_routes_next_to_the_api_and_data_after_a_restart() {
 
     let server = Server::builder(config(&dir.0)).start().unwrap();
     assert_eq!(count(&server, "goods"), 2);
+    assert_eq!(call(&server, None, "GET", "/", "").1["cluster_uuid"], uuid);
     let (s, v) = call(&server, None, "GET", "/goods/_doc/2", "");
     assert_eq!((s, &v["_source"]["name"]), (200, &json!("desk")));
     let (_, v) = call(
