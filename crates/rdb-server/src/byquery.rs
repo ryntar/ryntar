@@ -543,6 +543,15 @@ fn progress(s: &Stats, o: &Options) -> J {
     })
 }
 
+/// [`progress`] of a request that is to begin.
+pub(crate) fn not_begun() -> J {
+    json!({
+        "total": 0, "updated": 0, "created": 0, "deleted": 0, "batches": 0, "version_conflicts": 0, "noops": 0,
+        "retries": {"bulk": 0, "search": 0}, "throttled_millis": 0, "requests_per_second": -1.0,
+        "throttled_until_millis": 0
+    })
+}
+
 /// Sends one bulk request and folds its items into the statistics. Returns `false` when the request must
 /// stop: a failure, or a version conflict without `conflicts=proceed`. The operations that found no memory are sent
 /// again for a while, as Elasticsearch does.

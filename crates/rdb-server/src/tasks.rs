@@ -329,9 +329,14 @@ fn describe(name: &str, id: u64, t: &Task, whole: bool) -> J {
 /// What the task has done, as far as it tells.
 fn status(t: &Task) -> Option<J> {
     match &t.state {
-        State::Running(None) | State::Done(Err(_), _) => None,
-        State::Running(Some(status)) => {
-            let mut s = status.clone();
+        State::Done(Err(_), _) => None,
+        State::Running(status) => {
+            let mut s = match status {
+                Some(s) => s.clone(),
+                // (its thread has not read the request yet: it may be asked for, and told another rate, all the same)
+                None if is_by_query(t.action) => crate::byquery::not_begun(),
+                None => return None,
+            };
             if let Some(rate) = t.control.rate().filter(|_| is_by_query(t.action)) {
                 s["requests_per_second"] = json!(if rate.is_finite() { rate } else { -1.0 });
                 let until = t.control.until.load(Ordering::Relaxed);

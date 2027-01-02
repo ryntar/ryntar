@@ -27,6 +27,21 @@ impl Drop for Cluster {
             let _ = n.kill();
             let _ = n.wait();
         }
+        // (what the nodes did with the copies last, where a test fails)
+        if std::thread::panicking() {
+            for i in 0..self.nodes.len() {
+                let log = std::fs::read_to_string(self.dir.join(format!("n{i}.log"))).unwrap_or_default();
+                let told = |l: &&str| {
+                    ["WARN", "ERROR", "routing change", "leader"]
+                        .iter()
+                        .any(|w| l.contains(w))
+                };
+                let lines: Vec<&str> = log.lines().filter(told).collect();
+                for l in &lines[lines.len().saturating_sub(40)..] {
+                    eprintln!("n{i}: {}", l.chars().take(600).collect::<String>());
+                }
+            }
+        }
         // (a panic of a node is told, whatever the test failed of)
         for i in 0..self.nodes.len() {
             let log = std::fs::read_to_string(self.dir.join(format!("n{i}.log"))).unwrap_or_default();
@@ -2874,8 +2889,12 @@ fn the_kv_module_fails_over_without_losing_acknowledged_writes() {
     assert_eq!(redis(c.kv[r], &["GET", "after"]).unwrap(), "y");
     // a node by itself cannot have another primary chosen, and says so
     let quorum = |c: &Cluster| redis(c.kv[0], &["SENTINEL", "CKQUORUM", "ryntar"]).unwrap();
-    let r = quorum(&c);
-    assert!(r.starts_with("+OK 3 usable"), "{r}");
+    // (the nodes join again one after the other)
+    let t0 = Instant::now();
+    while !quorum(&c).starts_with("+OK 3 usable") {
+        assert!(t0.elapsed() < Duration::from_secs(30), "{}", quorum(&c));
+        std::thread::sleep(Duration::from_millis(200));
+    }
     for n in &mut c.nodes[1..] {
         let _ = n.kill();
         let _ = n.wait();

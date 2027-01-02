@@ -173,6 +173,16 @@ impl Window {
         }
         Some(self.lo + w as u32 * 64 + bits.trailing_zeros())
     }
+
+    /// The greatest sum in the rows `from..=to`, 0 if there is none.
+    fn most(&self, from: u32, to: u32) -> f64 {
+        let (mut most, mut at) = (0f64, from.max(self.lo));
+        while let Some(row) = self.next(at).filter(|r| *r <= to) {
+            most = most.max(self.sums[(row - self.lo) as usize]);
+            at = row + 1;
+        }
+        most
+    }
 }
 
 pub(crate) const LAST_ROW: u32 = NO_MORE - 1;
@@ -2127,22 +2137,34 @@ impl DocScorer for SumScorer<'_> {
             self.needed -= 1;
         }
     }
+    // The rows of the window are read already: the parts have moved on behind them and tell of later rows only.
     fn block_end(&mut self, target: u32) -> u32 {
-        self.ps
-            .iter_mut()
-            .map(|p| p.block_end(target))
-            .min()
-            .unwrap_or(LAST_ROW)
+        if target < self.win.hi {
+            return self.win.hi - 1;
+        }
+        let ends = self.ps.iter_mut().map(|p| p.block_end(target));
+        ends.min().unwrap_or(LAST_ROW)
     }
     fn group_end(&mut self, target: u32) -> u32 {
-        self.ps
-            .iter_mut()
-            .map(|p| p.group_end(target))
-            .min()
-            .unwrap_or(LAST_ROW)
+        let target = target.max(self.win.hi);
+        let ends = self.ps.iter_mut().map(|p| p.group_end(target));
+        ends.min().unwrap_or(LAST_ROW)
     }
     fn bound_upto(&mut self, target: u32, end: u32) -> f32 {
-        loose(self.ps.iter_mut().map(|p| p.bound_upto(target, end) as f64).sum())
+        let mut most = 0f64;
+        if target < self.win.hi {
+            if self.win.ess > 0 {
+                // (the parts that did not lead are not in the window)
+                return loose(self.max);
+            }
+            most = self.win.most(target, end);
+            if end < self.win.hi {
+                return loose(most);
+            }
+        }
+        let target = target.max(self.win.hi);
+        let later = self.ps.iter_mut().map(|p| p.bound_upto(target, end) as f64).sum();
+        loose(most.max(later))
     }
     fn status(&self) -> EsResult<()> {
         self.ps.iter().try_for_each(|p| p.status())
@@ -3942,8 +3964,8 @@ mod tests {
             200
         );
         let mut asked = 0;
-        for i in 0..240 {
-            if i == 120 {
+        for i in 0..480 {
+            if i == 240 {
                 let b: String = (0..rows)
                     .step_by(7)
                     .map(|r| format!("{{\"delete\":{{\"_id\":\"{r}\"}}}}\n"))
@@ -3956,7 +3978,18 @@ mod tests {
             let text = w.iter().map(word).collect::<Vec<_>>().join(" ");
             let term = |i: &u64| json!({"match": {"t": word(i)}});
             let phrase = json!({"match_phrase": {"t": text}});
-            let q = match i % 8 {
+            let any = json!({"match": {"t": text}});
+            let other = json!({"match": {"t": format!("w{} w{}", rnd(4), rnd(30))}});
+            let q = match i % 16 {
+                // (a part that is a sum itself)
+                8 => json!({"bool": {"must": any, "filter": {"match_all": {}}}}),
+                9 => json!({"bool": {"must": [any, other]}}),
+                10 => json!({"bool": {"must": [any, other], "must_not": term(&rnd(30))}}),
+                11 => json!({"bool": {"must": term(&rnd(4)), "should": [any, other]}}),
+                12 => json!({"bool": {"should": [any, other, term(&rnd(9))]}}),
+                13 => json!({"bool": {"should": [any, other, term(&rnd(9))], "minimum_should_match": 2}}),
+                14 => json!({"bool": {"must": {"bool": {"must": [any, other]}}, "filter": {"match": {"t": "w1"}}}}),
+                15 => json!({"dis_max": {"queries": [any, {"bool": {"must": [any, other]}}], "tie_breaker": 0.3}}),
                 0 | 1 => json!({"match": {"t": text}}),
                 2 | 3 => json!({"match": {"t": {"query": text, "operator": "and"}}}),
                 4 => phrase,

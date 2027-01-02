@@ -3370,6 +3370,35 @@ impl Node {
             .is_ok_and(|c| c.get(&(uuid.to_string(), shard)).is_some_and(|c| c.alloc == alloc))
     }
 
+    /// The term of the copy of this node that a primary speaks to: the one of the allocation `alloc` in the state `state`,
+    /// where it says so. The primary may know of a new copy before this node does, or before the one that was here is
+    /// gone: it is waited for, as a copy that is said not to be here is given up, and a move to it with it.
+    fn copy_here(&self, uuid: &str, shard: u32, state: u64, alloc: Option<u64>) -> Option<u64> {
+        let key = (uuid.to_string(), shard);
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            // (before the copies: they follow the state)
+            let s = self.sm.get();
+            let here = self
+                .copies
+                .lock()
+                .ok()
+                .and_then(|c| c.get(&key).map(|c| (c.term, c.alloc)));
+            if let Some((term, _)) = here.filter(|h| alloc.is_none_or(|a| a == h.1)) {
+                return Some(term);
+            }
+            let comes = || {
+                let im = s.indices.values().find(|im| im.uuid == uuid);
+                let r = im.and_then(|im| im.routing.get(shard as usize));
+                r.is_some_and(|r| r.has(&self.conf.id) && alloc.is_none_or(|a| a == alloc_of(r, &self.conf.id)))
+            };
+            if s.version >= state && !comes() || Instant::now() >= end || self.stop.load(Ordering::Relaxed) {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     /// Installs the manifest `name` unless the copy has that one or a newer one. `alloc`: only into the copy of that
     /// allocation.
     fn install_newer(
@@ -3917,6 +3946,8 @@ impl Node {
                 shard,
                 manifest: &manifest,
                 name: Some(name.as_str().into()),
+                state: s.version,
+                allocs: r.alloc.clone(),
             })
             .map_err(err500)?;
             let body = Arc::new(body);
@@ -5662,12 +5693,8 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
                 Err(e) => return Some(Err(EsError::x_content(e.to_string()))),
             };
             let sh = b.shard;
-            let local_term = n
-                .copies
-                .lock()
-                .ok()
-                .and_then(|c| c.get(&(b.uuid.to_string(), sh)).map(|c| c.term))
-                .unwrap_or(0);
+            let alloc = b.allocs.get(&n.conf.id).copied();
+            let local_term = n.copy_here(&b.uuid, sh, b.state, alloc).unwrap_or(0);
             if b.manifest.term.unwrap_or(0) < local_term {
                 return Some(Err(EsError::new(
                     409,
@@ -7733,7 +7760,10 @@ impl Replicas<'_> {
                 _ => None,
             }
         };
-        let head = json!({"uuid": uuid, "shard": sh, "term": r.term, "from": from}).to_string();
+        // (`state`, `allocs`: for [`Node::copy_here`])
+        let head =
+            json!({"uuid": uuid, "shard": sh, "term": r.term, "from": from, "state": s.version, "allocs": r.alloc})
+                .to_string();
         let send = |rep: &String| -> Option<(String, bool)> {
             let sent = match s.nodes.get(rep) {
                 Some(x) => n.post_ops(&x.addr, &head, wal, x.form < 6),
@@ -8043,6 +8073,11 @@ struct NewManifest<'a, M> {
     shard: u32,
     manifest: M,
     name: Option<std::borrow::Cow<'a, str>>,
+    /// The state the primary goes by, and the allocations of the copies in it ([`Node::copy_here`]; not of a node of 1.6).
+    #[serde(default)]
+    state: u64,
+    #[serde(default)]
+    allocs: BTreeMap<String, u64>,
 }
 
 /// What the primary says of the operations it sends, when they are the body ([`Node::post_ops`]).
@@ -8066,12 +8101,8 @@ fn sent_ops(req: &Request) -> EsResult<(J, Vec<ReplicaOp>)> {
 fn replica_ops(n: &Node, b: &J, ops: Vec<ReplicaOp>) -> EsResult<J> {
     let uuid = b["uuid"].as_str().unwrap_or("");
     let sh = b["shard"].as_u64().unwrap_or(0) as u32;
-    let local_term = n
-        .copies
-        .lock()
-        .ok()
-        .and_then(|c| c.get(&(uuid.to_string(), sh)).map(|c| c.term));
-    let Some(local_term) = local_term else {
+    let (state, alloc) = (b["state"].as_u64().unwrap_or(0), b["allocs"][&n.conf.id].as_u64());
+    let Some(local_term) = n.copy_here(uuid, sh, state, alloc) else {
         return Err(EsError::new(503, "shard_not_found_exception", "no such copy"));
     };
     // the journal from the primary copy of a stale term is not accepted (the primary role has already been handed over)
