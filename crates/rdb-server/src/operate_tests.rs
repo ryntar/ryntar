@@ -123,6 +123,14 @@ fn the_parts_of_an_index_are_its_size_on_disk() {
             .map(|(_, f)| f["total_in_bytes"].as_u64().unwrap());
         assert!(other.sum::<u64>() < total, "{fields:#?}");
     }
+    // (something has to be there, unless the request says otherwise)
+    let of = |target: &str| {
+        let path = format!("/{target}run_expensive_tasks=true");
+        call(&s, "POST", &path, &J::Null).0
+    };
+    assert_eq!(of("no*/_disk_usage?"), 404);
+    assert_eq!(of("no/_disk_usage?ignore_unavailable=true&"), 404);
+    assert_eq!(of("no*/_disk_usage?allow_no_indices=true&"), 200);
     // (an index without documents has nothing but what describes it)
     ok(&s, "PUT", "/none", &J::Null);
     let r = ok(&s, "POST", "/none/_disk_usage?run_expensive_tasks=true", &J::Null);

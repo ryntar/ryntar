@@ -166,7 +166,10 @@ fn defaults(method: &str, parts: &[&str]) -> Option<IndicesOptions> {
         ("GET", [_, "_ilm" | "_lifecycle", "explain"] | ["_resolve", ..] | ["_data_stream", ..]) => about,
         ("POST", ["_aliases"] | [_, "_rollover", ..]) => about,
         ("PUT" | "POST" | "DELETE", [_, "_alias" | "_aliases", ..]) => about,
-        ("POST", [_, "_disk_usage"]) => about,
+        ("POST", [_, "_disk_usage"]) => IndicesOptions {
+            allow_no_indices: false,
+            ..about
+        },
         _ => STRICT,
     })
 }

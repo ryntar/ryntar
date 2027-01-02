@@ -333,8 +333,8 @@ pub(crate) fn disk_usage(srv: &crate::api::Server, req: &Request, expr: &str) ->
     }
     let flush = crate::snapshot::param_bool(req, "flush", true)?;
     known(req, &["run_expensive_tasks", "flush"])?;
-    // (something has to be there, whatever the options say)
-    if srv.cat().resolve(expr, true)?.is_empty() {
+    // (an index that is away and may be ignored is none, too)
+    if srv.cat().resolve(expr, true)?.is_empty() && !crate::ixopts::now().allow_no_indices {
         return Err(EsError::index_not_found(expr));
     }
     if flush {
