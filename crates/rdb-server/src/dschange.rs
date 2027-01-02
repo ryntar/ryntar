@@ -103,18 +103,15 @@ pub(crate) fn put_settings(srv: &Server, expr: &str, req: &Request) -> EsResult<
     }
     if !dry_run {
         let sizes = all.iter().filter_map(|(_, r)| r.as_ref().ok());
-        room_to_tell(sizes.map(|(ds, shown)| json_heap(ds) + json_heap(shown)).sum());
+        // (each is laid out anew for the indices of the stream, too)
+        room_to_tell(sizes.map(|(ds, shown)| 2 * (json_heap(ds) + json_heap(shown))).sum());
+        // (at once: of many streams that are changed one after the other the last would find no room any more)
+        let fit = all.iter().filter(|(_, r)| r.is_ok());
+        let names: Vec<&str> = fit.map(|(n, _)| n.as_str()).collect();
+        srv.meta_change_all(SECTION, &names, |at, now| with_settings(names[at], now, &given))?;
     }
-    let mut out = Vec::new();
-    for (name, new) in all {
-        let done = new.and_then(|new| {
-            if !dry_run {
-                srv.meta_change(SECTION, &name, |now| with_settings(&name, now, &given))?;
-            }
-            Ok(new)
-        });
-        out.push(told(srv, &name, &given, done, dry_run));
-    }
+    let told = |(name, new): (String, _)| told(srv, &name, &given, new, dry_run);
+    let out: Vec<J> = all.into_iter().map(told).collect();
     Ok(json!({ "data_streams": out }))
 }
 
@@ -222,13 +219,6 @@ fn keep(ds: &mut J, key: &str, part: J) {
 /// Gives the indices of the stream the settings `all`, and the one that is written to `write`, too, as the next index
 /// would get them. What could not be changed, by index.
 fn tell_indices(srv: &Server, ds: &J, effective: &J, all: &[&str], write: &[&str]) -> Vec<J> {
-    let mut flat = crate::btree::BTreeMap::new();
-    crate::mapping::flatten_settings("", effective, &mut flat);
-    // (what neither the stream nor its template says any more is taken away)
-    let of = |names: &mut dyn Iterator<Item = &&str>| -> J {
-        let one = |n: &&str| (n.to_string(), flat.get(*n).cloned().unwrap_or(J::Null));
-        J::Object(names.map(one).collect())
-    };
     let mut list: Vec<Arc<Index>> = {
         let cat = srv.cat();
         let names = indices_of(ds);
@@ -249,7 +239,24 @@ fn tell_indices(srv: &Server, ds: &J, effective: &J, all: &[&str], write: &[&str
             errors.push(json!({"index": i.name, "error": e.reason}));
         }
     };
-    let of_all = of(&mut all.iter());
+    // (the stream is changed already: where there is no memory for the rest the indices keep what they have, and it is told)
+    let made = crate::api::guarded_reading(|| {
+        let mut flat = crate::btree::BTreeMap::new();
+        crate::mapping::flatten_settings("", effective, &mut flat);
+        // (what neither the stream nor its template says any more is taken away)
+        let of = |names: &mut dyn Iterator<Item = &&str>| -> J {
+            let one = |n: &&str| (n.to_string(), flat.get(*n).cloned().unwrap_or(J::Null));
+            J::Object(names.map(one).collect())
+        };
+        Ok((of(&mut all.iter()), of(&mut all.iter().chain(write))))
+    });
+    let (of_all, of_newest) = match made {
+        Ok(m) => m,
+        Err(e) => {
+            list.iter().chain(&newest).for_each(|i| note(i, Err(e.clone())));
+            return errors;
+        }
+    };
     // (at once; where one of them refuses, each by itself)
     if change(&list, &of_all).is_err() {
         for i in &list {
@@ -257,7 +264,7 @@ fn tell_indices(srv: &Server, ds: &J, effective: &J, all: &[&str], write: &[&str
         }
     }
     if let Some(i) = newest {
-        note(&i, change(std::slice::from_ref(&i), &of(&mut all.iter().chain(write))));
+        note(&i, change(std::slice::from_ref(&i), &of_newest));
     }
     errors
 }
@@ -295,14 +302,10 @@ pub(crate) fn put_mappings(srv: &Server, expr: &str, req: &Request) -> EsResult<
     }
     if !dry_run {
         room_to_tell(out.iter().map(json_heap).sum());
-        for ((name, _), told) in streams.iter().zip(&mut out) {
-            if told["applied_to_data_stream"] != true {
-                continue;
-            }
-            if let Err(e) = srv.meta_change(SECTION, name, |now| with_mappings(name, now, &given)) {
-                *told = entry(name, Err(e));
-            }
-        }
+        let all = streams.iter().zip(&out);
+        let fit = all.filter(|(_, told)| told["applied_to_data_stream"] == true);
+        let names: Vec<&str> = fit.map(|((n, _), _)| n.as_str()).collect();
+        srv.meta_change_all(SECTION, &names, |at, now| with_mappings(names[at], now, &given))?;
     }
     Ok(json!({ "data_streams": out }))
 }

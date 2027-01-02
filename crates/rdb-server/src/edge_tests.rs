@@ -3197,3 +3197,64 @@ fn a_shape_of_many_parts_has_its_cells() {
         assert_eq!(r["aggregations"]["a"]["buckets"].as_array().unwrap().len(), 1, "{r}");
     }
 }
+
+/// What a query of several asks for of a field that is not there makes it find nothing, before the rest of it is looked at
+/// (the answers of Elasticsearch 9.5.7).
+#[test]
+fn a_query_that_finds_nothing_has_no_wrong_parts() {
+    let s = server();
+    let m =
+        json!({"mappings": {"properties": {"n": {"type": "long"}, "k": {"type": "keyword"}, "t": {"type": "text"}}}});
+    good(&s, "PUT /fn", m);
+    good(&s, "PUT /fn/_doc/1?refresh=true", json!({"n": 1, "k": "a", "t": "x y"}));
+    let none = [
+        json!({"term": {"mis": 3}}),
+        json!({"terms": {"mis": [3]}}),
+        json!({"range": {"mis": {"gte": 3}}}),
+        json!({"exists": {"field": "mis"}}),
+        json!({"prefix": {"mis": "a"}}),
+        json!({"wildcard": {"mis": "a*"}}),
+        json!({"fuzzy": {"mis": "a"}}),
+        json!({"ids": {"values": []}}),
+        json!({"terms": {"n": []}}),
+        json!({"bool": {"must": [{"term": {"mis": 3}}]}}),
+        json!({"bool": {"should": [{"term": {"mis": 3}}]}}),
+        json!({"bool": {"must_not": [{"match_all": {}}]}}),
+        json!({"constant_score": {"filter": {"term": {"mis": 3}}}}),
+        json!({"boosting": {"positive": {"term": {"mis": 3}}, "negative": {"match_all": {}}, "negative_boost": 0.5}}),
+        json!({"function_score": {"query": {"term": {"mis": 3}}}}),
+        json!({"term": {"mis": {"value": 3, "_name": "x"}}}),
+    ];
+    let some = [
+        json!({"regexp": {"mis": "a.*"}}),
+        json!({"match": {"mis": "a"}}),
+        json!({"match_phrase": {"mis": "a"}}),
+        json!({"query_string": {"query": "mis:a"}}),
+        json!({"ids": {"values": ["q"]}}),
+        json!({"term": {"k": "zz"}}),
+        json!({"exists": {"field": "t"}}),
+        json!({"dis_max": {"queries": [{"term": {"mis": 3}}]}}),
+    ];
+    let bad = json!({"term": {"n": "zz"}});
+    for (list, want) in [(&none[..], 200), (&some[..], 400)] {
+        for q in list {
+            let both = json!({"bool": {"must": [q], "filter": [bad]}});
+            let but = json!({"bool": {"filter": [q], "must_not": [bad]}});
+            let either = json!({"bool": {"should": [q, bad]}});
+            for (q, want) in [(&both, want), (&but, want), (&either, 400)] {
+                let within = json!({"terms": {"field": "n"}, "aggs": {"a": {"filter": q}}});
+                for body in [
+                    json!({ "query": q }),
+                    json!({"size": 0, "aggs": {"a": {"filter": q}}}),
+                    json!({"size": 0, "aggs": {"t": within}}),
+                ] {
+                    for legacy in [false, true] {
+                        let ask = || crate::oracle::http(&s, "POST", "/fn/_search", body.to_string().as_bytes());
+                        let (st, r) = crate::exec::with_legacy(legacy, ask);
+                        assert_eq!(st, want, "{legacy} {body}: {r}");
+                    }
+                }
+            }
+        }
+    }
+}

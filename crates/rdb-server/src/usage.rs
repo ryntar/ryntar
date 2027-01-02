@@ -6,7 +6,7 @@
 use rdb_common::sync::{Arc, Mutex};
 use std::cell::Cell;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
 
 /// What can be read of a field, one bit each, in the order of [`NAMES`].
 pub type Kinds = u16;
@@ -78,18 +78,28 @@ impl Counts {
 }
 
 /// The counters of one shard copy, by column, since the copy is here.
-#[derive(Default)]
 pub struct Tracker {
+    /// its number, never 0: what a [`Session`] knows it by
+    id: u32,
     /// milliseconds since the epoch; 0: nobody has asked and nothing was counted yet
     since: AtomicU64,
     reads: Mutex<HashMap<u32, Counts>>,
 }
 
+impl Default for Tracker {
+    fn default() -> Tracker {
+        Tracker::new()
+    }
+}
+
 impl Tracker {
     pub fn new() -> Tracker {
-        let t = Tracker::default();
-        t.reset();
-        t
+        static MADE: AtomicU32 = AtomicU32::new(0);
+        Tracker {
+            id: MADE.fetch_add(1, Ordering::Relaxed).wrapping_add(1).max(1),
+            since: AtomicU64::new(crate::util::now_ms() as u64),
+            reads: Mutex::default(),
+        }
     }
 
     /// Begins anew: another copy is in the place of the one before.
@@ -114,13 +124,28 @@ impl Tracker {
     }
 }
 
-/// What one search has read so far: by tracker and column, which kinds.
-type Notes = HashMap<(usize, u32), (Arc<Tracker>, Kinds)>;
-
-/// A search that runs. They are used again: there are as many as searches have run side by side.
+/// What was read of one column of a shard, in a [`Session`].
 #[derive(Default)]
+struct Slot {
+    /// the tracker and the column; 0: free
+    key: AtomicU64,
+    kinds: AtomicU16,
+}
+
+const SLOTS: usize = 256;
+/// A column has one of so many slots, the first that was free.
+const TRIES: usize = 8;
+
+/// A search that runs: by tracker and column, which kinds it has read so far. They are used again: there are as many as
+/// searches have run side by side.
+///
+/// All threads of a search note here for every segment, mostly what was noted before: that takes no lock.
 pub struct Session {
-    notes: Mutex<Notes>,
+    slots: [Slot; SLOTS],
+    /// which slots are taken, and of whom they are
+    taken: Mutex<Vec<(usize, Arc<Tracker>)>>,
+    /// what found no slot
+    more: Mutex<HashMap<u64, (Arc<Tracker>, Kinds)>>,
 }
 
 impl std::fmt::Debug for Session {
@@ -141,33 +166,62 @@ thread_local! {
 static FREE: Mutex<Vec<&'static Session>> = Mutex::new(Vec::new());
 
 impl Session {
-    fn note(&self, t: &Arc<Tracker>, col: u32, kinds: Kinds) {
-        let mut notes = self.notes.lock().unwrap_or_else(|p| p.into_inner());
-        let key = (Arc::as_ptr(t) as usize, col);
-        notes.entry(key).or_insert_with(|| (t.clone(), 0)).1 |= kinds;
+    fn new() -> Session {
+        Session {
+            slots: std::array::from_fn(|_| Slot::default()),
+            taken: Mutex::default(),
+            more: Mutex::default(),
+        }
     }
 
-    fn end(&'static self) {
-        let mut notes = std::mem::take(&mut *self.notes.lock().unwrap_or_else(|p| p.into_inner()));
-        // (one lock for all columns of a shard)
-        let mut by: HashMap<usize, (Arc<Tracker>, Vec<(u32, Kinds)>)> = HashMap::new();
-        for ((t, col), (tracker, kinds)) in notes.drain() {
-            by.entry(t)
-                .or_insert_with(|| (tracker, Vec::new()))
-                .1
-                .push((col, kinds));
+    fn note(&self, t: &Arc<Tracker>, col: u32, kinds: Kinds) {
+        let key = u64::from(t.id) << 32 | u64::from(col);
+        let first = (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize;
+        for at in (first..first + TRIES).map(|i| i % SLOTS) {
+            let slot = &self.slots[at];
+            let mut of = slot.key.load(Ordering::Relaxed);
+            if of == 0 {
+                match slot.key.compare_exchange(0, key, Ordering::Relaxed, Ordering::Relaxed) {
+                    Ok(_) => {
+                        self.taken
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .push((at, t.clone()));
+                        of = key;
+                    }
+                    Err(other) => of = other,
+                }
+            }
+            if of == key {
+                if slot.kinds.load(Ordering::Relaxed) & kinds != kinds {
+                    slot.kinds.fetch_or(kinds, Ordering::Relaxed);
+                }
+                return;
+            }
         }
-        for (tracker, cols) in by.into_values() {
-            let mut reads = tracker.reads.lock().unwrap_or_else(|p| p.into_inner());
-            for (col, kinds) in cols {
-                let n = reads.entry(col).or_default();
+        let mut more = self.more.lock().unwrap_or_else(|p| p.into_inner());
+        more.entry(key).or_insert_with(|| (t.clone(), 0)).1 |= kinds;
+    }
+
+    /// (The threads of the search have ended their parts of it: what they noted is seen here.)
+    fn end(&'static self) {
+        let mut all: Vec<(u64, Kinds, Arc<Tracker>)> = Vec::new();
+        for (at, tracker) in self.taken.lock().unwrap_or_else(|p| p.into_inner()).drain(..) {
+            let slot = &self.slots[at];
+            let kinds = slot.kinds.swap(0, Ordering::Relaxed);
+            all.push((slot.key.swap(0, Ordering::Relaxed), kinds, tracker));
+        }
+        let more = std::mem::take(&mut *self.more.lock().unwrap_or_else(|p| p.into_inner()));
+        all.extend(more.into_iter().map(|(key, (tracker, kinds))| (key, kinds, tracker)));
+        // (one lock for all columns of a shard)
+        all.sort_unstable_by_key(|n| n.0);
+        for of in all.chunk_by(|a, b| a.0 >> 32 == b.0 >> 32) {
+            let mut reads = of[0].2.reads.lock().unwrap_or_else(|p| p.into_inner());
+            for (key, kinds, _) in of {
+                let n = reads.entry(*key as u32).or_default();
                 n.any += 1;
                 (0..KINDS).filter(|k| kinds >> k & 1 == 1).for_each(|k| n.of[k] += 1);
             }
-        }
-        // (the room of a usual search is kept for the next one)
-        if notes.capacity() <= 256 {
-            *self.notes.lock().unwrap_or_else(|p| p.into_inner()) = notes;
         }
         FREE.lock().unwrap_or_else(|p| p.into_inner()).push(self);
     }
@@ -198,7 +252,7 @@ fn put(now: Carried, search: bool, mine: Carried) -> Within {
 
 fn begin(search: bool) -> Within {
     let free = FREE.lock().unwrap_or_else(|p| p.into_inner()).pop();
-    let s = free.unwrap_or_else(|| Box::leak(Box::default()));
+    let s = free.unwrap_or_else(|| Box::leak(Box::new(Session::new())));
     put(Some(s), search, Some(s))
 }
 
@@ -232,4 +286,42 @@ pub fn current() -> Carried {
 /// From here on this thread works for `s`.
 pub fn carry(s: Carried) -> Within {
     put(s, s.is_some(), None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whatever number of threads and columns: each column counts once for a search, with all that was read of it.
+    #[test]
+    fn a_search_counts_once_for_each_column() {
+        let trackers: Vec<Arc<Tracker>> = (0..4).map(|_| Arc::new(Tracker::new())).collect();
+        for cols in [3u32, 200] {
+            trackers.iter().for_each(|t| t.reset());
+            for _ in 0..3 {
+                let _search = search();
+                let now = current();
+                rdb_common::thread::scope(|s| {
+                    for kinds in [TERMS, POSTINGS, TERMS | NORMS, DOC_VALUES] {
+                        let trackers = &trackers;
+                        s.spawn(move || {
+                            let _part = carry(now);
+                            for col in (0..cols).chain([ID, SOURCE]).cycle().take(3 * cols as usize + 6) {
+                                trackers.iter().for_each(|t| t.read(col, kinds));
+                            }
+                        });
+                    }
+                });
+            }
+            for t in &trackers {
+                let (_, of) = t.counts();
+                assert_eq!(of.len(), cols as usize + 2);
+                for (col, n) in of {
+                    let kinds = TERMS | POSTINGS | NORMS | DOC_VALUES;
+                    let want: [u64; KINDS] = std::array::from_fn(|k| 3 * u64::from(kinds >> k & 1));
+                    assert_eq!((n.any, n.of), (3, want), "{col}");
+                }
+            }
+        }
+    }
 }

@@ -4010,7 +4010,8 @@ const ATTACKS: &[Attack] = &[
         t.send("GET", "/_lifecycle/stats", "");
         // (an index that goes in and out all the time)
         let timed = json!({"settings": {"number_of_replicas": 0}, "mappings": {"properties": {"@timestamp": {"type": "date"}}}});
-        t.ok("PUT", &format!("/x{i}"), timed);
+        // (the state of a cluster may be full of what the streams keep)
+        t.json("PUT", &format!("/x{i}"), timed);
         let of = |kind: &str| json!({ kind: {"data_stream": format!("{i}-0"), "index": format!("x{i}")} });
         let turns: Vec<Value> = (0..t.n(50_000))
             .map(|k| {

@@ -1,6 +1,8 @@
 //! The methods that Elasticsearch takes a path with, and its answer to another one.
 use crate::http::{Request, Response};
+use rdb_common::sync::LazyLock;
 use serde_json::json;
+use std::collections::HashMap;
 
 /// The paths (`*`: a name) by their methods, as its header `Allow` tells them. `_query` and `_cache/clear` are also taken
 /// with `GET` here.
@@ -367,26 +369,55 @@ const METHODS: &[(&str, &[&str])] = &[
     ("PUT,DELETE", &["*/_block/*"]),
 ];
 
+/// The patterns of [`METHODS`] by their parts: every request is looked up in them.
+#[derive(Default)]
+struct Step {
+    next: HashMap<&'static str, Step>,
+    any: Option<Box<Step>>,
+    /// the methods of the pattern that ends here
+    methods: Option<&'static str>,
+}
+
+impl Step {
+    fn of_all() -> Step {
+        let mut root = Step::default();
+        for (methods, paths) in METHODS {
+            for path in *paths {
+                let end = path.split('/').fold(&mut root, |at, part| match part {
+                    "*" => &mut **at.any.get_or_insert_default(),
+                    _ => at.next.entry(part).or_default(),
+                });
+                debug_assert!(end.methods.is_none(), "{path} is there twice");
+                end.methods = Some(methods);
+            }
+        }
+        root
+    }
+
+    fn of_all_once() -> &'static Step {
+        static ALL: LazyLock<Step> = LazyLock::new(Step::of_all);
+        &ALL
+    }
+
+    /// The best pattern from here on: how many of its parts are no `*`, and its methods.
+    fn find(&self, parts: &[&str], first: bool) -> Option<(usize, &'static str)> {
+        let Some((part, rest)) = parts.split_first() else {
+            return self.methods.map(|m| (0, m));
+        };
+        let literal = self.next.get(part).and_then(|s| s.find(rest, false));
+        let literal = literal.map(|(n, m)| (n + 1, m));
+        // (an index is no endpoint)
+        let any = match first && part.starts_with('_') && *part != "_all" {
+            true => None,
+            false => self.any.as_ref().and_then(|s| s.find(rest, false)),
+        };
+        literal.into_iter().chain(any).max_by_key(|(n, _)| *n)
+    }
+}
+
 /// Of the patterns of a path the one that says most of it: `_snapshot/_status` is no repository.
 fn allowed(parts: &[&str]) -> Option<&'static str> {
-    let fits = |pattern: &str| {
-        let mut literal = 0;
-        let mut left = parts.iter();
-        for (at, p) in pattern.split('/').enumerate() {
-            let part = left.next()?;
-            // (an index is no endpoint)
-            if p != "*" && p != *part || p == "*" && at == 0 && part.starts_with('_') && *part != "_all" {
-                return None;
-            }
-            literal += (p != "*") as usize;
-        }
-        left.next().is_none().then_some(literal)
-    };
-    let all = METHODS
-        .iter()
-        .flat_map(|(m, paths)| paths.iter().map(move |p| (*m, *p)));
-    let best = all.filter_map(|(m, p)| Some((fits(p)?, m))).max_by_key(|(n, _)| *n);
-    best.map(|(_, m)| m)
+    Step::of_all_once().find(parts, true).map(|(_, m)| m)
 }
 
 /// The answer to a path that is there for other methods only.
@@ -415,4 +446,50 @@ pub(crate) fn no_handler(req: &Request) -> Response {
         let why = format!("no handler found for uri [{}] and method [{}]", req.path, req.method);
         Response::json(400, crate::util_fmt::to_vec(&json!({ "error": why })))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The pattern that says most of a path, looked for one after the other.
+    fn slowly(parts: &[&str]) -> Option<(usize, crate::btree::BTreeSet<&'static str>)> {
+        let fits = |p: &str| {
+            let of: Vec<&str> = p.split('/').collect();
+            let index = !parts.first()?.starts_with('_') || parts[0] == "_all";
+            let mut both = of.iter().zip(parts).enumerate();
+            (of.len() == parts.len() && both.all(|(i, (a, b))| a == b || *a == "*" && (i > 0 || index)))
+                .then(|| of.iter().filter(|a| **a != "*").count())
+        };
+        let all = METHODS
+            .iter()
+            .flat_map(|(m, paths)| paths.iter().map(move |p| (*m, *p)));
+        let found: Vec<_> = all.filter_map(|(m, p)| Some((fits(p)?, m))).collect();
+        let most = found.iter().map(|f| f.0).max()?;
+        Some((most, found.iter().filter(|f| f.0 == most).map(|f| f.1).collect()))
+    }
+
+    #[test]
+    fn the_pattern_that_says_most_is_found() {
+        let (mut paths, mut words) = (Vec::new(), vec!["x", "_all", "_none"]);
+        for p in METHODS.iter().flat_map(|(_, p)| *p) {
+            for with in ["x", "_all", "_status", "_search"] {
+                paths.push(p.replace('*', with));
+            }
+            words.extend(p.split('/').filter(|w| *w != "*"));
+        }
+        words.sort_unstable();
+        words.dedup();
+        for a in &words {
+            paths.push(a.to_string());
+            paths.extend(words.iter().map(|b| format!("{a}/{b}")));
+        }
+        for p in paths {
+            let parts: Vec<&str> = p.split('/').collect();
+            let found = Step::of_all_once().find(&parts, true);
+            let slow = slowly(&parts);
+            assert_eq!(found.map(|f| f.0), slow.as_ref().map(|s| s.0), "{p}");
+            assert!(found.is_none_or(|f| slow.unwrap().1.contains(f.1)), "{p}");
+        }
+    }
 }

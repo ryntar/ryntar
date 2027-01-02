@@ -1938,15 +1938,42 @@ fn at_least(sets: &[RoaringBitmap], min: i64, rows: u32) -> EsResult<RoaringBitm
 }
 
 impl ShardCtx<'_> {
-    /// Whether a query asks for documents of other indices only: nothing else of it matters here then, nor whether the
-    /// fields of this index can do it.
+    /// Whether a query of several is known to find nothing in this index before any of them is made: nothing else of it
+    /// matters here then, nor whether the fields of this index can do it.
     pub(crate) fn elsewhere(&self, q: &Q) -> bool {
-        let Q::Bool { must, filter, .. } = q else { return false };
-        let not_here = |q: &Q| match q {
+        matches!(q, Q::Bool { .. } | Q::Boosting { .. }) && self.finds_nothing(q)
+    }
+
+    /// Whether Elasticsearch makes a `match_none` of a query when it looks at the names in it: those of indices, and of
+    /// fields that this index does not have. (A `match` or a `regexp` is not looked at, whatever its field.)
+    fn finds_nothing(&self, q: &Q) -> bool {
+        let none = |q: &Q| self.finds_nothing(q);
+        let unknown = |f: &str| !f.starts_with('_') && self.field(f).is_none();
+        match q {
+            Q::MatchNone => true,
             Q::IndexName { names, pattern, .. } => !self.index_named(names, pattern),
-            q => matches!(q, Q::MatchNone),
-        };
-        must.iter().chain(filter).any(not_here)
+            Q::Ids(ids, _) => ids.is_empty(),
+            Q::Terms { field, values, .. } => values.is_empty() || unknown(field),
+            Q::Term { field, .. } | Q::Range { field, .. } | Q::Prefix { field, .. } | Q::Fuzzy { field, .. } => {
+                unknown(field)
+            }
+            Q::MultiTerm { field, name, .. } => *name != "regexp" && unknown(field),
+            Q::Exists { field, .. } => unknown(field) && self.exists_fields(field).is_empty(),
+            Q::ConstantScore { filter: q, .. } | Q::Named { query: q, .. } | Q::Boosting { positive: q, .. } => none(q),
+            Q::FunctionScore(fs) => none(&fs.query),
+            Q::Bool {
+                must,
+                filter,
+                should,
+                must_not,
+                ..
+            } => {
+                must.iter().chain(filter).any(none)
+                    || must_not.iter().any(|q| matches!(q, Q::MatchAll(_)))
+                    || (must.is_empty() && filter.is_empty() && !should.is_empty() && should.iter().all(none))
+            }
+            _ => false,
+        }
     }
 
     /// Whether a query on `_index` takes the documents of the index of this shard: the same for each segment, so found
