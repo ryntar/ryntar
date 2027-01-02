@@ -129,6 +129,14 @@ const PLACES: &[(&str, &str, usize, &str)] = &[
     ("rdb-server/src/journal.rs", "step(", 1, "a sync of what is in the queue of the journal"),
     ("rdb-server/src/index.rs", "Firm::new(", 6, "a segment that is there, one that failed or an index given up: the names of its files"),
     ("rdb-server/src/util.rs", "firm(", 3, "the tables of one regular expression, which has a limit"),
+    ("rdb-server/src/snapclone.rs", "step(", 1, "as in `snapshot.rs`: a description whose text was made and asked for before"),
+    ("rdb-server/src/snapverify.rs", "unstoppable(", 1, "the numbers of a task, while threads are waited for"),
+    (
+        "rdb-server/src/snapanalyze.rs",
+        "unstoppable(",
+        1,
+        "what an analysis wrote is deleted: room for the names was asked for before it was written",
+    ),
     ("rdb-server/src/snapshot.rs", "step(", 4, "a marker or a description whose text was made and asked for before"),
     ("rdb-server/src/snaprepo.rs", "step(", 4, "a marker is written or removed"),
     (
@@ -246,6 +254,8 @@ const PARTS: &[(&str, usize, &str)] = &[
     ("rdb-server/src/snaprepo.rs", 1, "as the caller: `stoppable`, `guarded`"),
     ("rdb-server/src/snaprestore.rs", 1, "files are copied piece by piece, by as many threads as `copiers` has memory for"),
     ("rdb-server/src/snapshot.rs", 1, "files are copied piece by piece, by as many threads as `copiers` has memory for"),
+    ("rdb-server/src/snapanalyze.rs", 6, "reads and writes of an analysis, each with a few buffers that `room` has reserved; deletions; short messages"),
+    ("rdb-server/src/snapverify.rs", 1, "`guarded_reading`; the analysis of a repository runs its tasks by it as well"),
 ];
 
 const MARKS: [&str; 8] = [
@@ -342,7 +352,9 @@ fn every_thread_that_serves_no_request_is_known() {
             .map(|l| l.matches("thread::Builder::new()").count() + l.matches("thread::spawn(").count())
             .sum::<usize>();
         // (how a thread is started, and what files of tests do)
-        const NONE: [&str; 5] = [
+        const NONE: [&str; 7] = [
+            "rdb-server/src/snapanalyze_tests.rs",
+            "rdb-server/src/snapverify_tests.rs",
             "rdb-common/src/thread.rs",
             "rdb-server/src/snaptests.rs",
             "rdb-server/src/remote_tests.rs",

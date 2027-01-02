@@ -87,8 +87,11 @@ impl<'a> Watch<'a> {
             while all.iter().any(|t| !t.is_finished()) {
                 std::thread::sleep(Duration::from_millis(pause));
                 pause = (pause * 2).min(50);
-                self.look();
-                tell();
+                // (ended here, it would wait for threads that nobody tells to stop)
+                crate::memgov::unstoppable(|| {
+                    self.look();
+                    tell();
+                });
             }
         });
     }

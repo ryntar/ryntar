@@ -588,6 +588,11 @@ impl Tidy<'_> {
     /// Deletes everything under the path; what is there after it.
     fn now(&mut self) -> EsResult<Vec<String>> {
         self.2 = true;
+        // (room for the names was asked for before anything was written)
+        crate::memgov::unstoppable(|| self.delete_all())
+    }
+
+    fn delete_all(&self) -> EsResult<Vec<String>> {
         let under = format!("{}/", self.1);
         let all = self.0.list(&under)?;
         let failed: Mutex<Option<EsError>> = Mutex::new(None);
@@ -674,10 +679,10 @@ fn with(srv: &Server, st: &Store, def: &J, rname: &str, p: &Params) -> EsResult<
         )));
     }
     let nodes = nodes(srv);
-    crate::memgov::check_room(
-        sizes.len() * (300 + 40 * nodes.len().min(p.readers as usize)),
-        "analysis of a repository",
-    )?;
+    // (the plan, and twice the names of all objects in a list)
+    let each = 300 + 40 * nodes.len().min(p.readers as usize) + 300;
+    let names = 300 * p.registers as usize;
+    crate::memgov::check_room(sizes.len() * each + names, "analysis of a repository")?;
     let blobs: Vec<Blob> = (sizes.iter().enumerate())
         .map(|(i, size)| plan(p, &mut rng, nodes.len(), i, *size))
         .collect();
