@@ -774,10 +774,16 @@ fn a_view_waits_for_the_last_master_that_may_be_old() {
     let own = ("PUT", "/_data_stream/s/_settings", r#"{"index.refresh_interval":"1s"}"#);
     let change = r#"{"actions":[{"add_backing_index":{"data_stream":"s","index":"x"}}]}"#;
     let change = ("POST", "/_data_stream/_modify", change);
-    for asked in [view, close, own, change] {
+    // (what the masters alone have to know is asked of the version the third had when it joined)
+    for (asked, said) in [
+        (view, "older version"),
+        (close, "older version"),
+        (own, "older version"),
+        (change, "data stream [s] not found"),
+    ] {
         let (_, r) = ask(&c, 0, asked, 400);
         let why = r["error"]["reason"].as_str().unwrap_or("").to_string();
-        assert!(why.contains("older version"), "{r}");
+        assert!(why.contains(said), "{r}");
     }
     c.nodes[2] = c.spawn(2);
     ask(&c, 0, view, 200);
