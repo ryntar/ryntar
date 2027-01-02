@@ -1846,6 +1846,8 @@ const MOST_KEPT: usize = 16 << 20;
 struct Meant {
     /// the fields of the mapping, a bit for each
     set: Vec<u64>,
+    /// the fields that the names without a wildcard are of: an alias is another name of its target
+    reals: std::collections::HashSet<String>,
     /// as they stand there, and those with a wildcard: for a field that came to the mapping since
     exact: std::collections::HashSet<String>,
     patterns: Vec<String>,
@@ -2023,33 +2025,41 @@ impl ShardCtx<'_> {
 
     /// [`ShardCtx::multi_match_names`], also by another name of the field.
     pub(crate) fn multi_match_means(&self, fields: &Fields, field: &str) -> bool {
-        self.multi_match_names(fields, field)
-            || fields
-                .iter()
-                .any(|(f, _)| !f.contains('*') && self.same_field(f, field))
+        self.multi_match_names(fields, field) || {
+            let real = self.mapping.get(field).and_then(|f| f.alias_of.as_deref());
+            let meant = self.meant(self.named_fields(fields));
+            meant.reals.contains(real.unwrap_or(field))
+        }
     }
 
     pub(crate) fn multi_match_names(&self, fields: &Fields, field: &str) -> bool {
         crate::util::in_time();
-        let fields = self.named_fields(fields);
-        let names = || self.mapping.fields.keys().cloned().zip(0..).collect();
-        let bits = self.named.bits.get_or_init(names);
-        // (this is asked for each hit and each of its fields: the names of the clause are gone through once)
-        let has = |m: &Meant| match bits.get(field) {
+        let m = self.meant(self.named_fields(fields));
+        match self.bits().get(field) {
             Some(bit) => m.set[bit / 64] >> (bit % 64) & 1 == 1,
             // (the mapping may grow while the request runs: a field that has no bit is compared)
             None => {
                 m.exact.contains(field)
                     || crate::util::names_of_all(|| m.patterns.iter().any(|p| crate::util::named(p, field)))
             }
-        };
+        }
+    }
+
+    fn bits(&self) -> &HashMap<String, usize> {
+        let names = || self.mapping.fields.keys().cloned().zip(0..).collect();
+        self.named.bits.get_or_init(names)
+    }
+
+    /// What the names of a clause mean. (This is asked for each hit and each of its fields: they are gone through once.)
+    fn meant(&self, fields: &Fields) -> Arc<Meant> {
+        let bits = self.bits();
         let key = Arc::as_ptr(fields) as usize;
         let known = {
             let m = self.named.named.lock().unwrap_or_else(|p| p.into_inner());
             m.get(&key).map(|x| x.1.clone())
         };
         if let Some(m) = known {
-            return has(&m);
+            return m;
         }
         let all = fields.iter().map(|(p, _)| p.clone());
         let (patterns, exact): (Vec<_>, Vec<_>) = all.partition(|p| p.contains('*'));
@@ -2066,15 +2076,16 @@ impl ShardCtx<'_> {
                 }
             });
         }
+        let real = |f: &String| Some(self.mapping.get(f)?.alias_of.as_ref().unwrap_or(f).clone());
         let meant = Arc::new(Meant {
             set,
+            reals: exact.iter().filter_map(real).collect(),
             exact: exact.into_iter().collect(),
             patterns,
         });
-        let is = has(&meant);
         let mut m = self.named.named.lock().unwrap_or_else(|p| p.into_inner());
-        m.insert(key, (fields.clone(), meant));
-        is
+        m.insert(key, (fields.clone(), meant.clone()));
+        meant
     }
 }
 

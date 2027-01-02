@@ -340,7 +340,12 @@ fn ring(r: &[P], border: bool) -> Option<Vec<(i64, i64)>> {
     Some(out)
 }
 
+/// How often [`simpler`] may look at each point.
+const LOOKS: usize = 64;
+
 /// A line without the points that are at most one step away from it (Douglas and Peucker); of a ring `least` are left.
+/// A usual line is looked at some tens of times. One that goes to and fro is divided one point after another: what is
+/// left of it when it was looked at too often stays as it is.
 fn simpler(l: &[P], least: usize) -> Vec<P> {
     if l.len() <= least {
         return l.to_vec();
@@ -348,11 +353,13 @@ fn simpler(l: &[P], least: usize) -> Vec<P> {
     let mut out = vec![l[0]];
     // (the sections that are left, the first one on top, and how often each was divided)
     let mut left = vec![(0, l.len() - 1, 0usize)];
+    let mut looks = l.len().saturating_mul(LOOKS);
     while let Some((a, b, depth)) = left.pop() {
-        if a + 1 == b {
-            out.push(l[b]);
+        if a + 1 == b || looks < b - a {
+            out.extend_from_slice(&l[a + 1..=b]);
             continue;
         }
+        looks -= b - a;
         crate::util::paced(b - a);
         let (mut far, mut at) = (-1.0, a);
         for (i, p) in l.iter().enumerate().take(b).skip(a + 1) {
@@ -1301,4 +1308,27 @@ pub(crate) fn route(srv: &Server, req: &Request, index: &str, field: &str, zxy: 
         content_type: "application/vnd.mapbox-vector-tile",
         ..Response::json(200, body)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_line_to_and_fro_is_made_simpler_in_a_moment() {
+        // (each division takes one point off: all of them would be looked at 100 000 times)
+        let zigzag: Vec<P> = (0..100_000)
+            .map(|i| (i as f64 / 1000.0, (i % 2) as f64 * 50.0))
+            .collect();
+        let t = std::time::Instant::now();
+        assert!(simpler(&zigzag, 2).len() > 99_000);
+        assert!(t.elapsed().as_secs() < 10, "{:?}", t.elapsed());
+        // (and a usual one is as it was)
+        let straight: Vec<P> = (0..100_000).map(|i| (i as f64, 0.0)).collect();
+        assert_eq!(simpler(&straight, 2), [straight[0], straight[99_999]]);
+        let wave: Vec<P> = (0..100_000)
+            .map(|i| (i as f64, (i as f64 / 300.0).sin() * 1_000.0))
+            .collect();
+        assert!((500..10_000).contains(&simpler(&wave, 2).len()));
+    }
 }

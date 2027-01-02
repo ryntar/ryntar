@@ -1759,6 +1759,10 @@ mod tests {
         let fields: serde_json::Map<String, serde_json::Value> = (0..200)
             .map(|i| (format!("f{i}_en"), serde_json::json!({"type": "text"})))
             .chain([("other".to_string(), serde_json::json!({"type": "text"}))])
+            .chain([(
+                "short".to_string(),
+                serde_json::json!({"type": "alias", "path": "other"}),
+            )])
             .collect();
         let body = serde_json::json!({"mappings": {"properties": fields}});
         assert_eq!(s.dispatch("PUT", "/i", vec![], &body).unwrap()["acknowledged"], true);
@@ -1778,6 +1782,14 @@ mod tests {
         assert!(ctx.multi_match_names(&fields, "x_en") && !ctx.multi_match_names(&fields, "f1"));
         let one = std::sync::Arc::new(vec![("other".to_string(), 1.0)]);
         assert!(ctx.multi_match_names(&one, "other") && !ctx.multi_match_names(&one, "f1_en"));
+        // (by another name of a field, too)
+        let names = (0..20_000).map(|n| (format!("x{n}"), 1.0));
+        let many = std::sync::Arc::new(names.chain([("short".to_string(), 1.0)]).collect::<Vec<_>>());
+        for hit in 0..10_000 {
+            let ctx = ShardCtx::new(&index, &snap, &mapping, false).with_names(&named);
+            assert!(!ctx.multi_match_means(&many, &format!("f{}_en", hit % 200)));
+            assert!(ctx.multi_match_means(&many, "other") && ctx.multi_match_means(&many, "short"));
+        }
         let left = NAME_STEPS - 200 * 200;
         assert!(try_name_steps(left).is_ok(), "counted for each hit");
         count_names(false);

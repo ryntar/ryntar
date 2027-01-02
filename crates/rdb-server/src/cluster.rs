@@ -2395,6 +2395,18 @@ impl Node {
         least >= form
     }
 
+    /// [`Node::masters_know`] for a request that would be refused otherwise: a master that is away is of the version it
+    /// had when it joined last, and one that was away a moment ago is asked anew.
+    pub(crate) fn masters_will_know(&self, form: u64) -> bool {
+        if self.masters_know(form) {
+            return true;
+        }
+        let s = self.sm.get();
+        let joined = |id: &String| s.nodes.get(id).map_or(0, |n| n.form);
+        let know = |(id, addr): &(String, String)| self.form_of(addr).unwrap_or_else(|| joined(id)) >= form;
+        self.conf.masters.iter().all(know)
+    }
+
     /// Asks the masters from time to time what they know, until all know all of it ([`Node::masters_know`]).
     fn ask_again(&self) {
         const AGAIN: Duration = Duration::from_secs(2);
@@ -2406,21 +2418,24 @@ impl Node {
         *self.asked_know.lock().unwrap_or_else(|p| p.into_inner()) = Some((Instant::now(), least));
     }
 
+    /// What a master says it knows; `None`: it is away.
+    fn form_of(&self, addr: &str) -> Option<u64> {
+        let form = self
+            .internal_get(addr, "/_internal/state/form")
+            .timeout(Duration::from_secs(2))
+            .call();
+        match form.map(|r| r.into_string()) {
+            Ok(Ok(t)) => Some(t.trim().parse().unwrap_or(0)),
+            Err(ureq::Error::Status(MISDIRECTED, _)) => None,
+            // (it does not know the path. 5xx: it starts, or stops)
+            Err(ureq::Error::Status(400..=499, _)) => Some(0),
+            Ok(Err(_)) | Err(_) => None,
+        }
+    }
+
     fn ask_masters(&self) -> u64 {
-        let ask = |addr: &String| {
-            let form = self
-                .internal_get(addr, "/_internal/state/form")
-                .timeout(Duration::from_secs(2))
-                .call();
-            match form.map(|r| r.into_string()) {
-                Ok(Ok(t)) => Some(t.trim().parse().unwrap_or(0)),
-                Err(ureq::Error::Status(MISDIRECTED, _)) => None,
-                // (it does not know the path. 5xx: it starts, or stops)
-                Err(ureq::Error::Status(400..=499, _)) => Some(0),
-                Ok(Err(_)) | Err(_) => None,
-            }
-        };
-        let answers: Vec<(&String, Option<u64>)> = self.conf.masters.iter().map(|(_, a)| (a, ask(a))).collect();
+        let all = self.conf.masters.iter();
+        let answers: Vec<(&String, Option<u64>)> = all.map(|(_, a)| (a, self.form_of(a))).collect();
         let (away, least) = {
             let mut said = self.said_know.lock().unwrap_or_else(|p| p.into_inner());
             least_form(&answers, &mut said)

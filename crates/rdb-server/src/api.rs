@@ -2963,7 +2963,7 @@ impl Server {
 
     /// Refuses `what` while a master may be there that does not know of it (see [`crate::cluster::Node::masters_know`]).
     pub(crate) fn masters_know(&self, form: u64, what: &str) -> EsResult<()> {
-        match self.node.get().is_none_or(|n| n.masters_know(form)) {
+        match self.node.get().is_none_or(|n| n.masters_will_know(form)) {
             true => Ok(()),
             false => Err(EsError::unsupported(format!(
                 "{what} while masters of an older version, or that are away and may be, belong to the cluster"

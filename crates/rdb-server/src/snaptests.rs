@@ -2153,6 +2153,8 @@ pub(crate) struct FakeGcs {
     /// every n-th request is answered with 503 (0 — none)
     pub(crate) throttle: AtomicU64,
     throttled: AtomicU64,
+    /// how often in a row, for each that was answered so last
+    refused: Mutex<BTreeMap<String, u32>>,
     /// so many downloads are cut in the middle
     cut: AtomicU64,
     /// so many uploads are done, but the connection closes without an answer
@@ -2191,10 +2193,14 @@ impl FakeGcs {
         let all = usize::MAX;
         let n = self.requests.fetch_add(1, Ordering::SeqCst) + 1;
         let every = self.throttle.load(Ordering::SeqCst);
-        if every > 0 && n.is_multiple_of(every) {
+        // (the requests of several threads come in any order: one that fails time after time is a service that is down)
+        let again = self.refused.lock().unwrap().get(&target).copied().unwrap_or(0);
+        if every > 0 && n.is_multiple_of(every) && (every == 1 || again < 3) {
+            self.refused.lock().unwrap().insert(target, again + 1);
             self.throttled.fetch_add(1, Ordering::SeqCst);
             return answer("503 Service Unavailable", b"{}", all);
         }
+        self.refused.lock().unwrap().remove(&target);
         let (path, query) = target.split_once('?').unwrap_or((&target, ""));
         let q = parse_query(query);
         let mut objects = self.objects.lock().unwrap();

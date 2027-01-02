@@ -2108,6 +2108,9 @@ fn a_snapshot_policy_runs_once_whoever_leads() {
         let other = (leads + 1) % 3;
         let before = taken(&c, other);
         wait_taken(&c, other, before + 2);
+        // (a master that is away is of the version it had)
+        c.call(other, "PUT", "/_slm/policy/later", &p("0 0 1 1 1 ? 2090", json!({})));
+        c.call(other, "DELETE", "/_slm/policy/later", "");
         c.nodes[leads] = c.spawn(leads);
         let all = "/_cluster/health?wait_for_status=green&wait_for_nodes=3&timeout=60s";
         c.call(other, "GET", all, "");

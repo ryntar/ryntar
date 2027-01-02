@@ -4187,6 +4187,8 @@ const ATTACKS: &[Attack] = &[
         for k in 0..2 {
             t.send("DELETE", &format!("/_slm/policy/{i}-{k}"), "");
         }
+        // (they are made after the answers, and an index goes only when it is in none that is being made)
+        t.send("DELETE", &format!("/_snapshot/{r}/*"), "");
         t.wipe(&i);
     }),
     ("scripts of many levels", |t| {
@@ -5058,6 +5060,7 @@ const ATTACKS: &[Attack] = &[
         t.send("DELETE", &format!("/_synonyms/{id}"), "");
     }),
     ("many searches that are rated", |t| {
+        t.few();
         let ratings: Vec<_> = (0..t.n(200_000))
             .map(|d| json!({"_index": "few", "_id": d.to_string(), "rating": 1}))
             .collect();
