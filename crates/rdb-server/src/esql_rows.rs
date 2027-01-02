@@ -982,6 +982,9 @@ impl Rows<'_> {
         while !ex.done {
             while !out.is_empty() {
                 super::go_on()?;
+                if ex.is_stopped() {
+                    return Ok((documents, values));
+                }
                 let low = parts.iter().enumerate().filter(|(_, p)| p.low());
                 let wanted = low.map(|(i, p)| (i, p.after, p.most)).collect();
                 for (i, page) in self.pages(wanted) {

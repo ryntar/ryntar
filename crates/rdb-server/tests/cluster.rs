@@ -2102,6 +2102,69 @@ fn a_task_is_cancelled_through_any_node() {
     }
 }
 
+/// A query of ES|QL and a `_reindex` that one node works on are seen and ended through every other.
+#[test]
+fn a_query_at_work_is_stopped_through_any_node() {
+    let c = Cluster::start("stopquery");
+    c.call(
+        0,
+        "PUT",
+        "/q",
+        r#"{"settings":{"number_of_shards":3,"number_of_replicas":1},"mappings":{"properties":{"n":{"type":"long"}}}}"#,
+    );
+    let lines: String = (0..2000)
+        .map(|i| format!("{{\"index\":{{}}}}\n{{\"n\":{i}}}\n"))
+        .collect();
+    c.call(0, "POST", "/q/_bulk?refresh=true", &lines);
+    let ten = "[1,2,3,4,5,6,7,8,9,10]";
+    let query = format!(
+        "FROM q | EVAL a={ten}, b={ten}, c={ten}, d={ten} | MV_EXPAND a | MV_EXPAND b | MV_EXPAND c | MV_EXPAND d \
+         | STATS n = COUNT(a)"
+    );
+    let asked = json!({"query": query, "wait_for_completion_timeout": "1ms", "keep_alive": "5m"}).to_string();
+    for node in 0..3 {
+        let (next, last) = ((node + 1) % 3, (node + 2) % 3);
+        let id = c.call(node, "POST", "/_query/async", &asked)["id"]
+            .as_str()
+            .expect("an id")
+            .to_string();
+        let all = c.call(next, "GET", "/_query/queries", "");
+        assert_eq!(all["queries"][&id]["query"], query, "{all}");
+        let one = c.call(last, "GET", &format!("/_query/queries/{id}"), "");
+        assert_eq!(one["query"], query, "{one}");
+        let end = c.call(next, "POST", &format!("/_query/async/{id}/stop"), "");
+        assert_eq!(
+            (&end["is_running"], &end["is_partial"]),
+            (&json!(false), &json!(true)),
+            "{end}"
+        );
+        assert!(end["values"][0][0].as_u64() < Some(20_000_000), "{end}");
+        let all = c.call(last, "GET", "/_query/queries", "");
+        assert!(all["queries"].get(&id).is_none(), "{all}");
+        // (the answer is kept where it was made)
+        assert_eq!(c.call(last, "GET", &format!("/_query/async/{id}"), ""), end);
+    }
+    let body = r#"{"source":{"index":"q","size":10},"dest":{"index":"copy"}}"#;
+    let path = "/_reindex?wait_for_completion=false&requests_per_second=0.1";
+    let id = c.call(0, "POST", path, body)["task"]
+        .as_str()
+        .expect("a task")
+        .to_string();
+    let all = c.call(1, "GET", "/_reindex", "");
+    assert!(
+        all["reindex"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|t| t["id"] == id)),
+        "{all}"
+    );
+    let end = c.call(2, "POST", &format!("/_reindex/{id}/_cancel"), "");
+    assert_eq!(
+        (&end["completed"], &end["cancelled"]),
+        (&json!(true), &json!(true)),
+        "{end}"
+    );
+}
+
 /// The health report says of every node what the cluster is like, with a node less and without a master.
 #[test]
 fn the_health_report_follows_the_nodes() {

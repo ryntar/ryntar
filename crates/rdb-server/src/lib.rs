@@ -83,6 +83,8 @@ mod anatests;
 mod api;
 mod apikeys;
 mod appprivs;
+#[cfg(test)]
+mod async_tests;
 mod asyncs;
 mod attachment;
 #[cfg(test)]

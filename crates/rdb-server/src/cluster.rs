@@ -9955,6 +9955,16 @@ pub(crate) fn async_search_of(n: &Node, node: &str, body: &J, most: Duration) ->
     n.post_timeout(&addr, "/_internal/async", body, Some(most)).map(Some)
 }
 
+/// The nodes that are there, by their ids.
+pub(crate) fn alive_nodes(n: &Node) -> Vec<String> {
+    let s = n.sm.get();
+    s.nodes
+        .iter()
+        .filter(|(_, x)| x.alive)
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
 /// The same of a task.
 pub(crate) fn task_of(n: &Node, node: &str, id: &str, wait: Duration) -> EsResult<Option<J>> {
     let Some(addr) = n.node_addr(node) else { return Ok(None) };

@@ -179,6 +179,8 @@ pub(crate) fn place(method: &str, parts: &[&str]) -> Option<Place> {
         ["_nodes", ..] | ["_license"] | ["_xpack"] | ["_dashboard", ..] => monitor,
         ["_tasks", .., "_cancel"] => cluster,
         ["_reindex" | "_update_by_query" | "_delete_by_query", _, "_rethrottle"] => cluster,
+        ["_reindex", _, "_cancel"] => cluster,
+        ["_reindex"] | ["_reindex", _] if method == "GET" => monitor,
         ["_tasks", ..] | ["_index_template" | "_component_template" | "_template", ..] => monitor,
         ["_script_context" | "_script_language"] => cluster,
         ["_ssl", "certificates"] => monitor,
@@ -225,7 +227,9 @@ pub(crate) fn place(method: &str, parts: &[&str]) -> Option<Place> {
         ["_async_search"] => Insert(0, Any),
         [_, "_async_search"] => FIRST,
         ["_async_search", _] | ["_async_search", "status", _] => Handler,
-        ["_query", "async"] | ["_query", "async", _] => Handler,
+        ["_query", "async"] | ["_query", "async", _] | ["_query", "async", _, "stop"] => Handler,
+        ["_eql", "search", _] | ["_eql", "search", "status", _] => Handler,
+        ["_query", "queries"] | ["_query", "queries", _] => cluster,
         ["_query", "view"] | ["_query", "view", _] => cluster,
         // ---- all indices
         ["_search" | "_count" | "_refresh" | "_flush" | "_forcemerge" | "_field_caps" | "_search_shards"] => {
@@ -348,6 +352,7 @@ fn action(method: &str, parts: &[&str]) -> (&'static str, &'static str) {
         },
         Some(e) => match e {
             "_search" | "_async_search" | "_count" | "_msearch" | "_eql" | "_sql" => ("indices:data/read/search", READ),
+            "_query" if parts.get(1) == Some(&"queries") => ("cluster:monitor/xpack/esql/list_queries", "monitor_esql,monitor,manage,all"),
             "_query" => ("indices:data/read/esql/search_shards", READ),
             "_pit" => ("indices:data/read/open_point_in_time", READ),
             "_mget" | "_source" => ("indices:data/read/get", READ),
@@ -358,6 +363,8 @@ fn action(method: &str, parts: &[&str]) -> (&'static str, &'static str) {
             "_reindex" | "_update_by_query" | "_delete_by_query" if parts.last() == Some(&"_rethrottle") => {
                 ("cluster:admin/reindex/rethrottle", MANAGE)
             }
+            "_reindex" if parts.last() == Some(&"_cancel") => ("cluster:admin/reindex/cancel", "cancel_task,manage,all"),
+            "_reindex" if get => ("cluster:monitor/reindex/get", MONITOR),
             "_bulk" | "_reindex" => WRITE,
             "_delete_by_query" => ("indices:data/write/delete/byquery", "delete,write,all"),
             "_update_by_query" => ("indices:data/write/update/byquery", "index,write,all"),
@@ -903,7 +910,7 @@ fn gate_of(srv: &Server, cred: &Caller, req: &Request) -> EsResult<Option<Reques
         return Err(denied(cred, ("indices:data/write/bulk", act.1), &[]));
     }
     // (before it reads anything, another cluster above all)
-    if parts.as_slice() == ["_reindex"] && !cred.grants(Role::Write) {
+    if method == "POST" && parts.as_slice() == ["_reindex"] && !cred.grants(Role::Write) {
         return Err(denied(cred, act, &[]));
     }
     // (whatever it names, and also when that is nothing)
@@ -2142,6 +2149,7 @@ mod tests {
 
     /// The routes that need another role than `read` to look (`GET`, `HEAD`) and `admin` for all else.
     const ODD_ROLES: &str = "Read DELETE /_async_search/x
+        Read DELETE /_eql/search/x
         Write DELETE /_kv/_command
         Write DELETE /_kv/x
         Read DELETE /_pit
@@ -2206,6 +2214,7 @@ mod tests {
         Read POST /_msearch
         Read POST /_query
         Read POST /_query/async
+        Read POST /_query/async/x/stop
         Write POST /_queue/x
         Write POST /_queue/x/_pop
         Write POST /_refresh

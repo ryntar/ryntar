@@ -566,6 +566,108 @@ pub fn rethrottle(srv: &Server, id: &str, req: &Request) -> EsResult<Response> {
     answer(nodes, failures, group_by)
 }
 
+const REINDEX: &str = "indices:data/write/reindex";
+
+/// A task of `_reindex` as its own paths show it.
+fn as_reindex(id: &str, mut task: J) -> Map<String, J> {
+    let mut out = Map::new();
+    out.insert("id".into(), id.into());
+    for k in [
+        "description",
+        "start_time_in_millis",
+        "running_time_in_nanos",
+        "cancelled",
+        "status",
+    ] {
+        if let Some(v) = task.as_object_mut().and_then(|t| t.remove(k)) {
+            out.insert(k.into(), v);
+        }
+    }
+    out
+}
+
+/// `GET /_reindex`: the requests that run.
+pub(crate) fn reindexes(srv: &Server, req: &Request) -> EsResult<Response> {
+    crate::api::only_parameters(req, &["detailed"])?;
+    let detailed = crate::api::strict_flag(req, "detailed", false)?;
+    let tasks: Vec<(String, J)> = match srv.node.get() {
+        Some(n) => crate::cluster::tasks_of_nodes(n, None, Some(REINDEX), detailed)?
+            .into_iter()
+            .flat_map(|(_, _, tasks)| tasks)
+            .collect(),
+        None => here(srv, Some(REINDEX), detailed)?.into_iter().collect(),
+    };
+    let all: Vec<J> = tasks.into_iter().map(|(id, t)| J::Object(as_reindex(&id, t))).collect();
+    ok(json!({ "reindex": all }))
+}
+
+/// `GET /_reindex/{id}`: also one that has ended.
+pub(crate) fn reindex(srv: &Server, id: &str, req: &Request) -> EsResult<Response> {
+    crate::api::only_parameters(req, &["wait_for_completion", "timeout"])?;
+    crate::api::strict_flag(req, "wait_for_completion", false)?;
+    reindex_of(srv, id, req).map(J::Object).and_then(ok)
+}
+
+fn reindex_of(srv: &Server, id: &str, req: &Request) -> EsResult<Map<String, J>> {
+    let gone = || {
+        let why = format!("Reindex operation [{id}] not found");
+        EsError::new(404, "resource_not_found_exception", why)
+    };
+    let mut v = get(srv, id, req)
+        .map_err(|e| if e.status == 404 { gone() } else { e })?
+        .tree()?;
+    if v["task"]["action"] != REINDEX {
+        return Err(gone());
+    }
+    let mut out = Map::new();
+    out.insert("completed".into(), v["completed"].take());
+    out.append(&mut as_reindex(id, v["task"].take()));
+    for k in ["response", "error"] {
+        if let Some(said) = v.as_object_mut().and_then(|v| v.remove(k)) {
+            out.insert(k.into(), said);
+        }
+    }
+    Ok(out)
+}
+
+/// `POST /_reindex/{id}/_cancel`: what it did until then, unless nobody waits for its end.
+pub(crate) fn cancel_reindex(srv: &Server, id: &str, req: &Request) -> EsResult<Response> {
+    crate::api::only_parameters(req, &["wait_for_completion"])?;
+    let wait = crate::api::strict_flag(req, "wait_for_completion", true)?;
+    let named = id_of(id)?;
+    let what = json!({"do": "cancel", "id": named.1, "actions": REINDEX, "of_parent": false});
+    let (_, failures) = act(srv, Some(named), None, &what)?;
+    if let Some(f) = failures.first() {
+        // (the node said that there is none; another failure is none of the request)
+        let why = &f["caused_by"];
+        return Err(match why["type"].as_str() {
+            Some("resource_not_found_exception" | "illegal_argument_exception" | "no_such_node_exception") => {
+                let why = format!("reindex task [{id}] either not found or completed");
+                EsError::new(404, "resource_not_found_exception", why)
+            }
+            kind => EsError::new(
+                500,
+                kind.unwrap_or("exception"),
+                why["reason"].as_str().unwrap_or("the node did not answer"),
+            ),
+        });
+    }
+    if !wait {
+        return ok(json!({"acknowledged": true}));
+    }
+    until_done(srv, id)?;
+    let bare = Request {
+        method: "GET".into(),
+        path: req.path.clone(),
+        query: vec![],
+        headers: vec![],
+        body: vec![],
+    };
+    let mut out = reindex_of(srv, id, &bare)?;
+    out.insert("cancelled".into(), true.into());
+    ok(J::Object(out))
+}
+
 /// The tasks something was done to, and the nodes it could not be done on.
 fn answer(nodes: Vec<OfNode>, failures: Vec<J>, group_by: &str) -> EsResult<Response> {
     let mut out = Map::new();

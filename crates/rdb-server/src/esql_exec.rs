@@ -124,6 +124,8 @@ pub(super) struct Src {
     names: Vec<String>,
     filter: Option<Q>,
     pool: Arc<rayon::ThreadPool>,
+    /// who may want no more rows
+    watched: Option<Arc<crate::asyncs::Watched>>,
 }
 
 /// The source when the native executor can read it with the legacy result: concrete index names (no alias,
@@ -228,6 +230,7 @@ pub(super) fn prepare(srv: &Server, p: &Plan, expr: &str, fields: &[(String, Ty)
         names: fields.iter().map(|(n, _)| n.clone()).collect(),
         filter,
         pool: srv.pool.clone(),
+        watched: crate::asyncs::watched(),
     })
 }
 
@@ -1740,6 +1743,9 @@ impl<'a> ShardRows<'a> {
                 }
             }
             super::go_on()?;
+            if self.src.watched.as_ref().is_some_and(|w| w.stopped()) {
+                return Ok(None);
+            }
             let end = self.next.saturating_add(self.window).min(rows);
             let b = match &self.clause {
                 _ if self.exacts.is_some() => {

@@ -554,7 +554,7 @@ fn required_role_of(method: &str, parts: &[&str], endpoint: &str) -> Role {
         return Role::Admin;
     }
     // (the work of somebody else)
-    if parts.last() == Some(&"_rethrottle") {
+    if parts.last() == Some(&"_rethrottle") || matches!(parts, ["_reindex", _, "_cancel"]) {
         return Role::Admin;
     }
     // (the same: the pipeline of its destination)
@@ -578,6 +578,7 @@ fn required_role_of(method: &str, parts: &[&str], endpoint: &str) -> Role {
             "_pit" if parts.len() == 1 => Role::Read,
             "_async_search" if parts.len() == 2 => Role::Read,
             "_query" if parts.len() == 3 && parts[1] == "async" => Role::Read,
+            "_eql" if parts.len() == 3 && parts[1] == "search" => Role::Read,
             "_sql" if parts.len() == 4 && parts[1] == "async" && parts[2] == "delete" => Role::Read,
             "_doc" => Role::Write,
             _ => Role::Admin,

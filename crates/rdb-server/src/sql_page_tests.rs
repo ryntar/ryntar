@@ -73,7 +73,7 @@ fn good(s: &Server, line: &str, body: J) -> J {
     v
 }
 
-fn started() -> Arc<Server> {
+pub(crate) fn started() -> Arc<Server> {
     let s = Arc::new(crate::oracle::server());
     let _ = s.me.set(Arc::downgrade(&s));
     s

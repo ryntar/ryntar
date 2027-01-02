@@ -2348,6 +2348,9 @@ impl Server {
             ("GET", ["_tasks", id]) => crate::tasks::get(self, id, req),
             ("POST", ["_tasks", "_cancel"]) => crate::tasks::cancel(self, None, req),
             ("POST", ["_tasks", id, "_cancel"]) => crate::tasks::cancel(self, Some(id), req),
+            ("GET", ["_reindex"]) => crate::tasks::reindexes(self, req),
+            ("GET", ["_reindex", id]) => crate::tasks::reindex(self, id, req),
+            ("POST", ["_reindex", id, "_cancel"]) => crate::tasks::cancel_reindex(self, id, req),
             ("POST", ["_reindex" | "_update_by_query" | "_delete_by_query", id, "_rethrottle"]) => {
                 crate::tasks::rethrottle(self, id, req)
             }
@@ -2363,6 +2366,29 @@ impl Server {
                 crate::asyncs::act(self, req, crate::asyncs::Kind::Search, crate::asyncs::Op::Delete, id)
             }
             ("POST", ["_query", "async"]) => crate::asyncs::esql(self, req),
+            ("POST", ["_query", "async", id, "stop"]) => {
+                if !req.body.is_empty() {
+                    return Err(EsError::illegal(format!(
+                        "request [POST {}] does not support having a body",
+                        req.path
+                    )));
+                }
+                crate::asyncs::act(self, req, crate::asyncs::Kind::Esql, crate::asyncs::Op::Stop, id)
+            }
+            ("GET", ["_query", "queries"]) => crate::asyncs::esql_queries(self, req, None),
+            ("GET", ["_query", "queries", id]) => crate::asyncs::esql_queries(self, req, Some(id)),
+            ("GET", ["_eql", "search", "status", id]) => {
+                crate::api::only_parameters(req, &[])?;
+                crate::asyncs::act(self, req, crate::asyncs::Kind::Eql, crate::asyncs::Op::Status, id)
+            }
+            ("GET", ["_eql", "search", id]) => {
+                crate::api::only_parameters(req, &["wait_for_completion_timeout", "keep_alive"])?;
+                crate::asyncs::act(self, req, crate::asyncs::Kind::Eql, crate::asyncs::Op::Get, id)
+            }
+            ("DELETE", ["_eql", "search", id]) => {
+                crate::api::only_parameters(req, &[])?;
+                crate::asyncs::act(self, req, crate::asyncs::Kind::Eql, crate::asyncs::Op::Delete, id)
+            }
             ("GET", ["_query", "async", id]) => {
                 crate::asyncs::act(self, req, crate::asyncs::Kind::Esql, crate::asyncs::Op::Get, id)
             }
@@ -2531,10 +2557,7 @@ impl Server {
             }
             ("POST", ["_index_template", "_simulate"]) => self.simulate_template(req, None),
             ("POST", ["_index_template", "_simulate", name]) => self.simulate_template(req, Some(name)),
-            ("POST" | "GET", [target, "_eql", "search"]) => {
-                let found = crate::eql::in_time(self, target, &body_json(req)?);
-                ok(found.map_err(EsError::closed_is_a_block)?)
-            }
+            ("POST" | "GET", [target, "_eql", "search"]) => crate::asyncs::eql(self, req, target),
             (_, ["_query", "view"]) => crate::esql::view::route(self, req, None),
             (_, ["_query", "view", name]) => crate::esql::view::route(self, req, Some(name)),
             ("POST" | "GET", ["_query"]) => crate::esql::handle(self, req).map_err(EsError::closed_is_a_block),

@@ -1486,7 +1486,6 @@ pub fn search(srv: &Server, target: &str, body: &J) -> EsResult<J> {
     for k in obj.keys() {
         match k.as_str() {
             "query" | "size" | "filter" | "timestamp_field" | "event_category_field" | "fetch_size" => {}
-            "wait_for_completion_timeout" | "keep_alive" | "keep_on_completion" => {}
             _ => return Err(EsError::unsupported(format!("_eql/search [{k}]"))),
         }
     }

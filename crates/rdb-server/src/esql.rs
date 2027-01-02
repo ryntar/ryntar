@@ -5964,6 +5964,8 @@ struct Exec<'a> {
     work: Vec<(usize, Vec<V>)>,
     /// what takes the rows instead of `out`; `false`: no more
     sink: Option<Sink<'a>>,
+    /// who may want no more rows, and is told how many there were
+    watched: Option<Arc<crate::asyncs::Watched>>,
 }
 
 type Sink<'a> = &'a mut dyn FnMut(Vec<V>) -> bool;
@@ -5994,6 +5996,7 @@ impl<'a> Exec<'a> {
             refused: None,
             work: vec![],
             sink: None,
+            watched: crate::asyncs::watched(),
         }
     }
 
@@ -6004,9 +6007,25 @@ impl<'a> Exec<'a> {
 
     /// Pushes one row of the source through the steps.
     fn push(&mut self, row: Vec<V>) {
-        if !self.done {
-            self.feed(0, row);
+        if self.done {
+            return;
         }
+        if let Some(w) = &self.watched {
+            use std::sync::atomic::Ordering::Relaxed;
+            let values = row.iter().filter(|v| !v.is_null()).count();
+            w.documents.fetch_add(1, Relaxed);
+            w.values.fetch_add(values as u64, Relaxed);
+        }
+        self.feed(0, row);
+        // (asked behind it: each row that was counted has gone through)
+        self.is_stopped();
+    }
+
+    /// Whether the source is to read no more. What the steps have of it by now they bring to an end.
+    fn is_stopped(&mut self) -> bool {
+        let stopped = self.watched.as_ref().is_some_and(|w| w.stopped());
+        self.done |= stopped;
+        stopped
     }
 
     /// Gives a row to the step `at` and to those after it.
@@ -7188,6 +7207,7 @@ fn answer(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http::Res
             query.chars().count()
         )));
     }
+    let listed = crate::asyncs::listed(srv, query);
     view::none_yet();
     let (from, set) = parse::settings(query)?;
     for s in set {
@@ -7283,7 +7303,7 @@ fn answer(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http::Res
     let took_ms = took.as_millis() as i64;
     let mut out = Map::new();
     out.insert("took".into(), json!(took_ms));
-    out.insert("is_partial".into(), json!(false));
+    out.insert("is_partial".into(), json!(listed.query.is_cut()));
     out.insert("completion_time_in_millis".into(), json!(start + took_ms));
     out.insert("documents_found".into(), json!(documents));
     out.insert("values_loaded".into(), json!(values));

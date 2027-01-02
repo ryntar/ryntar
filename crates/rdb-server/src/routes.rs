@@ -28,6 +28,7 @@ const API_ROOTS: &[&str] = &[
     "_dashboard",
     "_data_stream",
     "_enrich",
+    "_eql",
     "_field_caps",
     "_flush",
     "_forcemerge",
