@@ -474,7 +474,8 @@ fn action(method: &str, parts: &[&str]) -> (&'static str, &'static str) {
             "_index_template" | "_component_template" | "_template" => {
                 ("indices:admin/index_template/put", "manage_index_templates,manage,all")
             }
-            "_security" => ("cluster:admin/xpack/security", "manage_security,all"),
+            "_security" => crate::service::security_action(method, parts)
+                .unwrap_or(("cluster:admin/xpack/security", "manage_security,all")),
             _ if get => ("cluster:monitor", MONITOR),
             _ => ("cluster:admin", "manage,all"),
         },
@@ -893,6 +894,10 @@ fn gate_of(srv: &Server, cred: &Caller, req: &Request) -> EsResult<Option<Reques
         return Err(denied(cred, ("internal:transport", "none"), &[]));
     }
     if cred.role >= need {
+        return Ok(None);
+    }
+    // (the cluster as a whole, as far as a service account has a privilege for it)
+    if crate::service::opens(srv, cred, req, &parts)? {
         return Ok(None);
     }
     let Some(place) = place(method, &parts) else {
@@ -2191,6 +2196,10 @@ mod tests {
         Admin GET /_security/role
         Admin GET /_security/role_mapping
         Admin GET /_security/role_mapping/x
+        Admin GET /_security/service
+        Admin GET /_security/service/x
+        Admin GET /_security/service/x/x
+        Admin GET /_security/service/x/x/credential
         Admin GET /_security/user
         None GET /_security/user/_has_privileges
         None GET /_security/user/_privileges
@@ -2313,7 +2322,7 @@ mod tests {
             (&["_security"], "apikeys.rs"),
         ];
         // (these look at the path of a request, and do not answer it)
-        let others = ["auth.rs", "ixopts.rs"];
+        let others = ["auth.rs", "ixopts.rs", "service.rs"];
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let text = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
         for file in std::fs::read_dir(&dir).unwrap() {

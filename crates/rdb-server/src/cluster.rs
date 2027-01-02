@@ -4120,8 +4120,8 @@ const WIRE: u64 = 2;
 /// of (1.3.2). 4: changes of mappings and settings that name the index by its uuid, too, changes of aliases that look
 /// for an index of the name, and a new index that expects the write index of an alias (1.4). 5: changes of aliases that
 /// leave an alias one index to write to, and values of `constant_keyword` that come from a document (1.6). 6: semantic
-/// fields with sparse vectors, endpoints of other inference services than `openai`, and a limit on the number of views
-/// (1.7).
+/// fields with sparse vectors, endpoints of other inference services than `openai`, a limit on the number of views,
+/// tokens of service accounts and role mappings (1.7).
 const STATE_FORM: u64 = 6;
 
 /// The form from which on a node knows what a closed index is.

@@ -2863,6 +2863,75 @@ fn users_sign_in_to_an_application_on_every_node() {
     assert_eq!(closed, serde_json::json!({"succeeded": true, "num_freed": 0}));
 }
 
+/// A token of a service account signs in on every node and on none once it is deleted; role mappings and roles that were
+/// put many at once are the same everywhere, also after a node was killed.
+#[test]
+fn service_accounts_and_role_mappings_are_those_of_the_cluster() {
+    const ROOT: &str = "Basic cm9vdDpwdw==";
+    let mut c = Cluster::start_users("service", "root:admin:pw\n", ROOT);
+    let until = |c: &Cluster, node: usize, path: &str, want: u16| {
+        let t0 = Instant::now();
+        loop {
+            // (a node may be behind the others for a moment)
+            let (status, r) = c.try_call(node, "GET", path, "").unwrap_or_default();
+            if status == want {
+                return r;
+            }
+            assert!(t0.elapsed() < Duration::from_secs(40), "{node} {path}: {status} {r}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    const TOKEN: &str = "/_security/service/elastic/fleet-server/credential/token/t";
+    let made = c.call(0, "POST", TOKEN, "");
+    let token: &'static str = format!("Bearer {}", made["token"]["value"].as_str().unwrap()).leak();
+    // (of two nodes that make the same one, one does)
+    assert_eq!(c.try_call(1, "POST", TOKEN, "").unwrap().0, 409);
+    let roles: serde_json::Map<String, J> = (0..600)
+        .map(|i| (format!("r{i}"), json!({"cluster": ["monitor"]})))
+        .collect();
+    let r = c.call(1, "POST", "/_security/role", &json!({"roles": roles}).to_string());
+    assert_eq!(r["created"].as_array().map(Vec::len), Some(600), "{r}");
+    let r = c.call(
+        2,
+        "POST",
+        "/_security/role",
+        r#"{"roles":{"r0":{"cluster":["monitor"]},"r1":{},"superuser":{}}}"#,
+    );
+    let of = [&r["noop"], &r["updated"], &r["errors"]["count"]];
+    assert_eq!(of, [&json!(["r0"]), &json!(["r1"]), &json!(1)], "{r}");
+    let mapping = r#"{"roles":["r0"],"enabled":true,"rules":{"field":{"username":"*"}}}"#;
+    c.call(2, "PUT", "/_security/role_mapping/m", mapping);
+    for n in 0..3 {
+        c.auth = Some(ROOT);
+        until(&c, n, "/_security/role/r599", 200);
+        let m = until(&c, n, "/_security/role_mapping/m", 200);
+        assert_eq!(m["m"]["rules"], json!({"field": {"username": "*"}}));
+        let r = c.call(n, "POST", "/_security/role/r0/_clear_cache", "");
+        assert_eq!(
+            (&r["_nodes"]["total"], &r["_nodes"]["failed"]),
+            (&json!(3), &json!(0)),
+            "{r}"
+        );
+        c.auth = Some(token);
+        let r = until(&c, n, "/_security/_authenticate", 200);
+        assert_eq!(r["username"], "elastic/fleet-server");
+        assert_eq!(c.try_call(n, "GET", "/_security/role", "").unwrap().0, 403);
+    }
+    c.nodes[1].kill().expect("kill");
+    let _ = c.nodes[1].wait();
+    c.nodes[1] = c.spawn(1);
+    until(&c, 1, "/_security/_authenticate", 200);
+    c.auth = Some(ROOT);
+    until(&c, 1, "/_security/role_mapping/m", 200);
+    let state = c.call(1, "GET", "/_cluster/state", "").to_string();
+    assert!(!state.contains("security_"));
+    assert_eq!(c.call(2, "DELETE", TOKEN, ""), json!({"found": true}));
+    c.auth = Some(token);
+    for n in 0..3 {
+        until(&c, n, "/_security/_authenticate", 401);
+    }
+}
+
 /// An API key made on one node is good on every other, and of no use on any once it is invalidated.
 #[test]
 fn api_keys_are_those_of_the_cluster() {

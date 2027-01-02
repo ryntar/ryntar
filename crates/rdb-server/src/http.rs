@@ -474,7 +474,7 @@ impl Gate {
 pub type Handler = Arc<dyn Fn(&Request) -> Response + Send + Sync>;
 
 /// Decodes a request path, leaving an encoded slash and percent sign encoded (see `Request::path`).
-fn decode_path(s: &str) -> String {
+pub(crate) fn decode_path(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;

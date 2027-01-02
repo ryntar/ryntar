@@ -265,6 +265,7 @@ mod resize_tests;
 mod retrievers;
 mod rewrite;
 mod rights;
+mod rolemap;
 mod routes;
 mod rowscript;
 mod runtime;
@@ -277,10 +278,13 @@ mod scriptdoc;
 mod search;
 mod searchapp;
 mod secquery;
+#[cfg(test)]
+mod security_tests;
 mod segparts;
 mod semantic;
 #[cfg(test)]
 mod semantic_tests;
+mod service;
 mod settings;
 #[cfg(test)]
 mod shape_tests;

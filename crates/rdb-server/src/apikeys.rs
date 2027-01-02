@@ -46,7 +46,7 @@ pub(crate) fn is_path(parts: &[&str]) -> bool {
 
 // ---- signing in
 
-fn hash(salt: &str, secret: &[u8]) -> String {
+pub(crate) fn hash(salt: &str, secret: &[u8]) -> String {
     let mut h = Sha256::new();
     h.update(salt.as_bytes());
     h.update(b"\0");
@@ -55,7 +55,7 @@ fn hash(salt: &str, secret: &[u8]) -> String {
 }
 
 /// `n` bytes nobody can guess.
-fn random(n: usize) -> EsResult<Vec<u8>> {
+pub(crate) fn random(n: usize) -> EsResult<Vec<u8>> {
     let mut b = vec![0; n];
     let source = rustls::crypto::ring::default_provider().secure_random;
     let failed = |_| EsError::new(500, "exception", "the system gives no random bytes");
@@ -63,7 +63,7 @@ fn random(n: usize) -> EsResult<Vec<u8>> {
     Ok(b)
 }
 
-fn text(b: &[u8]) -> String {
+pub(crate) fn text(b: &[u8]) -> String {
     use base64::Engine;
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b)
 }
@@ -141,8 +141,13 @@ pub(crate) fn keep_caller(srv: &Server) -> J {
         return json!({"key": k.id, "name": k.name});
     }
     let mut out = json!({});
-    put_owner(srv, &mut out, &c.name);
-    json!({"username": out["username"], "limited_by": out["limited_by"], "file_roles": out["file_roles"]})
+    put_owner(srv, &mut out, &c.name, c.service.is_some());
+    let mut kept =
+        json!({"username": out["username"], "limited_by": out["limited_by"], "file_roles": out["file_roles"]});
+    if c.service.is_some() {
+        kept["service"] = true.into();
+    }
+    kept
 }
 
 /// The caller that was kept; `None`: there was no authentication. A key that is not valid any more is an error.
@@ -162,6 +167,16 @@ pub(crate) fn kept_caller(srv: &Server, kept: &J) -> EsResult<Option<Arc<Caller>
     let Some(name) = kept["username"].as_str() else {
         return Ok(None);
     };
+    if kept["service"] == true {
+        let gone = || {
+            EsError::new(
+                401,
+                "security_exception",
+                format!("service account [{name}] does not exist"),
+            )
+        };
+        return crate::service::account(name).map(Some).ok_or_else(gone);
+    }
     let rights = match kept["file_roles"].as_str() {
         Some(t) => Credential::of_roles(name, t),
         None => rights::rights_of(
@@ -176,6 +191,9 @@ pub(crate) fn kept_caller(srv: &Server, kept: &J) -> EsResult<Option<Arc<Caller>
 pub(crate) fn kept_shown(kept: &J) -> Option<J> {
     if kept["key"].is_string() {
         return Some(json!({"api_key": {"id": kept["key"], "name": kept["name"]}}));
+    }
+    if kept["service"] == true {
+        return Some(json!({"service_account": kept["username"]}));
     }
     let roles = kept["limited_by"].as_object()?;
     Some(json!({"roles": roles.keys().collect::<Vec<_>>()}))
@@ -202,7 +220,9 @@ pub(crate) fn roles(srv: &Server, id: &str) -> Vec<Vec<J>> {
 
 /// The user a key belongs to, as it was when the key was made: `full_name`, `email`, `metadata`.
 pub(crate) fn creator(srv: &Server, id: &str) -> J {
-    srv.meta_doc(SECTION, id).map_or(J::Null, |k| k["creator"].clone())
+    let mut of = srv.meta_doc(SECTION, id).map_or(J::Null, |k| k["creator"].clone());
+    of.as_object_mut().and_then(|o| o.shift_remove("service"));
+    of
 }
 
 // ---- who may do what
@@ -264,6 +284,8 @@ struct Me {
     realm: String,
     /// the key it asks with
     key: Option<String>,
+    /// it is a service account, or a key of one
+    service: bool,
 }
 
 fn me(srv: &Server) -> Me {
@@ -272,13 +294,22 @@ fn me(srv: &Server) -> Me {
             name: "_anonymous".into(),
             realm: rights::realm("_anonymous").into(),
             key: None,
+            service: false,
         };
     };
     let key = c.key.as_ref().map(|k| k.id.clone());
     let of_key = key.as_ref().and_then(|k| srv.meta_doc(SECTION, k));
-    let realm = of_key.and_then(|k| k["realm"].as_str().map(String::from));
+    let realm = of_key.as_ref().and_then(|k| k["realm"].as_str().map(String::from));
+    // (a key of a key has the realm of keys: its own record tells whose it is)
+    let of_service = |k: &Arc<J>| k["realm"] == crate::service::REALM || k["creator"]["service"] == true;
+    let service = c.service.is_some() || of_key.as_ref().is_some_and(of_service);
+    let own = match service {
+        true => crate::service::REALM,
+        false => rights::realm(&c.name),
+    };
     Me {
-        realm: realm.unwrap_or_else(|| rights::realm(&c.name).into()),
+        service,
+        realm: realm.unwrap_or_else(|| own.into()),
         name: c.name.clone(),
         key,
     }
@@ -333,7 +364,7 @@ fn fields(body: &J, what: &str, known: &[(&str, char)]) -> EsResult<()> {
 }
 
 /// `e` as the reason why something larger failed; `root`: it is told as the root of it.
-fn because(status: u16, typ: &'static str, why: String, e: EsError, root: bool) -> EsError {
+pub(crate) fn because(status: u16, typ: &'static str, why: String, e: EsError, root: bool) -> EsError {
     let mut out = EsError::because(status, typ, why, e);
     match root {
         true => out.wrap = true,
@@ -402,11 +433,10 @@ impl Asked {
         if let Some(given) = body.get("role_descriptors").and_then(J::as_object) {
             let mut out = Map::new();
             for (name, role) in given {
-                match descriptor(name, role) {
+                match descriptor(name, role, &mut wrong) {
                     Ok(r) => {
                         out.insert(name.clone(), r);
                     }
-                    Err(e) if e.reason.starts_with("unknown ") => wrong.push(e.reason),
                     Err(e) if e.reason.starts_with("not supported") => return Err(e),
                     Err(e) => {
                         let e = because(
@@ -436,7 +466,7 @@ impl Asked {
 }
 
 /// Several mistakes in one error.
-fn together(wrong: &[String]) -> EsError {
+pub(crate) fn together(wrong: &[String]) -> EsError {
     let list: String = wrong
         .iter()
         .enumerate()
@@ -449,7 +479,7 @@ fn together(wrong: &[String]) -> EsError {
     )
 }
 
-fn descriptor(name: &str, role: &J) -> EsResult<J> {
+fn descriptor(name: &str, role: &J, bad: &mut Vec<String>) -> EsResult<J> {
     let empty = |k: &str| {
         role.get(k)
             .is_none_or(|v| v.is_null() || v.as_array().is_some_and(Vec::is_empty))
@@ -470,7 +500,7 @@ fn descriptor(name: &str, role: &J) -> EsResult<J> {
             )
         });
     }
-    rights::role_of(name, &role)
+    rights::role_read(name, &role, bad)
 }
 
 /// Whether a role gives anything at all.
@@ -482,9 +512,20 @@ fn gives_nothing(role: &J) -> bool {
 
 // ---- making and changing keys
 
-/// Whose a key is, and the rights it can give at most.
-fn put_owner(srv: &Server, key: &mut J, name: &str) {
+/// Whose a key is, and the rights it can give at most. `service`: the service account of that name, no user.
+fn put_owner(srv: &Server, key: &mut J, name: &str, service: bool) {
     key["username"] = name.into();
+    if service {
+        key["realm"] = crate::service::REALM.into();
+        key["realm_type"] = crate::service::REALM.into();
+        let role = crate::service::role(name).map(|r| (name.to_string(), r.clone()));
+        key["limited_by"] = J::Object(role.into_iter().collect());
+        key["file_roles"] = J::Null;
+        let of = crate::service::user(name);
+        key["creator"] =
+            json!({"full_name": of["full_name"], "email": J::Null, "metadata": of["metadata"], "service": true});
+        return;
+    }
     key["realm"] = rights::realm(name).into();
     key["realm_type"] = rights::realm_type(name).into();
     key["limited_by"] = J::Object(rights::named_roles(srv, name));
@@ -629,7 +670,7 @@ fn create(srv: &Server, req: &Request) -> EsResult<J> {
     let me = me(srv);
     let mut owner = json!({});
     if me.key.is_none() {
-        put_owner(srv, &mut owner, &me.name);
+        put_owner(srv, &mut owner, &me.name, me.service);
     } else {
         // (a key made by a key could outlive it: it may do nothing)
         if !asked
@@ -641,7 +682,7 @@ fn create(srv: &Server, req: &Request) -> EsResult<J> {
                 "creating derived api keys requires an explicit role descriptor that is empty (has no privileges)",
             ));
         }
-        put_owner(srv, &mut owner, &me.name);
+        put_owner(srv, &mut owner, &me.name, me.service);
         owner["realm"] = REALM.into();
         owner["realm_type"] = REALM.into();
         owner["limited_by"] = json!({});
@@ -725,7 +766,7 @@ fn grant(srv: &Server, req: &Request) -> EsResult<J> {
         return Err(EsError::unsupported("[run_as] of a grant"));
     }
     let mut owner = json!({});
-    put_owner(srv, &mut owner, name);
+    put_owner(srv, &mut owner, name, false);
     store(srv, asked, owner)
 }
 
@@ -779,7 +820,7 @@ fn clone(srv: &Server, req: &Request) -> EsResult<J> {
 /// Changes a key of the caller. `false`: there is nothing to change.
 fn update(srv: &Server, me: &Me, id: &str, asked: &Asked) -> EsResult<bool> {
     let mut owner = json!({});
-    put_owner(srv, &mut owner, &me.name);
+    put_owner(srv, &mut owner, &me.name, me.service);
     let updated = std::cell::Cell::new(false);
     changed(srv, SECTION, id, |old| {
         let old = old.filter(|k| me.owns(k)).ok_or_else(|| {
@@ -975,8 +1016,10 @@ impl Shown {
             out["limited_by"] = json!([key["limited_by"]]);
         }
         if self.profiles {
+            // (a service account has none, whatever users are named)
             let uid = key["username"]
                 .as_str()
+                .filter(|_| key["realm"] != crate::service::REALM)
                 .and_then(|n| crate::profiles::uid_of_user(srv, n));
             if let Some(uid) = uid {
                 out["profile_uid"] = uid.into();
@@ -1492,13 +1535,8 @@ fn query(srv: &Server, req: &Request) -> EsResult<J> {
     Ok(out)
 }
 
-/// `_clear_cache`: nothing is kept that a changed key does not take away. The answer names the nodes.
-fn clear_cache(srv: &Server) -> EsResult<J> {
-    let sides = rights::sides_of_caller(srv);
-    const ACTION: &str = "cluster:admin/xpack/security/cache/clear";
-    if !sides.iter().all(|r| rights::cluster_gives(r, ACTION)) {
-        return Err(refused(ACTION, "manage_security,all"));
-    }
+/// The nodes of the cluster by their ids, and how many were asked, as the answers of `_clear_cache` begin.
+pub(crate) fn nodes(srv: &Server) -> J {
     let of = {
         // (the names of the nodes need another right)
         let _own = crate::scope::enter(None);
@@ -1506,7 +1544,17 @@ fn clear_cache(srv: &Server) -> EsResult<J> {
     };
     let nodes = of["nodes"].as_object().into_iter().flatten();
     let nodes: Map<String, J> = nodes.map(|(id, n)| (id.clone(), json!({"name": n["name"]}))).collect();
-    Ok(json!({"_nodes": of["_nodes"], "cluster_name": of["cluster_name"], "nodes": nodes}))
+    json!({"_nodes": of["_nodes"], "cluster_name": of["cluster_name"], "nodes": nodes})
+}
+
+/// `_clear_cache`: nothing is kept that a changed key does not take away. The answer names the nodes.
+fn clear_cache(srv: &Server) -> EsResult<J> {
+    let sides = rights::sides_of_caller(srv);
+    const ACTION: &str = "cluster:admin/xpack/security/cache/clear";
+    if !sides.iter().all(|r| rights::cluster_gives(r, ACTION)) {
+        return Err(refused(ACTION, "manage_security,all"));
+    }
+    Ok(nodes(srv))
 }
 
 /// The endpoints of [`is_path`]. `None`: not one of them.
