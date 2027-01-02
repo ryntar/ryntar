@@ -725,6 +725,13 @@ fn apply_cmd(s: &mut CState, mut c: J) -> J {
             if c["whole"] == true && c["cmds"].as_array().is_some_and(|l| l.iter().any(other)) {
                 return J::Bool(false);
             }
+            // (`seen`: indices with their aliases and streams, and an alias that becomes a stream; of masters of form 6)
+            let uuid = |i: &str| s.indices.get(i).map(|m| m.uuid.clone());
+            if c.get("seen")
+                .is_some_and(|seen| !crate::dschange::as_seen(uuid, &s.aliases, &s.meta, seen))
+            {
+                return J::Bool(false);
+            }
             // (one whose index is gone meanwhile does not hold back the others)
             let mut first = J::Bool(true);
             for c in take(&mut c, "cmds").as_array_mut().into_iter().flatten() {
@@ -2400,8 +2407,13 @@ impl Node {
 
     /// Refuses `what` while a node may be there that does not know of it.
     pub(crate) fn none_older(&self, what: &str) -> EsResult<()> {
-        let old = self.without_closing();
-        if old.is_empty() && self.masters_know(CLOSING) {
+        self.none_below(CLOSING, what)
+    }
+
+    /// The same, for what the nodes of `form` know.
+    pub(crate) fn none_below(&self, form: u64, what: &str) -> EsResult<()> {
+        let old = self.without(form);
+        if old.is_empty() && self.masters_know(form) {
             return Ok(());
         }
         Err(EsError::unsupported(format!(
@@ -2409,16 +2421,16 @@ impl Node {
         )))
     }
 
-    /// The nodes that may be of a version that does not know what a closed index is, or a view: one would answer from it and write to
-    /// it as before. A data node that is away and comes back as it was gets no copy of a closed index ([`allocate`]), and
-    /// the others tell it nothing of one ([`Node::open_by_uuid`]); a master may lead, and would not know that.
-    pub(crate) fn without_closing(&self) -> Vec<String> {
-        const FORM: u64 = CLOSING;
+    /// The nodes that may be of a version before `least`. One that does not know what a closed index is, or a view, would
+    /// answer from it and write to it as before. A data node that is away and comes back as it was gets no copy of a
+    /// closed index ([`allocate`]), and the others tell it nothing of one ([`Node::open_by_uuid`]); a master may lead, and
+    /// would not know that.
+    fn without(&self, least: u64) -> Vec<String> {
         let nodes = self.sm.get();
         let others = nodes
             .nodes
             .iter()
-            .filter(|(id, n)| n.form < FORM && **id != self.conf.id && (n.alive || n.master));
+            .filter(|(id, n)| n.form < least && **id != self.conf.id && (n.alive || n.master));
         let knows = |addr: &str| {
             let form = self
                 .internal_get(addr, "/_internal/state/form")
@@ -2426,7 +2438,7 @@ impl Node {
                 .call();
             let form = form.ok().and_then(|r| r.into_string().ok());
             form.and_then(|t| t.trim().parse::<u64>().ok())
-                .is_some_and(|f| f >= FORM)
+                .is_some_and(|f| f >= least)
         };
         others
             // (a master of an older version leaves out what the node told of itself)
@@ -4121,7 +4133,8 @@ const WIRE: u64 = 2;
 /// for an index of the name, and a new index that expects the write index of an alias (1.4). 5: changes of aliases that
 /// leave an alias one index to write to, and values of `constant_keyword` that come from a document (1.6). 6: semantic
 /// fields with sparse vectors, endpoints of other inference services than `openai`, a limit on the number of views,
-/// tokens of service accounts and role mappings (1.7).
+/// tokens of service accounts and role mappings, changes of data streams together with their indices and aliases, and
+/// settings and mappings of their own (1.7).
 const STATE_FORM: u64 = 6;
 
 /// The form from which on a node knows what a closed index is.
@@ -5630,6 +5643,7 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
             ok(util::object([("docs", docs.into())]))
         }
         ("POST", ["_internal", "async"]) => crate::asyncs::act_for(&body(req)),
+        ("GET", ["_internal", "lifecycle"]) => ok(crate::dslife::noted(&n.server)),
         ("POST", ["_internal", "tasks"]) => {
             let b = body(req);
             crate::tasks::here(&n.server, b["actions"].as_str(), b["detailed"] == true).and_then(|t| ok(J::Object(t)))

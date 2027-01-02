@@ -35,7 +35,7 @@ pub struct Templates {
 }
 
 /// The field of the time of a data stream has to be a date that is indexed, and of every document.
-fn check_time(def: &J) -> EsResult<()> {
+pub(crate) fn check_time(def: &J) -> EsResult<()> {
     let wrong = |what: String| {
         Err(EsError::illegal(format!(
             "data stream timestamp field [@timestamp] {what}"
@@ -688,6 +688,8 @@ struct Layers {
     mappings: J,
     aliases: J,
     lifecycle: Option<Map<String, J>>,
+    /// `data_stream_options`
+    options: Option<Map<String, J>>,
     /// of legacy templates: their mappings are joined as texts are, whatever they define
     legacy: bool,
 }
@@ -699,6 +701,7 @@ impl Layers {
             mappings: json!({}),
             aliases: json!({}),
             lifecycle: None,
+            options: None,
             legacy,
         }
     }
@@ -737,6 +740,15 @@ impl Layers {
         if let Some(J::Object(l)) = part.get("lifecycle") {
             let all = self.lifecycle.get_or_insert_with(Map::new);
             all.extend(l.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        if let Some(J::Object(l)) = part.get("data_stream_options") {
+            let all = self.options.get_or_insert_with(Map::new);
+            for (k, v) in l {
+                match v.is_null() {
+                    true => drop(all.shift_remove(k)),
+                    false => drop(all.insert(k.clone(), v.clone())),
+                }
+            }
         }
         if let (Some(J::Object(a)), J::Object(all)) = (part.get("aliases"), &mut self.aliases) {
             // (an alias is defined as a whole)
@@ -1095,18 +1107,58 @@ impl Templates {
         if crate::mapping::json_word(&t["data_stream"]["hidden"]) == "true" {
             out.insert("hidden".into(), true.into());
         }
-        if let Some(l) = self.composed(t).lifecycle {
+        let all = self.composed(t);
+        if let Some(l) = all.lifecycle {
             out.insert("lifecycle".into(), J::Object(l));
+        }
+        if let Some(o) = all.options.filter(|o| !o.is_empty()) {
+            out.insert(crate::dschange::OPTIONS.into(), J::Object(o));
         }
         out
     }
 
-    /// The settings that a template gives, by their whole names, and its `_meta`.
-    pub fn settings_and_meta(&self, template: &str) -> (Map<String, J>, Option<J>) {
-        match self.index.get(template) {
-            Some(t) => (self.composed(t).settings, t.get("_meta").cloned()),
-            None => Default::default(),
+    /// The template of the data stream `name` as it is now: another one may have come to match it since it was made.
+    pub(crate) fn template_of_stream(&self, name: &str, ds: &J) -> String {
+        let made = || ds["template"].as_str().unwrap_or_default().to_string();
+        self.data_stream_template(name).unwrap_or_else(made)
+    }
+
+    /// What the next index of the data stream `name` is made with: its template, and over it the settings and mappings of
+    /// the stream itself.
+    pub(crate) fn of_next_index(&self, name: &str, ds: &J) -> J {
+        self.apply(name, &crate::dschange::own_layer(ds))
+    }
+
+    /// The same as it is shown. `own`: what of it is new, and is checked.
+    pub(crate) fn of_stream(&self, name: &str, ds: &J, own: Option<&J>) -> Result<J, (bool, Box<EsError>)> {
+        let template = self.template_of_stream(name, ds);
+        let Some(t) = self.index.get(&template) else {
+            return Ok(json!({}));
+        };
+        let layer = crate::dschange::own_layer(ds);
+        if let Some(own) = own {
+            let mut all = self.composed(t);
+            all.add(&layer);
+            let body = all.body();
+            crate::api::check_index_body(&body, own)?;
+            let wrong = |e: EsError| (false, Box::new(e));
+            check_time(&body["mappings"]["properties"]["@timestamp"]).map_err(wrong)?;
+            if crate::sparse::boolean(&body["mappings"]["_routing"]["required"]) == Some(true) {
+                return Err(wrong(EsError::illegal("contradicting `_routing.required` settings")));
+            }
         }
+        Ok(self.shown_body(t, Some(&layer)).0)
+    }
+
+    /// The settings that a template gives, by their whole names, and its `_meta`.
+    /// `over`: what is laid over them.
+    pub fn settings_and_meta(&self, template: &str, over: &J) -> (Map<String, J>, Option<J>) {
+        let Some(t) = self.index.get(template) else {
+            return Default::default();
+        };
+        let mut all = self.composed(t);
+        all.add_settings(over);
+        (all.settings, t.get("_meta").cloned())
     }
 
     /// What a composable template and its components give.
@@ -1335,14 +1387,14 @@ impl Templates {
     }
 
     /// `POST /_index_template/_simulate_index/{name}`: what an index of this name would get.
-    /// `more`: a template that is looked at as if it was put.
-    pub fn simulate_index(&self, index: &str, more: Option<J>) -> EsResult<J> {
+    /// `more`: a template that is looked at as if it was put; `stream`: the data stream of this name.
+    pub fn simulate_index(&self, index: &str, more: Option<J>, stream: Option<&J>) -> EsResult<J> {
         if let Some(body) = more {
             let made = format!("simulate_index_template_{}", crate::util::uuid().to_lowercase());
-            return self.with(&made, body)?.simulate_index(index, None);
+            return self.with(&made, body)?.simulate_index(index, None, stream);
         }
         match self.winner(index, false) {
-            Some((name, t)) => self.simulated(name, t),
+            Some((name, t)) => self.simulated(name, t, stream.map(crate::dschange::own_layer).as_ref()),
             None => Ok(json!({})),
         }
     }
@@ -1357,13 +1409,13 @@ impl Templates {
                     "unable to simulate template [{name}] that does not exist"
                 )));
             };
-            return self.simulated(name, t);
+            return self.simulated(name, t, None);
         };
         let made = format!("simulate_template_{}", crate::util::uuid().to_lowercase());
         let name = name.unwrap_or(&made);
         let with = self.with(name, body)?;
         match with.index.get(name) {
-            Some(t) => with.simulated(name, t),
+            Some(t) => with.simulated(name, t, None),
             None => Ok(json!({})),
         }
     }
@@ -1380,10 +1432,14 @@ impl Templates {
         Ok(with)
     }
 
-    fn simulated(&self, name: &str, t: &J) -> EsResult<J> {
-        let mine = patterns(t);
+    /// The `template` that a template and its components make, with `over` laid over it, as it is shown; and its lifecycle
+    /// and options.
+    fn shown_body(&self, t: &J, over: Option<&J>) -> (J, Option<Map<String, J>>, Option<Map<String, J>>) {
         let of_stream = t.get("data_stream").is_some();
         let mut all = self.composed(t);
+        if let Some(over) = over {
+            all.add(over);
+        }
         let tier = if of_stream { "data_hot" } else { "data_content" };
         all.settings
             .entry("index.routing.allocation.include._tier_preference")
@@ -1399,9 +1455,18 @@ impl Templates {
         if all.mappings != json!({}) {
             template["mappings"] = shown_mapping(&all.mappings);
         }
-        if let Some(mut l) = all.lifecycle {
+        (template, all.lifecycle, all.options)
+    }
+
+    fn simulated(&self, name: &str, t: &J, over: Option<&J>) -> EsResult<J> {
+        let mine = patterns(t);
+        let (mut template, lifecycle, options) = self.shown_body(t, over);
+        if let Some(mut l) = lifecycle {
             l.retain(|_, v| !v.is_null());
             template["lifecycle"] = J::Object(l);
+        }
+        if let Some(o) = options {
+            template["data_stream_options"] = J::Object(o);
         }
         let mut steps = MOST_STEPS;
         let mut overlapping = Vec::new();
@@ -1744,7 +1809,7 @@ mod tests {
         );
         assert_eq!(t.delete(Kind::Legacy, "a*").unwrap_err().status, 404);
         t.delete(Kind::Legacy, "*").unwrap();
-        let sim = t.simulate_index("logs-app-7", None).unwrap();
+        let sim = t.simulate_index("logs-app-7", None, None).unwrap();
         assert_eq!(sim["template"]["settings"]["index"]["number_of_shards"], json!("1"));
         assert_eq!(sim["overlapping"][0]["name"], json!("logs"));
         t.delete(Kind::Index, "logs*").unwrap();

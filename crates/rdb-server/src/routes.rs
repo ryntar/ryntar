@@ -41,6 +41,7 @@ const API_ROOTS: &[&str] = &[
     "_internal",
     "_kv",
     "_license",
+    "_lifecycle",
     "_mapping",
     "_mcp",
     "_mget",

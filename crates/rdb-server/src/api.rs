@@ -194,6 +194,8 @@ pub struct Server {
     saved_changes: std::sync::atomic::AtomicU64,
     /// Rollovers of aliases of a single node, one after another: the new index and the move of the alias are two steps.
     pub(crate) rollovers: rdb_common::sync::Turn,
+    /// the last round of the lifecycle of data streams, on the server that runs it
+    pub(crate) lifecycle: crate::dslife::State,
     /// entries of the catalog that this version cannot read: the names that lead to them, and their text. They are
     /// written back as they were, so that the version that wrote them has them again.
     unread: rdb_common::sync::Mutex<Vec<(Vec<String>, RawJson)>>,
@@ -1650,6 +1652,7 @@ impl Server {
             saved: Mutex::default(),
             saved_changes: Default::default(),
             rollovers: Default::default(),
+            lifecycle: Default::default(),
             unread: Default::default(),
             dashboard: Default::default(),
             me: Default::default(),
@@ -2553,7 +2556,10 @@ impl Server {
             ("GET", ["_ssl", "certificates"]) => ok(crate::tls::listed()),
             (_, ["_ingest", kind @ ("geoip" | "ip_location"), rest @ ..]) => crate::iploc::route(req, kind, rest),
             ("POST", ["_index_template", "_simulate_index", name]) => {
-                ok(self.templates().simulate_index(name, template_of(req)?)?)
+                let stream = crate::datastream::get(self, name);
+                ok(self
+                    .templates()
+                    .simulate_index(name, template_of(req)?, stream.as_deref())?)
             }
             ("POST", ["_index_template", "_simulate"]) => self.simulate_template(req, None),
             ("POST", ["_index_template", "_simulate", name]) => self.simulate_template(req, Some(name)),
@@ -2588,6 +2594,14 @@ impl Server {
             ("POST", [target, "_ilm", "retry"]) => ok(crate::ilmrun::retry(self, target)?),
             ("POST", [target, "_ilm", "remove"]) => ok(crate::ilmrun::remove(self, target)?),
             ("POST", ["_ilm", "move", index]) => ok(crate::ilmrun::move_to(self, index, &body_json(req)?, &req.body)?),
+            ("POST", ["_data_stream", "_modify"]) => ok(crate::dschange::modify(self, req)?),
+            ("POST", ["_data_stream", "_migrate", name]) => ok(crate::dschange::migrate(self, name, req)?),
+            ("POST", ["_data_stream", "_promote", name]) => ok(crate::dschange::promote(self, name)?),
+            ("PUT", ["_data_stream", expr, "_settings"]) => ok(crate::dschange::put_settings(self, expr, req)?),
+            ("PUT", ["_data_stream", expr, "_mappings"]) => ok(crate::dschange::put_mappings(self, expr, req)?),
+            ("PUT", ["_data_stream", expr, "_options"]) => ok(crate::dschange::put_options(self, expr, req)?),
+            ("DELETE", ["_data_stream", expr, "_options"]) => ok(crate::dschange::delete_options(self, expr)?),
+            ("GET", ["_lifecycle", "stats"]) => ok(crate::dslife::stats(self, req)?),
             ("PUT", ["_data_stream", name]) => {
                 crate::datastream::create(self, name)?;
                 ok(json!({"acknowledged": true}))
@@ -2597,7 +2611,7 @@ impl Server {
             ("GET", ["_data_stream", expr, "_stats"]) => ok(crate::datastream::stats(self, Some(expr), req)?),
             ("GET", ["_data_stream", expr, "_settings" | "_mappings" | "_options"]) => {
                 let what = parts[2];
-                ok(crate::datastream::parts_of(self, expr, what)?)
+                ok(crate::dschange::parts_of(self, expr, what)?)
             }
             ("GET", ["_data_stream", expr, "_lifecycle"]) => ok(crate::dslife::get(self, expr, req)?),
             ("PUT", ["_data_stream", expr, "_lifecycle"]) => ok(crate::dslife::put(self, expr, &body_json(req)?)?),
@@ -2937,6 +2951,14 @@ impl Server {
             false => Err(EsError::unsupported(format!(
                 "{what} while masters of an older version, or that are away and may be, belong to the cluster"
             ))),
+        }
+    }
+
+    /// Refuses `what` of a data stream itself while a node may be there that would make its next index without them.
+    pub(crate) fn all_know_overrides(&self, what: &str) -> EsResult<()> {
+        match self.node.get() {
+            Some(n) => n.none_below(6, &format!("{what} of a data stream")),
+            None => Ok(()),
         }
     }
 

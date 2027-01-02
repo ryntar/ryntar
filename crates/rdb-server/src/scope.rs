@@ -148,6 +148,8 @@ pub(crate) enum Place {
     Handler,
     /// The actions of `POST /_aliases`.
     AliasActions,
+    /// The actions of `POST /_data_stream/_modify`.
+    StreamActions,
     /// The creation of an index, whose body may name aliases.
     Create,
     /// A rollover, or the copy of an index: names in these segments of the path, and aliases of the new index in the body.
@@ -201,6 +203,9 @@ pub(crate) fn place(method: &str, parts: &[&str]) -> Option<Place> {
         ["_alias", _] if matches!(method, "GET" | "HEAD") => AliasList,
         ["_aliases"] => AliasActions,
         ["_data_stream"] => Insert(1, Streams),
+        ["_data_stream", "_modify"] => StreamActions,
+        ["_data_stream", "_migrate" | "_promote", _] => Path(&[(2, One)]),
+        ["_lifecycle", "stats"] => Cluster(Role::Monitor),
         ["_data_stream", _] if method == "PUT" => Path(&[(1, One)]),
         ["_data_stream", "_stats"] => Insert(1, Streams),
         ["_data_stream", _] => Path(&[(1, Streams)]),
@@ -280,7 +285,7 @@ fn permitted(cat: &Catalog, cred: &Caller, need: Role, name: &str) -> bool {
     // a backing index follows its data stream (one of the names it goes by: the aliases of it are no reason)
     let streams = cat.meta.get("data_streams");
     let of_stream = |n: &String| cred.role_on(n) >= need && streams.is_some_and(|s| s.contains_key(n));
-    name.starts_with(".ds-") && cat.indices.get(name).is_some_and(|i| i.names().iter().any(of_stream))
+    streams.is_some() && cat.indices.get(name).is_some_and(|i| i.names().iter().any(of_stream))
 }
 
 /// The request of `cred` is refused: the text of Elasticsearch.
@@ -397,6 +402,24 @@ fn action(method: &str, parts: &[&str]) -> (&'static str, &'static str) {
             "_rollover" => ("indices:admin/rollover", "manage_follow_index,manage,all"),
             "_resolve" => ("indices:admin/resolve/index", "view_index_metadata,manage,read,all"),
             "_data_stream" if get => ("indices:admin/data_stream/get", VIEW),
+            "_data_stream" if parts.contains(&"_modify") => ("indices:admin/data_stream/modify", MANAGE),
+            "_data_stream" if parts.contains(&"_migrate") => ("indices:admin/data_stream/migrate", MANAGE),
+            "_data_stream" if parts.contains(&"_promote") => ("indices:admin/data_stream/promote", MANAGE),
+            "_data_stream" if parts.len() == 3 => match (parts[2], method) {
+                ("_settings", _) => ("indices:admin/data_stream/settings/update", MANAGE),
+                ("_mappings", _) => ("indices:admin/data_stream/mappings/update", MANAGE),
+                ("_options", "DELETE") => ("indices:admin/data_stream/options/delete", MANAGE),
+                ("_options", _) => ("indices:admin/data_stream/options/put", MANAGE),
+                (_, "DELETE") => (
+                    "indices:admin/data_stream/lifecycle/delete",
+                    "manage_data_stream_lifecycle,manage,all",
+                ),
+                _ => (
+                    "indices:admin/data_stream/lifecycle/put",
+                    "manage_data_stream_lifecycle,manage,all",
+                ),
+            },
+            "_lifecycle" if parts[0] == "_lifecycle" => ("cluster:monitor/data_stream/lifecycle/stats", MONITOR),
             "_data_stream" if method == "DELETE" => ("indices:admin/data_stream/delete", "delete_index,manage,all"),
             "_data_stream" => ("indices:admin/data_stream/create", "create_index,manage,all"),
             "_segments" => ("indices:monitor/segments", MONITOR),
@@ -868,7 +891,11 @@ pub(crate) fn visible(cat: &Catalog, name: &str) -> bool {
 
 /// Whether the index `name` is in a list of everything: the backing indices of data streams are not.
 pub(crate) fn listed(cat: &Catalog, name: &str) -> bool {
-    !is_limited() || (!name.starts_with(".ds-") && visible(cat, name))
+    let of_stream = || {
+        let (streams, i) = (cat.meta.get("data_streams"), cat.indices.get(name));
+        streams.is_some_and(|s| i.is_some_and(|i| i.names().iter().any(|n| s.contains_key(n))))
+    };
+    !is_limited() || (!name.starts_with(".ds-") && !of_stream() && visible(cat, name))
 }
 
 /// Checks a request of a limited caller and returns it with the names it may use; `None`: it may run as it is.
@@ -1024,6 +1051,17 @@ fn gate_of(srv: &Server, cred: &Caller, req: &Request) -> EsResult<Option<Reques
             expand(&cat, cred, need, act, parts[0], Names::One, false)?;
             for n in aliases.into_iter().flat_map(|a| a.keys()) {
                 expand(&cat, cred, need, action("PUT", &["_alias"]), n, Names::One, false)?;
+            }
+            Ok(None)
+        }
+        Place::StreamActions => {
+            // (an index whose documents the stream shows from then on, and the other way round)
+            let body = crate::api::body_json(req)?;
+            if !cred.grants(need) {
+                return Err(denied(cred, act, &[]));
+            }
+            for name in crate::dschange::named_in(&body) {
+                expand(&srv.cat(), cred, need, act, &name, Names::One, false)?;
             }
             Ok(None)
         }
@@ -1259,6 +1297,68 @@ mod tests {
             .collect();
         n.sort();
         n
+    }
+
+    /// An index whose documents a stream is to show, and a stream that is to lose one: both have to be of the caller.
+    #[test]
+    fn streams_are_changed_by_who_may_change_their_indices() {
+        let s = seeded();
+        let timed = r#"{"mappings":{"properties":{"@timestamp":{"type":"date"}}}}"#;
+        good(&s, None, "PUT /secrettimes", timed);
+        good(&s, None, "PUT /opentimes", timed);
+        let of = |role: Role| cred(Credential::new("o", "x", Role::None).on(role, ["open*"]));
+        let (admin, writer) = (of(Role::Admin), of(Role::Write));
+        let modify = "POST /_data_stream/_modify";
+        let add = |stream: &str, index: &str| {
+            json!({"actions": [{"add_backing_index": {"data_stream": stream, "index": index}}]}).to_string()
+        };
+        refused(&s, admin, modify, &add("opends", "secrettimes"));
+        refused(&s, admin, modify, &add("secretds", "opentimes"));
+        refused(&s, writer, modify, &add("opends", "opentimes"));
+        // (one action that stands without a list, and names that are given twice)
+        let one = r#"{"actions":{"add_backing_index":{"data_stream":"opends","index":"secrettimes"}}}"#;
+        refused(&s, admin, modify, one);
+        good(&s, admin, modify, &add("opends", "opentimes"));
+        // an index of a stream follows its stream, whatever its name is
+        good(&s, None, modify, &add("secretds", "secrettimes"));
+        let limited = cred(Credential::new("l", "x", Role::None).on(Role::Read, ["secretds"]));
+        good(&s, limited, "GET /secrettimes/_search", "");
+        refused(&s, reader(), "GET /secrettimes/_search", "");
+        let (_, t) = text(&s, limited, "GET /_resolve/index/*?expand_wildcards=all", "");
+        assert!(!t.contains("opentimes"), "{t}");
+        for (line, body) in [
+            (
+                "PUT /_data_stream/opends/_settings",
+                r#"{"index.refresh_interval":"5s"}"#,
+            ),
+            (
+                "PUT /_data_stream/opends/_mappings",
+                r#"{"properties":{"n":{"type":"long"}}}"#,
+            ),
+            (
+                "PUT /_data_stream/opends/_options",
+                r#"{"failure_store":{"enabled":false}}"#,
+            ),
+            ("DELETE /_data_stream/opends/_options", ""),
+            ("POST /_data_stream/_promote/opends", ""),
+        ] {
+            refused(&s, writer, line, body);
+            refused(&s, admin, &line.replace("opends", "secretds"), body);
+            good(&s, admin, line, body);
+        }
+        // (a pattern means what one may change)
+        let r = good(
+            &s,
+            admin,
+            "PUT /_data_stream/*/_settings",
+            r#"{"index.refresh_interval":"6s"}"#,
+        );
+        assert_eq!(r["data_streams"].as_array().map(Vec::len), Some(1), "{r}");
+        good(&s, None, "PUT /secretm", r#"{"aliases":{"secretds2":{}}}"#);
+        refused(&s, admin, "POST /_data_stream/_migrate/secretds2", "");
+        refused(&s, admin, "GET /_lifecycle/stats", "");
+        let monitor = cred(Credential::new("m", "x", Role::Monitor));
+        good(&s, monitor, "GET /_lifecycle/stats", "");
     }
 
     /// The explanation of a hit counts documents, also those that the filter of an alias hides.

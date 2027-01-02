@@ -885,10 +885,9 @@ fn what_is_there_but_is_not_that() {
     let s = with_docs();
     ok(&s, "PUT", "/d/_alias/al", J::Null);
     // an index is no data stream, and none is missing
-    assert_eq!(
-        ok(&s, "GET", "/_data_stream/d,al", J::Null),
-        json!({"data_streams": []})
-    );
+    assert_eq!(ok(&s, "GET", "/_data_stream/d", J::Null), json!({"data_streams": []}));
+    // (an alias is refused)
+    assert_eq!(call(&s, "GET", "/_data_stream/d,al", J::Null).0, 400);
     assert_eq!(call(&s, "GET", "/_data_stream/nope", J::Null).0, 404);
     for (path, status) in [
         ("/d/_alias/al", 200),

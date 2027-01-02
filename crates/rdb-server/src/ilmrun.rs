@@ -1416,7 +1416,7 @@ pub fn users_of_all(srv: &Server) -> HashMap<String, Users> {
         for n in t.index.keys() {
             crate::util::in_time();
             let mut flat = crate::btree::BTreeMap::new();
-            crate::mapping::flatten_settings("", &J::Object(t.settings_and_meta(n).0), &mut flat);
+            crate::mapping::flatten_settings("", &J::Object(t.settings_and_meta(n, &J::Null).0), &mut flat);
             if let Some(p) = flat.get("index.lifecycle.name").and_then(|v| v.as_str()) {
                 out.entry(p.to_string()).or_default().templates.push(n.clone());
                 of_template.insert(n.clone(), p.to_string());

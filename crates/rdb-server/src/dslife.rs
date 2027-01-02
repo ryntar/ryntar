@@ -16,6 +16,127 @@ use crate::index::Index;
 
 const DAY: u64 = 86_400_000;
 
+/// What the last rounds of [`run`] came to, in the memory of the server that runs them.
+#[derive(Default)]
+pub(crate) struct State(rdb_common::sync::Mutex<Rounds>);
+
+#[derive(Default)]
+struct Rounds {
+    began: Option<std::time::Instant>,
+    /// between the starts of the last two
+    between_ms: Option<u64>,
+    took_ms: Option<u64>,
+    /// by the uuid of the index
+    failed: std::collections::HashMap<String, Failure>,
+}
+
+struct Failure {
+    first_ms: u64,
+    last_ms: u64,
+    retries: u64,
+    why: String,
+}
+
+impl State {
+    fn rounds<T>(&self, f: impl FnOnce(&mut Rounds) -> T) -> T {
+        f(&mut self.0.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    /// What was tried with the index came to this.
+    fn note(&self, index: &Index, r: &EsResult<()>) {
+        let now = crate::util::now_ms() as u64;
+        self.rounds(|all| {
+            let Err(e) = r else {
+                all.failed.remove(&index.uuid);
+                return;
+            };
+            let why = json!({"type": e.typ, "reason": e.reason}).to_string();
+            let why = crate::util::shortened_to(&why, 1000).to_string();
+            match all.failed.get_mut(&index.uuid) {
+                Some(f) if f.why == why => {
+                    f.last_ms = now;
+                    f.retries += 1;
+                }
+                _ => {
+                    let f = Failure {
+                        first_ms: now,
+                        last_ms: now,
+                        retries: 0,
+                        why,
+                    };
+                    all.failed.insert(index.uuid.clone(), f);
+                }
+            }
+        })
+    }
+}
+
+/// The rounds of this server, for the other nodes.
+pub(crate) fn noted(srv: &Server) -> J {
+    srv.lifecycle.rounds(|r| {
+        let failed = r.failed.iter().map(|(uuid, f)| {
+            let of = json!({"first": f.first_ms, "last": f.last_ms, "retries": f.retries, "why": f.why});
+            (uuid.clone(), of)
+        });
+        json!({"took": r.took_ms, "between": r.between_ms, "failed": failed.collect::<Map<_, _>>()})
+    })
+}
+
+/// The rounds of the server that runs the lifecycle: of the leader in a cluster.
+fn rounds(srv: &Server) -> EsResult<J> {
+    let Some(n) = srv.node.get().filter(|_| !srv.runs_cluster_work()) else {
+        return Ok(noted(srv));
+    };
+    let away = || EsError::new(503, "master_not_discovered_exception", "no leader that could tell");
+    let leader = crate::cluster::leader_of(n).ok_or_else(away)?;
+    let addr = n.node_addr(&leader).ok_or_else(away)?;
+    crate::cluster::ask_node(n, &addr, "/_internal/lifecycle")
+}
+
+/// `GET _lifecycle/stats`.
+pub(crate) fn stats(srv: &Server, req: &Request) -> EsResult<J> {
+    srv.masters_know(6, "the statistics of the lifecycle of data streams")?;
+    let (now, human) = (rounds(srv)?, req.flag("human"));
+    let mut out = json!({});
+    for (key, of) in [
+        ("last_run_duration", &now["took"]),
+        ("time_between_starts", &now["between"]),
+    ] {
+        if let Some(ms) = of.as_u64() {
+            if human {
+                out[key] = if ms == 0 {
+                    "0s".into()
+                } else {
+                    crate::ilmrun::human(ms).into()
+                };
+            }
+            out[format!("{key}_in_millis")] = ms.into();
+        }
+    }
+    let mut streams = Vec::new();
+    let cat = srv.catalog();
+    for (name, ds) in cat.meta.get(SECTION).into_iter().flatten() {
+        if enabled(ds).is_none() {
+            continue;
+        }
+        crate::util::in_time();
+        let list = indices_of(ds);
+        let mine = list
+            .iter()
+            .filter_map(|i| cat.indices.get(i))
+            .filter(|i| !has_policy(i));
+        let (mut total, mut wrong) = (0, 0);
+        for i in mine {
+            total += 1;
+            wrong += u64::from(!now["failed"][&i.uuid].is_null());
+        }
+        streams.push(json!({"name": name, "backing_indices_in_total": total, "backing_indices_in_error": wrong}));
+    }
+    out["data_stream_count"] = streams.len().into();
+    out["data_streams"] = streams.into();
+    Ok(out)
+}
+
 /// Checks a `lifecycle` and gives it its defaults. `what`: how the parser of Elasticsearch calls it.
 pub(crate) fn read(what: &str, o: &Map<String, J>) -> EsResult<Map<String, J>> {
     let mut out = Map::new();
@@ -337,6 +458,9 @@ pub(crate) fn explain(srv: &Server, target: &str, req: &Request) -> EsResult<J> 
     let list = srv.cat().resolve(target, true)?;
     let streams = datastream::all(srv);
     let now = crate::util::now_ms() as u64;
+    let human = req.flag("human");
+    // (asked for once, for the first index that is looked after. A leader of an older version, or none, tells of no errors)
+    let noted = std::cell::LazyCell::new(|| rounds(srv).unwrap_or(J::Null));
     let mut out = Map::new();
     for i in list {
         let of = streams
@@ -346,15 +470,35 @@ pub(crate) fn explain(srv: &Server, target: &str, req: &Request) -> EsResult<J> 
         let mut o = json!({"index": i.name, "managed_by_lifecycle": of.is_some()});
         if let Some((stream, ds)) = of {
             let (made, rolled) = dates(srv, &i, stream);
-            let human = |t: u64| crate::ilmrun::human(now.saturating_sub(t));
+            let since = |t: u64| crate::ilmrun::human(now.saturating_sub(t));
+            if human {
+                o["index_creation_date"] = crate::util_fmt::date_string(made as i64).into();
+            }
             o["index_creation_date_millis"] = made.into();
-            o["time_since_index_creation"] = human(made).into();
+            o["time_since_index_creation"] = since(made).into();
             if let Some(r) = rolled {
                 o["rollover_date_millis"] = r.into();
-                o["time_since_rollover"] = human(r).into();
-                o["generation_time"] = human(r).into();
+                if human {
+                    o["rollover_date"] = crate::util_fmt::date_string(r as i64).into();
+                }
+                o["time_since_rollover"] = since(r).into();
+                o["generation_time"] = since(r).into();
             }
             o["lifecycle"] = shown(ds, req.flag("include_defaults")).unwrap_or(J::Null);
+            if let f @ J::Object(_) = &noted["failed"][&i.uuid] {
+                let mut e = json!({});
+                for (key, at) in [("first_occurrence", &f["first"]), ("last_recorded", &f["last"])] {
+                    if human {
+                        // (Elasticsearch prints the time as if it was a length of time)
+                        let days = at.as_u64().unwrap_or(0) * 10 / DAY;
+                        e[key] = format!("{}.{}d", days / 10, days % 10).replace(".0d", "d").into();
+                    }
+                    e[format!("{key}_millis")] = at.clone();
+                }
+                e["message"] = f["why"].clone();
+                e["retry_count"] = f["retries"].clone();
+                o["error"] = e;
+            }
         }
         out.insert(i.name.clone(), o);
     }
@@ -396,6 +540,25 @@ pub(crate) fn failing(srv: &Server) -> Vec<(String, u64, u64)> {
 
 /// One round over all streams.
 pub(crate) fn run(srv: &Server) {
+    let began = std::time::Instant::now();
+    srv.lifecycle.rounds(|r| {
+        r.between_ms = r.began.map(|b| began.duration_since(b).as_millis() as u64);
+        r.began = Some(began);
+        // (those that are gone, or are not looked after any more)
+        let cat = srv.catalog();
+        let there = crate::datastream::streams_of(&cat.meta);
+        let mut lively = std::collections::HashSet::new();
+        for i in there.keys().filter_map(|i| cat.indices.get(*i)) {
+            lively.insert(i.uuid.as_str());
+        }
+        r.failed.retain(|uuid, _| lively.contains(uuid.as_str()));
+    });
+    round(srv);
+    let took = began.elapsed().as_millis() as u64;
+    srv.lifecycle.rounds(|r| r.took_ms = Some(took));
+}
+
+fn round(srv: &Server) {
     for (name, ds) in datastream::all(srv) {
         if enabled(&ds).is_none() {
             continue;
@@ -418,13 +581,14 @@ fn step(srv: &Server, name: &str, ds: &J) -> EsResult<()> {
     let now = crate::util::now_ms() as u64;
     let write = all.pop().and_then(|w| srv.cat().indices.get(&w).cloned());
     let mut done = Ok(());
-    if write.is_some_and(|w| !has_policy(&w)) {
+    if let Some(w) = write.filter(|w| !has_policy(w)) {
         let conditions = datastream::parse_conditions(&json!({"conditions": {
             "max_age": format!("{}ms", max_age(kept).0), "max_primary_shard_docs": MOST_DOCS,
             "max_primary_shard_size": "50gb", "min_docs": 1
         }}))?;
         // (what is too old goes also when there can be no new index, all the more then)
         done = datastream::rollover(srv, name, false, &conditions).map(drop);
+        srv.lifecycle.note(&w, &done);
     }
     for index in all {
         let Some(i) = srv.cat().indices.get(&index).cloned() else {
@@ -443,10 +607,14 @@ fn step(srv: &Server, name: &str, ds: &J) -> EsResult<()> {
         // (one that cannot be changed now does not keep the others)
         if kept.is_some_and(|kept| age >= kept) {
             if same() {
-                done = done.and(srv.delete_this_index(&i).map(drop));
+                let gone = srv.delete_this_index(&i).map(drop);
+                srv.lifecycle.note(&i, &gone);
+                done = done.and(gone);
             }
         } else if l.get("downsampling").is_some_and(|d| !d.is_null()) && same() {
-            done = done.and(downsample(srv, name, &i, age, l).map(drop));
+            let made = downsample(srv, name, &i, age, l).map(drop);
+            srv.lifecycle.note(&i, &made);
+            done = done.and(made);
         }
     }
     done

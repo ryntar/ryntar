@@ -118,6 +118,7 @@ mod docpos;
 mod downsample;
 #[cfg(test)]
 mod downsample_tests;
+mod dschange;
 mod dslife;
 #[cfg(test)]
 mod edge_tests;

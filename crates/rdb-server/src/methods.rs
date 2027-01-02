@@ -74,6 +74,7 @@ const METHODS: &[(&str, &[&str])] = &[
             "_health_report/*",
             "_ilm/policy",
             "_ilm/status",
+            "_lifecycle/stats",
             "_index_template",
             "_inference",
             "_ingest/geoip/database",

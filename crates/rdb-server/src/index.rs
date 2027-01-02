@@ -10086,7 +10086,12 @@ impl Catalog {
                 let is_in = |x: &String| all.iter().any(|y| y.as_str() == Some(x));
                 all.last()?.as_str().filter(|_| m.keys().all(is_in))
             };
-            let hidden = |i: &&String| i.starts_with(".ds-");
+            // (most are of none: the streams are looked through only for an index that goes by the name of one)
+            let hidden = |i: &&String| {
+                let streams = self.meta.get("data_streams").filter(|s| !s.is_empty());
+                let names = streams.and_then(|_| Some(self.indices.get(*i)?.names()));
+                names.is_some_and(|n| n.iter().any(|n| streams.is_some_and(|s| s.contains_key(n))))
+            };
             let stream = (w.first().copied().or(m.keys().next()))
                 .filter(hidden)
                 .and_then(of_stream);
