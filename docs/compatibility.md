@@ -93,7 +93,7 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 | `_stats` and `/{index}/_stats[/{metric}]` (`level=cluster\|indices\|shards`; a shard entry has `routing` the statistics and `seq_no`, without `commit`, `retention_leases`, `shard_path`), `_segments`, `_recovery`, `_search_shards`, `_flush`, `_cache/clear`, `_resolve/index` | yes; `docs`, `store` and `segments` are measured, the operation counters this server does not keep are zero; `_flush` and `_cache/clear` are acknowledgements (segments are durable when published) |
 | `_cluster/settings` (persistent / transient, `flat_settings`, `include_defaults`, `null` resets), `_cluster/state[/{metrics}[/{index}]]`, `_cluster/stats`, `_cluster/pending_tasks`, `_cluster/allocation/explain`, `_nodes`, `_nodes/stats`, `_license`, `_xpack` | yes; `search.max_buckets`, `search.default_search_timeout`, `indices.lifecycle.poll_interval` and `xpack.applications.rules.max_rules_per_ruleset` act; those of recovery, `logger.*`, `cluster.info.*` and `xpack.monitoring.collection.*` are stored and change nothing; any other is 400. Those of allocation (`cluster.routing.*`) are stored on a single node, which has nothing to place; in a cluster a value that would hold shards back or move them (`allocation.enable: none`, `allocation.exclude._name`) is refused, since shards are placed by rules of this server: a node that is stopped hands its shards over first |
 | `_cluster/health` (`wait_for_status`, per index) | yes; in cluster mode `_cluster/state` prints the cluster's own routing state. `_cat/*`, `_nodes` (by names, roles, `_local`, `_master`; with the metrics asked for), `_recovery`, `_search_shards` and `_cluster/allocation/explain` describe every node and copy, whichever node is asked |
-| snapshots: `_snapshot/{repo}` (`fs` under `path.repo`, `gcs`, `s3`), `_verify`, `_cleanup`, create / list / `_status` / delete / `_restore` | yes, on a single node and in cluster mode; see "Snapshots" |
+| snapshots: `_snapshot/{repo}` (`fs` under `path.repo`, `gcs`, `s3`), `_verify`, `_cleanup`, `_analyze`, `_verify_integrity`, create / list / `_status` / delete / `_clone` / `_restore` | yes, on a single node and in cluster mode; see "Snapshots" |
 | `_search` GET/POST, `_count`, `_msearch` | yes |
 | `_rank_eval` (`precision`, `recall`, `mean_reciprocal_rank`, `dcg`, `expected_reciprocal_rank`; `templates`, `metric_details`, `unrated_docs`, `failures`) | yes; a `template_id` that is not among `templates` is an error of the request (Elasticsearch: a null pointer, status 500) |
 | `/{index}/_mvt/{field}/{zoom}/{x}/{y}` | yes, see [Vector tiles](#vector-tiles) |
@@ -347,14 +347,17 @@ and their `_cleanup` and deletions leave them where they are. A snapshot is not 
 | request | options that work | refused or different |
 |---|---|---|
 | `PUT/POST /_snapshot/{repo}` | `verify`; types `fs`, `gcs`, `s3`; settings `readonly`, `max_snapshot_bytes_per_sec` (40 MB by default), `max_restore_bytes_per_sec`, `location`, and those of S3 below; `compress` is kept and has no effect | `url`, `azure`, `hdfs`, `source`: unknown type; `chunk_size`, `max_number_of_snapshots`: refused; credentials in the settings: refused. An extension: `max_snapshots` keeps the last N |
-| `GET /_snapshot/{repo}`, `DELETE`, `_verify`, `_cleanup` | `GET`: names, lists, wildcards, exclusions, `_all`; `DELETE`: a name or one pattern, as in Elasticsearch | `_analyze`, `_verify_integrity`: refused |
+| `GET /_snapshot/{repo}`, `DELETE`, `_verify`, `_cleanup` | `GET`: names, lists, wildcards, exclusions, `_all`; `DELETE`: a name or one pattern, as in Elasticsearch | |
+| `POST /_snapshot/{repo}/_analyze` | `blob_count`, `concurrency`, `register_operation_count`, `read_node_count`, `early_read_node_count`, `max_blob_size`, `max_total_data_size`, `seed`, `rare_action_probability`, `rarely_abort_writes`, `check_overwrite_protection`, `timeout`, `detailed` | see [checks of a repository](#checks-of-a-repository) below |
+| `POST /_snapshot/{repo}/_verify_integrity` | `verify_blob_contents`, `max_bytes_per_sec`, `max_failed_shard_snapshots`, the five `*_concurrency` | see there |
 | `PUT/POST /_snapshot/{repo}/{snapshot}` | `wait_for_completion`, `indices` (with data streams), `ignore_unavailable`, `expand_wildcards`, `allow_no_indices`, `include_global_state`, `metadata`, `partial`, `feature_states: []` / `["none"]` | other `feature_states`: refused. In cluster mode the captured shards are refreshed |
 | `GET /_snapshot/{repo}/{snapshot}` | names, lists, wildcards, exclusions, `_all`, `_current`, several repositories; `verbose`, `ignore_unavailable`, `index_names`, `index_details`, `include_repository`, `sort`, `order`, `size`, `offset`, `after`, `from_sort_value`, `slm_policy_filter`, `state` | `index_details` counts ryntar's files and segments |
 | `_status` | `/_snapshot/_status`, `/_snapshot/{repo}/_status`, `/_snapshot/{repo}/{snapshot}/_status`, `ignore_unavailable` | files and sizes are those of ryntar's segments |
 | `DELETE /_snapshot/{repo}/{snapshot}` | names, lists, wildcards; a running snapshot is aborted | |
 | `_restore` | `wait_for_completion`, `indices`, `ignore_unavailable`, `allow_no_indices`, `rename_pattern`, `rename_replacement`, `include_aliases`, `include_global_state`, `partial`, `index_settings`, `ignore_index_settings` | `rename_pattern` with look-around or backreferences, changes of `index.sort.*` and `index.analysis.*`: refused. Data streams: refused in cluster mode. A closed index of the same number of shards is replaced, and is open then; it gets a new `uuid` |
 | `_slm/policy` (`PUT`, `GET`, `DELETE`, `_execute`), `_slm/_execute_retention`, `_slm/stats`, `_slm/status`, `_slm/start`, `_slm/stop` | `schedule` (a cron expression in UTC or a time such as `1h`), `name` with date math, `repository`, `config`, `retention` (`expire_after`, `min_count`, `max_count`), `unhealthy_if_no_snapshot_within`; the settings `slm.minimum_interval`, `slm.retention_schedule`, `slm.retention_duration`, `slm.health.failed_snapshot_warn_threshold` | see [lifecycle policies](#snapshot-lifecycle-policies) below |
-| `_clone`, `_mount` | | refused |
+| `PUT /_snapshot/{repo}/{snapshot}/_clone/{target}` | `indices`, `ignore_unavailable`, `expand_wildcards`, `allow_no_indices` and the other options of indices | no file is copied; each of the two snapshots can be deleted without the other. The clone has the global state of its source, as in Elasticsearch |
+| `_mount` | | refused |
 
 * A restored index appears when all of it is there. Without `wait_for_completion` the answer is `accepted` after the
   request, the snapshot and the presence of every file are checked; until the copy is finished the index does not
@@ -389,6 +392,27 @@ a multipart upload, 5–64 MB, 8 MB by default), `server_side_encryption`, `stor
 has to be allowed, see `docs/security.md`); `path_style_access` is true by default for endpoints that are not
 Amazon's. The service must support conditional writes (`If-None-Match: *`), which the verification checks. Not
 supported: credentials from instance metadata or a web identity, a certificate authority of one's own.
+
+### Checks of a repository
+
+Both can be cancelled as tasks (`cluster:admin/repository/analyze`, `cluster:admin/repository/verify_integrity`).
+
+* `_analyze` writes under `temp-analysis-…` in the repository and deletes it at the end, also after a failure, a timeout or
+  a cancellation; what a server leaves that is killed meanwhile has to be deleted by hand, as in Elasticsearch. It checks
+  what ryntar needs: whole and ranged reads on every node, reads during a write, overwriting, writes that are broken off,
+  lengths, lists, deletes, and objects that only one of many writers may create (its locks are made of them, so the
+  operations on registers are that here). Copying of objects inside the storage is not checked: ryntar does not use it.
+* At most 16 objects are worked on at the same time, whatever `concurrency` is; `register_operation_count` may be 100,000
+  at most; an analysis that could fill more than nine tenths of what is free on the disk of an `fs` repository is refused.
+  In a cluster, nodes of versions before 1.7 take no part.
+* The same `seed` gives other objects than in Elasticsearch. An error has no `suppressed` ones.
+* `_verify_integrity` changes nothing and holds no lock. The files are those of ryntar: `blob_name` is the whole name in the
+  repository, a file is never in parts, and there is no `metadata_blob`. Files of the kv module are checked as well; they
+  have no `index`. `generation` is the number of snapshots there were, and `final_repository_generation` that number and the
+  changes seen meanwhile (Elasticsearch counts all changes the repository ever had). A `repository.json` that cannot be read
+  is a finding too (`failed to load repository data`). The first 100,000 findings are listed, the others only counted.
+* Without `verify_blob_contents=true` only the descriptions, the presence and the lengths of the files are checked, as in
+  Elasticsearch.
 
 ### Snapshot lifecycle policies
 

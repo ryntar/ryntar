@@ -962,6 +962,21 @@ impl ObjectStore for S3Store {
         }))
     }
 
+    fn open_part(&self, name: &str, from: u64, len: u64) -> EsResult<Option<Box<dyn Read + Send>>> {
+        validate_name(name)?;
+        let key = self.full(name);
+        let range = crate::objstore::part_range(from, len);
+        let get = |_| match self.send("GET", &key, &[], &[("range", &range)], &[]) {
+            Ok(r) if r.status() == 206 => Ok(Some(Box::new(r.into_reader().take(len)) as Box<dyn Read + Send>)),
+            Ok(r) => Err(Fail::Status(r.status(), String::new(), "the range was ignored".into())),
+            Err(Fail::Status(404, code, _)) if code != "NoSuchBucket" => Ok(None),
+            Err(e) => Err(e),
+        };
+        let got = self.retry("get", &key, get).map_err(|e| e.1)?;
+        STATS.gets.fetch_add(u64::from(got.is_some()), Ordering::Relaxed);
+        Ok(got)
+    }
+
     fn get(&self, name: &str) -> EsResult<Option<Vec<u8>>> {
         let Some((_, mut r)) = self.open(name)? else {
             return Ok(None);

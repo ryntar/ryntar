@@ -42,6 +42,8 @@ const RUNNING: &str = "snapshots_running";
 /// A pin of a shard in the node's object store that was not refreshed for this long belongs to a dead node.
 const PIN_STALE_MS: u64 = repo::STALE_MS;
 
+#[path = "snapanalyze.rs"]
+pub(crate) mod analysis;
 #[path = "snapclone.rs"]
 mod clone;
 #[path = "snapverify.rs"]
@@ -303,7 +305,7 @@ pub struct State {
 
 /// Whether a task with this action of a repository can be cancelled.
 pub(crate) fn is_cancellable(action: &str) -> bool {
-    action == integrity::ACTION
+    action == integrity::ACTION || action == analysis::ACTION
 }
 
 /// Whether the server is being shut down.
@@ -864,7 +866,7 @@ pub fn route(srv: &Server, req: &Request, parts: &[&str]) -> Option<EsResult<Res
     let done = route_to(srv, req, parts)?;
     if let ["_snapshot", name, ..] = parts {
         // (a check of a repository answers also where it finds damage)
-        let checks = matches!(parts, [_, _, "_verify_integrity"]);
+        let checks = matches!(parts, [_, _, "_verify_integrity" | "_analyze"]);
         let writes = matches!(req.method.as_str(), "PUT" | "POST") && !checks;
         note(srv, name, writes, &done);
     }
@@ -882,7 +884,7 @@ fn route_to(srv: &Server, req: &Request, parts: &[&str]) -> Option<EsResult<Resp
             .and_then(|(st, def)| verify_repo(srv, repo, &st, &def))
             .and_then(|nodes| ok(json!({ "nodes": nodes }))),
         ("POST", ["_snapshot", repo, "_cleanup"]) => cleanup(srv, repo),
-        (_, ["_snapshot", _, "_analyze"]) => Err(EsError::unsupported("the repository analysis API (_analyze)")),
+        ("POST", ["_snapshot", repo, "_analyze"]) => analysis::analyze(srv, req, repo),
         ("POST", ["_snapshot", repo, "_verify_integrity"]) => integrity::verify(srv, req, repo),
         ("GET", ["_snapshot", repo, "_status"]) => status(srv, req, Some(repo), None),
         ("GET", ["_snapshot", repo, snap]) => list(srv, req, repo, snap),

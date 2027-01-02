@@ -6553,3 +6553,92 @@ fn an_index_is_downsampled_through_every_node() {
     }
     downsampled_whole(&c, 1, "all", 8, 120);
 }
+
+/// An analysis of a repository writes and reads on every node and leaves nothing; its integrity is checked, and a snapshot
+/// cloned, on any of them. A node that dies meanwhile fails the analysis, and what was written is deleted.
+#[test]
+fn a_repository_is_checked_by_every_node() {
+    let mut c = Cluster::start("repochecks");
+    let def = json!({"type": "fs", "settings": {"location": c.dir.join("repo"), "max_snapshot_bytes_per_sec": "0"}});
+    c.call(0, "PUT", "/_snapshot/r", &def.to_string());
+    let left = |c: &Cluster| {
+        let all = std::fs::read_dir(c.dir.join("repo")).expect("the repository").flatten();
+        all.filter(|e| e.file_name().to_string_lossy().starts_with("temp-"))
+            .count()
+    };
+    let path =
+        "/_snapshot/r/_analyze?detailed=true&blob_count=60&max_blob_size=200kb&rare_action_probability=0.3&seed=4";
+    let r = c.call(1, "POST", &format!("{path}&timeout=2m"), "");
+    let details = r["details"].as_array().expect("details");
+    let (mut writers, mut readers) = (BTreeSet::new(), BTreeSet::new());
+    for d in details {
+        writers.insert(d["writer_node"]["id"].to_string());
+        let reads = d["reads"].as_array().expect("reads").iter();
+        readers.extend(
+            reads
+                .filter(|r| r["found"] == true)
+                .map(|r| r["node"]["id"].to_string()),
+        );
+    }
+    assert_eq!((details.len(), writers.len(), readers.len()), (60, 3, 3), "{r}");
+    assert_eq!(left(&c), 0);
+
+    c.call(
+        0,
+        "PUT",
+        "/x",
+        r#"{"settings":{"number_of_shards":2,"number_of_replicas":1}}"#,
+    );
+    for i in 0..10 {
+        c.call(i % 3, "PUT", &format!("/x/_doc/{i}"), r#"{"n":1}"#);
+    }
+    c.call(
+        0,
+        "PUT",
+        "/_snapshot/r/s?wait_for_completion=true",
+        r#"{"indices":"x"}"#,
+    );
+    c.call(1, "PUT", "/_snapshot/r/s/_clone/t", r#"{"indices":"x"}"#);
+    c.call(2, "DELETE", "/_snapshot/r/s", "");
+    for n in 0..3 {
+        let r = c.call(
+            n,
+            "POST",
+            "/_snapshot/r/_verify_integrity?verify_blob_contents=true",
+            "",
+        );
+        assert_eq!(r["results"]["result"], json!("pass"), "{r}");
+        assert_eq!(r["results"]["status"]["snapshots"], json!({"verified": 1, "total": 1}));
+    }
+    c.call(0, "DELETE", "/x", "");
+    c.call(0, "POST", "/_snapshot/r/t/_restore?wait_for_completion=true", "");
+    c.call(0, "POST", "/x/_refresh", "");
+    assert_eq!(c.call(1, "GET", "/x/_count", "")["count"], json!(10));
+
+    // slow enough to be met by the death of a node
+    let slow = json!({"type": "fs", "settings": {"location": c.dir.join("repo"), "max_snapshot_bytes_per_sec": "1mb"}});
+    c.call(0, "PUT", "/_snapshot/r", &slow.to_string());
+    let t = {
+        let (addr, path) = (
+            format!("http://127.0.0.1:{}", c.ports[0]),
+            "/_snapshot/r/_analyze?timeout=5m&seed=4",
+        );
+        rdb_common::thread::spawn(move || {
+            let r = ureq::post(&format!("{addr}{path}")).call();
+            match r {
+                Err(ureq::Error::Status(s, r)) => (s, r.into_string().unwrap_or_default()),
+                r => panic!("{r:?}"),
+            }
+        })
+    };
+    let end = Instant::now() + Duration::from_secs(30);
+    while left(&c) == 0 {
+        assert!(Instant::now() < end, "it does not begin");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    c.nodes[2].kill().expect("kill");
+    c.nodes[2].wait().expect("wait");
+    let (status, text) = t.join().expect("an answer");
+    assert!(status == 500 && text.contains("failure processing"), "{status} {text}");
+    assert_eq!(left(&c), 0);
+}

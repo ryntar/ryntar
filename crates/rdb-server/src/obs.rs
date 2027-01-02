@@ -314,8 +314,13 @@ pub fn disk_used() -> Option<u64> {
 
 /// The size of the disk with the data directory and what is free on it.
 pub fn disk_space() -> Option<(u64, u64)> {
-    use std::os::unix::ffi::OsStrExt;
     let dir = DATA_DIR.lock().ok()?.clone()?;
+    space_at(&dir)
+}
+
+/// The size of the disk with this directory and what is free on it.
+pub(crate) fn space_at(dir: &std::path::Path) -> Option<(u64, u64)> {
+    use std::os::unix::ffi::OsStrExt;
     let dir = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
     // SAFETY: a structure of plain numbers, for which zeros are a value.
     let mut s: libc::statvfs = unsafe { std::mem::zeroed() };

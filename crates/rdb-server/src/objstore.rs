@@ -34,6 +34,18 @@ pub trait ObjectStore: Send + Sync {
             )
         }))
     }
+    /// `len` bytes of an object from byte `from` on (the object has them); None — no such object.
+    fn open_part(&self, name: &str, from: u64, len: u64) -> EsResult<Option<Box<dyn Read + Send>>> {
+        let Some((_, mut r)) = self.open(name)? else {
+            return Ok(None);
+        };
+        std::io::copy(&mut r.by_ref().take(from), &mut std::io::sink()).map_err(|e| unavailable(e.to_string()))?;
+        Ok(Some(Box::new(r.take(len))))
+    }
+    /// What is free where the objects are, if that is known.
+    fn free_bytes(&self) -> Option<u64> {
+        None
+    }
     /// Streaming write of `len` bytes from `r` (a single attempt: the stream cannot be rewound; the caller retries).
     fn put_stream(&self, name: &str, r: &mut dyn Read, len: u64) -> EsResult<()> {
         // `len` comes from the caller's metadata: never pre-allocate from it unchecked
@@ -58,6 +70,8 @@ pub trait ObjectStore: Send + Sync {
     }
     /// The objects under `dir` are deleted for good: where a name is a path, its empty directories go as well.
     fn tidy(&self, _dir: &str) {}
+    /// Frees what writers that died left under `dir`, where nobody writes any more.
+    fn sweep_under(&self, _dir: &str) {}
     /// Frees what uploads broken off more than `older` ago left in the storage outside of any object; returns how
     /// many there were.
     fn sweep_abandoned(&self, _older: Duration) -> EsResult<u64> {
@@ -96,6 +110,11 @@ fn check_chars(name: &str) -> EsResult<()> {
         return Err(bad_name(name, "control character or backslash"));
     }
     Ok(())
+}
+
+/// The header for `len` bytes from `from` on.
+pub(crate) fn part_range(from: u64, len: u64) -> String {
+    format!("bytes={from}-{}", from + len.max(1) - 1)
 }
 
 /// The single validator of object names for every store: a relative `/`-separated path whose components
@@ -434,6 +453,23 @@ impl ObjectStore for FsStore {
             Err(e) => Err(io_err(e)),
         }
     }
+    fn sweep_under(&self, dir: &str) {
+        let Ok(at) = self.path(dir.trim_end_matches('/')) else {
+            return;
+        };
+        let mut stack = vec![at];
+        while let Some(dir) = stack.pop() {
+            for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                match e.file_type() {
+                    Ok(t) if t.is_dir() => stack.push(e.path()),
+                    Ok(t) if t.is_file() && e.file_name().to_string_lossy().starts_with(TMP_PREFIX) => {
+                        let _ = std::fs::remove_file(e.path());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
     fn tidy(&self, dir: &str) {
         fn empty(d: &Path) {
             for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
@@ -462,6 +498,16 @@ impl ObjectStore for FsStore {
         let len = f.metadata().map_err(io_err)?.len();
         STATS.gets.fetch_add(1, Ordering::Relaxed);
         Ok(Some((len, Box::new(std::io::BufReader::with_capacity(OPEN_BUFFER, f)))))
+    }
+    fn open_part(&self, name: &str, from: u64, len: u64) -> EsResult<Option<Box<dyn Read + Send>>> {
+        use std::io::Seek;
+        let Some(mut f) = self.file(name)? else { return Ok(None) };
+        f.seek(std::io::SeekFrom::Start(from)).map_err(io_err)?;
+        STATS.gets.fetch_add(1, Ordering::Relaxed);
+        Ok(Some(Box::new(f.take(len))))
+    }
+    fn free_bytes(&self) -> Option<u64> {
+        crate::obs::space_at(&self.root).map(|s| s.1)
     }
     /// The temporary files of writers that died (a live one touches its file all the time).
     fn sweep_abandoned(&self, older: Duration) -> EsResult<u64> {
@@ -1013,6 +1059,23 @@ impl ObjectStore for GcsStore {
         if r.is_some() {
             STATS.gets.fetch_add(1, Ordering::Relaxed);
         }
+        Ok(r)
+    }
+    fn open_part(&self, name: &str, from: u64, len: u64) -> EsResult<Option<Box<dyn Read + Send>>> {
+        validate_name(name)?;
+        let (base, bucket) = (&self.base, &self.bucket);
+        let url = format!("{base}/storage/v1/b/{bucket}/o/{}?alt=media", enc(&self.full(name)));
+        let range = part_range(from, len);
+        let get = || self.auth(self.for_objects().get(&url)).map(|r| r.set("Range", &range));
+        let r = self.retry("get", || match get()?.call() {
+            Err(ureq::Error::Status(404, _)) => Ok(None),
+            Ok(resp) if resp.status() == 206 => {
+                Ok(Some(Box::new(resp.into_reader().take(len)) as Box<dyn Read + Send>))
+            }
+            Ok(_) => Err(Fail::Retry("the range was ignored".into())),
+            Err(e) => Err(Fail::from(e)),
+        })?;
+        STATS.gets.fetch_add(u64::from(r.is_some()), Ordering::Relaxed);
         Ok(r)
     }
     fn put_stream(&self, name: &str, r: &mut dyn Read, len: u64) -> EsResult<()> {

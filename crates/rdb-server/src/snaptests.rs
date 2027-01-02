@@ -568,7 +568,7 @@ fn snapshot_api_on_a_single_node() {
         (400, "illegal_argument_exception".into())
     );
     for (m, p) in [
-        ("POST", "/_snapshot/r/_analyze"),
+        ("POST", "/_snapshot/r/_analyze?register_operation_count=100001"),
         ("POST", "/_snapshot/r/one/_mount"),
     ] {
         assert!(bad(&s, m, p, J::Null).2.contains("not supported by this server"), "{p}");

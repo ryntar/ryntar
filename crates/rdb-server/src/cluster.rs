@@ -1972,7 +1972,7 @@ impl Node {
 
     /// `post` with its own overall timeout in place of the agent's 60 s (shard refresh and force merge of a
     /// large shard take longer; Elasticsearch waits for them without a limit).
-    fn post_timeout(&self, addr: &str, path: &str, body: &J, timeout: Option<Duration>) -> EsResult<J> {
+    pub(crate) fn post_timeout(&self, addr: &str, path: &str, body: &J, timeout: Option<Duration>) -> EsResult<J> {
         let mut q = self.req(addr, path);
         if let Some(t) = timeout {
             q = q.timeout(t);
@@ -5476,6 +5476,9 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
                 if r { 200 } else { 503 },
                 serde_json::to_vec(&json!({"ready": r})).unwrap_or_default(),
             ))
+        }
+        ("POST", ["_internal", "snapshot", "analyze"]) => {
+            crate::snapshot::analysis::analyze_here(&n.server, &body(req)).and_then(ok)
         }
         ("POST", ["_internal", "snapshot", "verify"]) => crate::snapshot::verify_here(&body(req)).and_then(ok),
         ("POST", ["_internal", "shard", "query"]) => match reading_part(|| shard_query_wire(n, &body(req))) {
