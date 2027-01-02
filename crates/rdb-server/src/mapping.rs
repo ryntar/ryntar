@@ -2457,9 +2457,10 @@ impl Mapping {
         self.alone = alone.cloned().collect();
     }
 
-    /// Before the mapping is copied where the work cannot be ended.
+    /// Before the mapping is copied where the work cannot be ended. (A copy takes twice the weight: what is not asked for
+    /// has to be little also then.)
     pub fn check_copy(&self) -> EsResult<()> {
-        if self.weight < 1 << 20 {
+        if self.weight < 1 << 18 {
             return Ok(());
         }
         crate::memgov::check_room(2 * self.weight, "mapping")?;

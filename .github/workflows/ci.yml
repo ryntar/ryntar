@@ -17,6 +17,10 @@ on:
         description: "Branch, tag or commit the benchmark is compared with (empty: the comparison is left out)"
         required: false
         default: ""
+      repeat:
+        description: "How often each of six machines runs all tests (before a release: 5; empty: not at all)"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -116,6 +120,43 @@ jobs:
           CARGO_PROFILE_RELEASE_LTO: "off"
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
           RDB_FUZZ_ITERS: 20000 # mutation fuzzing of segment reads, more iterations in release
+
+  # A test that fails once in fifty runs, or the fault it shows, would else be met by the release. Every round is run to the
+  # end, and what failed in any is told.
+  repeat:
+    if: inputs.repeat != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [1, 2, 3, 4, 5, 6]
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.100.0
+      - run: cargo test --locked --workspace --no-run
+        env:
+          CARGO_BUILD_JOBS: 1
+          CARGO_PROFILE_DEV_DEBUG: 0
+      - env:
+          CARGO_BUILD_JOBS: 1
+          CARGO_PROFILE_DEV_DEBUG: 0
+          ROUNDS: ${{ inputs.repeat }}
+        run: |
+          [[ $ROUNDS =~ ^[0-9]{1,2}$ ]] || { echo "::error::repeat is not a number"; exit 1; }
+          bad=0
+          for r in $(seq "$ROUNDS"); do
+            echo "::group::round $r"
+            ok=1
+            cargo test --locked --workspace --no-fail-fast -- --skip no_request_ends 2>&1 | tee "round$r.log" || ok=0
+            echo "::endgroup::"
+            if [ "$ok" = 0 ]; then
+              bad=1; echo "::error::round $r: $(grep -aE '^test .* FAILED$' "round$r.log" | head -5 | tr '\n' ' ')"
+            fi
+          done
+          exit $bad
 
   memory:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'

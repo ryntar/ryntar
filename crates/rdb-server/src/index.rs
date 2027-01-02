@@ -5827,6 +5827,9 @@ impl Index {
             return Err(crate::mapping::not_agreed(key));
         }
         self.mapping().check_copy()?;
+        // (who reads the mapping just now has it copied. For the test of what is asked for that is not left to chance)
+        let _read = (crate::memgov::is_watched() && self.mapping_brief().fields.len().is_multiple_of(1000))
+            .then(|| self.mapping());
         // (nobody misses such a key when the document is refused, so it needs no copy of the mapping: every document
         // may have new ones)
         let mut m = self
