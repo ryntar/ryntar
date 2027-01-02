@@ -2283,9 +2283,11 @@ impl Kv {
         let end = std::time::Instant::now() + self.cfg.replica_timeout;
         loop {
             let left = end.saturating_duration_since(std::time::Instant::now());
-            let want = self.cfg.min_replicas.min(self.repl.ready());
-            if want > 0 {
-                return self.repl.wait(fed, want, Some(left)) >= want;
+            match self.repl.wait_for_those(fed, self.cfg.min_replicas, left) {
+                repl::Took::Yes => return true,
+                repl::Took::Late => return false,
+                // (also one that was waited for and went, as when it gets a shard of its own)
+                repl::Took::Nobody => {}
             }
             if self.alone.load(Ordering::SeqCst) {
                 return true;

@@ -403,8 +403,10 @@ pub fn settle(kv: &Arc<Kv>) -> Reply {
     if let Some(e) = kv.no_role() {
         return e;
     }
-    let (end, want) = (kv.repl.end(), kv.repl.ready());
-    if kv.repl.wait(end, want, Some(Duration::from_secs(30))) < want.min(kv.repl.ready()) {
+    let took = kv
+        .repl
+        .wait_for_those(kv.repl.end(), usize::MAX, Duration::from_secs(30));
+    if took == crate::repl::Took::Late {
         return Reply::err("ERR a replica does not keep up");
     }
     Reply::Ok
