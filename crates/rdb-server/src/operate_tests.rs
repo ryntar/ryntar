@@ -195,3 +195,141 @@ fn what_is_read_is_counted_as_elasticsearch_does() {
         wrong.join("\n")
     );
 }
+
+/// Every command, every error of a body, and what the other two paths say: as Elasticsearch answers them.
+#[test]
+fn commands_are_answered_as_elasticsearch_does() {
+    let s = server();
+    for (index, replicas) in [("fg_a", 0), ("fg_r", 1)] {
+        let shards = 2 - replicas;
+        let body = json!({"settings": {"number_of_shards": shards, "number_of_replicas": replicas}});
+        ok(&s, "PUT", &format!("/{index}"), &body);
+    }
+    let node = crate::obs::node_id();
+    let told = |text: String| -> J {
+        // (the long description of a node, and what differs from one run to the next)
+        let text = text.replace(node, "NODE");
+        let desc = regex::Regex::new(r#"(from |to |node )(\{[^{}" ]*\})+"#).unwrap();
+        let text = desc.replace_all(&text, "$1{NODEDESC}");
+        let id = regex::Regex::new(r"a\[id=[^\]]*\]").unwrap();
+        let text = id.replace_all(&text, "a[id=ID]");
+        let uuid = regex::Regex::new(r#"("index_uuid":")[^"]*"#).unwrap();
+        let text = uuid.replace_all(&text, "${1}U");
+        let why = regex::Regex::new(r#"(reason: )\[YES[^"]*"#).unwrap();
+        let mut v: J = crate::jsonin::from_str(&why.replace_all(&text, "${1}...")).unwrap();
+        // (what is said of the versions of nodes has the numbers of this server)
+        for e in v
+            .get_mut("explanations")
+            .and_then(J::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            let decisions = e["decisions"].as_array_mut().unwrap();
+            decisions.retain(|d| d["decider"] != "node_version");
+        }
+        v
+    };
+    // (the place of an error comes after the id of a node, which is shorter here)
+    let place = regex::Regex::new(r"\[1:[0-9]+\]").unwrap();
+    let (mut wrong, mut cases) = (Vec::new(), 0);
+    for line in include_str!("testdata/es_recorded_reroute.jsonl").lines() {
+        let c: J = crate::jsonin::from_str(line).unwrap();
+        cases += 1;
+        let (method, path) = (c[0].as_str().unwrap(), c[1].as_str().unwrap());
+        let body = c[2].as_str().unwrap_or("").replace("NODE", node);
+        let (st, text) = crate::oracle::http_text(&s, method, path, &body);
+        let unplaced = |v: J| match c[2].as_str().is_some_and(|b| b.contains("NODE")) {
+            true => crate::jsonin::from_str(&place.replace_all(&v.to_string(), "[1:N]")).unwrap(),
+            false => v,
+        };
+        // (the body of an answer to `HEAD` is left out where it is sent)
+        let got = match text.is_empty() || method == "HEAD" {
+            true => J::Null,
+            false => unplaced(told(text)),
+        };
+        if (json!(st), &got) != (c[3].clone(), &unplaced(c[4].clone())) {
+            wrong.push(format!(
+                "{method} {path} {body}\n   is {st} {got}\n want {} {}",
+                c[3], c[4]
+            ));
+        }
+    }
+    assert!(
+        cases > 100 && wrong.is_empty(),
+        "{} of {cases}:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// Nodes that are excluded before they are there are remembered; the only master cannot go without.
+#[test]
+fn exclusions_are_kept_on_a_single_node() {
+    let s = server();
+    const PATH: &str = "/_cluster/voting_config_exclusions";
+    let kept = || {
+        let r = ok(&s, "GET", "/_cluster/state/metadata", &J::Null);
+        r["metadata"]["cluster_coordination"]["voting_config_exclusions"].clone()
+    };
+    ok(&s, "POST", &format!("{PATH}?node_names=x,y"), &J::Null);
+    ok(&s, "POST", &format!("{PATH}?node_ids=z"), &J::Null);
+    ok(&s, "POST", &format!("{PATH}?node_names=x"), &J::Null);
+    let all = json!([
+        {"node_id": "_absent_", "node_name": "x"}, {"node_id": "_absent_", "node_name": "y"},
+        {"node_id": "z", "node_name": "_absent_"}
+    ]);
+    assert_eq!(kept(), all);
+    let (st, r) = call(&s, "POST", &format!("{PATH}?node_names=a,b,c,d,e,f,g,h"), &J::Null);
+    assert_eq!(
+        (st, r["error"]["reason"].as_str().unwrap()),
+        (
+            400,
+            "add voting config exclusions request for nodes named [a, b, c, d, e, f, g, h] would add [8] exclusions to the existing [3] which would exceed the maximum of [10] set by [cluster.max_voting_config_exclusions]"
+        )
+    );
+    ok(&s, "DELETE", PATH, &J::Null);
+    assert_eq!(kept(), json!([]));
+    let (st, r) = call(&s, "POST", &format!("{PATH}?node_names=n"), &J::Null);
+    assert_eq!((st, &r["error"]["type"]), (503, &json!("timeout_exception")), "{r}");
+    let (st, _) = call(&s, "DELETE", PATH, &J::Null);
+    assert_eq!(st, 503, "the node is there");
+    ok(&s, "DELETE", &format!("{PATH}?wait_for_removal=false"), &J::Null);
+    assert_eq!(kept(), json!([]));
+}
+
+/// `_info` counts what there was: connections, scripts, and the documents that pipelines have seen, not simulated ones.
+#[test]
+fn pipelines_are_counted() {
+    let s = server();
+    let p =
+        json!({"processors": [{"set": {"field": "a", "value": 1}}, {"fail": {"message": "no", "if": "ctx.b == 1"}}]});
+    ok(&s, "PUT", "/_ingest/pipeline/counted_p", &p);
+    ok(
+        &s,
+        "PUT",
+        "/_ingest/pipeline/counted_q",
+        &json!({"processors": [{"pipeline": {"name": "counted_p"}}]}),
+    );
+    let count = |name: &str| {
+        let r = ok(&s, "GET", "/_info/ingest", &J::Null);
+        let p = &r["ingest"]["pipelines"][name];
+        (p["count"].clone(), p["failed"].clone(), p["current"].clone())
+    };
+    assert_eq!(count("counted_p"), (json!(0), json!(0), json!(0)));
+    ok(&s, "POST", "/i/_doc?pipeline=counted_p", &json!({"b": 2}));
+    ok(&s, "POST", "/i/_doc?pipeline=counted_q", &json!({"b": 2}));
+    assert!(call(&s, "POST", "/i/_doc?pipeline=counted_p", &json!({"b": 1})).0 >= 400);
+    ok(
+        &s,
+        "POST",
+        "/_ingest/pipeline/counted_p/_simulate",
+        &json!({"docs": [{"_source": {"b": 2}}]}),
+    );
+    assert_eq!(count("counted_p"), (json!(3), json!(1), json!(0)));
+    assert_eq!(count("counted_q"), (json!(1), json!(0), json!(0)));
+    ok(&s, "DELETE", "/_ingest/pipeline/counted_q", &J::Null);
+    let r = ok(&s, "GET", "/_info/_all", &J::Null);
+    assert!(r["ingest"]["pipelines"].get("counted_q").is_none());
+    let names: Vec<&String> = r.as_object().unwrap().keys().collect();
+    assert_eq!(names, ["cluster_name", "http", "ingest", "thread_pool", "script"]);
+}

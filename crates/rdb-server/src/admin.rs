@@ -8,6 +8,7 @@ use crate::error::{EsError, EsResult};
 use crate::http::{Request, Response};
 use crate::index::Index;
 use crate::ixopts::IndicesOptions;
+use rdb_common::sync::atomic::Ordering::Relaxed;
 use rdb_common::sync::Arc;
 use serde_json::{json, Map, Value as J};
 
@@ -1034,7 +1035,7 @@ pub(crate) fn cluster_state_with(
             "metadata".into(),
             json!({
                 "cluster_uuid": srv.cluster_uuid, "cluster_uuid_committed": true,
-                "cluster_coordination": {"term": 1, "last_committed_config": masters, "last_accepted_config": masters, "voting_config_exclusions": []},
+                "cluster_coordination": {"term": 1, "last_committed_config": masters, "last_accepted_config": masters, "voting_config_exclusions": crate::voting::listed(srv)},
                 "templates": templates.get(crate::templates::Kind::Legacy, None).unwrap_or_else(|_| json!({})),
                 "indices": indices,
                 "index-graveyard": {"tombstones": []}
@@ -1286,11 +1287,11 @@ pub(crate) fn node_stats(srv: &Server) -> J {
             "thread_pool": {"search": {"threads": srv.pool.current_num_threads(), "queue": 0, "active": 0, "rejected": 0, "largest": srv.pool.current_num_threads(), "completed": 0}},
             "fs": {"timestamp": crate::util::now_ms() as u64, "total": {"total_in_bytes": 0, "free_in_bytes": 0, "available_in_bytes": 0}, "data": []},
             "transport": {"server_open": 0, "total_outbound_connections": 0, "rx_count": 0, "rx_size_in_bytes": 0, "tx_count": 0, "tx_size_in_bytes": 0},
-            "http": {"current_open": 0, "total_opened": 0},
+            "http": {"current_open": crate::http::CONNECTIONS.0.load(Relaxed), "total_opened": crate::http::CONNECTIONS.1.load(Relaxed)},
             "breakers": {"parent": {"limit_size_in_bytes": heap_max, "limit_size": format_bytes(heap_max as u64), "estimated_size_in_bytes": used, "estimated_size": format_bytes(used as u64), "overhead": 1.0, "tripped": TRIPPED.load(std::sync::atomic::Ordering::Relaxed)}},
-            "script": {"compilations": 0, "cache_evictions": 0, "compilation_limit_triggered": 0},
+            "script": {"compilations": crate::script::COMPILED.load(Relaxed), "cache_evictions": 0, "compilation_limit_triggered": 0},
             "discovery": {"cluster_state_queue": {"total": 0, "pending": 0, "committed": 0}},
-            "ingest": {"total": {"count": 0, "time_in_millis": 0, "current": 0, "failed": 0}, "pipelines": {}}
+            "ingest": crate::ingest::stats(srv)
     })
 }
 

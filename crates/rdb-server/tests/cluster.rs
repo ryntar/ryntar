@@ -6642,3 +6642,385 @@ fn a_repository_is_checked_by_every_node() {
     assert!(status == 500 && text.contains("failure processing"), "{status} {text}");
     assert_eq!(left(&c), 0);
 }
+
+/// Waits until `is` holds.
+fn until(what: &str, is: impl Fn() -> bool) {
+    let end = Instant::now() + Duration::from_secs(90);
+    while !is() {
+        assert!(Instant::now() < end, "{what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The primary, the copies that have started and all copies of a shard, as `_cluster/state` of a node has them.
+fn copies(c: &Cluster, node: usize, index: &str, shard: usize) -> (String, BTreeSet<String>, usize) {
+    let s = c.try_call(node, "GET", "/_cluster/state", "").map_or(J::Null, |r| r.1);
+    let r = &s["indices"][index]["routing"][shard];
+    let list = |v: &J| -> Vec<String> {
+        let all = v.as_array().into_iter().flatten();
+        all.filter_map(|x| x.as_str().map(String::from)).collect()
+    };
+    let primary = r["primary"].as_str().unwrap_or("").to_string();
+    (
+        primary,
+        list(&r["started"]).into_iter().collect(),
+        1 + list(&r["replicas"]).len(),
+    )
+}
+
+fn nth(node: &str) -> usize {
+    node[1..].parse().expect("n0, n1 or n2")
+}
+
+/// Copies are moved by request while documents are written, and the nodes a move is from and to are killed on the way:
+/// every document that was acknowledged is there, and a copy that was moved stays where it was put.
+#[test]
+fn shards_are_moved_by_request_without_losing_writes() {
+    let mut c = Cluster::start("rerouted");
+    c.call(
+        0,
+        "PUT",
+        "/d",
+        r#"{"settings":{"number_of_shards":1,"number_of_replicas":1,"refresh_interval":"-1"}}"#,
+    );
+    let settled = |c: &Cluster, node: usize| {
+        until("two copies that have started", || {
+            let (_, started, all) = copies(c, node, "d", 0);
+            (started.len(), all) == (2, 2)
+        })
+    };
+    settled(&c, 0);
+    let moves = |from: &str, to: &str| {
+        json!({"commands": [{"move": {"index": "d", "shard": 0, "from_node": from, "to_node": to}}]}).to_string()
+    };
+    // what one may not do
+    let (p, started, _) = copies(&c, 0, "d", 0);
+    let replica = started.iter().find(|n| **n != p).unwrap().clone();
+    let free = (0..3).map(|i| format!("n{i}")).find(|n| !started.contains(n)).unwrap();
+    for (body, why) in [
+        (
+            moves(&p, &replica),
+            "a copy of this shard is already allocated to this node [[d][0]",
+        ),
+        (moves(&free, &p), "failed to find it on node {"),
+        (moves(&p, "n9"), "failed to resolve [n9], no matching nodes"),
+    ] {
+        let (status, r) = c.try_call(1, "POST", "/_cluster/reroute", &body).unwrap();
+        let reason = r["error"]["reason"].as_str().unwrap_or("").to_string();
+        assert!(status == 400 && reason.contains(why), "{body}: {r}");
+    }
+    let r = c.call(
+        1,
+        "POST",
+        "/_cluster/reroute?dry_run=true&explain=true",
+        &moves(&p, &free),
+    );
+    let told = &r["explanations"][0]["decisions"];
+    assert!(
+        told.as_array()
+            .is_some_and(|l| l.iter().all(|d| d["decision"] == "YES")),
+        "{r}"
+    );
+    assert_eq!(copies(&c, 0, "d", 0).1, started, "a dry run");
+
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let acked = std::sync::atomic::AtomicUsize::new(0);
+    // (one node stays all the time: documents are written and the masters are asked through it)
+    let mut told: Vec<String> = Vec::new();
+    let mut n = 0;
+    for round in 0..6 {
+        settled(&c, 0);
+        let (p, started, _) = copies(&c, 0, "d", 0);
+        let free = (0..3).map(|i| format!("n{i}")).find(|n| !started.contains(n)).unwrap();
+        // the primary is moved, or a replica
+        let from = match round % 2 {
+            0 => p.clone(),
+            _ => started.iter().find(|n| **n != p).unwrap().clone(),
+        };
+        // (round 2: the node the copy is moved from is killed; round 3: the one it is moved to. Not the one that stays)
+        let victim = match round {
+            2 => Some(from.clone()),
+            3 => Some(free.clone()),
+            _ => None,
+        };
+        let victim = victim.map(|v| nth(&v));
+        let stays = (0..3).find(|i| Some(*i) != victim).unwrap();
+        stop.store(false, std::sync::atomic::Ordering::Relaxed);
+        rdb_common::thread::scope(|s| {
+            let (c1, stop, acked) = (&c, &stop, &acked);
+            let _ends = Ends(stop);
+            let first = n;
+            let writer = s.spawn(move || {
+                let (mut ids, mut n) = (Vec::new(), first);
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let some: Vec<String> = (0..10).map(|i| format!("r{}", n + i)).collect();
+                    n += 10;
+                    let body: String = some
+                        .iter()
+                        .map(|id| format!("{{\"index\":{{\"_id\":\"{id}\"}}}}\n{{\"n\":{round}}}\n"))
+                        .collect();
+                    let r = c1.try_call(stays, "POST", "/d/_bulk", &body);
+                    let items = r.and_then(|r| r.1["items"].as_array().cloned()).unwrap_or_default();
+                    for (id, it) in some.into_iter().zip(items) {
+                        if it["index"]["status"].as_u64().is_some_and(|s| s < 300) {
+                            ids.push(id);
+                            acked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                }
+                (ids, n)
+            });
+            let more = |n: usize| {
+                let goal = acked.load(std::sync::atomic::Ordering::Relaxed) + n;
+                until("the writers get on", || {
+                    acked.load(std::sync::atomic::Ordering::Relaxed) >= goal
+                });
+            };
+            more(200);
+            let r = c1.call(stays, "POST", "/_cluster/reroute", &moves(&from, &free));
+            assert_eq!(r, json!({"acknowledged": true}));
+            if let Some(v) = victim {
+                let killed = Command::new("sh")
+                    .args(["-c", &format!("kill -9 {}", c1.nodes[v].id())])
+                    .status();
+                assert!(killed.is_ok_and(|s| s.success()));
+                until("the cluster goes on with two copies elsewhere", || {
+                    let (_, started, all) = copies(c1, stays, "d", 0);
+                    (started.len(), all) == (2, 2) && !started.contains(&format!("n{v}"))
+                });
+            } else {
+                until("the copy has moved", || {
+                    let (now, started, all) = copies(c1, stays, "d", 0);
+                    let role = if from == p { &free } else { &p };
+                    all == 2 && started.contains(&free) && !started.contains(&from) && now == *role
+                });
+            }
+            more(200);
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let (ids, next) = writer.join().unwrap();
+            told.extend(ids);
+            n = next;
+        });
+        if let Some(v) = victim {
+            let _ = c.nodes[v].wait();
+            c.nodes[v] = c.spawn(v);
+            until("the node is back", || {
+                c.try_call(v, "GET", "/_cluster/health", "")
+                    .is_some_and(|r| r.1["number_of_data_nodes"] == 3 && r.1["status"] == "green")
+            });
+        }
+    }
+    assert!(told.len() >= 2400);
+    for part in told.chunks(1000) {
+        let r = c.call(1, "POST", "/d/_mget", &json!({"ids": part}).to_string());
+        let lost: Vec<&J> = r["docs"]
+            .as_array()
+            .expect("docs")
+            .iter()
+            .filter(|d| d["found"] != true)
+            .collect();
+        assert!(lost.is_empty(), "{} of {}: {lost:?}", lost.len(), told.len());
+    }
+    c.call(2, "POST", "/d/_refresh", "");
+    let count = c.call(2, "GET", "/d/_count", "")["count"].as_u64().expect("count");
+    assert!(count >= told.len() as u64, "{count} of {}", told.len());
+
+    // other shards on the same node, which the balancer would like to have elsewhere: the copy stays
+    settled(&c, 0);
+    let (_, before, _) = copies(&c, 0, "d", 0);
+    for k in 0..3 {
+        let body = r#"{"settings":{"number_of_shards":2,"number_of_replicas":0}}"#;
+        c.call(0, "PUT", &format!("/e{k}"), body);
+    }
+    std::thread::sleep(Duration::from_secs(4));
+    settled(&c, 0);
+    let last = copies(&c, 0, "d", 0).1;
+    assert!(last.is_subset(&before) && last.len() == 2, "{before:?}: {last:?}");
+
+    // a replica is given up and made anew, a primary only when another copy can take its place
+    let (p, started, _) = copies(&c, 0, "d", 0);
+    let cancel = |index: &str, node: &str, primary: bool| {
+        json!({"commands": [{"cancel": {"index": index, "shard": 0, "node": node, "allow_primary": primary}}]})
+            .to_string()
+    };
+    assert_eq!(
+        c.try_call(0, "POST", "/_cluster/reroute", &cancel("d", &p, false))
+            .unwrap()
+            .0,
+        400
+    );
+    c.call(0, "POST", "/_cluster/reroute", &cancel("d", &p, true));
+    let other = started.iter().find(|n| **n != p).unwrap();
+    until("the replica has taken over", || copies(&c, 0, "d", 0).0 == *other);
+    settled(&c, 0);
+    let alone = copies(&c, 0, "e0", 0).0;
+    let (status, r) = c
+        .try_call(0, "POST", "/_cluster/reroute", &cancel("e0", &alone, true))
+        .unwrap();
+    assert!(status == 400, "{r}");
+    let count = c.call(0, "GET", "/d/_count", "")["count"].as_u64().expect("count");
+    assert!(count >= told.len() as u64, "{count} of {}", told.len());
+}
+
+/// Masters are excluded from voting one after another and may then be stopped: the last one goes on alone. Nobody can
+/// exclude all of them, and those that are back vote again.
+#[test]
+fn excluded_masters_may_be_stopped() {
+    let mut c = Cluster::start("excluded");
+    const PATH: &str = "/_cluster/voting_config_exclusions";
+    let status = |c: &Cluster, n: usize| {
+        let r = ureq::get(&format!("http://127.0.0.1:{}/_internal/raft/status", c.ports[n]))
+            .set("x-ryntar-cluster-auth", "a secret of this test only")
+            .timeout(Duration::from_secs(2))
+            .call();
+        let text = r.ok().and_then(|r| r.into_string().ok()).unwrap_or_default();
+        serde_json::from_str::<J>(&text).unwrap_or(J::Null)
+    };
+    until("a leader", || status(&c, 0)["leader"].is_string());
+    let leader = nth(status(&c, 0)["leader"].as_str().unwrap());
+    let others: Vec<usize> = (0..3).filter(|i| *i != leader).collect();
+    let (last, second) = (others[0], others[1]);
+
+    // all of them: refused in the end, and everybody still votes
+    let all = c
+        .try_call(0, "POST", &format!("{PATH}?node_names=n0,n1,n2&timeout=2s"), "")
+        .unwrap();
+    assert_eq!(
+        (all.0, &all.1["error"]["type"]),
+        (503, &json!("timeout_exception")),
+        "{}",
+        all.1
+    );
+    assert_eq!(status(&c, last)["voters"].as_array().map(Vec::len), Some(3));
+    c.try_call(1, "DELETE", &format!("{PATH}?wait_for_removal=false"), "")
+        .unwrap();
+
+    // one that only follows, then the leader itself
+    for n in [second, leader] {
+        let (st, r) = c
+            .try_call(last, "POST", &format!("{PATH}?node_names=n{n}&timeout=60s"), "")
+            .unwrap();
+        assert_eq!(st, 200, "{r}");
+    }
+    until("the last one leads", || {
+        status(&c, last)["leader"] == json!(format!("n{last}"))
+    });
+    assert_eq!(status(&c, last)["voters"], json!([format!("n{last}")]));
+    let s = c.call(last, "GET", "/_cluster/state/metadata", "");
+    let told = &s["metadata"]["cluster_coordination"];
+    assert_eq!(told["last_committed_config"], json!([format!("n{last}")]), "{told}");
+    assert_eq!(
+        told["voting_config_exclusions"].as_array().map(Vec::len),
+        Some(2),
+        "{told}"
+    );
+    for n in [second, leader] {
+        let _ = c.nodes[n].kill();
+        let _ = c.nodes[n].wait();
+    }
+    // (longer than a leader without a majority goes on)
+    std::thread::sleep(Duration::from_secs(5));
+    c.call(
+        last,
+        "PUT",
+        "/alone",
+        r#"{"settings":{"number_of_shards":1,"number_of_replicas":0}}"#,
+    );
+    // it starts again by itself
+    let _ = c.nodes[last].kill();
+    let _ = c.nodes[last].wait();
+    c.nodes[last] = c.spawn(last);
+    until("it leads again", || {
+        status(&c, last)["leader"] == json!(format!("n{last}"))
+    });
+    until("it takes changes", || {
+        c.try_call(
+            last,
+            "PUT",
+            "/alone/_mapping",
+            r#"{"properties":{"k":{"type":"keyword"}}}"#,
+        )
+        .is_some_and(|r| r.0 == 200)
+    });
+
+    // those that are not there do not vote, whoever is excluded; with the log they do
+    let (st, r) = c.try_call(last, "DELETE", PATH, "").unwrap();
+    assert_eq!(st, 200, "{r}");
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(status(&c, last)["voters"].as_array().map(Vec::len), Some(1));
+    for n in [second, leader] {
+        c.nodes[n] = c.spawn(n);
+    }
+    until("all vote again", || {
+        (0..3).all(|n| status(&c, n)["voters"].as_array().is_some_and(|v| v.len() == 3))
+    });
+    let _ = c.nodes[last].kill();
+    let _ = c.nodes[last].wait();
+    until("the others go on", || {
+        c.try_call(
+            second,
+            "PUT",
+            "/alone/_mapping",
+            r#"{"properties":{"l":{"type":"keyword"}}}"#,
+        )
+        .is_some_and(|r| r.0 == 200)
+    });
+}
+
+/// What a shard takes on disk, what searches read of it and who has it is told through every node, of all copies.
+#[test]
+fn the_use_of_shards_is_told_by_every_node() {
+    let c = Cluster::start("shardsuse");
+    c.call(
+        0,
+        "PUT",
+        "/u",
+        r#"{"settings":{"number_of_shards":3,"number_of_replicas":1},"mappings":{"properties":{"t":{"type":"text"},"k":{"type":"keyword"},"n":{"type":"long"}}}}"#,
+    );
+    let docs: String = (0..60)
+        .map(|i| {
+            format!(
+                "{{\"index\":{{\"_id\":\"{i}\"}}}}\n{{\"t\":\"some words {i}\",\"k\":\"k{}\",\"n\":{i}}}\n",
+                i % 7
+            )
+        })
+        .collect();
+    c.call(0, "POST", "/u/_bulk?refresh=true", &docs);
+    until("green", || {
+        c.try_call(0, "GET", "/_cluster/health/u", "")
+            .is_some_and(|r| r.1["status"] == "green")
+    });
+    for n in 0..3 {
+        let r = c.call(n, "POST", "/u/_disk_usage?run_expensive_tasks=true", "");
+        assert_eq!(r["_shards"], json!({"total": 3, "successful": 3, "failed": 0}));
+        let (all, parts) = (&r["u"]["all_fields"]["total_in_bytes"], &r["u"]["fields"]);
+        assert_eq!(*all, r["u"]["store_size_in_bytes"]);
+        let sum: u64 = parts
+            .as_object()
+            .unwrap()
+            .values()
+            .filter_map(|f| f["total_in_bytes"].as_u64())
+            .sum();
+        assert_eq!(json!(sum), *all);
+        let stores = c.call(n, "GET", "/u/_shard_stores?status=all", "");
+        let of = |s: usize| {
+            stores["indices"]["u"]["shards"][s.to_string()]["stores"]
+                .as_array()
+                .map(Vec::len)
+        };
+        assert_eq!([of(0), of(1), of(2)], [Some(2); 3], "{stores}");
+    }
+    let reads = |n: usize| {
+        let r = c.call(n, "GET", "/u/_field_usage_stats?fields=k", "");
+        let shards = r["u"]["shards"].as_array().unwrap().clone();
+        assert_eq!(shards.len(), 6, "{r}");
+        let one = |s: &J| s["stats"]["fields"]["k"]["doc_values"].as_u64().unwrap_or(0);
+        shards.iter().map(one).sum::<u64>()
+    };
+    let before = reads(0);
+    for n in 0..3 {
+        let body = r#"{"size":0,"aggs":{"k":{"terms":{"field":"k"}}}}"#;
+        c.call(n, "POST", "/u/_search?request_cache=false", body);
+    }
+    assert_eq!([reads(0), reads(1), reads(2)], [before + 9; 3]);
+}

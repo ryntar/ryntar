@@ -79,6 +79,7 @@ const METHODS: &[(&str, &[&str])] = &[
             "_lifecycle/stats",
             "_index_template",
             "_inference",
+            "_info/*",
             "_ingest/geoip/database",
             "_ingest/geoip/stats",
             "_ingest/pipeline",
@@ -336,7 +337,7 @@ const METHODS: &[(&str, &[&str])] = &[
             "_transform/set_upgrade_mode",
         ],
     ),
-    ("POST,DELETE", &["_pit"]),
+    ("POST,DELETE", &["_cluster/voting_config_exclusions", "_pit"]),
     (
         "POST,PUT",
         &[

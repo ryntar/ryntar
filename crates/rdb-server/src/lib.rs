@@ -263,6 +263,7 @@ mod regress;
 mod remote;
 #[cfg(test)]
 mod remote_tests;
+mod reroute;
 mod resize;
 #[cfg(test)]
 mod resize_tests;
@@ -337,6 +338,7 @@ mod vectors;
 mod version;
 mod vix;
 mod vixpart;
+mod voting;
 
 pub use attachment::{main as read_file, COMMAND as READ_FILE};
 pub use auth::{Credential, Role};

@@ -37,6 +37,7 @@ const API_ROOTS: &[&str] = &[
     "_ilm",
     "_index_template",
     "_inference",
+    "_info",
     "_ingest",
     "_internal",
     "_kv",

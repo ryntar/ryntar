@@ -7,7 +7,10 @@ use crate::api::{body_json, ok, Server};
 use crate::error::{EsError, EsResult};
 use crate::http::{Request, Response};
 use crate::mustache::Escape;
+use rdb_common::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use rdb_common::sync::{Arc, LazyLock};
 use serde_json::{json, Map, Value as J};
+use std::collections::HashMap;
 
 /// Nested `pipeline` processors a document may go through.
 const MAX_PIPELINE_DEPTH: usize = 10;
@@ -361,6 +364,74 @@ struct Run {
     origin: std::cell::RefCell<Option<Origin>>,
     /// what each processor did, for a simulation that asks for it
     told: std::cell::RefCell<Option<Vec<J>>>,
+    /// whether what runs is counted ([`stats`]): a simulation is not
+    counts: std::cell::Cell<bool>,
+}
+
+/// What a pipeline has done since the start of the process.
+#[derive(Default)]
+struct Done {
+    count: AtomicU64,
+    nanos: AtomicU64,
+    current: AtomicU64,
+    failed: AtomicU64,
+}
+
+/// By name, and of the documents as such.
+#[derive(Default)]
+struct AllDone {
+    pipelines: rdb_common::sync::RwLock<HashMap<String, Arc<Done>>>,
+    total: Done,
+}
+
+static DONE: LazyLock<AllDone> = LazyLock::new(AllDone::default);
+
+impl Done {
+    fn of(name: &str) -> Arc<Done> {
+        let known = |all: &HashMap<String, Arc<Done>>| all.get(name).cloned();
+        if let Some(d) = known(&DONE.pipelines.read().unwrap_or_else(|p| p.into_inner())) {
+            return d;
+        }
+        let mut all = DONE.pipelines.write().unwrap_or_else(|p| p.into_inner());
+        all.entry(name.to_string()).or_default().clone()
+    }
+
+    fn during<T>(&self, f: impl FnOnce() -> EsResult<T>) -> EsResult<T> {
+        struct Current<'a>(&'a AtomicU64);
+        impl Drop for Current<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Relaxed);
+            }
+        }
+        self.current.fetch_add(1, Relaxed);
+        let _current = Current(&self.current);
+        let began = std::time::Instant::now();
+        let r = f();
+        self.nanos.fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+        self.count.fetch_add(1, Relaxed);
+        self.failed.fetch_add(u64::from(r.is_err()), Relaxed);
+        r
+    }
+
+    fn json(&self) -> J {
+        json!({
+            "count": self.count.load(Relaxed), "time_in_millis": self.nanos.load(Relaxed) / 1_000_000,
+            "current": self.current.load(Relaxed), "failed": self.failed.load(Relaxed)
+        })
+    }
+}
+
+/// What the pipelines that there are have done on this node, as its statistics have it.
+pub(crate) fn stats(srv: &Server) -> J {
+    let names: Vec<String> = srv.with_meta("pipelines", |m| {
+        m.into_iter().flatten().map(|(k, _)| k.clone()).collect()
+    });
+    let mut done = DONE.pipelines.write().unwrap_or_else(|p| p.into_inner());
+    // (those that are gone are forgotten)
+    done.retain(|k, _| names.contains(k));
+    let of = |name: &String| done.get(name).map_or_else(|| Done::default().json(), |d| d.json());
+    let pipelines: Map<String, J> = names.iter().map(|n| (n.clone(), of(n))).collect();
+    json!({"total": DONE.total.json(), "pipelines": pipelines})
 }
 
 impl Run {
@@ -419,6 +490,7 @@ impl Run {
             looping: Default::default(),
             origin: Default::default(),
             told: Default::default(),
+            counts: Default::default(),
         }
     }
 }
@@ -3089,6 +3161,13 @@ fn escape_of(cfg: &J) -> Escape {
 }
 
 fn run_pipeline(pipeline: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
+    match cx.run.counts.get() {
+        true => Done::of(cx.pipeline).during(|| run_steps(pipeline, doc, cx)),
+        false => run_steps(pipeline, doc, cx),
+    }
+}
+
+fn run_steps(pipeline: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
     let empty = Vec::new();
     let processors = pipeline.get("processors").and_then(|x| x.as_array()).unwrap_or(&empty);
     // `_ingest.pipeline` is the one that runs, and after it the one that called it
@@ -3622,21 +3701,23 @@ pub fn apply(
     source: &[u8],
 ) -> EsResult<Ingested> {
     // (it changes nothing but the document)
-    crate::api::guarded_reading(|| run(srv, requested, index, id, routing, source))
+    crate::api::guarded_reading(|| {
+        let queue = pipelines_for(srv, requested, index);
+        if queue.is_empty() {
+            return Ok(Ingested::Unchanged);
+        }
+        DONE.total.during(|| run(srv, queue, index, id, routing, source))
+    })
 }
 
 fn run(
     srv: &Server,
-    requested: Option<&str>,
+    mut queue: Pipelines,
     index: &str,
     id: Option<&str>,
     routing: Option<&str>,
     source: &[u8],
 ) -> EsResult<Ingested> {
-    let mut queue = pipelines_for(srv, requested, index);
-    if queue.is_empty() {
-        return Ok(Ingested::Unchanged);
-    }
     let src: J = crate::jsonin::from_slice(source)
         .map_err(|e| EsError::document_parsing(format!("[1:{}] failed to parse: {e}", e.column())))?;
     let mut doc = new_doc(index, id, src);
@@ -3644,6 +3725,7 @@ fn run(
         doc["_routing"] = r.into();
     }
     let run = Run::new();
+    run.counts.set(true);
     let state = |why: String| EsError::new(500, "illegal_state_exception", why);
     let id = id.unwrap_or("null");
     let mut seen = vec![index.to_string()];

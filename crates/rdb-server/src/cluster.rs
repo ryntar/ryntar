@@ -8,6 +8,7 @@ use crate::index::{AliasMeta, Forced, Index, Manifest, ReplicaOp, SegFile};
 use crate::mapping::{Mapping, Settings};
 use crate::objstore::{self, ObjectStore};
 use crate::raft::{Raft, StateMachine};
+use crate::reroute::Placed;
 use crate::search::{self, Cand, SearchReq, ShardExec, ShardResult, SortSpec, Target, SK};
 use crate::util;
 use rdb_common::sync::{Arc, Mutex, RwLock};
@@ -802,6 +803,8 @@ fn apply_cmd(s: &mut CState, mut c: J) -> J {
             }
             return_val
         }
+        // (what a request asked for; of masters of form 6)
+        "reroute" => crate::reroute::apply(s, &c),
         "shard_started" => {
             let node = c["node"].as_str().unwrap_or("");
             if let (Some(im), Some(sh)) = (index_mut(s, &name), c["shard"].as_u64()) {
@@ -926,7 +929,7 @@ fn is_full(s: &CState, c: &J, name: &str, most: u64) -> bool {
     of.is_some_and(|m| m.len() as u64 >= most && !m.contains_key(name))
 }
 
-fn remove_copy(r: &mut Routing, node: &str) {
+pub(crate) fn remove_copy(r: &mut Routing, node: &str) {
     r.alloc.remove(node);
     r.started.retain(|x| x != node);
     r.replicas.retain(|x| x != node);
@@ -1132,6 +1135,9 @@ impl StateMachine for Sm {
         self.bump(v);
         r
     }
+    fn without(&self) -> Vec<String> {
+        crate::voting::without(&self.get())
+    }
     fn snapshot(&self) -> Arc<dyn crate::raft::Frozen> {
         self.get()
     }
@@ -1143,9 +1149,16 @@ impl StateMachine for Sm {
 
 // ------------------------------------------------------------------ placement (leader only)
 
-/// The started copy of a shard whose node has the most copies; of several a replica rather than the primary.
-fn most_loaded(r: &Routing, load: &HashMap<String, usize>) -> Option<String> {
-    let copies = r.copies().into_iter().filter(|c| r.is_started(c));
+/// Whether a node can have the shards of a closed index.
+pub(crate) fn closes(s: Option<&CState>, node: &str) -> bool {
+    s.is_none_or(|s| s.nodes.get(node).is_some_and(|n| n.form >= CLOSING))
+}
+
+/// The started copy of a shard whose node has the most copies; of several a replica rather than the primary. Not one that
+/// a request has put where it is.
+fn most_loaded(r: &Routing, load: &HashMap<String, usize>, asked: &Placed) -> Option<String> {
+    let free = |c: &String| r.is_started(c) && !asked.stays(c) && !asked.moves.iter().any(|m| m.0 == *c);
+    let copies = r.copies().into_iter().filter(free);
     copies.max_by_key(|c| {
         let replica = r.primary.as_deref() != Some(c.as_str());
         (load.get(c).copied().unwrap_or(0), replica, c.clone())
@@ -1202,10 +1215,17 @@ pub fn allocate(s: &CState) -> Vec<(String, String, u32, Routing, Routing)> {
     let mut goes: HashMap<(&str, usize), String> = HashMap::new();
     for (name, im) in &s.indices {
         for (sh, r) in im.routing.iter().enumerate() {
-            if r.copies().len() <= im.replicas as usize + 1 || r.copies().iter().any(|c| !load.contains_key(c)) {
+            let asked = Placed::of(s, &im.uuid, sh, r, data_nodes.iter().map(|n| n.0));
+            for (from, _) in &asked.moves {
+                if let Some(n) = load.get_mut(from) {
+                    *n = n.saturating_sub(1);
+                }
+            }
+            let most = im.replicas as usize + 1 + asked.moves.len();
+            if r.copies().len() <= most || r.copies().iter().any(|c| !load.contains_key(c)) {
                 continue;
             }
-            if let Some(c) = most_loaded(r, &load) {
+            if let Some(c) = most_loaded(r, &load, &asked) {
                 if let Some(n) = load.get_mut(&c) {
                     *n = n.saturating_sub(1);
                 }
@@ -1270,11 +1290,28 @@ pub fn allocate(s: &CState) -> Vec<(String, String, u32, Routing, Routing)> {
                     r.term += 1;
                 }
             }
-            // moving off nodes being drained: first the new copy, then removal of the old one
+            // the moves that were asked for: first the new copy, then removal of the old one
+            let asked = Placed::of(s, &im.uuid, sh, &r, data_nodes.iter().map(|n| n.0));
+            let mut moving = 0;
+            for (from, to) in &asked.moves {
+                if !r.is_started(to) {
+                    moving += usize::from(!draining(from));
+                    continue;
+                }
+                if r.primary.as_deref() == Some(from.as_str()) {
+                    // (it has every operation, as all that have started)
+                    r.replicas.retain(|x| x != to);
+                    r.primary = Some(to.clone());
+                    r.term += 1;
+                }
+                r.replicas.retain(|x| x != from);
+                r.started.retain(|x| x != from);
+            }
+            // moving off nodes being drained: the same
             let leaving: Vec<String> = r.copies().into_iter().filter(|c| draining(c)).collect();
             let healthy_started = |r: &Routing| r.copies().iter().filter(|c| r.is_started(c) && !draining(c)).count();
             let want = im.replicas as usize + 1;
-            let target = want + leaving.len();
+            let target = want + moving + leaving.len();
             while r.copies().len() < target.min(data_nodes.len() + leaving.len()) {
                 match pick(&r, &load) {
                     Some(n) => {
@@ -1305,7 +1342,7 @@ pub fn allocate(s: &CState) -> Vec<(String, String, u32, Routing, Routing)> {
             // extra replicas (number_of_replicas was reduced)
             // one extra copy may be in flight (rebalancing): it is trimmed by the victim rule once it has started,
             // removing it here before it starts made the allocator re-add it forever
-            while r.replicas.len() > im.replicas as usize + 1 && leaving.is_empty() {
+            while r.replicas.len() > want + moving && leaving.is_empty() {
                 let drop = r
                     .replicas
                     .iter()
@@ -1324,7 +1361,7 @@ pub fn allocate(s: &CState) -> Vec<(String, String, u32, Routing, Routing)> {
                     .filter(|(k, _)| !on.contains(k) && data_nodes.iter().any(|(id, _)| id == k))
                     .min_by_key(|(k, v)| (**v, (*k).clone()))
                     .map(|(k, v)| (k.clone(), *v));
-                let from = most_loaded(&r, &load);
+                let from = most_loaded(&r, &load, &asked);
                 if let (Some((minn, minl)), Some(maxn)) = (least, from) {
                     let zones_ok =
                         !on.iter().filter(|c| **c != maxn).any(|c| zone(c) == zone(&minn)) || data_nodes.len() <= want;
@@ -1340,7 +1377,8 @@ pub fn allocate(s: &CState) -> Vec<(String, String, u32, Routing, Routing)> {
             // after the moved copy starts, remove the extra one from the most loaded node
             if r.copies().len() > want && leaving.is_empty() && r.copies().iter().all(|c| r.is_started(c)) {
                 let chosen = goes.get(&(name.as_str(), sh)).filter(|c| r.has(c)).cloned();
-                if let Some(v) = chosen.or_else(|| most_loaded(&r, &load)) {
+                let other = || most_loaded(&r, &load, &asked).or_else(|| most_loaded(&r, &load, &Placed::default()));
+                if let Some(v) = chosen.or_else(other) {
                     if r.primary.as_deref() == Some(v.as_str()) {
                         // the role goes to the copy whose node has the fewest primaries; it has every operation, as all
                         // that have started
@@ -2647,6 +2685,7 @@ impl Node {
                 rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Info, "a node that coordinated only is gone for long: it is removed"; node = id);
                 let _ = self.propose(json!({"op": "node_remove", "name": id}));
             }
+            self.change_voters(&s);
             let changes = allocate(&s);
             for (name, _, shard, old, routing) in &changes {
                 rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Info, "routing change";
@@ -2663,6 +2702,26 @@ impl Node {
                 }
             }
         }
+    }
+
+    /// Has the masters that are excluded vote no more, and the others again, one at a time.
+    fn change_voters(&self, s: &CState) {
+        let Some(r) = &self.raft else { return };
+        let excluded = crate::voting::excluded(s, &self.conf.masters);
+        if excluded.is_empty() && r.without().is_none_or(|w| w.is_empty()) || !self.masters_voted(s) {
+            return;
+        }
+        if let Some(without) = r.next_config(&excluded) {
+            rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Info, "the masters that vote change"; without = format!("{without:?}").as_str());
+            let _ = self.propose(crate::raft::Config::new(&without));
+        }
+    }
+
+    /// Whether all masters know that some of them may not vote. One that is away is of the version it had when it joined
+    /// last.
+    pub(crate) fn masters_voted(&self, s: &CState) -> bool {
+        let known = |m: &(String, String)| s.nodes.get(&m.0).is_some_and(|n| n.form >= STATE_FORM);
+        self.conf.masters.iter().all(known) || self.masters_know(STATE_FORM)
     }
 
     fn refresh_loop(self: Arc<Self>) {
@@ -4134,14 +4193,14 @@ const WIRE: u64 = 2;
 /// leave an alias one index to write to, and values of `constant_keyword` that come from a document (1.6). 6: semantic
 /// fields with sparse vectors, endpoints of other inference services than `openai`, a limit on the number of views,
 /// tokens of service accounts and role mappings, changes of data streams together with their indices and aliases, and
-/// settings and mappings of their own (1.7).
+/// settings and mappings of their own, `reroute`, and masters that do not vote (1.7).
 const STATE_FORM: u64 = 6;
 
 /// The form from which on a node knows what a closed index is.
 const CLOSING: u64 = 4;
 
 /// Whether the index is closed.
-fn is_closed(im: &IndexMeta) -> bool {
+pub(crate) fn is_closed(im: &IndexMeta) -> bool {
     setting_of(im, crate::mapping::CLOSED) == Some(J::Bool(true))
 }
 
@@ -5776,7 +5835,11 @@ fn state_by_metric(n: &Node, req: &Request, metrics: &str, expr: Option<&str>) -
     let all = crate::admin::StateOf {
         version: s.version,
         master: leader_of(n),
-        masters: n.conf.masters.iter().map(|m| m.0.clone()).collect(),
+        masters: {
+            let without = crate::voting::without(&s);
+            let all = n.conf.masters.iter().map(|m| m.0.clone());
+            all.filter(|m| !without.contains(m)).collect()
+        },
         nodes: s
             .nodes
             .iter()
@@ -5792,7 +5855,7 @@ fn shown_state(s: &CState) -> J {
     let mut v = serde_json::to_value(s).unwrap_or(J::Null);
     // (what is not listed may hold a secret: users with the hashes of their passwords, roles, API keys, the keys of
     // inference services)
-    const SHOWN: [&str; 14] = [
+    const SHOWN: [&str; 15] = [
         "cluster_settings",
         "data_streams",
         "enrich_policies",
@@ -5807,6 +5870,7 @@ fn shown_state(s: &CState) -> J {
         "slm_policies",
         "slm_state",
         "slm_status",
+        "voting_config",
     ];
     if let Some(m) = v["meta"].as_object_mut() {
         m.retain(|section, _| SHOWN.contains(&section.as_str()));
@@ -11293,6 +11357,122 @@ mod tests {
         assert!(serde_json::to_string(&s.indices["x"].mapping)
             .unwrap()
             .contains("\"b\""));
+    }
+
+    /// Lets every copy start and the leader decide until nothing changes.
+    fn settle(s: &mut CState) {
+        for _ in 0..50 {
+            let out = allocate(s);
+            let mut done = out.is_empty();
+            for c in routing_commands(out, false).into_iter().flatten() {
+                assert_eq!(apply_cmd(s, &c), J::Bool(true));
+            }
+            for (name, im) in s.indices.clone() {
+                for n in im.routing[0].copies() {
+                    let alloc = im.routing[0].alloc[&n];
+                    let c = json!({"op": "shard_started", "name": name, "uuid": im.uuid, "shard": 0, "node": n, "alloc": alloc});
+                    done &= im.routing[0].is_started(&n);
+                    apply_cmd(s, &c);
+                }
+            }
+            if done {
+                return;
+            }
+        }
+        panic!("it never ends: {:?}", s.indices["x"].routing);
+    }
+
+    /// As `_cluster/reroute` has the copy on `from` move to `to`.
+    fn move_to(s: &CState, from: &str, to: &str) -> J {
+        let (was, new) = (&s.indices["x"].routing[0], (s.version + 1) << 20);
+        let mut r = was.clone();
+        r.replicas.push(to.into());
+        r.alloc.insert(to.into(), new);
+        let nodes: Vec<&String> = s.nodes.keys().collect();
+        let copy = json!({"node": to, "alloc": new, "from": from, "from_alloc": was.alloc[from]});
+        json!({"op": "reroute", "shards": [{"name": "x", "uuid": "u", "shard": 0, "expect": was, "routing": r}],
+            "notes": {"u/0": {"nodes": nodes, "copies": [copy]}}})
+    }
+
+    /// A copy that a request moves goes only when the new one has started, the role goes with it, and the balancer leaves it
+    /// there until a node comes that was not there.
+    #[test]
+    fn a_copy_moves_as_it_was_asked_and_stays() {
+        let mut s = state_with_shard();
+        settle(&mut s);
+        let r = s.indices["x"].routing[0].clone();
+        let (p, rep) = (r.primary.clone().unwrap(), r.replicas[0].clone());
+        let free = ["a", "b", "c"].into_iter().find(|n| *n != p && *n != rep).unwrap();
+        let c = move_to(&s, &p, free);
+        assert_eq!(apply_cmd(&mut s, &c), J::Bool(true));
+        assert_eq!(
+            apply_cmd(&mut s, &c),
+            J::Bool(false),
+            "the routing is another one by now"
+        );
+        // (on the way, nothing else is decided for it)
+        assert!(allocate(&s).is_empty(), "{:?}", allocate(&s));
+        settle(&mut s);
+        let now = s.indices["x"].routing[0].clone();
+        assert_eq!(
+            (now.primary.as_deref(), &now.replicas),
+            (Some(free), &vec![rep.clone()])
+        );
+        assert_eq!(now.term, r.term + 1);
+        // other shards fill the node: the copy stays
+        for k in 0..4 {
+            let mut im = IndexMeta::clone(&s.indices["x"]);
+            im.uuid = format!("u{k}");
+            im.replicas = 0;
+            im.routing[0] = Routing {
+                primary: Some(free.into()),
+                started: vec![free.into()],
+                term: 1,
+                alloc: [(free.to_string(), 1)].into(),
+                ..Default::default()
+            };
+            s.indices.insert(format!("y{k}"), Arc::new(im));
+        }
+        let most = |s: &CState| s.indices["x"].routing[0].has(free);
+        settle(&mut s);
+        assert!(most(&s));
+        // a node that is new takes its share of all
+        let mut info = s.nodes["a"].clone();
+        info.zone = "z4".into();
+        s.nodes.insert("d".into(), info);
+        let asked = |s: &CState| Placed::of(s, "u", 0, &s.indices["x"].routing[0], s.nodes.keys());
+        assert!(asked(&s).stay.is_empty());
+        s.nodes.remove("d");
+        assert_eq!(asked(&s).stay, [free]);
+        // one that is emptied keeps nothing
+        s.nodes.get_mut(free).unwrap().draining = true;
+        settle(&mut s);
+        assert!(!most(&s));
+    }
+
+    /// A move ends with the copy it makes, or with the one it is of: what is left is a shard as any other.
+    #[test]
+    fn a_move_that_is_broken_off_leaves_what_there_was() {
+        let mut s = state_with_shard();
+        settle(&mut s);
+        let r = s.indices["x"].routing[0].clone();
+        let (p, rep) = (r.primary.clone().unwrap(), r.replicas[0].clone());
+        let free = ["a", "b", "c"].into_iter().find(|n| *n != p && *n != rep).unwrap();
+        let c = move_to(&s, &p, free);
+        for gone in [free, p.as_str()] {
+            let mut s = s.clone();
+            apply_cmd(&mut s, &c);
+            s.nodes.get_mut(gone).unwrap().alive = false;
+            settle(&mut s);
+            let now = &s.indices["x"].routing[0];
+            assert!(now.copies().len() == 2 && !now.has(gone), "{gone}: {now:?}");
+        }
+        // (of the copies that are gone nothing is kept, by the next request at the latest)
+        apply_cmd(&mut s, &c);
+        assert_eq!(s.meta[crate::reroute::NOTES].len(), 1);
+        remove_index(&mut s, "x");
+        apply_cmd(&mut s, &json!({"op": "reroute", "shards": [], "notes": {}}));
+        assert!(!s.meta.contains_key(crate::reroute::NOTES));
     }
 
     #[test]

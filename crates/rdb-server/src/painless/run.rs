@@ -66,6 +66,7 @@ fn made_of(src: &str, context: &'static Context, free: bool) -> Result<Program, 
             src.len()
         ))));
     }
+    crate::script::COMPILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let bad = |f: Box<fault::Fault>| Box::new(f.error(src));
     let script = parse(src, free).map_err(bad)?;
     let mut reads = DocReads::default();

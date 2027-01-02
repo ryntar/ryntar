@@ -1940,12 +1940,17 @@ fn too_many_connections() -> Response {
     Response::json(429, error_body(429, "es_rejected_execution_exception", why))
 }
 
+/// The connections that are open, and those that were since the start, for the statistics of the node.
+pub(crate) static CONNECTIONS: (AtomicUsize, AtomicUsize) = (AtomicUsize::new(0), AtomicUsize::new(0));
+
 /// One of `max_connections` slots, held for the lifetime of a connection thread.
 struct ConnSlot(Arc<Gate>);
 
 impl ConnSlot {
     fn take(gate: &Arc<Gate>) -> Self {
         gate.conns.fetch_add(1, Ordering::Relaxed);
+        CONNECTIONS.0.fetch_add(1, Ordering::Relaxed);
+        CONNECTIONS.1.fetch_add(1, Ordering::Relaxed);
         ConnSlot(gate.clone())
     }
 }
@@ -1953,6 +1958,7 @@ impl ConnSlot {
 impl Drop for ConnSlot {
     fn drop(&mut self) {
         self.0.conns.fetch_sub(1, Ordering::Relaxed);
+        CONNECTIONS.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 

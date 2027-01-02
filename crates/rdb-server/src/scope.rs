@@ -176,7 +176,10 @@ pub(crate) fn place(method: &str, parts: &[&str]) -> Option<Place> {
         // ---- the cluster
         ["_cluster", "health", ..] => Cluster(Role::Monitor),
         ["_cluster", "state", ..] => cluster,
-        ["_cluster", "settings" | "stats" | "pending_tasks" | "allocation", ..] => monitor,
+        ["_cluster", "settings" | "stats" | "pending_tasks" | "allocation" | "reroute" | "voting_config_exclusions", ..] => {
+            monitor
+        }
+        ["_info", _] => monitor,
         ["_health_report"] | ["_health_report", _] => monitor,
         ["_nodes", ..] | ["_license"] | ["_xpack"] | ["_dashboard", ..] => monitor,
         ["_tasks", .., "_cancel"] => cluster,
@@ -436,6 +439,12 @@ fn action(method: &str, parts: &[&str]) -> (&'static str, &'static str) {
                 "cluster:monitor/stats",
                 "cross_cluster_search,monitor_stats,monitor,manage,all",
             ),
+            "_cluster" if parts.get(1) == Some(&"reroute") => ("cluster:admin/reroute", MANAGE),
+            "_cluster" if parts.get(1) == Some(&"voting_config_exclusions") => match method {
+                "DELETE" => ("cluster:admin/voting_config/clear_exclusions", MANAGE),
+                _ => ("cluster:admin/voting_config/add_exclusions", MANAGE),
+            },
+            "_info" => ("cluster:monitor/nodes/stats", MONITOR),
             "_cluster" if get => ("cluster:monitor/settings", MONITOR),
             "_health_report" => ("cluster:monitor/health_api", MONITOR),
             "_nodes" => ("cluster:monitor/nodes/info", MONITOR),

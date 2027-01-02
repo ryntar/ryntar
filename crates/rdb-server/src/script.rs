@@ -852,8 +852,12 @@ pub fn compile(src: &str) -> EsResult<Program> {
     compile_lang(src, false)
 }
 
+/// Scripts compiled since the start, for the statistics of the node.
+pub(crate) static COMPILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Compiles a painless script, or one in the `expression` language.
 pub fn compile_lang(src: &str, expression: bool) -> EsResult<Program> {
+    COMPILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let e = expression_of(src, expression, Marks::None)?;
     let mut out = Program {
         e: if expression { numeric(e) } else { e },

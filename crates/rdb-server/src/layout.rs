@@ -11,6 +11,7 @@ use crate::cat::{size, Cell};
 use crate::error::{EsError, EsResult};
 use crate::http::{Request, Response};
 
+#[derive(Clone)]
 pub(crate) struct Member {
     pub(crate) id: String,
     pub(crate) name: String,
@@ -728,6 +729,12 @@ pub(crate) fn tell(srv: &Server, what: Ask) -> J {
     }
 }
 
+/// What all nodes tell of themselves; one that does not answer is left out.
+pub(crate) fn stats_of_all(srv: &Server) -> Vec<J> {
+    let all = members(srv);
+    ask(srv, &all, Ask::Stats).into_iter().flatten().collect()
+}
+
 /// Asks these nodes, all at once.
 pub(crate) fn ask<'a>(srv: &Server, nodes: impl IntoIterator<Item = &'a Member>, what: Ask) -> Vec<EsResult<J>> {
     let Some(n) = srv.node.get() else {
@@ -760,7 +767,7 @@ pub(crate) fn ask<'a>(srv: &Server, nodes: impl IntoIterator<Item = &'a Member>,
 
 /// The nodes a list of names stands for: `_all`, `_local`, `_master`, `role:true`, `role:false`, identifiers, and patterns
 /// of names, addresses and `attribute:value`.
-fn pick<'a>(srv: &Server, all: &'a [Member], expr: Option<&str>) -> Vec<&'a Member> {
+pub(crate) fn pick<'a>(srv: &Server, all: &'a [Member], expr: Option<&str>) -> Vec<&'a Member> {
     let Some(expr) = expr else { return all.iter().collect() };
     let mut master = None;
     // (`None`: no role of that name)

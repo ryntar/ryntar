@@ -94,6 +94,7 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 | `_cluster/settings` (persistent / transient, `flat_settings`, `include_defaults`, `null` resets), `_cluster/state[/{metrics}[/{index}]]`, `_cluster/stats`, `_cluster/pending_tasks`, `_cluster/allocation/explain`, `_nodes`, `_nodes/stats`, `_license`, `_xpack` | yes; `search.max_buckets`, `search.default_search_timeout`, `indices.lifecycle.poll_interval` and `xpack.applications.rules.max_rules_per_ruleset` act; those of recovery, `logger.*`, `cluster.info.*` and `xpack.monitoring.collection.*` are stored and change nothing; any other is 400. Those of allocation (`cluster.routing.*`) are stored on a single node, which has nothing to place; in a cluster a value that would hold shards back or move them (`allocation.enable: none`, `allocation.exclude._name`) is refused, since shards are placed by rules of this server: a node that is stopped hands its shards over first |
 | `_cluster/health` (`wait_for_status`, per index) | yes; in cluster mode `_cluster/state` prints the cluster's own routing state. `_cat/*`, `_nodes` (by names, roles, `_local`, `_master`; with the metrics asked for), `_recovery`, `_search_shards` and `_cluster/allocation/explain` describe every node and copy, whichever node is asked |
 | `/{index}/_disk_usage` (`run_expensive_tasks`, `flush`), `/{index}/_field_usage_stats` (`fields`), `_shard_stores` and `/{index}/_shard_stores` (`status`) | yes; see "What shards take, and what is read of them" |
+| `_cluster/reroute` (`move`, `cancel`, `allocate_replica`; `dry_run`, `explain`, `retry_failed`, `metric`), `_cluster/voting_config_exclusions`, `_info/{target}` | yes; see "Moving shards and masters" |
 | snapshots: `_snapshot/{repo}` (`fs` under `path.repo`, `gcs`, `s3`), `_verify`, `_cleanup`, `_analyze`, `_verify_integrity`, create / list / `_status` / delete / `_clone` / `_restore` | yes, on a single node and in cluster mode; see "Snapshots" |
 | `_search` GET/POST, `_count`, `_msearch` | yes |
 | `_rank_eval` (`precision`, `recall`, `mean_reciprocal_rank`, `dcg`, `expected_reciprocal_rank`; `templates`, `metric_details`, `unrated_docs`, `failures`) | yes; a `template_id` that is not among `templates` is an error of the request (Elasticsearch: a null pointer, status 500) |
@@ -1129,6 +1130,36 @@ but for two requests; of the kinds of reads, these differ:
 `GET /_shard_stores` and `/{index}/_shard_stores` list the nodes with a copy; a copy on a node that is away is not
 listed, as in Elasticsearch, and there is no `store_exception`; a node has no `min_index_version` and
 `max_index_version`.
+
+## Moving shards and masters
+
+`POST /_cluster/reroute` takes `move`, `cancel` and `allocate_replica`, in a cluster; on a single node each of them is
+answered as Elasticsearch with one node does, as there is nowhere to move a shard to. A move makes a new copy first. The old
+one goes, and gives its role to the new one, once that has every write. A copy that was moved or allocated stays there: the
+balancer moves others, until a data node joins that was not there. Differences:
+
+- `cancel` of a primary (`allow_primary`) is refused unless another copy has started that takes its place. Elasticsearch
+  would recover the shard from the same disk.
+- `allocate_stale_primary` and `allocate_empty_primary` answer as Elasticsearch while the primary is assigned, and are
+  refused when it is not: a shard without copies is opened from the store by any data node, without a command, and what
+  these two accept to lose is not lost.
+- `decisions` lists the rules Ryntar has (`replica_after_primary_active`, `enable`, `node_version`, `node_shutdown`,
+  `same_shard`), not the other twenty of Elasticsearch. Zones are kept apart by the balancer, not by a command.
+- `retry_failed` has nothing to do: a copy that could not be made is tried again all the time.
+- A copy that is being moved is shown as a replica that initializes; `relocating_shards` stays 0.
+- The body may have 10,000 commands at most.
+
+`POST` and `DELETE /_cluster/voting_config_exclusions` take masters out of the vote, so that they can be stopped for good.
+The masters of a cluster are those of `--masters`; an excluded one keeps the state and may be asked, but it neither votes nor
+leads. The vote is taken from one after another, and only while most of those that stay answer: a request that would leave
+no majority changes nothing and ends with `timeout_exception`, as in Elasticsearch. After `DELETE` a master votes again as
+soon as it answers and has the whole log. On a single node the list is kept, and its only node cannot be excluded.
+
+Commands that change something, and exclusions, are refused (400) while a master of version 1.6 or older belongs to the cluster.
+
+`GET /_info/{http,ingest,thread_pool,script,_all}` adds up the numbers of all nodes: open connections and those since the
+start, documents that went through pipelines (without `processors` and the sizes in bytes of each), compiled scripts. `clients`,
+`compilations_history` and the thread pools other than `search` are not kept, and are empty or 0.
 
 ## Not served
 

@@ -19,6 +19,10 @@ pub trait StateMachine: Send + Sync {
     fn admit(&self, _cmd: &RawValue) -> EsResult<()> {
         Ok(())
     }
+    /// The masters that do not vote, as the last [`Config`] that was applied says.
+    fn without(&self) -> Vec<String> {
+        Vec::new()
+    }
     /// The state as it is now.
     fn snapshot(&self) -> Arc<dyn Frozen>;
     /// Reads a state. What is given back puts it in the place of the one there is: one that cannot be read changes
@@ -76,6 +80,45 @@ impl Entry {
 
     fn is_noop(&self) -> bool {
         self.cmd.get().len() < 32 && self.cmd.get().contains("\"noop\"")
+    }
+}
+
+/// The command that says which of the masters do not vote (`POST /_cluster/voting_config_exclusions`), all of them each
+/// time. It counts as soon as it is in the log, decided or not (Raft §6), so it is known by how its text begins. Each one
+/// has one voter more or less than the one before: any two majorities of the two have a master in common.
+#[derive(Serialize)]
+pub struct Config<'a> {
+    section: &'static str,
+    name: &'static str,
+    op: &'static str,
+    body: &'a [String],
+}
+
+impl Config<'_> {
+    pub const SECTION: &'static str = "voting_config";
+    pub const NAME: &'static str = "without";
+    const BEGINS: &'static str = r#"{"section":"voting_config","name":"without","#;
+
+    pub fn new(without: &[String]) -> Config<'_> {
+        Config {
+            section: Self::SECTION,
+            name: Self::NAME,
+            op: "meta_put",
+            body: without,
+        }
+    }
+
+    /// Those that do not vote, if the command is one of these.
+    fn read(cmd: &RawValue) -> Option<Vec<String>> {
+        #[derive(Deserialize)]
+        struct Body {
+            body: Vec<String>,
+        }
+        let text = cmd.get();
+        text.starts_with(Self::BEGINS)
+            .then(|| crate::jsonin::from_str::<Body>(text).ok())
+            .flatten()
+            .map(|b| b.body)
     }
 }
 
@@ -306,6 +349,10 @@ struct Inner {
     /// the entries (index, term) whose apply result a local `propose` call is waiting for
     waiting: HashMap<u64, u64>,
     results: HashMap<u64, J>,
+    /// the masters that do not vote, by the last [`Config`] in the log, decided or not; without one by the state
+    without: Vec<String>,
+    /// where that one is in the log
+    config_at: u64,
     /// the last entries that the snapshot has: their indices end with its own
     kept: std::collections::VecDeque<Entry>,
 }
@@ -371,6 +418,26 @@ impl Inner {
             let Some(e) = self.kept.pop_front() else { break };
             bytes -= e.cmd.get().len();
         }
+    }
+    fn votes(&self, id: &str) -> bool {
+        !self.without.iter().any(|x| x == id)
+    }
+    /// The entries of the log from `from` on are new.
+    fn note_configs(&mut self, from: u64) {
+        let skip = from.saturating_sub(self.p.snap_index + 1) as usize;
+        let first = self.p.snap_index + 1 + skip as u64;
+        let new = self.p.log.iter().skip(skip).enumerate();
+        let last = new
+            .rev()
+            .find_map(|(k, e)| Some((first + k as u64, Config::read(&e.cmd)?)));
+        if let Some((at, without)) = last {
+            (self.config_at, self.without) = (at, without);
+        }
+    }
+    /// Entries of the log are gone, or others have come into their place.
+    fn read_configs(&mut self, sm: &dyn StateMachine) {
+        (self.config_at, self.without) = (0, sm.without());
+        self.note_configs(0);
     }
     /// Position of log index `i` (> snap_index) in `p.log`.
     fn pos(&self, i: u64) -> usize {
@@ -587,14 +654,17 @@ impl Raft {
                 .map_err(|e| fail(format!("its snapshot cannot be read: {}", e.reason)))?();
         }
         let applied = p.snap_index;
+        let without = sm.without();
         let agent = crate::tls::peer_agent(ureq::AgentBuilder::new())
             .timeout_connect(Duration::from_millis(500))
             .timeout(Duration::from_secs(3))
             .build();
-        Ok(Raft {
+        let r = Raft {
             id,
             peers,
             inner: Mutex::new(Inner {
+                without,
+                config_at: 0,
                 saved: p.log.len(),
                 p,
                 dirty: false,
@@ -627,7 +697,9 @@ impl Raft {
             journals: std::sync::atomic::AtomicU64::new(number),
             #[cfg(test)]
             fail_persist: AtomicBool::new(false),
-        })
+        };
+        r.lock().note_configs(0);
+        Ok(r)
     }
 
     fn lock(&self) -> rdb_common::sync::MutexGuard<'_, Inner> {
@@ -803,14 +875,56 @@ impl Raft {
         let _ = self.persist(i);
     }
 
-    fn quorum(&self) -> usize {
-        self.peers.len() / 2 + 1
+    /// The masters that vote, this one among them or not.
+    fn voters<'a>(&'a self, i: &'a Inner) -> impl Iterator<Item = &'a str> {
+        self.peers.iter().map(|p| p.0.as_str()).filter(|id| i.votes(id))
+    }
+
+    fn quorum(&self, i: &Inner) -> usize {
+        self.voters(i).count() / 2 + 1
+    }
+
+    /// The masters that do not vote, if that is decided.
+    pub fn without(&self) -> Option<Vec<String>> {
+        let i = self.lock();
+        (i.config_at <= i.commit).then(|| i.without.clone())
+    }
+
+    /// What to change next so that the masters `excluded` do not vote and all others do: the whole of a [`Config`], with one
+    /// voter more or less than there is. `None`: nothing, or nothing that can be done now. A voter goes only when most of
+    /// those that stay answer, and one comes only when it answers and has the log: the cluster goes on without a break.
+    pub fn next_config(&self, excluded: &HashSet<&str>) -> Option<Vec<String>> {
+        let i = self.lock();
+        if !self.decides(&i) || i.config_at > i.commit {
+            return None;
+        }
+        let answers = |id: &str| id == self.id || i.heard.get(id).is_some_and(|t| t.elapsed() < LEADERLESS);
+        let most = |ids: &[&str]| ids.iter().filter(|id| answers(id)).count() > ids.len() / 2;
+        let changed = |without: Vec<&str>| Some(without.into_iter().map(String::from).collect());
+        let now: Vec<&str> = i.without.iter().map(String::as_str).collect();
+        // (one that is back first: with it there are more that can go)
+        let has_log = |id: &str| i.matched.get(id).is_some_and(|m| *m >= i.commit);
+        let back = now
+            .iter()
+            .find(|id| !excluded.contains(*id) && answers(id) && has_log(id));
+        if let Some(back) = back {
+            return changed(now.iter().filter(|id| *id != back).copied().collect());
+        }
+        let all: Vec<&str> = self.voters(&i).collect();
+        let (mut go, stay): (Vec<&str>, Vec<&str>) = all.iter().copied().partition(|id| excluded.contains(id));
+        if go.is_empty() || !most(&stay) {
+            return None;
+        }
+        // (those that are away first, this one last: it leads until then)
+        go.sort_by_key(|id| (*id == self.id, answers(id)));
+        let rest: Vec<&str> = all.iter().filter(|id| **id != go[0]).copied().collect();
+        most(&rest).then(|| changed([&now[..], &go[..1]].concat()))?
     }
 
     pub fn status(&self) -> J {
         let i = self.lock();
         json!({"id": self.id, "role": i.role, "term": i.p.term, "leader": i.leader, "commit": i.commit, "applied": i.applied,
-               "last_index": i.last_index(), "voters": self.peers.iter().map(|p| p.0.clone()).collect::<Vec<_>>()})
+               "last_index": i.last_index(), "voters": self.voters(&i).collect::<Vec<_>>()})
     }
 
     pub fn leader(&self) -> Option<(String, String)> {
@@ -835,7 +949,7 @@ impl Raft {
     /// Whether this node leads `i` for sure, and knows all that was decided before: with the first entry of its own term it
     /// has applied what the leaders before it committed. Until then the state is an older one.
     fn decides(&self, i: &Inner) -> bool {
-        i.role == Role::Leader && self.answered(i) >= self.quorum() && i.term_at(i.applied) == Some(i.p.term)
+        i.role == Role::Leader && self.answered(i) >= self.quorum(i) && i.term_at(i.applied) == Some(i.p.term)
     }
 
     /// Whether it is the leader for sure: a majority answered what it asked within the last [`LEADERLESS`]. One whose
@@ -868,8 +982,10 @@ impl Raft {
         term.map(Led::of)
     }
 
+    /// How many of the voters have answered lately, this node with them.
     fn answered(&self, i: &Inner) -> usize {
-        1 + i.heard.values().filter(|t| t.elapsed() < LEADERLESS).count()
+        let lately = |id: &str| id == self.id || i.heard.get(id).is_some_and(|t| t.elapsed() < LEADERLESS);
+        self.voters(i).filter(|id| lately(id)).count()
     }
 
     // ------------------------------------------------------------ main loop
@@ -903,7 +1019,12 @@ impl Raft {
         waits: impl Fn(&Inner) -> bool,
     ) -> bool {
         let (tx, votes) = rdb_common::sync::mpsc::channel();
-        for (_, addr) in self.peers.iter().filter(|p| p.0 != self.id) {
+        let (asked, own) = {
+            let i = self.lock();
+            let asked = self.peers.iter().filter(|p| p.0 != self.id && i.votes(&p.0));
+            (asked.collect::<Vec<_>>(), i.votes(&self.id))
+        };
+        for (_, addr) in asked {
             let (me, addr, req, tx) = (self.clone(), addr.clone(), req.clone(), tx.clone());
             let ask = move || {
                 let answer = match me.rpc_or_status(&addr, what, &req) {
@@ -929,7 +1050,7 @@ impl Raft {
         drop(tx);
         // (a majority decides: a voter that hangs is not waited for)
         let end = self.lock().deadline;
-        let mut n = 1;
+        let mut n = usize::from(own);
         while n < need && Instant::now() < end {
             match votes.recv_timeout(Duration::from_millis(50)) {
                 Ok(granted) => n += usize::from(granted),
@@ -948,17 +1069,27 @@ impl Raft {
     /// A node without any state begins a cluster only when all voters say that there is none yet: masters that were added
     /// to one, or lost their disks, could be a majority by themselves and begin a second one beside the first.
     fn stand(self: &Arc<Self>) {
-        let (term, req, need) = {
+        let (term, req, need, li) = {
             let mut i = self.lock();
             if i.role == Role::Leader || Instant::now() <= i.deadline {
                 return;
             }
             i.leader = None;
             i.deadline = Instant::now() + election_timeout();
+            // (one that is known not to vote leaves it to the others. Until that is decided, it may be the only one that
+            // has the log: then the others need it)
+            if !i.votes(&self.id) && i.config_at <= i.commit {
+                return;
+            }
             let li = i.last_index();
             let lt = i.term_at(li).unwrap_or(0);
             let req = json!({"term": i.p.term + 1, "candidate": self.id, "last_index": li, "last_term": lt});
-            (i.p.term, req, if li == 0 { self.peers.len() } else { self.quorum() })
+            (
+                i.p.term,
+                req,
+                if li == 0 { self.peers.len() } else { self.quorum(&i) },
+                li,
+            )
         };
         let waits = move |i: &Inner| i.leader.is_none() && i.p.term == term;
         // (a master of version 1.3.2 or older knows only the vote itself: it is asked for that, as before)
@@ -968,7 +1099,8 @@ impl Raft {
         }
         // (now and then: it is asked every second or two)
         static VAIN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        if need > self.quorum()
+        if need == self.peers.len()
+            && li == 0
             && waits(&self.lock())
             && VAIN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 30 == 10
         {
@@ -977,7 +1109,7 @@ impl Raft {
     }
 
     fn campaign(self: &Arc<Self>) {
-        let (term, li, lt) = {
+        let (term, li, lt, need) = {
             let mut i = self.lock();
             let t = i.p.term + 1;
             i.enter_term(t);
@@ -989,13 +1121,13 @@ impl Raft {
             }
             i.role = Role::Candidate;
             let li = i.last_index();
-            (i.p.term, li, i.term_at(li).unwrap_or(0))
+            (i.p.term, li, i.term_at(li).unwrap_or(0), self.quorum(&i))
         };
         let req = json!({"term": term, "candidate": self.id, "last_index": li, "last_term": lt});
         let grants = move |i: &mut Inner, r: Option<&J>| {
             r.is_some_and(|r| r["granted"] == true) && i.role == Role::Candidate && i.p.term == term
         };
-        let won = self.ask("vote", req, self.quorum(), grants, |i| i.role == Role::Candidate);
+        let won = self.ask("vote", req, need, grants, |i| i.role == Role::Candidate);
         let mut i = self.lock();
         if won && i.role == Role::Candidate && i.p.term == term {
             // an empty entry of the current term: commits entries of previous terms (Raft §5.4.2)
@@ -1086,7 +1218,7 @@ impl Raft {
         if i.role != Role::Leader {
             return;
         }
-        if self.answered(&i) < self.quorum() {
+        if self.answered(&i) < self.quorum(&i) {
             rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Warn, "raft: the majority does not answer, no longer the leader"; term = i.p.term);
             i.role = Role::Follower;
             i.leader = None;
@@ -1219,9 +1351,9 @@ impl Raft {
         if i.role != Role::Leader {
             return;
         }
-        let mut ms: Vec<u64> = self.peers.iter().map(|p| *i.matched.get(&p.0).unwrap_or(&0)).collect();
+        let mut ms: Vec<u64> = self.voters(&i).map(|id| *i.matched.get(id).unwrap_or(&0)).collect();
         ms.sort_unstable_by(|a, b| b.cmp(a));
-        let Some(&n) = ms.get(self.quorum() - 1) else { return };
+        let Some(&n) = ms.get(self.quorum(&i) - 1) else { return };
         // only entries of the current term are committed by counting replicas (Raft §5.4.2)
         if n > i.commit && i.term_at(n) == Some(i.p.term) {
             i.commit = n;
@@ -1251,6 +1383,13 @@ impl Raft {
             if i.waiting.remove(&idx) == Some(e.term) {
                 i.results.insert(idx, res);
             }
+        }
+        // (it led until it was decided that it does not vote any more: one of the others leads from here on)
+        if i.role == Role::Leader && !i.votes(&self.id) && i.config_at <= i.applied && self.decides(&i) {
+            rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Info, "raft: this node does not vote any more, another one will lead"; term = i.p.term);
+            i.role = Role::Follower;
+            i.leader = None;
+            i.deadline = Instant::now() + 2 * election_timeout();
         }
         self.cv.notify_all();
     }
@@ -1451,7 +1590,7 @@ impl Raft {
         let term = req["term"].as_u64().unwrap_or(0);
         let i = self.lock();
         let led = match i.role {
-            Role::Leader => self.answered(&i) >= self.quorum(),
+            Role::Leader => self.answered(&i) >= self.quorum(&i),
             _ => i.led.is_some_and(|t| t.elapsed() < LED_NOW),
         };
         let granted = !led && self.may_lead(&i, req) && term > i.p.term;
@@ -1571,6 +1710,7 @@ impl Raft {
                     f();
                     i.applied = si;
                 }
+                i.read_configs(&*self.sm);
                 // (that may have taken longer than the leader has to be heard: nobody could tell of it meanwhile)
                 i.led = Some(Instant::now());
                 i.deadline = Instant::now() + election_timeout();
@@ -1599,6 +1739,7 @@ impl Raft {
         if prev > 0 || !entries.is_empty() {
             i.has_all = req.commit <= last_new;
         }
+        let (mut first_new, mut replaced) = (None, false);
         for (k, e) in entries.into_iter().enumerate() {
             let idx = prev + 1 + k as u64;
             if idx <= i.p.snap_index {
@@ -1617,12 +1758,19 @@ impl Raft {
                     i.saved = i.saved.min(keep);
                     i.p.log.push(e);
                     i.dirty = true;
+                    replaced = true;
                 }
                 None => {
                     i.p.log.push(e);
                     i.dirty = true;
+                    first_new = first_new.or(Some(idx));
                 }
             }
+        }
+        match (replaced, first_new) {
+            (true, _) => i.read_configs(&*self.sm),
+            (_, Some(first)) => i.note_configs(first),
+            _ => {}
         }
         // new entries must be durable before they are acknowledged (one fsync per RPC, none for a heartbeat)
         let durable = self.persist(&mut i);
@@ -1672,6 +1820,11 @@ impl Raft {
                     }
                 }
                 let t = i.p.term;
+                let config = Config::read(&cmd);
+                // (the one before is decided first)
+                if config.is_some() && i.config_at > i.commit {
+                    return Err(unavailable("the voters are being changed"));
+                }
                 i.p.log.push(Entry { term: t, cmd });
                 i.dirty = true;
                 if self.persist(&mut i).is_err() {
@@ -1683,6 +1836,9 @@ impl Raft {
                     return Err(unavailable("failed to persist cluster state update"));
                 }
                 let idx = i.last_index();
+                if let Some(without) = config {
+                    (i.config_at, i.without) = (idx, without);
+                }
                 // the leader counts itself only now that the entry is on its disk
                 i.matched.insert(self.id.clone(), idx);
                 i.waiting.insert(idx, t);
@@ -1774,6 +1930,11 @@ mod tests {
         fn apply(&self, cmd: J) -> J {
             self.0.lock().unwrap().push(cmd);
             J::Null
+        }
+        fn without(&self) -> Vec<String> {
+            let all = self.0.lock().unwrap();
+            let last = all.iter().rev().find(|c| c["name"] == Config::NAME);
+            last.map_or(vec![], |c| serde_json::from_value(c["body"].clone()).unwrap())
         }
         fn snapshot(&self) -> Arc<dyn Frozen> {
             Arc::new(self.0.lock().unwrap().clone())
@@ -1912,6 +2073,98 @@ mod tests {
         assert!(r.in_step());
         r.on_vote(&json!({"term": 2, "candidate": "c", "last_index": 9, "last_term": 2}));
         assert!(!r.in_step(), "a new term without a leader");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn config(term: u64, without: &[&str]) -> J {
+        let without: Vec<String> = without.iter().map(|x| x.to_string()).collect();
+        // (as the text is in the log: the order of its keys counts)
+        let text = text_of(&Config::new(&without));
+        json!({"term": term, "cmd": crate::jsonin::from_str::<J>(text.get()).unwrap()})
+    }
+
+    /// Who votes is what the last such entry of the log says, decided or not, and the state where the log has none.
+    #[test]
+    fn the_voters_follow_the_log() {
+        let (r, sm, dir) = node("config");
+        let without = |r: &Raft| r.lock().without.join(",");
+        let quorum = |r: &Raft| r.quorum(&r.lock());
+        assert_eq!((without(&r), quorum(&r)), (String::new(), 2));
+        append(&r, 1, 0, 0, vec![ent(1, 1), config(1, &["c"])], 1);
+        assert_eq!((without(&r), quorum(&r)), ("c".into(), 2));
+        assert_eq!(r.without(), None, "it is not decided");
+        append(&r, 1, 2, 1, vec![config(1, &["c", "b"]), ent(1, 2)], 2);
+        assert_eq!((without(&r), quorum(&r)), ("c,b".into(), 1));
+        // (another leader has other entries in their place)
+        append(&r, 2, 2, 1, vec![ent(2, 3)], 3);
+        assert_eq!((without(&r), quorum(&r)), ("c".into(), 2));
+        assert_eq!(r.without(), Some(vec!["c".to_string()]));
+        assert_eq!(r.status()["voters"], json!(["a", "b"]));
+        r.apply_committed();
+        append(&r, 2, 3, 2, vec![config(2, &[])], 3);
+        append(&r, 3, 3, 2, vec![ent(3, 4)], 3);
+        assert_eq!((sm.without(), without(&r)), (vec!["c".to_string()], "c".into()));
+        // after a start, and when the log begins with a state that has it
+        drop(r);
+        assert_eq!(without(&reopen(&dir)), "c");
+        let r = reopen(&dir);
+        append(&r, 3, 4, 3, vec![], 4);
+        r.apply_committed();
+        {
+            let mut i = r.lock();
+            i.p.snap = Snap::Text(text_of(&*sm.0.lock().unwrap()).into());
+            (i.p.snap_index, i.p.snap_term) = (4, 3);
+            i.p.log.clear();
+            i.dirty = true;
+            i.journal = None;
+            r.persist(&mut i).unwrap();
+        }
+        drop(r);
+        assert_eq!(without(&reopen(&dir)), "c");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A voter goes only when most of the others answer, one at a time, and comes back only with the log.
+    #[test]
+    fn voters_go_and_come_one_at_a_time() {
+        let (r, _, dir) = node("voters");
+        append(&r, 1, 0, 0, vec![ent(1, 1)], 1);
+        r.apply_committed();
+        let now = Instant::now;
+        let set = |without: &[&str], heard: &[&str], matched: &[(&str, u64)]| {
+            let mut i = r.lock();
+            i.role = Role::Leader;
+            i.without = without.iter().map(|x| x.to_string()).collect();
+            i.heard = heard.iter().map(|x| (x.to_string(), now())).collect();
+            i.matched = matched.iter().map(|(x, m)| (x.to_string(), *m)).collect();
+        };
+        let next = |excluded: &[&str]| r.next_config(&excluded.iter().copied().collect()).map(|l| l.join(","));
+        let all = [("b", 1), ("c", 1)];
+        set(&[], &["b", "c"], &all);
+        assert_eq!(next(&[]), None);
+        assert_eq!(next(&["b"]).as_deref(), Some("b"));
+        assert_eq!(next(&["a", "b"]).as_deref(), Some("b"), "the leader goes last");
+        assert_eq!(next(&["a", "b", "c"]), None, "somebody has to vote");
+        // the one that is away goes first; where it is to stay, the others must be most without it
+        set(&[], &["b"], &all);
+        assert_eq!(next(&["b", "c"]).as_deref(), Some("c"));
+        assert_eq!(next(&["a", "b"]), None, "the last voter does not answer");
+        assert_eq!(next(&["b"]), None, "one of two is no majority");
+        set(&["c"], &["b"], &all);
+        assert_eq!(next(&["a", "c"]).as_deref(), Some("c,a"));
+        // back again: only with the log
+        assert_eq!(next(&[]), None, "it does not answer");
+        set(&["c"], &["b", "c"], &[("b", 1), ("c", 0)]);
+        assert_eq!(next(&[]), None, "it lacks an entry");
+        set(&["c"], &["b", "c"], &all);
+        assert_eq!(next(&[]).as_deref(), Some(""));
+        r.lock().config_at = 2;
+        assert_eq!(next(&[]), None, "the one before is not decided");
+        // (who does not vote any more leads no longer)
+        r.lock().config_at = 1;
+        set(&["a", "c"], &["b"], &all);
+        r.apply_committed();
+        assert!(!r.is_leader());
         let _ = std::fs::remove_dir_all(dir);
     }
 
