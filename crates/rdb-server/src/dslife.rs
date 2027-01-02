@@ -7,7 +7,6 @@ use std::time::Duration;
 use serde_json::{json, Map, Value as J};
 
 use crate::api::Server;
-use crate::btree::BTreeMap;
 use crate::datastream::{self, indices_of, SECTION};
 use crate::downsample::{Config, Method};
 use crate::error::{EsError, EsResult};
@@ -83,7 +82,7 @@ pub(crate) fn noted(srv: &Server) -> J {
 }
 
 /// The rounds of the server that runs the lifecycle: of the leader in a cluster.
-fn rounds(srv: &Server) -> EsResult<J> {
+fn last_rounds(srv: &Server) -> EsResult<J> {
     let Some(n) = srv.node.get().filter(|_| !srv.runs_cluster_work()) else {
         return Ok(noted(srv));
     };
@@ -96,7 +95,7 @@ fn rounds(srv: &Server) -> EsResult<J> {
 /// `GET _lifecycle/stats`.
 pub(crate) fn stats(srv: &Server, req: &Request) -> EsResult<J> {
     srv.masters_know(6, "the statistics of the lifecycle of data streams")?;
-    let (now, human) = (rounds(srv)?, req.flag("human"));
+    let (now, human) = (last_rounds(srv)?, req.flag("human"));
     let mut out = json!({});
     for (key, of) in [
         ("last_run_duration", &now["took"]),
@@ -460,7 +459,7 @@ pub(crate) fn explain(srv: &Server, target: &str, req: &Request) -> EsResult<J> 
     let now = crate::util::now_ms() as u64;
     let human = req.flag("human");
     // (asked for once, for the first index that is looked after. A leader of an older version, or none, tells of no errors)
-    let noted = std::cell::LazyCell::new(|| rounds(srv).unwrap_or(J::Null));
+    let noted = std::cell::LazyCell::new(|| last_rounds(srv).unwrap_or(J::Null));
     let mut out = Map::new();
     for i in list {
         let of = streams
@@ -521,7 +520,10 @@ pub(crate) fn failing(srv: &Server) -> Vec<(String, u64, u64)> {
     }
     let cat = srv.catalog();
     srv.lifecycle.rounds(|r| {
-        let there = cat.indices.iter().filter_map(|(name, i)| Some((name, r.failed.get(&i.uuid)?)));
+        let there = cat
+            .indices
+            .iter()
+            .filter_map(|(name, i)| Some((name, r.failed.get(&i.uuid)?)));
         there.map(|(name, f)| (name.clone(), f.first_ms, f.retries)).collect()
     })
 }

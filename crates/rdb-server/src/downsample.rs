@@ -1291,21 +1291,35 @@ pub(crate) fn swap_in_stream(srv: &Server, name: &str, i: &Index, to: &Index) ->
         of[REPLACED] = to.uuid.as_str().into();
         Ok(of)
     })?;
+    // (the source stays: nothing may say any more that it was replaced, or it would go once `to` is in a stream)
+    let stays = |why: EsError| {
+        srv.meta_change(ROLLOVERS, &i.name, |of| {
+            let mut of = of.cloned().unwrap_or_else(|| json!({}));
+            if let Some(o) = of.as_object_mut() {
+                o.shift_remove(REPLACED);
+            }
+            Ok(of)
+        })?;
+        Err(why)
+    };
     for _ in 0..50 {
         let Some(seen) = get(srv, name) else {
-            return Err(EsError::index_not_found(name));
+            return stays(EsError::index_not_found(name));
         };
         let mut new = J::clone(&seen);
         let list = new["indices"].as_array_mut().into_iter().flatten();
         let Some(at) = list.into_iter().find(|x| **x == i.name.as_str()) else {
-            break;
+            return stays(EsError::illegal(format!(
+                "index [{}] not found in data stream [{name}]",
+                i.name
+            )));
         };
         *at = to.name.as_str().into();
         if srv.meta_replace(SECTION, name, Some(&seen), Some(new))? {
             return crate::index::more_changes(1, || srv.delete_this_index(i));
         }
     }
-    Err(EsError::new(
+    stays(EsError::new(
         503,
         "exception",
         format!("the data stream [{name}] goes on changing"),

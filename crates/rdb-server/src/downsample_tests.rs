@@ -420,6 +420,32 @@ fn a_source_that_was_replaced_goes_also_after_a_crash() {
     sound(&s, "m", 3, 40);
 }
 
+/// A client takes the source out of the stream while it is downsampled: it is not deleted, also not later.
+#[test]
+fn a_source_that_left_its_stream_meanwhile_stays() {
+    let s = Arc::new(crate::oracle::server());
+    let (old, _) = stream(&s, json!({}));
+    let to = "downsample-1h-old";
+    good(&s, "PUT", "/old/_settings", json!({"index.blocks.write": true}));
+    good(
+        &s,
+        "POST",
+        &format!("/old/_downsample/{to}"),
+        json!({"fixed_interval": "1h"}),
+    );
+    let modify = |kind: &str, index: &str| {
+        let actions = json!({"actions": [{kind: {"data_stream": "m", "index": index}}]});
+        good(&s, "POST", "/_data_stream/_modify", actions);
+    };
+    modify("remove_backing_index", &old);
+    let of = |name: &str| s.cat().indices[name].clone();
+    let e = crate::downsample::swap_in_stream(&s, "m", &of(&old), &of(to)).unwrap_err();
+    assert!(e.reason.contains("not found in data stream [m]"), "{}", e.reason);
+    modify("add_backing_index", to);
+    crate::dslife::run(&s);
+    assert!(s.cat().indices.contains_key(&old));
+}
+
 /// Answers of Elasticsearch 9.5.7.
 #[test]
 fn rounds_that_make_no_sense_are_refused() {
