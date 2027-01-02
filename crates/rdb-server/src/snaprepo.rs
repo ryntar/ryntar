@@ -506,30 +506,31 @@ impl ShardRefs {
     }
 }
 
+/// A map with the values as text.
+pub(crate) struct Raw<'a>(pub Vec<(String, &'a serde_json::value::RawValue)>);
+impl<'de: 'a, 'a> serde::Deserialize<'de> for Raw<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = Raw<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut m: A) -> Result<Raw<'de>, A::Error> {
+                let mut out = Vec::new();
+                while let Some(e) = m.next_entry()? {
+                    out.push(e);
+                }
+                Ok(Raw(out))
+            }
+        }
+        d.deserialize_map(V)
+    }
+}
+
 impl Doc {
     pub fn new(text: Vec<u8>) -> Result<Doc, String> {
         use serde_json::value::RawValue;
-        /// A map with the values as text.
-        struct Raw<'a>(Vec<(String, &'a RawValue)>);
-        impl<'de: 'a, 'a> serde::Deserialize<'de> for Raw<'a> {
-            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-                struct V;
-                impl<'de> serde::de::Visitor<'de> for V {
-                    type Value = Raw<'de>;
-                    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                        f.write_str("an object")
-                    }
-                    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut m: A) -> Result<Raw<'de>, A::Error> {
-                        let mut out = Vec::new();
-                        while let Some(e) = m.next_entry()? {
-                            out.push(e);
-                        }
-                        Ok(Raw(out))
-                    }
-                }
-                d.deserialize_map(V)
-            }
-        }
         let place = |v: &RawValue| {
             let from = v.get().as_ptr() as usize - text.as_ptr() as usize;
             from..from + v.get().len()
@@ -553,6 +554,12 @@ impl Doc {
             head: J::Object(head),
             indices,
         })
+    }
+
+    /// Whether it is, as far as it says itself, the description of a finished snapshot, with a list of indices.
+    pub(crate) fn is_whole(&self) -> bool {
+        let state = self.head["state"].as_str();
+        self.indices.is_some() && state.is_none_or(|s| matches!(s, "SUCCESS" | "PARTIAL" | "FAILED"))
     }
 
     pub fn into_text(self) -> Vec<u8> {

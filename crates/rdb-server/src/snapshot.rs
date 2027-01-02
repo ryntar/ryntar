@@ -42,6 +42,11 @@ const RUNNING: &str = "snapshots_running";
 /// A pin of a shard in the node's object store that was not refreshed for this long belongs to a dead node.
 const PIN_STALE_MS: u64 = repo::STALE_MS;
 
+#[path = "snapclone.rs"]
+mod clone;
+#[path = "snapverify.rs"]
+pub(crate) mod integrity;
+
 // ------------------------------------------------------------------ errors
 
 pub(crate) fn repo_exc(r: &str, msg: impl std::fmt::Display) -> EsError {
@@ -116,7 +121,7 @@ pub(crate) fn valid_snapshot_name(repo: &str, snap: &str) -> EsResult<()> {
     } else if snap.chars().any(|c| c.is_uppercase()) {
         "must be lowercase"
     } else if snap.chars().any(|c| c.is_control() || "\\/*?\"<>|".contains(c)) || snap == "." || snap == ".." {
-        "must not contain the following characters [\\, /, *, ?, \", <, >, |]"
+        "must not contain the following characters [' ','\"','*',',','/','<','>','?','\\','|']"
     } else {
         return Ok(());
     };
@@ -294,6 +299,11 @@ pub struct State {
     damaged: Mutex<BTreeSet<String>>,
     /// threads of [`in_background`]
     threads: AtomicUsize,
+}
+
+/// Whether a task with this action of a repository can be cancelled.
+pub(crate) fn is_cancellable(action: &str) -> bool {
+    action == integrity::ACTION
 }
 
 /// Whether the server is being shut down.
@@ -853,7 +863,10 @@ fn check_writable(name: &str, def: &J) -> EsResult<()> {
 pub fn route(srv: &Server, req: &Request, parts: &[&str]) -> Option<EsResult<Response>> {
     let done = route_to(srv, req, parts)?;
     if let ["_snapshot", name, ..] = parts {
-        note(srv, name, matches!(req.method.as_str(), "PUT" | "POST"), &done);
+        // (a check of a repository answers also where it finds damage)
+        let checks = matches!(parts, [_, _, "_verify_integrity"]);
+        let writes = matches!(req.method.as_str(), "PUT" | "POST") && !checks;
+        note(srv, name, writes, &done);
     }
     Some(done)
 }
@@ -870,9 +883,7 @@ fn route_to(srv: &Server, req: &Request, parts: &[&str]) -> Option<EsResult<Resp
             .and_then(|nodes| ok(json!({ "nodes": nodes }))),
         ("POST", ["_snapshot", repo, "_cleanup"]) => cleanup(srv, repo),
         (_, ["_snapshot", _, "_analyze"]) => Err(EsError::unsupported("the repository analysis API (_analyze)")),
-        (_, ["_snapshot", _, "_verify_integrity"]) => {
-            Err(EsError::unsupported("the repository integrity API (_verify_integrity)"))
-        }
+        ("POST", ["_snapshot", repo, "_verify_integrity"]) => integrity::verify(srv, req, repo),
         ("GET", ["_snapshot", repo, "_status"]) => status(srv, req, Some(repo), None),
         ("GET", ["_snapshot", repo, snap]) => list(srv, req, repo, snap),
         ("PUT" | "POST", ["_snapshot", repo, snap]) => create(srv, req, repo, snap),
@@ -880,7 +891,7 @@ fn route_to(srv: &Server, req: &Request, parts: &[&str]) -> Option<EsResult<Resp
         ("GET", ["_snapshot", repo, snap, "_status"]) => status(srv, req, Some(repo), Some(snap)),
         ("POST", ["_snapshot", repo, snap, "_restore"]) => crate::snaprestore::restore(srv, req, repo, snap),
         (_, ["_snapshot", _, _, "_mount"]) => Err(EsError::unsupported("searchable snapshots (_mount)")),
-        (_, ["_snapshot", _, _, "_clone", _]) => Err(EsError::unsupported("cloning of snapshots (_clone)")),
+        ("PUT", ["_snapshot", repo, snap, "_clone", to]) => clone::clone(srv, req, repo, snap, to),
         (_, ["_slm", ..]) => return crate::slm::route(srv, req, parts),
         _ => return None,
     })
@@ -2225,6 +2236,55 @@ pub(crate) struct ByPolicy<'a> {
     pub uuid: &'a str,
 }
 
+fn in_use(rname: &str, snap: &str, busy: bool) -> EsError {
+    let why = if busy {
+        "is already in-progress"
+    } else {
+        "already exists"
+    };
+    name_in_use(rname, snap, &format!("snapshot with the same name {why}"))
+}
+
+/// Whether the name of a new snapshot is free. (Checked again when it is claimed.)
+fn check_free(st: &Store, rname: &str, snap: &str) -> EsResult<()> {
+    match repo::read_doc(&**st, snap)? {
+        Some(Ok(v)) if in_progress(&v.head) && is_stale(&v.head) => Ok(()),
+        Some(Ok(v)) => Err(in_use(rname, snap, in_progress(&v.head))),
+        Some(Err(_)) => Err(in_use(rname, snap, false)),
+        None => Ok(()),
+    }
+}
+
+fn check_running(srv: &Server, rname: &str, snap: &str) -> EsResult<()> {
+    let running = locked(&srv.snaps.running).len();
+    if running >= MOST_RUNNING {
+        let why = format!("Cannot start another operation, already running [{running}] operations and the current limit for concurrent snapshot operations is set to [{MOST_RUNNING}]");
+        return Err(concurrent(rname, snap, &why));
+    }
+    Ok(())
+}
+
+/// What a snapshot does in the repository once its name is claimed and it is registered: from here on no file is deleted,
+/// and the repository is the one that was asked for (`def`).
+fn settle_repo(srv: &Server, st: &Store, def: &J, rname: &str, snap: &str) -> EsResult<()> {
+    repo::wait_no_gc(&**st, rname, snap, &identity(srv))?;
+    let ruuid = repo::ensure_repo_uuid(&**st)?;
+    // (since the snapshot is registered nobody changes the repository, but somebody may have before)
+    let mut now = repos(srv).remove(rname).ok_or_else(|| repo_missing(rname))?;
+    if (&now["type"], &now["settings"]) != (&def["type"], &def["settings"]) {
+        return Err(concurrent(
+            rname,
+            snap,
+            "the repository was changed while the snapshot started",
+        ));
+    }
+    if now["uuid"] != ruuid.as_str() {
+        now["uuid"] = json!(ruuid);
+        crate::memgov::apart(|| save_repo(srv, rname, Some(now)))?;
+    }
+    Ok(())
+}
+
 fn create(srv: &Server, req: &Request, rname: &str, snap: &str) -> EsResult<Response> {
     let wait = param_bool(req, "wait_for_completion", false)?;
     match make(srv, &body_json(req)?, rname, snap, wait, None)? {
@@ -2268,27 +2328,9 @@ pub(crate) fn make(
             "[{rname}] cannot create snapshot in a readonly repository"
         )));
     }
-    // (checked again when the name is claimed)
-    let in_use = |busy: bool| {
-        let why = if busy {
-            "is already in-progress"
-        } else {
-            "already exists"
-        };
-        Err(name_in_use(rname, snap, &format!("snapshot with the same name {why}")))
-    };
-    match repo::read_doc(&*st, snap)? {
-        Some(Ok(v)) if in_progress(&v.head) && is_stale(&v.head) => {}
-        Some(Ok(v)) => return in_use(in_progress(&v.head)),
-        Some(Err(_)) => return in_use(false),
-        None => {}
-    }
+    check_free(&st, rname, snap)?;
     check_feature_states(b)?;
-    let running = locked(&srv.snaps.running).len();
-    if running >= MOST_RUNNING {
-        let why = format!("Cannot start another operation, already running [{running}] operations and the current limit for concurrent snapshot operations is set to [{MOST_RUNNING}]");
-        return Err(concurrent(rname, snap, &why));
-    }
+    check_running(srv, rname, snap)?;
     let (list, streams) = resolve_indices(srv, b)?;
 
     let uuid = by.map_or_else(util::uuid, |by| by.uuid.to_string());
@@ -2313,7 +2355,7 @@ pub(crate) fn make(
     // is written all of it may be ended: the claim, the registration and the pins are given back)
     let Some(claim) = Claim::acquire(&st, &repo::snap_key(snap), doc.clone(), &identity(srv), true)? else {
         let busy = matches!(repo::read_doc(&*st, snap)?, Some(Ok(v)) if in_progress(&v.head));
-        return in_use(busy);
+        return Err(in_use(rname, snap, busy));
     };
     let run = Arc::new(Running {
         repo: rname.into(),
@@ -2345,21 +2387,7 @@ pub(crate) fn make(
         done: Default::default(),
     });
     let mut reg = Registered::new(srv, run.clone())?;
-    repo::wait_no_gc(&*st, rname, snap, &identity(srv))?;
-    let ruuid = repo::ensure_repo_uuid(&*st)?;
-    // (since the snapshot is registered nobody changes the repository, but somebody may have before)
-    let mut now = repos(srv).remove(rname).ok_or_else(|| repo_missing(rname))?;
-    if (&now["type"], &now["settings"]) != (&def["type"], &def["settings"]) {
-        return Err(concurrent(
-            rname,
-            snap,
-            "the repository was changed while the snapshot started",
-        ));
-    }
-    if now["uuid"] != ruuid.as_str() {
-        now["uuid"] = json!(ruuid);
-        crate::memgov::apart(|| save_repo(srv, rname, Some(now)))?;
-    }
+    settle_repo(srv, &st, &def, rname, snap)?;
     if global {
         doc["global"] = global_state(srv);
     }
@@ -2890,7 +2918,11 @@ fn render(v: &J, doc: Option<&Doc>, view: &View) -> EsResult<J> {
     put("start_time_in_millis", json!(start));
     put("end_time", json!(crate::util_fmt::date_string(end as i64)));
     put("end_time_in_millis", json!(end));
-    put("duration_in_millis", json!(end.saturating_sub(start)));
+    let took = end.saturating_sub(start);
+    if view.human {
+        put("duration", json!(integrity::time_text(took * 1_000_000, 10)));
+    }
+    put("duration_in_millis", json!(took));
     put("failures", v["failures"].clone());
     put("shards", v["shards"].clone());
     put("feature_states", json!([]));

@@ -114,7 +114,7 @@ pub(crate) fn bulk(s: &Server, index: &str, ids: std::ops::Range<usize>, v: &str
 }
 
 /// id → source of every document of an index.
-fn contents(s: &Server, index: &str) -> BTreeMap<String, J> {
+pub(crate) fn contents(s: &Server, index: &str) -> BTreeMap<String, J> {
     good(s, "POST", &format!("/{index}/_refresh"), J::Null);
     let r = good(s, "POST", &format!("/{index}/_search"), json!({"size": 10000}));
     r["hits"]["hits"]
@@ -149,8 +149,8 @@ pub(crate) fn fs(dir: &Path) -> Arc<dyn ObjectStore> {
 
 /// A store whose process is killed at the n-th operation: that one is not done (or done, without an answer), and
 /// nothing after it, clean-up included.
-struct Dying {
-    inner: Arc<dyn ObjectStore>,
+pub(crate) struct Dying {
+    pub(crate) inner: Arc<dyn ObjectStore>,
     ops: AtomicU64,
     die_at: AtomicU64,
     /// the last operation is still carried out
@@ -158,7 +158,7 @@ struct Dying {
 }
 
 impl Dying {
-    fn new(inner: Arc<dyn ObjectStore>) -> Arc<Dying> {
+    pub(crate) fn new(inner: Arc<dyn ObjectStore>) -> Arc<Dying> {
         Arc::new(Dying {
             inner,
             ops: AtomicU64::new(0),
@@ -166,12 +166,12 @@ impl Dying {
             applied: AtomicBool::new(false),
         })
     }
-    fn arm(&self, n: u64, applied: bool) {
+    pub(crate) fn arm(&self, n: u64, applied: bool) {
         self.ops.store(0, Ordering::SeqCst);
         self.applied.store(applied, Ordering::SeqCst);
         self.die_at.store(n, Ordering::SeqCst);
     }
-    fn dead(&self) -> bool {
+    pub(crate) fn dead(&self) -> bool {
         self.ops.load(Ordering::SeqCst) > self.die_at.load(Ordering::SeqCst)
     }
     fn run<T>(&self, f: impl FnOnce() -> EsResult<T>) -> EsResult<T> {
@@ -221,9 +221,9 @@ impl ObjectStore for Dying {
 }
 
 /// A store that calls `before` with the name of every object that is about to be written.
-struct Watched {
-    inner: Arc<dyn ObjectStore>,
-    before: Box<dyn Fn(&str) + Send + Sync>,
+pub(crate) struct Watched {
+    pub(crate) inner: Arc<dyn ObjectStore>,
+    pub(crate) before: Box<dyn Fn(&str) + Send + Sync>,
 }
 
 impl ObjectStore for Watched {
@@ -271,7 +271,7 @@ fn gated(inner: Arc<dyn ObjectStore>) -> (Arc<dyn ObjectStore>, Arc<AtomicBool>)
 }
 
 /// Makes every marker and lock of a repository look old, as after a quarter of an hour.
-fn age(st: &dyn ObjectStore) {
+pub(crate) fn age(st: &dyn ObjectStore) {
     for n in st.list("").unwrap() {
         if n.starts_with("snap-") || n == snaprepo::GC_LOCK || n.starts_with("takeover-") {
             let mut v: J = crate::jsonin::from_slice(&st.get(&n).unwrap().unwrap()).unwrap();
@@ -285,7 +285,7 @@ fn age(st: &dyn ObjectStore) {
 
 /// Every blob of the repository is named by a snapshot, and the other way round.
 #[track_caller]
-fn no_garbage(st: &dyn ObjectStore) {
+pub(crate) fn no_garbage(st: &dyn ObjectStore) {
     let mut used = HashSet::new();
     for n in st.list("snap-").unwrap() {
         let v = snaprepo::Doc::new(st.get(&n).unwrap().unwrap()).unwrap();
@@ -319,7 +319,7 @@ fn states(s: &Server, repo: &str) -> BTreeMap<String, String> {
 
 /// Restores `index` of a snapshot under another name, returns its contents and deletes it again.
 #[track_caller]
-fn restored(s: &Server, repo: &str, snap: &str, index: &str) -> BTreeMap<String, J> {
+pub(crate) fn restored(s: &Server, repo: &str, snap: &str, index: &str) -> BTreeMap<String, J> {
     let r = good(
         s,
         "POST",
@@ -569,8 +569,6 @@ fn snapshot_api_on_a_single_node() {
     );
     for (m, p) in [
         ("POST", "/_snapshot/r/_analyze"),
-        ("POST", "/_snapshot/r/_verify_integrity"),
-        ("PUT", "/_snapshot/r/one/_clone/two"),
         ("POST", "/_snapshot/r/one/_mount"),
     ] {
         assert!(bad(&s, m, p, J::Null).2.contains("not supported by this server"), "{p}");
@@ -1610,16 +1608,16 @@ fn copy_buffers_are_part_of_the_memory_budget() {
 
 // ------------------------------------------------------------------ S3
 
-const BUCKET: &str = "snaps";
+pub(crate) const BUCKET: &str = "snaps";
 
 #[derive(Default)]
-struct FakeS3 {
+pub(crate) struct FakeS3 {
     objects: Mutex<BTreeMap<String, Vec<u8>>>,
     uploads: Mutex<BTreeMap<String, (String, BTreeMap<u32, Vec<u8>>)>>,
     requests: AtomicU64,
     refused: AtomicU64,
     /// every n-th request is answered with `SlowDown` (0 — none)
-    throttle: AtomicU64,
+    pub(crate) throttle: AtomicU64,
     /// so many downloads are cut in the middle
     cut: AtomicU64,
     /// so many writes are done, but the connection closes without an answer
@@ -1633,7 +1631,7 @@ struct FakeS3 {
     /// so many requests are refused as signed with a key that is not known (any more)
     stale_keys: AtomicU64,
     /// `If-None-Match` is ignored
-    unconditional: AtomicBool,
+    pub(crate) unconditional: AtomicBool,
     log: Mutex<Vec<String>>,
 }
 
@@ -1717,6 +1715,11 @@ fn take(n: &AtomicU64) -> bool {
 }
 
 impl FakeS3 {
+    /// Whether it holds neither an object nor a part of one.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.objects.lock().unwrap().is_empty() && self.uploads.lock().unwrap().is_empty()
+    }
+
     fn start(secret: &str) -> (Arc<FakeS3>, String) {
         let me = Arc::new(FakeS3::default());
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1868,10 +1871,14 @@ impl FakeS3 {
                 if headers.get("if-match").is_some_and(|m| *m != etag(b)) {
                     return answer("412 Precondition Failed", "", &error("PreconditionFailed"), all);
                 }
-                let from = headers
+                let range = headers
                     .get("range")
-                    .and_then(|r| r.strip_prefix("bytes=")?.strip_suffix('-')?.parse::<usize>().ok());
-                let part = &b[from.unwrap_or(0)..];
+                    .and_then(|r| r.strip_prefix("bytes=")?.split_once('-'));
+                let from = range.and_then(|r| r.0.parse::<usize>().ok());
+                let end = range
+                    .and_then(|r| r.1.parse::<usize>().ok())
+                    .map_or(b.len(), |e| b.len().min(e + 1));
+                let part = &b[from.unwrap_or(0)..end];
                 let sent = if method == "GET" && part.len() > 1 && take(&self.cut) {
                     part.len() / 2
                 } else {
@@ -1956,7 +1963,7 @@ impl FakeS3 {
 }
 
 /// A fake service with a client configured for it, and a store in its bucket.
-fn s3() -> (Arc<FakeS3>, String, crate::s3::S3Store) {
+pub(crate) fn s3() -> (Arc<FakeS3>, String, crate::s3::S3Store) {
     let secret = util::new_id();
     let (fake, endpoint) = FakeS3::start(&secret);
     let client = util::uuid().to_lowercase();
@@ -2140,11 +2147,11 @@ fn snapshots_in_s3() {
 
 /// The calls of the JSON API of Google Cloud Storage that `GcsStore` makes, with the same kinds of trouble.
 #[derive(Default)]
-struct FakeGcs {
-    objects: Mutex<BTreeMap<String, Vec<u8>>>,
+pub(crate) struct FakeGcs {
+    pub(crate) objects: Mutex<BTreeMap<String, Vec<u8>>>,
     requests: AtomicU64,
     /// every n-th request is answered with 503 (0 — none)
-    throttle: AtomicU64,
+    pub(crate) throttle: AtomicU64,
     throttled: AtomicU64,
     /// so many downloads are cut in the middle
     cut: AtomicU64,
@@ -2154,7 +2161,7 @@ struct FakeGcs {
 }
 
 impl FakeGcs {
-    fn start() -> (Arc<FakeGcs>, String) {
+    pub(crate) fn start() -> (Arc<FakeGcs>, String) {
         let me = Arc::new(FakeGcs::default());
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap().to_string();
@@ -2169,7 +2176,7 @@ impl FakeGcs {
     }
 
     fn serve(&self, c: &std::net::TcpStream) -> Option<()> {
-        let (method, target, _, body) = read_request(c)?;
+        let (method, target, headers, body) = read_request(c)?;
         let mut w = c;
         let mut answer = |status: &str, body: &[u8], sent: usize| -> Option<()> {
             let head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n", body.len());
@@ -2249,7 +2256,13 @@ impl FakeGcs {
                 } else {
                     all
                 };
-                answer("200 OK", b, sent)
+                let range = headers
+                    .get("range")
+                    .and_then(|r| r.strip_prefix("bytes=")?.split_once('-'));
+                match range.and_then(|r| Some((r.0.parse::<usize>().ok()?, r.1.parse::<usize>().ok()?))) {
+                    Some((from, to)) => answer("206 Partial Content", &b[from..b.len().min(to + 1)], all),
+                    None => answer("200 OK", b, sent),
+                }
             }
             "GET" => answer(
                 "200 OK",

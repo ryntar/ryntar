@@ -441,6 +441,11 @@ fn action(method: &str, parts: &[&str]) -> (&'static str, &'static str) {
             "_snapshot" if parts.len() < 3 && get => ("cluster:admin/repository/get", SNAPSHOTS),
             "_snapshot" if parts.len() < 3 => ("cluster:admin/repository/put", MANAGE),
             "_snapshot" if get => ("cluster:admin/snapshot/get", SNAPSHOTS),
+            "_snapshot" if parts.get(3) == Some(&"_clone") => ("cluster:admin/snapshot/clone", MANAGE),
+            "_snapshot" if parts.get(2) == Some(&"_analyze") => ("cluster:admin/repository/analyze", MANAGE),
+            "_snapshot" if parts.get(2) == Some(&"_verify_integrity") => {
+                ("cluster:admin/repository/verify_integrity", MANAGE)
+            }
             "_snapshot" => ("cluster:admin/snapshot", "create_snapshot,manage,all"),
             "_slm" if get => ("cluster:admin/slm/get", "read_slm,manage_slm,manage,all"),
             "_slm" if parts.last() == Some(&"_execute") => ("cluster:admin/slm/execute", "manage_slm,manage,all"),

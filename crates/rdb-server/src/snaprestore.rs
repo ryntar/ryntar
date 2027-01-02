@@ -547,7 +547,12 @@ impl Changes {
 
 /// The names of a snapshot that the patterns of a request select: first all that is named, then without what is excluded,
 /// in whatever order they stand.
-fn select(have: &[&str], pats: Option<&[String]>, ignore: bool, allow_none: bool) -> EsResult<HashSet<String>> {
+pub(crate) fn select(
+    have: &[&str],
+    pats: Option<&[String]>,
+    ignore: bool,
+    allow_none: bool,
+) -> EsResult<HashSet<String>> {
     let Some(pats) = pats else {
         return Ok(have.iter().map(|s| s.to_string()).collect());
     };
@@ -617,6 +622,11 @@ pub(crate) struct RestoreIndex {
     pub instead: Option<String>,
     /// it has the aliases of that index, whatever they are by then
     pub keeps: bool,
+}
+
+/// Whether an index of a snapshot could be restored by what its description says.
+pub(crate) fn check_index(name: &str, text: &[u8]) -> EsResult<()> {
+    plan_index(name, text).map(drop)
 }
 
 /// Parses and validates one index of a snapshot payload. The payload is repository content — external,
@@ -954,7 +964,7 @@ fn make_plan(srv: &Server, rname: &str, snap: &str, doc: &repo::Doc, b: &J) -> E
 }
 
 /// Whether the cluster-wide part of a description is what a server writes: it is known before anything is changed.
-fn check_global(g: &J) -> Result<(), String> {
+pub(crate) fn check_global(g: &J) -> Result<(), String> {
     use serde::Deserialize;
     for k in GLOBAL_SECTIONS.iter().chain(&["persistent_settings"]) {
         if !matches!(g[*k], J::Null | J::Object(_)) {
@@ -1767,7 +1777,7 @@ const KV_LEFT: Duration = Duration::from_secs(24 * 3600);
 // ------------------------------------------------------------------ global state
 
 /// The objects with the kv keys of a snapshot: name, size, and CRC-32 (snapshots since 1.3 have it).
-fn kv_blobs(g: &J) -> Vec<(&str, Option<u64>, Option<u32>)> {
+pub(crate) fn kv_blobs(g: &J) -> Vec<(&str, Option<u64>, Option<u32>)> {
     let g = &g["kv"];
     std::iter::once(g)
         .chain(g["shards"].as_array().into_iter().flatten())

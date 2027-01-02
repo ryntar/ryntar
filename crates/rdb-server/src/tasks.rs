@@ -53,7 +53,7 @@ fn is_by_query(action: &str) -> bool {
 }
 
 fn is_cancellable(action: &str) -> bool {
-    is_by_query(action) || action == crate::enrich::ACTION
+    is_by_query(action) || action == crate::enrich::ACTION || crate::snapshot::is_cancellable(action)
 }
 
 struct Task {
