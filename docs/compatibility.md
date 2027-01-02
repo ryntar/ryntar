@@ -120,7 +120,8 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 | `_async_search` (submit, get, status, delete) and `_query/async` | yes; the answers are kept in memory on the node that ran them until `keep_alive` ends (a second at least for `_async_search`, as in Elasticsearch), and are lost on restart; a search shows its result when it is done, not in parts; `POST _query/async/{id}/stop` ends the reading of a query, and the rest of its steps run on what it has read (`is_partial: true`; counts and sums that are answered from the index alone are whole). One user takes at most three quarters of the room for kept answers and of the 256 searches that may run at once; who has the privilege `cancel_task` may delete those of others |
 | `/{index}/_clone/{target}`, `_split`, `_shrink` (`settings`, `aliases`, `max_primary_shard_size`, `wait_for_active_shards`, `timeout`) | yes, on a single node and in cluster mode: documents keep `_id`, `_version`, `_seq_no` and routing. The source must be blocked for writes and is checked again at the end. Its files are copied, never linked, so the copy takes the room of the source. The new index is there only when it is whole: a copy that fails or is killed leaves nothing. Differences: a request that runs out of its `timeout` answers `acknowledged: false` and the copy goes on, its index appears later (Elasticsearch shows a red one); a shrink in a cluster does not need a copy of every shard on one node; `index.number_of_routing_shards` is shown in the settings of the new index where it is not the default; `index.verified_before_close` of a closed source is not carried over |
 | `POST /{index}/_downsample/{target}` (`fixed_interval`, `sampling_method`: `aggregate` or `last_value`, `timeout`) | yes, on a single node and in cluster mode, of an index with `index.mode: time_series` that is blocked for writes, also of one that is downsampled already: one document for each series and interval, gauges as `aggregate_metric_double` (or the last value), counters with their resets, labels with the last value, `_doc_count`, the settings `index.downsample.*`. The source is only read; what was read is counted against it, and the target is there only when it is whole. Differences: the `_id` of a document is made of its dimensions and its time in another way, its `_seq_no` is an ordinary one; an index with fields of the types `nested`, ranges, `geo_shape`, `join` or with dimensions in a `flattened` field is refused; an `exponential_histogram` is no type here. |
-| data stream lifecycle (`lifecycle` of a template, `_data_stream/{name}/_lifecycle`, `_lifecycle/explain`), `_rollover?lazy` | yes: rollover, `data_retention` and `downsampling` with `downsampling_method`: an index is downsampled once its `index.time_series.end_time` has passed, and takes the place of the source in the stream; `frozen_after` — no |
+| data stream lifecycle (`lifecycle` of a template, `_data_stream/{name}/_lifecycle`, `_lifecycle/explain`, `_lifecycle/stats`), `_rollover?lazy` | yes: rollover, `data_retention` and `downsampling` with `downsampling_method`: an index is downsampled once its `index.time_series.end_time` has passed, and takes the place of the source in the stream; `frozen_after` — no. The errors and times of the last rounds are kept in the memory of the server that runs them (the leader of a cluster) |
+| changes of data streams: `_data_stream/_modify`, `_migrate/{alias}`, `_promote/{name}`; `_data_stream/{name}/_settings`, `_mappings` (with `dry_run`) and `_options` | yes, see "Data streams" |
 | `index.auto_expand_replicas` | yes |
 | parts this server does not have, asked what there is of them: `_remote/info`, `_xpack/usage`, `_streams/status`, `/{index}/_ccr/info`, `/{index}/_rollup/data`; `_monitoring/bulk` | an empty answer, as Elasticsearch has with none made; making one is refused |
 | ILM: policies, `index.lifecycle.*` settings, `_ilm/explain`, `retry`, `remove`, `move`, `start` / `stop` / `status` | yes on a single node (`ilmrun.rs`, `scripts/compat/ilm-run.txt`): phases by `min_age`, actions `rollover` (alias or data stream), `set_priority`, `readonly`, `forcemerge`, `allocate`, `migrate` (waits while replicas have nowhere to go, as on a one-node Elasticsearch), `delete`, `wait_for_snapshot`, `downsample` (the new index takes over the aliases, or the place in the data stream, and goes on with the policy; then the source is deleted), `unfollow` / `freeze` (nothing to do); `shrink`, `searchable_snapshot` put the index in the `ERROR` step; a step that failed is done again at every poll; `forcemerge` runs beside the loop, two indices at a time, and is seen in `_tasks`, and its `index_codec` is taken and changes nothing. In cluster mode the leader runs the policies; `migrate` does not wait, the cluster places replicas. A new version of a policy reaches the indices that are in a phase already when the phase has the same steps in it, `_ilm/move` takes only steps the policy has, and a client that rolls over at the same moment does not make a second rollover |
@@ -1082,7 +1083,7 @@ Not implemented (a pipeline that uses one is refused): `inference`, `circle`, `g
 
 Checked on 2026-12-19 against `develop` (`f467dde`), one request each: these Elasticsearch APIs, all in its free
 Basic licence, have no endpoint here: `_disk_usage` and
-`_field_usage_stats` of an index, `_data_stream/_modify`, `_cluster/reroute`, `_nodes/hot_threads`, `_nodes/usage`,
+`_field_usage_stats` of an index, `_cluster/reroute`, `_nodes/hot_threads`, `_nodes/usage`,
 the parts of `_security` not
 named in `security.md` (tokens of OAuth2, SAML, OIDC); `_ml/*` (this server runs no models; `_inference` calls services outside); cross-cluster search (`cluster:index` names are read as
 ordinary index names, no remote cluster can be set). Bodies in YAML, CBOR and SMILE are
@@ -1120,6 +1121,31 @@ security on, in its free licence. What differs:
   nested 100 deep. A stored script in a template must be a mustache template.
 * `_clear_cache` has nothing to clear: a change counts from the next request on. `default_file` and `default_native` are
   the realms there are; another one fails on every node, as in Elasticsearch.
+
+## Data streams
+
+`_data_stream/_modify` does all of its actions or none of them, and `_migrate` turns an alias into a stream in one step,
+also in a cluster. The settings and mappings of a stream (`PUT _data_stream/{name}/_settings`, `_mappings`) lie over its
+template when its next index is made, whoever asks for it (a rollover, a lazy one, a policy, the lifecycle), and are in
+snapshots. The same settings as in Elasticsearch can be given: `index.number_of_shards` (for the next index),
+`index.number_of_replicas` (for the index that is written to, too), `index.refresh_interval`, `index.lifecycle.name` and
+`index.lifecycle.prefer_ilm` (for all indices).
+
+What differs:
+
+* There are no failure stores. `_options` and `data_stream_options` take one that is off; `enabled: true`, a `lifecycle`
+  of it and `failure_store: true` in an action of `_modify` are refused.
+* `_modify` asks for the privilege `manage` on the streams and on the indices its actions name: the documents of an index
+  that is added are shown to everybody who may read the stream.
+* `_modify`, `_migrate` and the statistics of the lifecycle are refused while a master, settings and mappings of a
+  stream while any node, is of a version before 1.7, or is away and may be.
+* The aliases of a stream are kept with its indices: `GET {index}/_alias` of an index that was added shows them.
+* `_migrate` of an alias of a data stream, and an action of `_modify` without an index, are a 400; Elasticsearch fails
+  with a 500.
+* A backing index that is deleted does not raise the `generation` of its stream.
+* A document may be written to a backing index by the name of that index; Elasticsearch refuses it.
+* The settings of a backing index do not name `index.hidden`, and its mapping not `_data_stream_timestamp`; the index is
+  hidden all the same while its name begins with `.ds-`.
 
 ## Query rules, search applications, templates
 

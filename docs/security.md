@@ -132,8 +132,8 @@ What a credential without its role everywhere may do, as in Elasticsearch:
 * **Wildcards, `_all` and no index** mean the permitted names they match, and nothing is no error. A name without
   permission is answered with 403 `security_exception`, whether or not it exists; with `ignore_unavailable=true` it is
   left out. A client without the right on any index gets 403 also for a wildcard.
-* **Names in bodies** are checked the same way: `_msearch`, `_mget`, `_reindex`, the actions of `_aliases`, aliases of
-  a new index, `terms` lookup, `more_like_this`, `percolate`, `indexed_shape`, ES|QL, SQL, EQL. In `_bulk` each item is
+* **Names in bodies** are checked the same way: `_msearch`, `_mget`, `_reindex`, the actions of `_aliases` and of
+  `_data_stream/_modify` (its streams and its indices), aliases of a new index, `terms` lookup, `more_like_this`, `percolate`, `indexed_shape`, ES|QL, SQL, EQL. In `_bulk` each item is
   checked by the index it goes to after the pipelines, and refused alone.
 * The `term` and `phrase` suggesters read the words of whole indices: through an alias with a filter they are refused to
   a client without a right on the index behind it.

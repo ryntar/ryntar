@@ -184,8 +184,6 @@ pub struct Server {
     pub cluster_uuid: String,
     /// snapshots and restores under way
     pub snaps: crate::snapshot::State,
-    /// see [`crate::dslife::failing`]
-    pub(crate) streams_failing: rdb_common::sync::Mutex<crate::dslife::Failing>,
     /// the kv module, when it is on: snapshots with the global state include its keys
     pub kv: rdb_common::sync::OnceLock<Arc<rdb_kv::Kv>>,
     /// hash and length of the catalog as it was last written to the disk
@@ -1648,7 +1646,6 @@ impl Server {
             kv: rdb_common::sync::OnceLock::new(),
             cluster_uuid: util::uuid(),
             snaps: Default::default(),
-            streams_failing: Default::default(),
             saved: Mutex::default(),
             saved_changes: Default::default(),
             rollovers: Default::default(),

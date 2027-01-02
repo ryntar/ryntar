@@ -512,30 +512,18 @@ pub(crate) fn every(srv: &Server) -> Duration {
         .unwrap_or(Duration::from_secs(300))
 }
 
-/// The write index of a stream whose last round failed, since when, and how often one after another.
-pub(crate) type Failing = BTreeMap<String, (u64, u64)>;
-
-fn note(srv: &Server, ds: &J, failed: bool) {
-    let Some(index) = indices_of(ds).pop() else { return };
-    let mut all = srv.streams_failing.lock().unwrap_or_else(|p| p.into_inner());
-    match failed {
-        true => all.entry(index).or_insert((crate::util::now_ms() as u64, 0)).1 += 1,
-        false => drop(all.remove(&index)),
-    }
-}
-
-/// What [`run`] could not do on this node, of the indices that are still there.
+/// The indices that the last round on this node could not do its work with: since when, and how often it was tried again.
 pub(crate) fn failing(srv: &Server) -> Vec<(String, u64, u64)> {
-    let mut all = srv.streams_failing.lock().unwrap_or_else(|p| p.into_inner());
     // (another node does it now, and counts for itself)
     if !srv.runs_cluster_work() {
-        all.clear();
+        srv.lifecycle.rounds(|r| r.failed.clear());
+        return Vec::new();
     }
-    let cat = srv.cat();
-    all.retain(|name, _| cat.indices.contains_key(name));
-    all.iter()
-        .map(|(name, (since, n))| (name.clone(), *since, *n))
-        .collect()
+    let cat = srv.catalog();
+    srv.lifecycle.rounds(|r| {
+        let there = cat.indices.iter().filter_map(|(name, i)| Some((name, r.failed.get(&i.uuid)?)));
+        there.map(|(name, f)| (name.clone(), f.first_ms, f.retries)).collect()
+    })
 }
 
 /// One round over all streams.
@@ -567,7 +555,6 @@ fn round(srv: &Server) {
             return;
         }
         let done = step(srv, &name, &ds);
-        note(srv, &ds, done.is_err());
         if let Err(e) = done {
             rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Warn, "data stream lifecycle failed"; stream = name.as_str(), error = e.reason.as_str());
         }
@@ -578,7 +565,6 @@ fn step(srv: &Server, name: &str, ds: &J) -> EsResult<()> {
     let Some(l) = enabled(ds) else { return Ok(()) };
     let kept = kept_for(l);
     let mut all = indices_of(ds);
-    let now = crate::util::now_ms() as u64;
     let write = all.pop().and_then(|w| srv.cat().indices.get(&w).cloned());
     let mut done = Ok(());
     if let Some(w) = write.filter(|w| !has_policy(w)) {
@@ -594,28 +580,33 @@ fn step(srv: &Server, name: &str, ds: &J) -> EsResult<()> {
         let Some(i) = srv.cat().indices.get(&index).cloned() else {
             continue;
         };
-        done = done.and(crate::downsample::finish_swap(srv, &i));
-        // (documents may still come into it)
-        let end = i.settings.read().ok().and_then(|s| crate::downsample::end_time(&s));
-        if has_policy(&i) || end.is_some_and(|end| now as i64 <= end) {
-            continue;
-        }
-        let (made, rolled) = dates(srv, &i, name);
-        let age = now.saturating_sub(rolled.unwrap_or(made));
-        // (the stream may have got another lifecycle meanwhile)
-        let same = || datastream::get(srv, name).is_some_and(|d| d["lifecycle"] == ds["lifecycle"]);
         // (one that cannot be changed now does not keep the others)
-        if kept.is_some_and(|kept| age >= kept) {
-            if same() {
-                let gone = srv.delete_this_index(&i).map(drop);
-                srv.lifecycle.note(&i, &gone);
-                done = done.and(gone);
-            }
-        } else if l.get("downsampling").is_some_and(|d| !d.is_null()) && same() {
-            let made = downsample(srv, name, &i, age, l).map(drop);
-            srv.lifecycle.note(&i, &made);
-            done = done.and(made);
-        }
+        let r = crate::downsample::finish_swap(srv, &i).and(older(srv, name, ds, &i));
+        srv.lifecycle.note(&i, &r);
+        done = done.and(r);
     }
     done
+}
+
+/// What is due for an index that is not written to any more: it goes, or is downsampled.
+fn older(srv: &Server, name: &str, ds: &J, i: &Index) -> EsResult<()> {
+    let Some(l) = enabled(ds) else { return Ok(()) };
+    let now = crate::util::now_ms() as u64;
+    // (documents may still come into it)
+    let end = i.settings.read().ok().and_then(|s| crate::downsample::end_time(&s));
+    if has_policy(i) || end.is_some_and(|end| now as i64 <= end) {
+        return Ok(());
+    }
+    let (made, rolled) = dates(srv, i, name);
+    let age = now.saturating_sub(rolled.unwrap_or(made));
+    // (the stream may have got another lifecycle meanwhile)
+    let same = || datastream::get(srv, name).is_some_and(|d| d["lifecycle"] == ds["lifecycle"]);
+    if kept_for(l).is_some_and(|kept| age >= kept) {
+        if same() {
+            srv.delete_this_index(i)?;
+        }
+    } else if l.get("downsampling").is_some_and(|d| !d.is_null()) && same() {
+        downsample(srv, name, i, age, l)?;
+    }
+    Ok(())
 }
