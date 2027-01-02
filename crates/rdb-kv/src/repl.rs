@@ -15,6 +15,16 @@ use std::time::{Duration, Instant};
 /// Bytes of records the primary keeps for replicas that fall behind or reconnect.
 pub const BACKLOG: usize = 64 << 20;
 
+/// Whether the replicas took a write ([`Repl::wait_for_those`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Took {
+    Yes,
+    /// They did not in time.
+    Late,
+    /// There is none, or none any more, that has the keys.
+    Nobody,
+}
+
 /// How long a write that is larger than the backlog waits there for the replicas.
 const LARGE_WAIT: Duration = Duration::from_secs(60);
 
@@ -480,6 +490,28 @@ impl Repl {
         }
     }
 
+    /// Waits until `n` of the replicas there are, or all when there are fewer, have acknowledged `off`. One that goes
+    /// meanwhile is not waited for any longer: it will never have it.
+    pub(crate) fn wait_for_those(&self, off: u64, n: usize, timeout: Duration) -> Took {
+        let deadline = Instant::now() + timeout;
+        let mut st = lock(&self.st);
+        loop {
+            let ready = || st.replicas.iter().filter(|(c, _)| !st.loading.contains_key(c));
+            let want = n.min(ready().count());
+            if want == 0 {
+                return Took::Nobody;
+            }
+            if ready().filter(|(_, r)| r.1 >= off).count() >= want {
+                return Took::Yes;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Took::Late;
+            }
+            st = self.acked.wait_timeout(st, left).unwrap_or_else(|p| p.into_inner()).0;
+        }
+    }
+
     /// A new history begins: a replica that became the primary. `note` is called before the first write of it.
     pub fn promote(&self, note: impl FnOnce()) {
         let end = self.end();
@@ -587,5 +619,46 @@ mod tests {
         r.unkeep(no);
         r.feed(&of(BACKLOG));
         assert!(r.read(off, &mut out, Duration::ZERO).is_none());
+    }
+
+    /// A write waits for the replica there is. One that goes meanwhile will never have it: the write is that of a primary
+    /// alone as soon as the cluster knows of it, and a move of slots goes on.
+    #[test]
+    fn a_replica_that_goes_is_not_waited_for() {
+        let kv = crate::Kv::open(crate::Config {
+            min_replicas: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        for settles in [false, true] {
+            kv.alone.store(false, SeqCst);
+            kv.repl.attach(1, "r".into(), 0, false);
+            kv.repl.feed(&[vec![b"PING".to_vec()]]);
+            let (t, end) = (Instant::now(), kv.repl.end());
+            let (k, waits) = (kv.clone(), std::sync::Arc::new(AtomicBool::new(true)));
+            let w = waits.clone();
+            let job = rdb_common::thread::spawn(move || {
+                let ok = match settles {
+                    true => crate::migrate::settle(&k) == crate::resp::Reply::Ok,
+                    false => k.taken(end),
+                };
+                w.store(false, SeqCst);
+                ok
+            });
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(waits.load(SeqCst), "the replica has not taken it yet");
+            kv.repl.detach(1);
+            if !settles {
+                std::thread::sleep(Duration::from_millis(200));
+                assert!(waits.load(SeqCst), "the cluster does not know yet that there is none");
+                kv.alone.store(true, SeqCst);
+            }
+            assert!(job.join().unwrap(), "refused (settles: {settles})");
+            assert!(
+                t.elapsed() < Duration::from_secs(4),
+                "{:?} (settles: {settles})",
+                t.elapsed()
+            );
+        }
     }
 }
