@@ -4,7 +4,7 @@ members = ["crates/*"]
 exclude = ["vendor"]
 
 [workspace.package]
-version = "1.6.0"
+version = "1.7.0"
 edition = "2021"
 # (the compiler that ci.yml and the images build with: older ones are not tried. docs/development.md names it too)
 rust-version = "1.100"

@@ -213,7 +213,7 @@ dependencies = [
 
 [[package]]
 name = "rdb-codec"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "lz4_flex",
  "rdb-common",
@@ -222,7 +222,7 @@ dependencies = [
 
 [[package]]
 name = "rdb-common"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "libc",
  "toml",
@@ -230,7 +230,7 @@ dependencies = [
 
 [[package]]
 name = "rdb-engine"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "crc32fast",
  "libc",
@@ -246,7 +246,7 @@ dependencies = [
 
 [[package]]
 name = "rdb-format"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "crc32fast",
  "libc",
