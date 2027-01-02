@@ -11,6 +11,7 @@ from the newest ones:
 (https://www.unicode.org/Public/<version>/ucd/, the first one under auxiliary/); emoji-data.txt is
 https://www.unicode.org/Public/emoji/<version>/emoji-data.txt.
 """
+import re
 import sys
 
 WB = ["Other", "ALetter", "Hebrew_Letter", "Numeric", "Katakana", "ExtendNumLet", "Extend", "Format", "ZWJ",
@@ -21,8 +22,14 @@ FLAGS = ["HAN", "HIRAGANA", "COMPLEX_CONTEXT", "EMOJI_CHAR", "EMOJI_MODIFIER", "
 NOT_EMOJI_ALONE = set(map(ord, "0123456789#*"))
 
 
-def load(path, want):
+def load(path, want, version):
+    """The ranges of each of the values `want`: of a file of this version that has all of them."""
     out = {}
+    head = open(path, encoding="utf-8").read(400)
+    # (`# Scripts-12.1.0.txt`, or `# emoji-data.txt` and `# Version: 12.0`)
+    named = re.search(r"^# \S+?-(\d[\d.]*\d)\.txt|^# Version: (\S+)", head, re.M)
+    if not named or (named[1] or named[2]) != version:
+        sys.exit(f"{path} is not of version {version}")
     for line in open(path, encoding="utf-8"):
         line = line.split("#")[0].strip()
         if not line:
@@ -32,6 +39,8 @@ def load(path, want):
             continue
         a, _, b = rng.partition("..")
         out.setdefault(val, []).append((int(a, 16), int(b or a, 16)))
+    if missing := sorted(want - set(out)):
+        sys.exit(f"{path} has no {', '.join(missing)}")
     return out
 
 
@@ -44,17 +53,17 @@ def main():
             for c in range(a, b + 1):
                 table[c] |= value << shift
 
-    for name, ranges in load(ucd + "/WordBreakProperty.txt", set(WB)).items():
+    for name, ranges in load(ucd + "/WordBreakProperty.txt", set(WB) - {"Other"}, ucd_version).items():
         mark(ranges, WB.index(name))
     # the grammar counts the full-width digits as numeric whatever the word break table says
     for c in range(0xFF10, 0xFF1A):
         assert table[c] in (0, WB.index("Numeric")), hex(c)
         table[c] = WB.index("Numeric")
-    scripts = load(ucd + "/Scripts.txt", {"Han", "Hiragana"})
+    scripts = load(ucd + "/Scripts.txt", {"Han", "Hiragana"}, ucd_version)
     mark(scripts["Han"], 1, 4)
     mark(scripts["Hiragana"], 1, 5)
-    mark(load(ucd + "/LineBreak.txt", {"SA"})["SA"], 1, 6)
-    em = load(emoji, {"Emoji", "Emoji_Modifier", "Emoji_Modifier_Base", "Extended_Pictographic"})
+    mark(load(ucd + "/LineBreak.txt", {"SA"}, ucd_version)["SA"], 1, 6)
+    em = load(emoji, {"Emoji", "Emoji_Modifier", "Emoji_Modifier_Base", "Extended_Pictographic"}, emoji_version)
     modifiers = {c for a, b in em["Emoji_Modifier"] for c in range(a, b + 1)}
     for a, b in em["Emoji"]:
         for c in range(a, b + 1):

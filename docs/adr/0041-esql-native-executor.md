@@ -31,6 +31,10 @@ column batches of 8192 rows, `STATS … BY` on dictionary codes, `SORT … LIMIT
 exists is the source and the shortcuts above for geo_point indexes only, which is what the geopoint track
 measures. An ES|QL query over keyword or numeric fields still scrolls and parses `_source`.
 
+**Since then.** What this record calls the scroll source is `esql_rows.rs`: the rows of all other fields and indices
+are read from doc values on the nodes of the shards, and only a column that has none is read from `_source`. A scroll is
+left for clusters with nodes of older versions.
+
 **Consequences.**
 * Two sources must give equal rows; equality is by construction for the row stream and by the comparison test for
   the shortcuts.

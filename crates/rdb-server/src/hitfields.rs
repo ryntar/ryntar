@@ -209,6 +209,19 @@ pub struct FieldReq {
     pub unmapped: bool,
 }
 
+/// The `format` of such an entry.
+pub fn format_of(v: Option<&J>) -> EsResult<Option<String>> {
+    match v {
+        None | Some(J::Null) => Ok(None),
+        Some(J::String(f)) => Ok(Some(f.clone())),
+        Some(v) => {
+            let token = crate::vectors::token_name(v);
+            let why = format!("[{{pos}}] [fetch_field_and_format] format doesn't support values of type: {token}");
+            Err(EsError::x_content(why).at_value("format"))
+        }
+    }
+}
+
 /// `["a", {"field": "b*", "format": "epoch_millis"}]`
 pub fn parse_field_list(name: &str, v: &J) -> EsResult<Vec<FieldReq>> {
     let one = |x: &J| -> EsResult<FieldReq> {
@@ -225,14 +238,7 @@ pub fn parse_field_list(name: &str, v: &J) -> EsResult<Vec<FieldReq>> {
                 {
                     return Err(EsError::x_content(format!("[{name}] unknown field [{k}]")).at_key(k));
                 }
-                let format = match o.get("format") {
-                    None | Some(J::Null) => None,
-                    Some(J::String(f)) => Some(f.clone()),
-                    Some(_) => {
-                        let why = format!("[{name}] format doesn't support values that are no text");
-                        return Err(EsError::x_content(why).at_value("format"));
-                    }
-                };
+                let format = format_of(o.get("format"))?;
                 Ok(FieldReq {
                     pattern: o
                         .get("field")
@@ -410,7 +416,7 @@ pub fn source_fields_at(
     let has_nested = !mapping.nested.is_empty();
     // (a `binary` field has no definition among the others)
     let binaries = match has_nested && !doc_values {
-        true => crate::present::nested_binaries(mapping),
+        true => crate::present::nested_binaries(mapping, reqs),
         false => Vec::new(),
     };
     let mut grouped: Vec<(&FieldDef, Option<&str>)> = Vec::new();
@@ -467,6 +473,19 @@ pub fn source_fields_at(
             if doc_values && crate::semantic::is_semantic(f) {
                 return Err(crate::search::rank_feature_no_values(crate::semantic::TYPE));
             }
+            if doc_values && f.path == crate::doccount::FIELD {
+                return Err(crate::doccount::no_values());
+            }
+            if crate::aggmetric::is(f) {
+                if doc_values {
+                    return Err(crate::aggmetric::no_doc_values());
+                }
+                let all = crate::aggmetric::shown(f, src);
+                if !all.is_empty() {
+                    out.insert(f.path.clone(), J::Array(all));
+                }
+                continue;
+            }
             if crate::sparse::is_sparse(f) {
                 if doc_values {
                     return Err(crate::search::rank_feature_no_values(crate::sparse::TYPE));
@@ -482,7 +501,7 @@ pub fn source_fields_at(
             }
         }
         if scope.is_none() {
-            crate::present::kept(mapping, src, &r.pattern, doc_values, out)?;
+            crate::present::kept(mapping, src, &r.pattern, r.format.is_some(), doc_values, out)?;
             if r.unmapped && !doc_values {
                 unmapped(mapping, src, &r.pattern, &mut String::new(), out);
             }
@@ -586,11 +605,15 @@ impl HitFields {
         for name in names {
             if !fields
                 .iter()
-                .any(|r| r.pattern == **name || crate::util::wildcard(&r.pattern, name))
+                .any(|r| r.pattern == **name || crate::util::stars(&r.pattern, name))
             {
                 continue;
             }
             let field = mapping.get(name);
+            // (a shape the index did not take is named only)
+            if field.is_some_and(|f| matches!(f.ty, FType::GeoShape)) {
+                continue;
+            }
             let mut found = Vec::new();
             source_values(src, field.map_or(&**name, source_path), &mut found);
             // (the other values of the field are among its `fields`)
@@ -670,6 +693,8 @@ pub struct Evaluated {
     parts: std::collections::HashMap<usize, Arc<crate::query::Res>>,
     /// what a `match` with synonyms stands for (kept, for its parts have places, too)
     graphs: std::collections::HashMap<usize, Option<Arc<Q>>>,
+    /// what the parts are described by
+    texts: std::collections::HashMap<usize, String>,
     /// the same of the nested objects of the segment, by the nested query
     pub nested: std::collections::HashMap<usize, Evaluated>,
 }
@@ -722,6 +747,24 @@ impl<'c, 'a> Explainer<'c, 'a> {
         Ok(Some(r.scores.as_ref().map_or(0.0, |s| s[row as usize])))
     }
 
+    /// [`describe`], made once for a segment: every hit has it. Of a long one (the values of a `terms`) the start.
+    fn text(&mut self, q: &Q) -> String {
+        const MOST: usize = 64 << 10;
+        let key = q as *const Q as usize;
+        let text = self.done.texts.entry(key).or_insert_with(|| {
+            let mut text = describe(q);
+            if text.len() > MOST {
+                text.truncate(text.floor_char_boundary(MOST));
+                text.push_str("...");
+                text.shrink_to_fit();
+            }
+            text
+        });
+        crate::util::paced(1 + text.len() / 64);
+        crate::memgov::made(text.len(), "<explain>");
+        text.clone()
+    }
+
     /// The explanation tree of a matching row; a non-matching one explains as `no matching clause`.
     pub fn explain(&mut self, q: &Q, st: &SegState, row: u32) -> EsResult<J> {
         if let Q::Named { query, .. } | Q::Tolerant { query, .. } = q {
@@ -730,7 +773,7 @@ impl<'c, 'a> Explainer<'c, 'a> {
         let Some(score) = self.score(q, st, row)? else {
             return Ok(node(
                 0.0,
-                format!("no match on required clause ({})", describe(q)),
+                format!("no match on required clause ({})", self.text(q)),
                 vec![],
             ));
         };
@@ -753,7 +796,7 @@ impl<'c, 'a> Explainer<'c, 'a> {
                     details.push(node(
                         0.0,
                         "match on required clause, product of:",
-                        vec![node(0.0, "# clause", vec![]), node(1.0, describe(c), vec![])],
+                        vec![node(0.0, "# clause", vec![]), node(1.0, self.text(c), vec![])],
                     ));
                 }
                 if details.len() == 1 && filter.is_empty() && *boost == 1.0 {
@@ -775,13 +818,13 @@ impl<'c, 'a> Explainer<'c, 'a> {
                 };
                 node(score, how, details)
             }
-            Q::ConstantScore { filter, .. } => node(score, format!("ConstantScore({})", describe(filter)), vec![]),
+            Q::ConstantScore { filter, .. } => node(score, format!("ConstantScore({})", self.text(filter)), vec![]),
             Q::Match { .. } | Q::Semantic(_) | Q::Knn(_) if self.graph(q)?.is_some() => match self.graph(q)? {
                 Some(g) => return self.explain(&g, st, row),
-                None => node(score, describe(q), vec![]),
+                None => node(score, self.text(q), vec![]),
             },
             Q::Match { fuzz, .. } if !matches!(fuzz, crate::query::Fuzz::None | crate::query::Fuzz::Fixed(0)) => {
-                node(score, describe(q), vec![])
+                node(score, self.text(q), vec![])
             }
             Q::Match {
                 field, boost, analyzer, ..
@@ -798,7 +841,7 @@ impl<'c, 'a> Explainer<'c, 'a> {
                     );
                     let simple = graph.iter().all(|alts| alts.len() == 1 && alts[0].len() == 1);
                     if !simple {
-                        return Ok(node(score, describe(q), vec![]));
+                        return Ok(node(score, self.text(q), vec![]));
                     }
                     let mut details = Vec::new();
                     for alts in &graph {
@@ -812,7 +855,7 @@ impl<'c, 'a> Explainer<'c, 'a> {
                         node(score, "sum of:", details)
                     }
                 }
-                None => node(score, describe(q), vec![]),
+                None => node(score, self.text(q), vec![]),
             },
             Q::Term { field, value, boost } => match self.ctx.mapping.get(field).filter(|f| f.ty.is_text()) {
                 Some(f) => {
@@ -821,12 +864,12 @@ impl<'c, 'a> Explainer<'c, 'a> {
                         other => other.to_string(),
                     };
                     self.term_node(f, &term, *boost, st, row)?
-                        .unwrap_or_else(|| node(score, describe(q), vec![]))
+                        .unwrap_or_else(|| node(score, self.text(q), vec![]))
                 }
-                None => node(score, describe(q), vec![]),
+                None => node(score, self.text(q), vec![]),
             },
             Q::Nested(n) => crate::nested::explain(self.ctx, self.done, n, st, row, score)?,
-            other => node(score, describe(other), vec![]),
+            other => node(score, self.text(other), vec![]),
         })
     }
 
@@ -853,6 +896,7 @@ impl<'c, 'a> Explainer<'c, 'a> {
         let (dc, ttf) = self.ctx.field_stats(f)?;
         let df = self.ctx.doc_freq(f, term)?;
         let idf = crate::text::idf(df, dc);
+        tf.reads(crate::usage::NORMS);
         let dl = match rule.norms {
             true => crate::text::byte4_to_int(tf.norms[row as usize]) as f32,
             false => 1.0,
@@ -892,6 +936,36 @@ impl<'c, 'a> Explainer<'c, 'a> {
                 ],
             )],
         )))
+    }
+}
+
+/// Takes the numbers out of the explanations of a search that count documents the filter of an alias hides: how many
+/// have a term or the field, and how long they are on average.
+pub(crate) fn hide_counts(v: &mut J) {
+    match v {
+        J::Array(a) => a.iter_mut().for_each(hide_counts),
+        J::Object(o) => {
+            for (k, v) in o.iter_mut() {
+                match k.as_str() {
+                    // (whatever a document has in it is no explanation)
+                    "_source" | "fields" => {}
+                    "details" => {
+                        if let J::Array(a) = v {
+                            let counts = |d: &J| {
+                                let what = d["description"].as_str().unwrap_or("");
+                                ["n, number of", "N, total number of", "avgdl, "]
+                                    .iter()
+                                    .any(|p| what.starts_with(p))
+                            };
+                            a.retain(|d| !counts(d));
+                            a.iter_mut().for_each(hide_counts);
+                        }
+                    }
+                    _ => hide_counts(v),
+                }
+            }
+        }
+        _ => {}
     }
 }
 

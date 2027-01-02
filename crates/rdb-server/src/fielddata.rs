@@ -29,6 +29,9 @@ pub fn unsearchable(f: &FieldDef) -> bool {
 
 /// Sorting, aggregations and scripts read doc values: a field mapped with `doc_values: false` has none.
 pub fn check_doc_values(mapping: &crate::mapping::Mapping, f: &FieldDef) -> EsResult<()> {
+    if f.path == crate::doccount::FIELD {
+        return Err(crate::doccount::no_values());
+    }
     // (a key of a flattened object is as the object)
     if let Some(root) = f.hidden.then(|| mapping.get(&f.source_path)).flatten() {
         if crate::ip::disabled(root, "doc_values") {

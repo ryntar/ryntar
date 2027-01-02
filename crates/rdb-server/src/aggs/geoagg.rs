@@ -49,7 +49,27 @@ impl DistDef {
             },
         };
         let mut ranges = Vec::new();
-        for r in v.get("ranges").and_then(|r| r.as_array()).into_iter().flatten() {
+        let list = match v.get("ranges") {
+            Some(J::Array(a)) => &a[..],
+            // (one range stands for a list of it)
+            Some(r @ J::Object(_)) => std::slice::from_ref(r),
+            _ => &[],
+        };
+        for r in list {
+            let bad = |why: String| x_field_error(KIND, "ranges", format!("Failed to parse object: {why}"));
+            let Some(o) = r.as_object() else {
+                return Err(bad("an object is expected".into()));
+            };
+            for (k, x) in o {
+                let known = match k.as_str() {
+                    "key" => x.is_string() || x.is_null(),
+                    "from" | "to" => true,
+                    _ => false,
+                };
+                if !known {
+                    return Err(bad(format!("unknown field [{k}] found")));
+                }
+            }
             let key = r.get("key").and_then(|k| k.as_str()).map(str::to_string);
             let (from, to) = (super::range_bound(r, "from")?, super::range_bound(r, "to")?);
             ranges.push((key, from.unwrap_or(0.0), to));
@@ -63,8 +83,7 @@ impl DistDef {
         let origin = v
             .get("origin")
             .ok_or_else(|| EsError::request(format!("Aggregation [{name}] must define an [origin].")))?;
-        let (lat, lon) = geo::parse_point(origin)
-            .ok_or_else(|| x_field_error(KIND, "origin", format!("unsupported format for an origin: {origin}")))?;
+        let (lat, lon) = geo::read_point(origin).map_err(|why| x_field_error(KIND, "origin", why))?;
         Ok(DistDef {
             field,
             lat,
@@ -80,11 +99,16 @@ impl DistDef {
     /// those from the first to the second, without it. (Stretch `k` has `k` bounds below or at its beginning.)
     pub(super) fn stretches(&self) -> (Vec<f64>, Vec<(usize, usize)>) {
         let mut at: Vec<f64> = self.ranges.iter().flat_map(|r| [Some(r.1), r.2]).flatten().collect();
+        at.retain(|b| !b.is_nan());
         at.sort_by(f64::total_cmp);
         at.dedup();
         let upto = |x: f64| at.partition_point(|b| *b <= x);
         let all = self.ranges.iter();
-        let of = all.map(|(_, from, to)| (upto(*from), to.map_or(at.len() + 1, upto)));
+        let of = all.map(|(_, from, to)| match from.is_nan() || to.is_some_and(f64::is_nan) {
+            // (no distance is above or below what is no number)
+            true => (0, 0),
+            false => (upto(*from), to.map_or(at.len() + 1, upto)),
+        });
         let of = of.collect();
         (at, of)
     }
@@ -235,15 +259,10 @@ impl GridDef {
         };
         let bounds = match v.get("bounds") {
             None => None,
-            Some(b) => Some(parse_bounds(b).ok_or_else(|| {
-                x_field_error(
-                    kind,
-                    "bounds",
-                    "failed to parse bounding box. [top_left] and [bottom_right] are expected".into(),
-                )
-            })?),
+            Some(b) => Some(parse_bounds(b).map_err(|why| x_field_error(kind, "bounds", why))?),
         };
-        // (tiles that only touch the box are left out, as in Elasticsearch)
+        // (tiles that only touch the box are left out, as in Elasticsearch: so is the last row, for a box that is all
+        // beyond the latitudes of tiles)
         let tiles = bounds.filter(|_| tile).map(|[top, left, bottom, right]| {
             let n = 1u32 << precision;
             let (x0, y0) = (geo::tile_x(left, n), geo::tile_y(top, n));
@@ -252,9 +271,9 @@ impl GridDef {
             let (last_north, last_west, _, _) = geo::tile_rect(precision, x1, y1);
             TileBox {
                 left: if first_east == left { x0 + 1 } else { x0 },
-                min_y: if first_south == top { y0 + 1 } else { y0 },
+                min_y: if first_south >= top { y0 + 1 } else { y0 },
                 right: if last_west == right { x1 } else { x1 + 1 },
-                max_y: if last_north == bottom { y1 } else { y1 + 1 },
+                max_y: if last_north <= bottom { y1 } else { y1 + 1 },
             }
         });
         Ok(GridDef {
@@ -382,6 +401,10 @@ impl GridDef {
             if let [ring] = poly.as_slice() {
                 if let [(lon, lat)] = ring.as_slice() {
                     let (lat, lon) = geo::quantize(*lat, *lon);
+                    // (the tiles end before the poles, and a shape is in those it meets)
+                    if self.tile && lat.abs() > geo::TILE_MAX_LAT {
+                        return Ok(Vec::new());
+                    }
                     return Ok(self.cell(lat, lon).into_iter().collect());
                 }
             }
@@ -397,13 +420,43 @@ impl GridDef {
             // from the cells of the vertices, the neighbours a polygon reaches (its parts are connected)
             let res = h3o::Resolution::try_from(self.precision as u8).map_err(|_| Self::too_many())?;
             let mut seen = std::collections::HashSet::new();
-            let mut todo: Vec<h3o::CellIndex> = shape
-                .iter()
-                .flatten()
-                .flatten()
-                .filter_map(|&(lon, lat)| h3o::LatLng::new(lat, lon).ok().map(|p| p.to_cell(res)))
-                .collect();
+            let of = |(lon, lat): (f64, f64)| h3o::LatLng::new(lat, lon).ok().map(|p| p.to_cell(res));
             let mut out = Vec::new();
+            // the cells of the bounds, where those are less than the shape takes in
+            if let Some([top, left, bottom, right]) = self.bounds {
+                let wide = if left <= right {
+                    right - left
+                } else {
+                    right - left + 360.0
+                };
+                let all: f64 = bounds.iter().map(|b| (b.1 - b.0) * (b.3 - b.2)).sum();
+                if (top - bottom) * wide < all {
+                    let middle = (left + wide / 2.0 + 180.0).rem_euclid(360.0) - 180.0;
+                    let corners = [(left, top), (right, top), (left, bottom), (right, bottom)];
+                    let mut todo: Vec<h3o::CellIndex> = corners.into_iter().filter_map(of).collect();
+                    todo.extend(of((middle, (top + bottom) / 2.0)));
+                    while let Some(c) = todo.pop() {
+                        crate::util::paced(4);
+                        if !seen.insert(c) {
+                            continue;
+                        }
+                        let centre = h3o::LatLng::from(c);
+                        let Some(id) = self.cell(centre.lat(), centre.lng()) else {
+                            continue;
+                        };
+                        if seen.len() as u64 > MAX_SHAPE_CELLS {
+                            return Err(Self::too_many());
+                        }
+                        if meets(&geo::hex_rings(c)) {
+                            out.push(id);
+                        }
+                        todo.extend(c.grid_disk::<Vec<_>>(1));
+                    }
+                    out.sort_unstable();
+                    return Ok(out);
+                }
+            }
+            let mut todo: Vec<h3o::CellIndex> = shape.iter().flatten().flatten().copied().filter_map(of).collect();
             while let Some(c) = todo.pop() {
                 if !seen.insert(c) {
                     continue;
@@ -549,15 +602,25 @@ fn in_bounds(lat: f64, lon: f64, top: f64, left: f64, bottom: f64, right: f64) -
 }
 
 /// A bounding box as top, left, bottom, right.
-fn parse_bounds(b: &J) -> Option<[f64; 4]> {
-    if let (Some(tl), Some(br)) = (b.get("top_left"), b.get("bottom_right")) {
-        let ((top, left), (bottom, right)) = (geo::parse_corner(tl, true, false)?, geo::parse_corner(br, false, true)?);
-        return Some([top, left, bottom, right]);
+fn parse_bounds(b: &J) -> Result<[f64; 4], String> {
+    let keys = || b.as_object().into_iter().flat_map(|o| o.keys());
+    let known = |k: &&String| {
+        let corner = |k: &str| matches!(k, "top_left" | "bottom_right" | "top_right" | "bottom_left");
+        corner(k) || matches!(k.as_str(), "top" | "left" | "bottom" | "right" | "wkt")
+    };
+    if let Some(k) = keys().find(|k| !known(k)) {
+        return Err(format!("failed to parse bounding box. unexpected field [{k}]"));
     }
-    if let (Some(tr), Some(bl)) = (b.get("top_right"), b.get("bottom_left")) {
-        let ((top, right), (bottom, left)) = (geo::parse_corner(tr, true, true)?, geo::parse_corner(bl, false, false)?);
-        return Some([top, left, bottom, right]);
+    if b.get("wkt").is_some() && keys().count() > 1 {
+        return Err(
+            "failed to parse bounding box. Conflicting definition found using well-known text and explicit corners."
+                .into(),
+        );
     }
-    let n = |k: &str| b.get(k).and_then(|x| x.as_f64());
-    Some([n("top")?, n("left")?, n("bottom")?, n("right")?])
+    let out = geo::parse_box(b).map_err(|e| format!("failed to parse bounding box. {e}"))?;
+    if let Some(lat) = [out[0], out[2]].into_iter().find(|lat| !(-90.0..=90.0).contains(lat)) {
+        let lat = crate::util_fmt::java_double_string(lat);
+        return Err(format!("invalid latitude {lat}; must be between -90.0 and 90.0"));
+    }
+    Ok(out)
 }

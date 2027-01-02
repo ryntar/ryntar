@@ -12,6 +12,12 @@ fuzz_target!(|data: &[u8]| {
         let mut out = Vec::new();
         let _ = b.decode_f64(&mut out);
         let _ = b.validity();
+        let mut valid = vec![0u64; rows.div_ceil(64)];
+        let some: Vec<u32> = (0..rows as u32).step_by(data[2] as usize / 2 + 1).collect();
+        let _ = b.gather_f64(&some, &mut vec![0.0; rows], &mut valid);
+        let _ = b.gather_int(&some, &mut vec![0i64; rows], &mut valid, |v| v);
+        let _ = b.gather_f64_dense(&some, &mut Vec::new());
+        let _ = b.decode_u32(&mut Vec::new());
         for r in [0, rows / 2, rows.saturating_sub(1)] {
             let _ = b.get_f64(r);
         }

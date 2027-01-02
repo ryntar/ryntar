@@ -9,6 +9,9 @@ use rdb_common::sync::{Arc, Mutex};
 use roaring::RoaringBitmap;
 use serde_json::{Map, Value as J};
 
+/// A distance that no two parts have.
+pub const NEVER: u32 = u32::MAX - 1;
+
 /// No limit on the distance between the parts (`max_gaps: -1`).
 pub const UNBOUNDED: u32 = u32::MAX;
 
@@ -64,6 +67,20 @@ pub enum SpanQ {
 }
 
 impl SpanQ {
+    /// The characters of the longest regular expression in it.
+    pub fn longest_regexp(&self) -> Option<usize> {
+        let all = |l: &[SpanQ]| l.iter().filter_map(SpanQ::longest_regexp).max();
+        match self {
+            SpanQ::Multi { matcher, .. } => matcher.source().regexp_len(),
+            SpanQ::Term { .. } | SpanQ::Text { .. } => None,
+            SpanQ::Near { clauses, .. } | SpanQ::Or(clauses) => all(clauses),
+            SpanQ::Adjacent(clauses) => clauses.iter().filter_map(|(_, c)| c.longest_regexp()).max(),
+            SpanQ::Not { include, exclude, .. } => include.longest_regexp().max(exclude.longest_regexp()),
+            SpanQ::First { inner, .. } | SpanQ::Script(inner, _) => inner.longest_regexp(),
+            SpanQ::Filter { a, b, .. } => a.longest_regexp().max(b.longest_regexp()),
+        }
+    }
+
     /// The clauses it has at its ends: each has spans of its own.
     pub fn leaves(&self) -> usize {
         let all = |l: &[SpanQ]| l.iter().map(SpanQ::leaves).sum::<usize>();
@@ -282,37 +299,29 @@ pub fn parse_span(name: &str, body: &J) -> EsResult<(String, SpanQ)> {
                     .ok_or_else(|| bad("[span_multi] must have [match] multi term query clause"))?,
                 name,
             )?;
-            let (kind, spec) = m.iter().next().ok_or_else(|| bad("[span_multi] [match] is empty"))?;
-            let (field, p) = obj(spec, kind)?
-                .iter()
-                .find(|(k, _)| !matches!(k.as_str(), "boost" | "_name"))
-                .ok_or_else(|| bad(format!("[{kind}] requires a field")))?;
-            let text = |keys: &[&str]| -> EsResult<String> {
-                match p {
-                    J::String(s) => Ok(s.clone()),
-                    J::Object(o) => keys
-                        .iter()
-                        .find_map(|k| o.get(*k).and_then(|x| x.as_str()))
-                        .map(String::from)
-                        .ok_or_else(|| bad(format!("[{kind}] requires a value"))),
-                    _ => Err(bad(format!("[{kind}] malformed"))),
-                }
+            let (kind, _) = m.iter().next().ok_or_else(|| bad("[span_multi] [match] is empty"))?;
+            if !matches!(kind.as_str(), "prefix" | "wildcard" | "regexp") {
+                return Err(match kind.as_str() {
+                    "fuzzy" | "range" => EsError::unsupported(format!(
+                        "[span_multi] over a [{kind}] query (prefix, wildcard and regexp are supported)"
+                    )),
+                    _ => bad("[span_multi] [match] must be of type multi term query"),
+                });
+            }
+            // (read as the query itself is, with all its options)
+            let parsed = match crate::query::parse_inner(&J::Object(m.clone()))? {
+                crate::query::Q::Named { query, .. } => *query,
+                q => q,
             };
-            let ci = crate::query::bool_option(kind, p, "case_insensitive")?.unwrap_or(false);
-            let matcher = match kind.as_str() {
-                "prefix" => TermMatcher::prefix(&text(&["value", "prefix"])?, ci),
-                "wildcard" => TermMatcher::wildcard(&text(&["value", "wildcard"])?, ci),
-                "regexp" => TermMatcher::regexp(&text(&["value"])?, ci)?,
-                other => {
-                    return Err(EsError::unsupported(format!(
-                        "[span_multi] over a [{other}] query (prefix, wildcard and regexp are supported)"
-                    )))
-                }
+            let (field, matcher) = match parsed {
+                crate::query::Q::Prefix { field, value, .. } => (field, Arc::new(TermMatcher::prefix(&value, false))),
+                crate::query::Q::MultiTerm { field, matcher, .. } => (field, matcher),
+                _ => return Err(bad("[span_multi] [match] must be of type multi term query")),
             };
             Ok((
-                field.clone(),
+                field,
                 SpanQ::Multi {
-                    matcher: Arc::new(matcher),
+                    matcher,
                     analyzer: None,
                 },
             ))
@@ -328,24 +337,53 @@ fn parse_rule(rule: &J) -> EsResult<SpanQ> {
     let (kind, p) = o.iter().next().filter(|_| o.len() == 1).ok_or_else(|| {
         bad("an intervals rule must hold exactly one of [match, prefix, wildcard, regexp, fuzzy, all_of, any_of]")
     })?;
+    let known: &[&str] = match kind.as_str() {
+        "match" => &["query", "max_gaps", "ordered", "analyzer", "filter", "use_field"],
+        "prefix" => &["prefix", "analyzer", "use_field"],
+        "wildcard" | "regexp" => &["pattern", "analyzer", "use_field"],
+        "all_of" => &["intervals", "max_gaps", "ordered", "filter"],
+        "any_of" => &["intervals", "filter"],
+        "fuzzy" | "range" => return Err(EsError::unsupported(format!("intervals rule [{kind}]"))),
+        _ => {
+            let why = "expecting one of [match, any_of, all_of, prefix, wildcard, regexp, range]";
+            return Err(bad(format!("Unknown interval type [{kind}], {why}")).at_value(kind));
+        }
+    };
+    let Some(options) = p.as_object() else {
+        let token = crate::query::token_name(p);
+        let why = format!("[{{pos}}] [{kind}] Expected START_OBJECT but was: {token}");
+        return Err(EsError::x_content(why).at_value(kind));
+    };
+    for (k, v) in options {
+        let fits = match k.as_str() {
+            k if !known.contains(&k) => {
+                let hint = crate::query::did_you_mean(k, known);
+                return Err(EsError::x_content(format!("[{{pos}}] [{kind}] unknown field [{k}]{hint}")).at_key(k));
+            }
+            "max_gaps" => v.is_number() || v.is_string(),
+            "ordered" => v.is_boolean() || v.is_string(),
+            "intervals" => v.is_array(),
+            "filter" => v.is_object(),
+            _ => v.is_string(),
+        };
+        if !fits {
+            let token = crate::query::token_name(v);
+            let why = format!("[{{pos}}] [{kind}] {k} doesn't support values of type: {token}");
+            return Err(EsError::x_content(why).at_value(k));
+        }
+    }
+    let required = |key: &str| EsError::illegal(format!("Required [{key}]")).at_end(&[kind]);
     let text = |key: &str| -> EsResult<String> {
-        p.get(key)
-            .and_then(|x| x.as_str())
-            .map(String::from)
-            .ok_or_else(|| bad(format!("[intervals] [{kind}] requires [{key}]")))
+        let t = p.get(key).and_then(|x| x.as_str());
+        t.map(String::from).ok_or_else(|| required(key))
     };
     if p.get("use_field").is_some() {
         return Err(EsError::unsupported("intervals [use_field]"));
     }
-    // max_gaps: -1 (the default) — any distance
+    // (-1, the default, is any distance; no two parts have another one below 0 between them)
     let gaps = match crate::query::int_option("intervals", p, "max_gaps", -1)? {
         -1 => UNBOUNDED,
-        n if n >= 0 => n as u32,
-        n => {
-            return Err(EsError::illegal(format!(
-                "[max_gaps] must be -1 or a positive number, got [{n}]"
-            )))
-        }
+        n => u32::try_from(n).unwrap_or(NEVER),
     };
     let in_order = crate::query::bool_option("intervals", p, "ordered")?.unwrap_or(false);
     let base = match kind.as_str() {
@@ -371,8 +409,7 @@ fn parse_rule(rule: &J) -> EsResult<SpanQ> {
             let parts: Vec<SpanQ> = p
                 .get("intervals")
                 .and_then(|x| x.as_array())
-                .filter(|a| !a.is_empty())
-                .ok_or_else(|| bad(format!("[intervals] [{kind}] requires [intervals]")))?
+                .ok_or_else(|| required("intervals"))?
                 .iter()
                 .map(parse_rule)
                 .collect::<EsResult<_>>()?;
@@ -396,7 +433,10 @@ fn parse_rule(rule: &J) -> EsResult<SpanQ> {
         .iter()
         .next()
         .filter(|_| fo.len() == 1)
-        .ok_or_else(|| bad("an intervals [filter] must hold exactly one relation"))?;
+        .ok_or_else(|| match fo.is_empty() {
+            true => bad("Expected [FIELD_NAME] but got [END_OBJECT]"),
+            false => bad("Expected [END_OBJECT] but got [FIELD_NAME]"),
+        })?;
     if fk == "script" {
         let script = crate::rowscript::RowScript::of_query(fv, &crate::painless::context::INTERVAL)
             .map_err(|e| EsError::wrapped(e, &format!("[{kind}] failed to parse field [filter]")))?;
@@ -503,6 +543,9 @@ enum Node<'a> {
 /// The terms of the field that a pattern matches, in all segments.
 type Dicts<'a> = dyn Fn(&Arc<TermMatcher>) -> EsResult<Arc<Vec<String>>> + 'a;
 
+/// The numbers of the terms of the segment that a pattern matches.
+pub(crate) type Own<'a> = dyn Fn(&TermMatcher) -> EsResult<Arc<Vec<u32>>> + 'a;
+
 /// The terms of each field and pattern, found once per request and shard: every segment of a query with scores asks for
 /// them. (Known by the address of the pattern, which is held for that.)
 #[derive(Default)]
@@ -531,7 +574,12 @@ impl PatternTerms {
 }
 
 /// Binds a query to a segment. `terms` collects every term involved (for the idf of the query).
-fn bind<'a>(q: &SpanQ, tf: &'a TextField, of_index: &Dicts<'_>, terms: &mut Vec<String>) -> EsResult<Node<'a>> {
+fn bind<'a>(
+    q: &SpanQ,
+    tf: &'a TextField,
+    (of_index, own): (&Dicts<'_>, &Own<'_>),
+    terms: &mut Vec<String>,
+) -> EsResult<Node<'a>> {
     Ok(match q {
         SpanQ::Term { term } => {
             terms.push(term.clone());
@@ -543,8 +591,7 @@ fn bind<'a>(q: &SpanQ, tf: &'a TextField, of_index: &Dicts<'_>, terms: &mut Vec<
         SpanQ::Multi { matcher, .. } => {
             crate::memgov::check_search("span_multi")?;
             let mut lists = Vec::new();
-            let dict = tf.terms()?;
-            for i in dict.matching(matcher) {
+            for &i in own(matcher)?.iter() {
                 crate::query::limits::check_clauses(lists.len() + 1)?;
                 lists.push(tf.try_posting(i as usize)?);
             }
@@ -568,7 +615,7 @@ fn bind<'a>(q: &SpanQ, tf: &'a TextField, of_index: &Dicts<'_>, terms: &mut Vec<
         } => Node::Near {
             clauses: clauses
                 .iter()
-                .map(|c| bind(c, tf, of_index, terms))
+                .map(|c| bind(c, tf, (of_index, own), terms))
                 .collect::<EsResult<_>>()?,
             slop: *slop,
             in_order: *in_order,
@@ -576,13 +623,13 @@ fn bind<'a>(q: &SpanQ, tf: &'a TextField, of_index: &Dicts<'_>, terms: &mut Vec<
         SpanQ::Adjacent(clauses) => Node::Adjacent(
             clauses
                 .iter()
-                .map(|(gap, c)| Ok((*gap, bind(c, tf, of_index, terms)?)))
+                .map(|(gap, c)| Ok((*gap, bind(c, tf, (of_index, own), terms)?)))
                 .collect::<EsResult<_>>()?,
         ),
         SpanQ::Or(clauses) => Node::Or(
             clauses
                 .iter()
-                .map(|c| bind(c, tf, of_index, terms))
+                .map(|c| bind(c, tf, (of_index, own), terms))
                 .collect::<EsResult<_>>()?,
         ),
         SpanQ::Not {
@@ -594,17 +641,17 @@ fn bind<'a>(q: &SpanQ, tf: &'a TextField, of_index: &Dicts<'_>, terms: &mut Vec<
             // the excluded terms do not take part in scoring
             let mut unused = Vec::new();
             Node::Not {
-                include: Box::new(bind(include, tf, of_index, terms)?),
-                exclude: Box::new(bind(exclude, tf, of_index, &mut unused)?),
+                include: Box::new(bind(include, tf, (of_index, own), terms)?),
+                exclude: Box::new(bind(exclude, tf, (of_index, own), &mut unused)?),
                 pre: *pre,
                 post: *post,
             }
         }
-        SpanQ::First { inner, end } => Node::First(Box::new(bind(inner, tf, of_index, terms)?), *end),
+        SpanQ::First { inner, end } => Node::First(Box::new(bind(inner, tf, (of_index, own), terms)?), *end),
         SpanQ::Filter { a, b, rel, negate } => {
             let (a, b) = (
-                Box::new(bind(a, tf, of_index, terms)?),
-                Box::new(bind(b, tf, of_index, terms)?),
+                Box::new(bind(a, tf, (of_index, own), terms)?),
+                Box::new(bind(b, tf, (of_index, own), terms)?),
             );
             match (rel, negate) {
                 (Rel::Containing, false) => Node::Containing(a, b),
@@ -932,15 +979,25 @@ pub(crate) fn wanted(
 
 /// The positions of the text of a row, from and to, where the query matches.
 pub(crate) fn places(ctx: &ShardCtx<'_>, q: &Positional, st: &SegState, row: u32) -> EsResult<Vec<(u32, u32)>> {
-    let Some(f) = ctx.mapping.get(&q.field).filter(|f| f.ty.is_text()) else {
+    let Some(f) = ctx.mapping.get(&q.field).filter(|f| f.ty.is_text() && own_name(f, q)) else {
         return Ok(Vec::new());
     };
     let tf = st.seg.text_field(f, &ctx.index.analyzers)?;
+    // (looked for in the dictionary once, and not for every hit of the segment)
+    let own = |m: &TermMatcher| {
+        let find = || Ok(tf.terms()?.matching(m));
+        ctx.names().matching(&st.seg, f.col, m, find)
+    };
     if q.interval_scoring {
-        return crate::intervals::places(&q.query, ctx, f, &tf, row);
+        return crate::intervals::places(&q.query, ctx, f, &tf, &own, row);
     }
-    let node = bind(&q.query, &tf, &|_| Ok(Arc::default()), &mut Vec::new())?;
+    let node = bind(&q.query, &tf, (&|_| Ok(Arc::default()), &own), &mut Vec::new())?;
     Ok(node.spans(row).iter().map(|s| (s.start, s.end)).collect())
+}
+
+/// Elasticsearch looks the words of `intervals` up under the name that is given: an alias has none.
+fn own_name(f: &crate::mapping::FieldDef, q: &Positional) -> bool {
+    !q.interval_scoring || f.alias_of.is_none()
 }
 
 /// Evaluates a positional query on a segment.
@@ -948,15 +1005,21 @@ pub fn eval(ctx: &ShardCtx<'_>, q: &Positional, boost: f32, st: &SegState, need:
     let rows = st.seg.rows;
     let mut docs = RoaringBitmap::new();
     let mut scores = need.then(|| vec![0f32; rows as usize]);
-    let Some(f) = ctx.mapping.get(&q.field) else {
+    let Some(f) = ctx.mapping.get(&q.field).filter(|f| own_name(f, q)) else {
         return Ok(Res { docs, scores });
     };
     if !f.ty.is_text() {
-        return Err(EsError::illegal(format!(
-            "Can only use positional queries (span, intervals) on text fields - not on [{}] which is of type [{}]",
-            q.field,
-            f.ty.name()
-        )));
+        return Err(crate::query::unmade(match q.interval_scoring {
+            true => format!(
+                "Can only use interval queries on text fields - not on [{}] which is of type [{}]",
+                f.path,
+                f.type_name()
+            ),
+            false => format!(
+                "Span term query requires position data, but field {} was indexed without position data",
+                f.path
+            ),
+        }));
     }
     let tf = st.seg.text_field(f, &ctx.index.analyzers)?;
     if q.interval_scoring {
@@ -984,7 +1047,8 @@ pub fn eval(ctx: &ShardCtx<'_>, q: &Positional, boost: f32, st: &SegState, need:
             Ok(out.into_iter().collect())
         })
     };
-    let node = bind(&q.query, &tf, &of_index, &mut terms)?;
+    let own = |m: &TermMatcher| Ok(Arc::new(tf.terms()?.matching(m)));
+    let node = bind(&q.query, &tf, (&of_index, &own), &mut terms)?;
     let mut candidates = node.candidates();
     if let Some(d) = &st.deletes {
         candidates -= &**d;
@@ -1016,6 +1080,7 @@ pub fn eval(ctx: &ShardCtx<'_>, q: &Positional, boost: f32, st: &SegState, need:
             // every occurrence weighs 1 / (1 + width)
             let add = |f: f32, x: &Span| (f as f64 + 1.0 / (1.0 + x.width as f64)) as f32;
             let freq = spans.iter().fold(0.0, add);
+            tf.reads(crate::usage::NORMS);
             s[doc as usize] = sim.score(freq, tf.norms[doc as usize]);
         }
     }
@@ -1119,7 +1184,14 @@ mod tests {
                     }
                 )
         );
-        assert!(parse_intervals(&json!({"t": {"match": {"query": "a", "max_gaps": -2}}})).is_err());
+        let gaps = |n: i32| match parse_intervals(&json!({"t": {"match": {"query": "a", "max_gaps": n}}})) {
+            Ok(Positional {
+                query: SpanQ::Text { slop, .. },
+                ..
+            }) => slop,
+            _ => 0,
+        };
+        assert_eq!([gaps(-1), gaps(-2), gaps(3)], [UNBOUNDED, NEVER, 3]);
         assert!(parse_intervals(&json!({"t": {"bogus": {}}})).is_err());
     }
 }

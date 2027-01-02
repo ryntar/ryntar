@@ -3,15 +3,16 @@ license.workspace = true
 name = "rdb-kv"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 description = "Key-value store, pub/sub and queues of ryntar, spoken over the Redis protocol (RESP2 and RESP3)"
 
 [dependencies]
 rdb-common.workspace = true
 indexmap = "2"
 mlua = { version = "0.11", features = ["lua51", "vendored", "send"] }
-serde.workspace = true
 serde_json.workspace = true
 rustc-hash = "2"
+crc32fast.workspace = true
 foldhash = "0.2"
 memchr = "2"
 libc.workspace = true

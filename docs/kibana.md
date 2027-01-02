@@ -60,7 +60,9 @@ made in Kibana (Stack Management, Security).
 |---|---|
 | `ENRICH`, `LOOKUP JOIN`, `CHANGE_POINT`, `CATEGORIZE` | not in the server's ES\|QL (400 with the reason, see "ES\|QL" in [compatibility.md](compatibility.md)) |
 | with users: tokens (`_security/oauth2/token`) | answered as by an Elasticsearch where they are turned off; signing in by SAML and the like needs them, signing in with a password does not |
-| with users: role mappings, SAML, OpenID Connect, Kerberos, service accounts, the roles `viewer` and `editor`, security by document or field | not in the server; `kibana_admin` and `superuser` are |
+| with users: role mappings | stored and shown; they give nobody a role: there is no realm they are for |
+| with users: a service account token for Kibana itself instead of the name and password (`elasticsearch.serviceAccountToken`) | the server takes it and gives it the rights in [security.md](security.md#service-accounts); Kibana was not run with one |
+| with users: SAML, OpenID Connect, Kerberos, the roles `viewer` and `editor`, security by document or field | not in the server; `kibana_admin` and `superuser` are |
 | Streams | the `passthrough` type, failure stores, `normalize_for_stream`, `_streams/*/_enable` |
 | AI assistants, knowledge bases, migration of SIEM rules | the endpoints of `_inference` Elasticsearch brings with it, and the task `chat_completion` |
 | machine learning, Watcher, Fleet, rollups, cross-cluster replication | not in the server. What a client may ask about them is answered as by an Elasticsearch where none was made (see "Not served" in [compatibility.md](compatibility.md)); making one is refused |

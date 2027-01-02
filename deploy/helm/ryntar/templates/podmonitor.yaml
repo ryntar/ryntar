@@ -10,6 +10,7 @@ spec:
   podMetricsEndpoints:
     - port: http
       path: /_prometheus/metrics
+      interval: {{ .Values.metrics.interval | default "30s" }}
       {{- if .Values.metrics.existingSecret }}
       basicAuth:
         username: {name: {{ .Values.metrics.existingSecret }}, key: username}
@@ -17,7 +18,9 @@ spec:
       {{- end }}
       {{- if .Values.tls.existingSecret }}
       scheme: https
-      # (pods are asked by address, which the certificate does not name)
-      tlsConfig: {insecureSkipVerify: true}
+      # (pods are asked by address, which the certificate does not name: it names the service of the clients)
+      tlsConfig:
+        ca: {secret: {name: {{ .Values.tls.existingSecret }}, key: ca.crt}}
+        serverName: {{ .Release.Name }}.{{ .Release.Namespace }}.svc
       {{- end }}
 {{- end }}

@@ -46,8 +46,16 @@ pub enum Like {
     },
 }
 
-fn strings(v: &J) -> Vec<String> {
-    let of = |x: &J| x.as_str().map_or_else(|| x.to_string(), String::from);
+/// The texts of a list: a number or a boolean is one, too.
+fn strings(v: &J) -> EsResult<Vec<String>> {
+    let of = |x: &J| match x {
+        J::String(s) => Ok(s.clone()),
+        J::Number(_) | J::Bool(_) => Ok(x.to_string()),
+        x => {
+            let token = crate::query::token_name(x);
+            Err(EsError::illegal(format!("Expected text but found {token}")))
+        }
+    };
     v.as_array().into_iter().flatten().map(of).collect()
 }
 
@@ -63,7 +71,14 @@ fn likes(v: Option<&J>, what: &str) -> EsResult<Vec<Like>> {
                         other => other.map(J::to_string),
                     },
                     source: doc.clone(),
-                    fields: o.get("fields").filter(|f| f.is_array()).map(strings),
+                    fields: match o.get("fields") {
+                        None => None,
+                        Some(f) if f.is_array() => Some(strings(f)?),
+                        Some(_) => {
+                            let why = "failed to parse More Like This item. field [fields] must be an array";
+                            return Err(EsError::new(400, "parse_exception", why));
+                        }
+                    },
                 }),
                 // a reference the coordinator could not resolve (no such document): nothing to take terms from
                 None if o.contains_key("_id") => None,
@@ -161,6 +176,7 @@ impl Mlt {
         for (k, v) in o.iter() {
             let known = match k.as_str() {
                 "fields" | "stop_words" => v.is_array() || v.is_null(),
+                "analyzer" | "boost_terms" => !v.is_array() && !v.is_object(),
                 "like"
                 | "unlike"
                 | "min_term_freq"
@@ -169,9 +185,7 @@ impl Mlt {
                 | "max_doc_freq"
                 | "min_word_length"
                 | "max_word_length"
-                | "analyzer"
                 | "minimum_should_match"
-                | "boost_terms"
                 | "include"
                 | "boost"
                 | "_name"
@@ -196,21 +210,10 @@ impl Mlt {
         if most <= 0 {
             return Err(EsError::illegal("requires 'maxQueryTerms' to be greater than 0"));
         }
-        let boost_terms = match body.get("boost_terms") {
-            None => 0.0,
-            Some(J::String(s)) => s
-                .trim()
-                .parse()
-                .map_err(|_| EsError::new(400, "number_format_exception", format!("For input string: \"{s}\"")))?,
-            Some(v) => v.as_f64().unwrap_or(0.0) as f32,
-        };
-        if boost_terms < 0.0 {
-            return Err(EsError::illegal(format!(
-                "boost must be a positive float, got {boost_terms:?}"
-            )));
-        }
+        let boost_terms = crate::query::float_option(NAME, &body, "boost_terms")?.unwrap_or(0.0);
+        crate::query::finite_boost(boost_terms)?;
         Ok(Mlt {
-            names: body.get("fields").map(strings),
+            names: body.get("fields").map(strings).transpose()?,
             strict: crate::query::bool_option(NAME, &body, "fail_on_unsupported_field")?.unwrap_or(true),
             like: likes(body.get("like"), "like")?,
             unlike: likes(body.get("unlike"), "unlike")?,
@@ -223,10 +226,11 @@ impl Mlt {
             stop_words: body
                 .get("stop_words")
                 .map(strings)
+                .transpose()?
                 .unwrap_or_default()
                 .into_iter()
                 .collect(),
-            analyzer: body.get("analyzer").and_then(|x| x.as_str()).map(String::from),
+            analyzer: body.get("analyzer").map(crate::query::json_text),
             minimum_should_match: body.get("minimum_should_match").cloned().unwrap_or(json!("30%")),
             boost_terms,
             include: crate::query::bool_option(NAME, &body, "include")?.unwrap_or(false),
@@ -238,7 +242,15 @@ impl Mlt {
     pub(crate) fn fields<'c>(&self, ctx: &'c ShardCtx<'_>) -> EsResult<Vec<(String, Option<&'c FieldDef>)>> {
         let refused = |why: String| EsError::new(400, "query_shard_exception", why);
         let has_text = |l: &[Like]| l.iter().any(|x| matches!(x, Like::Text(_)));
-        let Some(names) = &self.names else {
+        let own: Vec<String>;
+        let names = match &self.names {
+            Some(names) => Some(names),
+            None => {
+                own = ctx.own_fields().iter().map(|(f, _)| f.clone()).collect();
+                Some(&own).filter(|f| !f.iter().any(|f| f.contains('*')))
+            }
+        };
+        let Some(names) = names else {
             if has_text(&self.like) || has_text(&self.unlike) {
                 return Err(refused(
                     "failed to create query: [more_like_this] query cannot infer the field to analyze the free text, you should update the [index.query.default_field] index setting to a field that exists in the mapping or set the [fields] option in the query.".into(),
@@ -407,15 +419,17 @@ impl Mlt {
         // (the weights are relative to the least of the terms taken, which Lucene has at hand first)
         let least = kept.first().map_or(1.0, |s| s.0);
         kept.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let clause = |(w, f, term): Weighed<'_>| Q::Term {
-            field: f.path.clone(),
-            value: J::String(term),
-            boost: match self.boost_terms > 0.0 {
-                true => self.boost_terms * w / least,
-                false => 1.0,
-            },
+        let clause = |(w, f, term): Weighed<'_>| {
+            Ok(Q::Term {
+                field: f.path.clone(),
+                value: J::String(term),
+                boost: match self.boost_terms > 0.0 {
+                    true => crate::query::finite_boost(self.boost_terms * w / least)?,
+                    false => 1.0,
+                },
+            })
         };
-        Ok(kept.into_iter().map(clause).collect())
+        kept.into_iter().map(clause).collect()
     }
 
     /// The query this request stands for on a shard: the best terms as optional clauses, those of the documents and those

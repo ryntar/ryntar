@@ -36,7 +36,8 @@ enum Tree {
     Exists(Name),
     Range(Name, &'static str, String),
     Is(Option<Name>, Value),
-    Nested(String, Box<Tree>),
+    /// the name, and where in the text it is
+    Nested(String, usize, Box<Tree>),
 }
 
 /// The name of a field, or a pattern of names.
@@ -76,26 +77,26 @@ fn blank(c: char) -> bool {
     matches!(c, ' ' | '\n' | '\r' | '\t' | '\u{3000}')
 }
 
-/// The words and signs of a text, and where each begins. What has no such parts: where.
-fn tokens(s: &str) -> Result<Vec<(Tok, usize)>, usize> {
+/// The words and signs of a text, and where each begins.
+fn tokens(s: &str) -> Parsed<Vec<(Tok, usize)>> {
     let mut out = Vec::new();
     let mut it = s.char_indices().peekable();
     // the character that `\` and what follows it stand for; none: they stand for themselves
-    let escaped = |at: usize| -> Option<(Option<char>, usize)> {
+    let escaped = |at: usize| -> Option<(Result<Option<char>, Bad>, usize)> {
         let rest = &s[at + 1..];
         let c = rest.chars().next()?;
         let one = 1 + c.len_utf8();
         Some(match c {
-            't' => (Some('\t'), one),
-            'r' => (Some('\r'), one),
-            'n' => (Some('\n'), one),
+            't' => (Ok(Some('\t')), one),
+            'r' => (Ok(Some('\r')), one),
+            'n' => (Ok(Some('\n')), one),
             'u' => {
                 let hex = rest.get(1..5).filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit()))?;
                 let n = u32::from_str_radix(hex, 16).ok()?;
-                (Some(char::from_u32(n).unwrap_or(char::REPLACEMENT_CHARACTER)), 6)
+                (char::from_u32(n).map(Some).ok_or(Bad::Half(at + 2, n)), 6)
             }
-            '\\' | '(' | ')' | ':' | '<' | '>' | '"' | '*' | '{' | '}' => (Some(c), one),
-            c if blank(c) => (None, one),
+            '\\' | '(' | ')' | ':' | '<' | '>' | '"' | '*' | '{' | '}' => (Ok(Some(c)), one),
+            c if blank(c) => (Ok(None), one),
             _ => return None,
         })
     };
@@ -132,14 +133,15 @@ fn tokens(s: &str) -> Result<Vec<(Tok, usize)>, usize> {
         if c == '"' {
             it.next();
             loop {
-                let (i, c) = it.next().ok_or(s.len())?;
+                let (i, c) = it.next().ok_or(Bad::At(s.len()))?;
                 match c {
                     '"' => break,
                     '\\' => {
                         // (in quotes anything may follow, and stands for itself with the sign before it)
                         let (c, n) = match escaped(i) {
-                            Some((Some(c), n)) if c != '*' => (Some(c), n),
-                            _ => (None, 1 + s[i + 1..].chars().next().ok_or(s.len())?.len_utf8()),
+                            Some((Err(e), _)) => return Err(e),
+                            Some((Ok(Some(c)), n)) if c != '*' => (Some(c), n),
+                            _ => (None, 1 + s[i + 1..].chars().next().ok_or(Bad::At(s.len()))?.len_utf8()),
                         };
                         match c {
                             Some(c) => v.text.push(c),
@@ -164,8 +166,8 @@ fn tokens(s: &str) -> Result<Vec<(Tok, usize)>, usize> {
                         1 + w.len()
                     }
                     None => {
-                        let (c, n) = escaped(i).ok_or(i)?;
-                        match c {
+                        let (c, n) = escaped(i).ok_or(Bad::At(i))?;
+                        match c? {
                             Some(c) => v.text.push(c),
                             None => v.text.push_str(&s[i..i + n]),
                         }
@@ -210,6 +212,8 @@ struct Parser<'a> {
 /// Where a text is no KQL, or it stands too deep.
 enum Bad {
     At(usize),
+    /// half of a character, by its number
+    Half(usize, u32),
     Deep,
 }
 
@@ -318,6 +322,7 @@ impl Parser<'_> {
             _ => None,
         };
         let every = |n: &Name| n.pattern && n.text.bytes().all(|b| b == b'*');
+        let place = self.toks.get(self.at).map_or(self.end, |t| t.1);
         match (name, self.peek(1)) {
             (Some(name), Some(Tok::Compared(op))) => {
                 let op = *op;
@@ -341,7 +346,7 @@ impl Parser<'_> {
                     }
                     let High(q, below) = self.deeper(|p| p.query(true))?;
                     return match self.sign('}') {
-                        true => High::over(Tree::Nested(name.text, Box::new(q)), below),
+                        true => High::over(Tree::Nested(name.text, place, Box::new(q)), below),
                         false => self.bad(),
                     };
                 }
@@ -483,23 +488,32 @@ fn too_deep() -> EsError {
     ))
 }
 
-fn failed(text: &str, why: String) -> EsError {
+/// The error of what is at a place of the text.
+fn failed(text: &str, at: usize, why: String) -> EsError {
+    let line = text[..at].matches('\n').count() + 1;
+    let column = text[..at].chars().rev().take_while(|c| *c != '\n').count() + 1;
     let mut e = EsError::new(
         400,
         "query_shard_exception",
         format!("Failed to parse KQL query [{text}]"),
     );
-    let cause = json!({"type": "kql_parsing_exception", "reason": why});
+    let cause = json!({"type": "kql_parsing_exception", "reason": format!("line {line}:{column}: {why}")});
     e.extra.push(("caused_by".into(), cause));
     e
 }
 
 fn tree_of(text: &str) -> EsResult<Tree> {
     crate::memgov::made(32 * text.len(), "kql");
-    let bad = |at: usize| {
-        let column = text[..at].chars().count() + 1;
-        let near = text[at..].chars().next().map_or("<EOF>".to_string(), |c| c.to_string());
-        failed(text, format!("line 1:{column}: mismatched input '{near}'"))
+    let bad = |e: Bad| match e {
+        Bad::At(at) => {
+            let near = text[at..].chars().next().map_or("<EOF>".to_string(), |c| c.to_string());
+            failed(text, at, format!("mismatched input '{near}'"))
+        }
+        Bad::Half(at, n) => {
+            let why = format!("Invalid unicode character code, [{n:04x}] is a surrogate code");
+            failed(text, at, why)
+        }
+        Bad::Deep => too_deep(),
     };
     let toks = tokens(text).map_err(bad)?;
     if toks.is_empty() {
@@ -515,10 +529,7 @@ fn tree_of(text: &str) -> EsResult<Tree> {
         true => Ok(q.0),
         false => p.bad(),
     });
-    all.map_err(|e| match e {
-        Bad::At(at) => bad(at),
-        Bad::Deep => too_deep(),
-    })
+    all.map_err(bad)
 }
 
 /// Parses the body of a `kql` query.
@@ -612,11 +623,11 @@ impl<'a> Expander<'a> {
                     false => any(each),
                 }
             }
-            Tree::Nested(name, q) => {
+            Tree::Nested(name, at, q) => {
                 let path = full(name, within);
                 if !self.mapping.nested.contains_key(&path) {
-                    let why = format!("line 1:1: [{path}] is not a valid nested field name.");
-                    return Err(failed(&self.of.text, why));
+                    let why = format!("[{name}] is not a valid nested field name.");
+                    return Err(failed(&self.of.text, *at, why));
                 }
                 nested(&path, self.tree(q, Some(&path))?)
             }
@@ -863,7 +874,7 @@ mod tests {
             Tree::Range(n, op, v) => format!("{} {op} {v}", n.text),
             Tree::Is(None, v) => value(v),
             Tree::Is(Some(n), v) => format!("{}:{}", n.text, value(v)),
-            Tree::Nested(n, q) => format!("{}{{{}}}", n, shown(q)),
+            Tree::Nested(n, _, q) => format!("{}{{{}}}", n, shown(q)),
         }
     }
 

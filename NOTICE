@@ -15,11 +15,11 @@ This product includes material from other projects. The full list with files,
 origins and terms, and the notices those projects require, is in
 THIRD-PARTY.md. In short:
 
-- Apache Lucene 10.5.2 (Apache License 2.0): ports of SloppyMath,
-  GreekStemmer, BrazilianStemmer, the synonym, word delimiter, graph, number
-  and reading token filters and the mapping and iteration mark character
-  filters; kuromoji, nori and smartcn dictionaries;
-  stop word lists; KStem (developed by Bob Krovetz and Sergio Guzman-Lara,
+- Apache Lucene 10.5.2 (Apache License 2.0): ports of SloppyMath, its
+  stemmers and normalizers of languages, its tokenizers, the synonym, word
+  delimiter, graph, number and reading token filters and the mapping,
+  iteration mark and HTML character filters; kuromoji, nori and smartcn
+  dictionaries; stop word lists; KStem (developed by Bob Krovetz and Sergio Guzman-Lara,
   CIIR-UMass Amherst, under the BSD-license); intervals, spans and
   phrases with a slop.
   Apache Lucene, Copyright 2001-2025 The Apache Software Foundation.
@@ -32,14 +32,17 @@ THIRD-PARTY.md. In short:
 - Snowball 2.2.0 generated stemmers (BSD 3-Clause), Copyright (c) 2001
   Dr Martin Porter, (c) 2004-2005 Richard Boulton, (c) 2013 Yoshiki
   Shibukawa, (c) 2006-2019 Olly Betts.
-- Stop word lists by Jacques Savoy (BSD), of Snowball (BSD 3-Clause) and of
-  cue.language (Apache License 2.0), via Lucene.
+- Stop word lists and light stemmers by Jacques Savoy (BSD), stop word lists
+  of Snowball (BSD 3-Clause) and of cue.language (Apache License 2.0), via
+  Lucene.
 - The Public Suffix List (Mozilla Public License 2.0), unmodified, as of
-  2022-11-29; its source form is
+  2022-11-29 (as Apache HttpClient 4.5.14 has it); its source form is
   crates/rdb-server/data/psl/public_suffix_list.dat.
 - regexes.yaml of uap-core (Apache License 2.0), Copyright 2009 Google Inc.,
   changed as THIRD-PARTY.md says.
 - The Rust crates in THIRD-PARTY-CRATES.md, under the terms named there.
+- The C library musl (MIT), Copyright (c) 2005-2020 Rich Felker, et al., in
+  the programs for Linux of a release, and the Rust standard library.
 - HyperLogLog++ tables as shipped in Elasticsearch 7.10.2 (Apache License 2.0).
 - Unicode Character Database and ICU4X data (Unicode License).
 - OpenJDK break-iterator data files under crates/rdb-server/data/jdk/

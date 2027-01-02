@@ -33,6 +33,64 @@ fn limit_of(settings: &Settings, key: &str, default: u64) -> u64 {
     }
 }
 
+/// `index.max_inner_result_window`: `from + size` of inner hits and of `top_hits`.
+pub fn inner_window(settings: &rdb_common::sync::RwLock<std::sync::Arc<Settings>>) -> u64 {
+    settings
+        .read()
+        .map_or(100, |s| limit_of(&s, "index.max_inner_result_window", 100))
+}
+
+/// `index.max_terms_count`: values of one `terms` query.
+pub fn most_terms(settings: &rdb_common::sync::RwLock<std::sync::Arc<Settings>>) -> u64 {
+    settings
+        .read()
+        .map_or(65_536, |s| limit_of(&s, "index.max_terms_count", 65_536))
+}
+
+/// What the settings of the index let a search ask for: the documents a rescorer may score again, and the fields computed
+/// by scripts or read from columns for every hit.
+pub fn check_asked(ctx: &ShardCtx<'_>, req: &crate::search::SearchReq) -> EsResult<()> {
+    let most = |key: &str, default: u64| {
+        ctx.index
+            .settings
+            .read()
+            .map_or(default, |s| limit_of(&s, key, default))
+    };
+    if let Some(window) = req.rescore.iter().map(|r| r.window).max() {
+        let most = most("index.max_rescore_window", 10_000);
+        if window as u64 > most {
+            return Err(EsError::illegal(format!(
+                "Rescore window [{window}] is too large. It must be less than [{most}]. This prevents allocating massive heaps for storing the results to be rescored. This limit can be set by changing the [index.max_rescore_window] index level setting."
+            )));
+        }
+    }
+    let columns = (req.docvalue_fields.iter().map(|f| &f.pattern)).collect::<std::collections::HashSet<_>>();
+    for (n, what, default, key) in [
+        (req.script_fields.len(), "script_fields", 32, "index.max_script_fields"),
+        (
+            columns.len(),
+            "docvalue_fields",
+            100,
+            "index.max_docvalue_fields_search",
+        ),
+    ] {
+        let most = if n == 0 { default } else { most(key, default) };
+        if n as u64 > most {
+            return Err(EsError::illegal(format!(
+                "Trying to retrieve too many {what}. Must be less than or equal to: [{most}] but was [{n}]. This limit can be set by changing the [{key}] index level setting."
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// `index.max_regex_length`: characters of a regular expression in a query.
+pub fn regex_length(settings: &rdb_common::sync::RwLock<std::sync::Arc<Settings>>) -> u64 {
+    settings
+        .read()
+        .map_or(1000, |s| limit_of(&s, "index.max_regex_length", 1000))
+}
+
 /// `index.mapping.nested_objects.limit`: nested objects one document may hold, over all its nested fields.
 pub fn objects_limit(settings: &rdb_common::sync::RwLock<std::sync::Arc<Settings>>) -> u64 {
     match settings.read() {
@@ -41,7 +99,7 @@ pub fn objects_limit(settings: &rdb_common::sync::RwLock<std::sync::Arc<Settings
     }
 }
 
-/// `index.mapping.nested_fields.limit`: distinct nested paths of a mapping.
+/// The limits of the fields of a mapping.
 pub fn check_fields_limit(mapping: &Mapping, settings: &Settings) -> EsResult<()> {
     let levels = depth_limit(settings);
     for path in mapping.fields.keys() {
@@ -61,13 +119,26 @@ pub fn check_fields_limit(mapping: &Mapping, settings: &Settings) -> EsResult<()
     if mapping.nested.is_empty() {
         return Ok(());
     }
-    let limit = limit_of(settings, "index.mapping.nested_fields.limit", 50);
-    if mapping.nested.len() as u64 > limit {
-        return Err(EsError::illegal(format!(
-            "Limit of nested fields [{limit}] has been exceeded"
-        )));
-    }
-    Ok(())
+    check_nested_limits(mapping, settings)
+}
+
+/// `index.mapping.nested_fields.limit` and `index.mapping.nested_parents.limit`: the nested paths of a mapping, and the
+/// levels that hold some, the document among them.
+pub fn check_nested_limits(mapping: &Mapping, settings: &Settings) -> EsResult<()> {
+    let over = |what: &str, n: usize, or: u64| {
+        let limit = limit_of(settings, &format!("index.mapping.nested_{what}.limit"), or);
+        match n as u64 > limit {
+            true => Err(EsError::illegal(format!(
+                "Limit of nested {what} [{limit}] has been exceeded"
+            ))),
+            false => Ok(()),
+        }
+    };
+    over("fields", mapping.nested.len(), 100)?;
+    let parents: std::collections::HashSet<Option<&str>> = (mapping.nested.keys())
+        .map(|p| mapping.nested_chain(p).last().copied())
+        .collect();
+    over("parents", parents.len(), 50)
 }
 
 /// `index.mapping.depth.limit`
@@ -239,6 +310,10 @@ pub(crate) fn merge_tables(
     Ok(out)
 }
 
+/// The lists made for all the objects of a table: how many objects each has.
+#[cfg(test)]
+pub static JOINED: rdb_common::sync::Mutex<Vec<usize>> = rdb_common::sync::Mutex::new(Vec::new());
+
 /// For every row of table `ti` of a segment: the row of the object (or document) it is in at `scope` —
 /// `None` for the document, otherwise an enclosing nested path.
 pub(crate) fn join_rows<'s>(seg: &'s Seg, ti: usize, scope: Option<&str>) -> EsResult<Cow<'s, [u32]>> {
@@ -261,6 +336,9 @@ pub(crate) fn join_rows<'s>(seg: &'s Seg, ti: usize, scope: Option<&str>) -> EsR
             return Ok(rows);
         }
         let (next, up) = p.dir.parent.as_ref().ok_or_else(outside)?;
+        #[cfg(test)]
+        JOINED.lock().unwrap().push(rows.len());
+        crate::util::paced(rows.len());
         rows = Cow::Owned(rows.iter().map(|r| up[*r as usize]).collect());
         pt = *next;
     }
@@ -319,7 +397,7 @@ impl<'a> ShardCtx<'a> {
             None => self.stat_segs.clone(),
         };
         let mut ctx = ShardCtx::new(self.index, snap, self.mapping, self.scores);
-        ctx.knn.k = self.knn.k;
+        ctx.knn = self.knn.shared();
         ctx.new_exec = self.new_exec;
         ctx.until = self.until;
         ctx.term_lists = self.term_lists.clone();
@@ -351,21 +429,66 @@ impl<'a> ShardCtx<'a> {
     /// The table of `path` for a segment of this context, with the context it is evaluated in and, per
     /// object, the row of this context's segment it belongs to. `None` — the segment has no such objects.
     pub(crate) fn table(&self, path: &str, st: &SegState) -> EsResult<Option<Table<'a>>> {
+        self.table_of(path, st, None)
+    }
+
+    /// The context the objects of `path` of a segment are evaluated in, their table and its place among those of the
+    /// segment.
+    fn level(&self, path: &str, st: &SegState) -> Option<(Arc<ShardCtx<'a>>, SegState, usize)> {
+        let root = self.root_seg(st)?;
+        let ti = root.seg.nested.iter().position(|t| t.dir.path == path)?;
+        let seg = root.seg.nested[ti].seg.clone();
+        Some((self.child_ctx(path)?, SegState { seg, deletes: None }, ti))
+    }
+
+    /// The same while a page is fetched.
+    fn table_of(&self, path: &str, st: &SegState, cache: Option<&InnerCache>) -> EsResult<Option<Table<'a>>> {
         let Some(root) = self.root_seg(st) else { return Ok(None) };
-        let Some(ti) = root.seg.nested.iter().position(|t| t.dir.path == path) else {
+        let Some((ctx, objects, ti)) = self.level(path, st) else {
             return Ok(None);
         };
-        let Some(ctx) = self.child_ctx(path) else {
-            return Ok(None);
+        // (a level further down than the next one: it is put together from those between)
+        let key = || {
+            let scope = self.scope_path().unwrap_or_default();
+            (Arc::as_ptr(&root.seg) as usize, ti, scope.to_string())
         };
-        Ok(Some(Table {
-            ctx,
-            st: SegState {
-                seg: root.seg.nested[ti].seg.clone(),
-                deletes: None,
-            },
-            join: join_rows(&root.seg, ti, self.scope_path())?,
-        }))
+        let kept = cache.and_then(|c| c.joins.borrow().get(&key()).cloned());
+        let join = match kept {
+            Some(j) => Join::Kept(j),
+            None => {
+                let join = Join::from(join_rows(&root.seg, ti, self.scope_path())?);
+                if let (Join::Kept(j), Some(c)) = (&join, cache) {
+                    c.joins.borrow_mut().insert(key(), j.clone());
+                }
+                join
+            }
+        };
+        Ok(Some(Table { ctx, st: objects, join }))
+    }
+}
+
+/// See [`Table::join`].
+pub enum Join<'a> {
+    Own(&'a [u32]),
+    Kept(Arc<[u32]>),
+}
+
+impl<'a> From<Cow<'a, [u32]>> for Join<'a> {
+    fn from(j: Cow<'a, [u32]>) -> Join<'a> {
+        match j {
+            Cow::Borrowed(j) => Join::Own(j),
+            Cow::Owned(j) => Join::Kept(j.into()),
+        }
+    }
+}
+
+impl std::ops::Deref for Join<'_> {
+    type Target = [u32];
+    fn deref(&self) -> &[u32] {
+        match self {
+            Join::Own(j) => j,
+            Join::Kept(j) => j,
+        }
     }
 }
 
@@ -374,7 +497,7 @@ pub struct Table<'a> {
     pub ctx: Arc<ShardCtx<'a>>,
     pub st: SegState,
     /// row of the enclosing level per object; never decreases
-    pub join: Cow<'a, [u32]>,
+    pub join: Join<'a>,
 }
 
 pub(crate) fn not_nested(path: &str) -> EsError {
@@ -426,6 +549,14 @@ pub struct NestedQ {
     pub inner_hits: Option<InnerHits>,
 }
 
+impl NestedQ {
+    /// The name its `inner_hits` have in a hit.
+    pub fn inner_name(&self) -> Option<&str> {
+        let ih = self.inner_hits.as_ref()?;
+        Some(if ih.name.is_empty() { &self.path } else { &ih.name })
+    }
+}
+
 /// `inner_hits` of a nested query: the objects that matched, per hit.
 #[derive(Debug)]
 pub struct InnerHits {
@@ -433,6 +564,34 @@ pub struct InnerHits {
     /// page, sort and fetch options, as a search request whose query is the inner query (and whose own
     /// `inner` are the `inner_hits` of the nested queries inside it)
     pub req: crate::search::SearchReq,
+}
+
+/// A value that is read as text, one in a list too.
+fn one_text(v: &J) -> String {
+    match v {
+        J::Array(a) => a.last().map_or(String::new(), one_text),
+        v => crate::query::json_text(v),
+    }
+}
+
+/// How the scores of several objects or children become one.
+pub(crate) fn score_mode(v: Option<&J>) -> EsResult<Option<ScoreMode>> {
+    let Some(v) = v.filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let name = one_text(v);
+    Ok(Some(match name.as_str() {
+        "avg" => ScoreMode::Avg,
+        "sum" => ScoreMode::Sum,
+        "min" => ScoreMode::Min,
+        "max" => ScoreMode::Max,
+        "none" => ScoreMode::None,
+        _ => {
+            return Err(EsError::illegal(format!(
+                "No score mode for child query [{name}] found"
+            )))
+        }
+    }))
 }
 
 /// Parses the body of a `nested` query.
@@ -448,27 +607,19 @@ pub fn parse_query(body: &J) -> EsResult<Q> {
             return Err(EsError::parsing(format!("[nested] query does not support [{k}]")));
         }
     }
-    let path = o
-        .get("path")
-        .and_then(|p| p.as_str())
-        .ok_or_else(|| EsError::illegal("[nested] requires 'path' field"))?
-        .to_string();
-    let query = crate::query::parse_inner(
-        o.get("query")
-            .ok_or_else(|| EsError::illegal("[nested] requires 'query' field"))?,
-    )?;
-    let mode = match o.get("score_mode").and_then(|m| m.as_str()) {
-        None | Some("avg") => ScoreMode::Avg,
-        Some("sum") => ScoreMode::Sum,
-        Some("min") => ScoreMode::Min,
-        Some("max") => ScoreMode::Max,
-        Some("none") => ScoreMode::None,
-        Some(other) => {
-            return Err(EsError::illegal(format!(
-                "No score mode for child query [{other}] found"
-            )))
-        }
-    };
+    let given = |k: &str| o.get(k).filter(|v| !v.is_null());
+    if let Some(k) = (o.iter()).find_map(|(k, v)| (v.is_object() && matches!(&**k, "path" | "score_mode")).then_some(k))
+    {
+        return Err(EsError::parsing(format!("[nested] query does not support [{k}]")).at_value(k));
+    }
+    let path = given("path").map(one_text);
+    let path = path.ok_or_else(|| EsError::illegal("[nested] requires 'path' field"))?;
+    let query = given("query").ok_or_else(|| EsError::illegal("[nested] requires 'query' field"))?;
+    if !query.is_object() {
+        return Err(EsError::parsing("[nested] query does not support [query]").at_value("query"));
+    }
+    let query = crate::query::parse_inner(query)?;
+    let mode = score_mode(o.get("score_mode"))?.unwrap_or(ScoreMode::Avg);
     let inner_hits = match o.get("inner_hits") {
         None => None,
         Some(def) => Some(parse_inner_hits(def, &path, &query)?),
@@ -638,7 +789,7 @@ fn has_nested(q: &Q) -> bool {
 /// none): the paths, and the `inner_hits` definitions.
 #[cold]
 #[inline(never)]
-pub fn check_request(req: &crate::search::SearchReq, mapping: &Mapping) -> EsResult<()> {
+pub fn check_request(req: &crate::search::SearchReq, mapping: &Mapping, window: u64) -> EsResult<()> {
     fn paths(q: &Q, mapping: &Mapping, scope: Option<&str>) -> EsResult<()> {
         let Q::Nested(n) = q else {
             return q.children().into_iter().try_for_each(|c| paths(c, mapping, scope));
@@ -661,7 +812,7 @@ pub fn check_request(req: &crate::search::SearchReq, mapping: &Mapping) -> EsRes
     if let Some(pf) = &req.post_filter {
         paths(pf, mapping, None)?;
     }
-    check_inner(&req.inner, mapping)
+    check_inner(&req.inner, mapping, window)
 }
 
 /// The sorts of the `inner_hits` of a nested query and of those inside it ([`crate::search::check_sorts`]).
@@ -671,11 +822,12 @@ pub fn check_inner_sorts(ctx: &ShardCtx<'_>, n: &NestedQ) -> EsResult<()> {
     if ctx.mapping.nested.contains_key(path_and_name(n, ih, ctx.mapping).0) {
         crate::search::check_sorts(ctx, &ih.req.sort)?;
     }
+    check_asked(ctx, &ih.req)?;
     ih.req.inner.iter().try_for_each(|n| check_inner_sorts(ctx, n))
 }
 
 /// Checks the `inner_hits` of a request on a shard: names are unique at a level, windows are bounded.
-fn check_inner(list: &[Arc<NestedQ>], mapping: &Mapping) -> EsResult<()> {
+fn check_inner(list: &[Arc<NestedQ>], mapping: &Mapping, most: u64) -> EsResult<()> {
     let mut seen: Vec<&str> = Vec::new();
     for n in list {
         let Some(ih) = &n.inner_hits else { continue };
@@ -687,14 +839,13 @@ fn check_inner(list: &[Arc<NestedQ>], mapping: &Mapping) -> EsResult<()> {
         }
         seen.push(name);
         let window = ih.req.from.saturating_add(ih.req.size);
-        if window > crate::query::limits::MAX_INNER_RESULT_WINDOW {
+        if window as u64 > most {
             return Err(EsError::illegal(format!(
-                "Inner result window is too large, the inner hit definition's [{}]'s from + size must be less than or equal to: [{}] but was [{window}]. This limit can be set by changing the [index.max_inner_result_window] index level setting.",
-                name,
-                crate::query::limits::MAX_INNER_RESULT_WINDOW
+                "Inner result window is too large, the inner hit definition's [{}]'s from + size must be less than or equal to: [{most}] but was [{window}]. This limit can be set by changing the [index.max_inner_result_window] index level setting.",
+                if ih.name.is_empty() || ih.name == n.path { "null" } else { &ih.name }
             )));
         }
-        check_inner(&ih.req.inner, mapping)?;
+        check_inner(&ih.req.inner, mapping, most)?;
     }
     Ok(())
 }
@@ -846,9 +997,25 @@ pub(crate) fn explain(
 
 // ------------------------------------------------------------------ inner hits
 
-/// The inner queries evaluated while fetching a page, by (nested query, table): once per segment, however
-/// many hits of the segment are on the page.
-pub type InnerCache = std::cell::RefCell<std::collections::HashMap<(usize, usize), Arc<Inner>>>;
+/// What is found while fetching a page for all objects of a table, by (what it is about, table): once per segment, however
+/// many hits of the segment are on the page. What runs a script is not here: it sees the objects of one hit.
+#[derive(Default)]
+pub struct InnerCache {
+    /// by the nested query
+    queries: PerTable<Arc<Inner>>,
+    /// where the keys of a sort come from, by the request of the `inner_hits`
+    pub(crate) sorts: PerTable<std::rc::Rc<Vec<crate::search::KeySrc>>>,
+    /// the parts of an explained query, by the request
+    pub(crate) explained: PerTable<crate::hitfields::Evaluated>,
+    /// when the highlights of the page have to be done, those of its inner hits too
+    pub(crate) end: std::cell::Cell<Option<std::time::Instant>>,
+    /// the objects a named query matches, by the query
+    pub(crate) named: PerTable<RoaringBitmap>,
+    /// the object (or document) each one is in, by the segment of the documents, the table and the nested path of who asks
+    joins: std::cell::RefCell<std::collections::HashMap<(usize, usize, String), Arc<[u32]>>>,
+}
+
+type PerTable<T> = std::cell::RefCell<std::collections::HashMap<(usize, usize), T>>;
 
 /// An inner query of `inner_hits` on a table: evaluated once by the legacy evaluator, or compiled once to a
 /// clause with a constant score that gives the matching objects of one hit at a time (clause executor).
@@ -995,14 +1162,14 @@ pub(crate) fn inner_hits(
             continue;
         }
         let empty = json!({"hits": {"total": {"value": 0, "relation": "eq"}, "max_score": null, "hits": []}});
-        let Some(t) = ctx.table(path, st)? else {
+        let Some(t) = ctx.table_of(path, st, Some(cache))? else {
             out.insert(name.to_string(), empty);
             continue;
         };
         let key = (Arc::as_ptr(n) as usize, Arc::as_ptr(&t.st.seg) as usize);
         // (a script runs on the objects of this hit: the others may be of documents that are not to be seen)
         let scripted = ih.req.query.has_script();
-        let cached = cache.borrow().get(&key).filter(|_| !scripted).cloned();
+        let cached = cache.queries.borrow().get(&key).filter(|_| !scripted).cloned();
         let inner = match cached {
             Some(r) => r,
             None => {
@@ -1029,7 +1196,7 @@ pub(crate) fn inner_hits(
                 };
                 let r = Arc::new(r);
                 if !scripted {
-                    cache.borrow_mut().insert(key, r.clone());
+                    cache.queries.borrow_mut().insert(key, r.clone());
                 }
                 r
             }
@@ -1410,6 +1577,7 @@ impl NestedKeys<'_> {
             SK::I(_) => SK::I(match mode {
                 SortMode::Max => ihi,
                 SortMode::Sum => isum,
+                SortMode::Avg if values <= 1 => isum,
                 // (rounded half up, as the reference rounds the average of integers)
                 SortMode::Avg => crate::present::java_round(isum as f64 / values.max(1) as f64) as i64,
                 _ => ilo,
@@ -1429,6 +1597,9 @@ impl NestedKeys<'_> {
 
 // ------------------------------------------------------------------ `fields` of nested objects
 
+/// A requested field and its format.
+type Asked<'a> = (&'a crate::mapping::FieldDef, Option<&'a str>);
+
 /// `fields` values of nested fields, grouped as Elasticsearch returns them: under the outermost nested path
 /// one object per nested object that has a value, its fields by their path inside it, the nested paths
 /// inside it grouped the same way. `fields` — the requested fields that lie in a nested object, with the
@@ -1440,38 +1611,41 @@ pub(crate) fn group_fields(
     present: &dyn Fn(&crate::mapping::FieldDef, Vec<&J>, Option<&str>) -> Vec<J>,
     out: &mut Map<String, J>,
 ) {
+    /// A nested path with the requested fields right in it and the nested paths inside it that have some.
+    struct Level<'a> {
+        path: &'a str,
+        fields: Vec<Asked<'a>>,
+        inner: Vec<Level<'a>>,
+    }
+    fn of<'l, 'a>(all: &'l mut Vec<Level<'a>>, path: &'a str) -> &'l mut Level<'a> {
+        let i = all.iter().position(|l| l.path == path).unwrap_or(all.len());
+        if i == all.len() {
+            all.push(Level {
+                path,
+                fields: Vec::new(),
+                inner: Vec::new(),
+            });
+        }
+        &mut all[i]
+    }
     fn level(
         mapping: &Mapping,
         holder: &J,
-        path: &str,
-        fields: &[(&crate::mapping::FieldDef, Option<&str>)],
+        at: &Level<'_>,
         present: &dyn Fn(&crate::mapping::FieldDef, Vec<&J>, Option<&str>) -> Vec<J>,
     ) -> Vec<J> {
+        let path = at.path;
         let mut objects: Vec<&J> = Vec::new();
         match holder {
             J::Array(a) => objects.extend(a.iter().filter(|x| x.is_object())),
             J::Object(_) => objects.push(holder),
             _ => {}
         }
-        // the nested paths directly inside this one that hold requested fields
-        let mut inner: Vec<&str> = Vec::new();
-        for (f, _) in fields {
-            let chain = mapping.nested_chain(&f.path);
-            if let Some(i) = chain.iter().position(|p| *p == path) {
-                if let Some(next) = chain.get(i + 1) {
-                    if !inner.contains(next) {
-                        inner.push(next);
-                    }
-                }
-            }
-        }
         let mut out = Vec::new();
         for o in objects {
+            crate::util::paced(1 + at.fields.len());
             let mut m = Map::new();
-            for (f, format) in fields {
-                if f.nested.as_deref() != Some(path) {
-                    continue;
-                }
+            for (f, format) in &at.fields {
                 let source = if f.source_path.is_empty() {
                     &f.path
                 } else {
@@ -1503,13 +1677,13 @@ pub(crate) fn group_fields(
                     m.insert(f.path[path.len() + 1..].to_string(), J::Array(vals));
                 }
             }
-            for sub in &inner {
-                let rel = &sub[path.len() + 1..];
+            for sub in &at.inner {
+                let rel = &sub.path[path.len() + 1..];
                 let mut holders = Vec::new();
                 holders_at(o, rel, &mut holders);
                 let mut objects = Vec::new();
                 for h in holders {
-                    objects.extend(level(mapping, h, sub, fields, present));
+                    objects.extend(level(mapping, h, sub, present));
                 }
                 if !objects.is_empty() {
                     m.insert(rel.to_string(), J::Array(objects));
@@ -1538,23 +1712,26 @@ pub(crate) fn group_fields(
             _ => {}
         }
     }
-    let mut tops: Vec<&str> = Vec::new();
-    for (f, _) in fields {
-        if let Some(top) = mapping.nested_chain(&f.path).first() {
-            if !tops.contains(top) {
-                tops.push(top);
-            }
+    let mut tops: Vec<Level> = Vec::new();
+    for &(f, format) in fields {
+        let chain = mapping.nested_chain(&f.path);
+        let Some((first, rest)) = chain.split_first() else {
+            continue;
+        };
+        let last = rest.iter().fold(of(&mut tops, first), |l, p| of(&mut l.inner, p));
+        if f.nested.as_deref() == Some(last.path) {
+            last.fields.push((f, format));
         }
     }
-    for top in tops {
+    for top in &tops {
         let mut holders = Vec::new();
-        holders_at(src, top, &mut holders);
+        holders_at(src, top.path, &mut holders);
         let mut objects = Vec::new();
         for h in holders {
-            objects.extend(level(mapping, h, top, fields, present));
+            objects.extend(level(mapping, h, top, present));
         }
         if !objects.is_empty() {
-            out.insert(top.to_string(), J::Array(objects));
+            out.insert(top.path.to_string(), J::Array(objects));
         }
     }
 }
@@ -1602,18 +1779,44 @@ pub(crate) struct AggLevel<'a> {
     pub st: SegState,
     /// `nested`: per object of the path, the row it belongs to at the level of the aggregation (never
     /// decreases). `reverse_nested`: per object of the level of the aggregation, its row at the target.
-    pub join: Cow<'a, [u32]>,
+    pub join: Join<'a>,
 }
 
-/// `nested` aggregation: the objects of `path` (`None` — the path is not nested, or the segment has none).
-pub(crate) fn agg_down<'a>(ctx: &ShardCtx<'a>, st: &SegState, path: &str) -> EsResult<Option<AggLevel<'a>>> {
+/// Whether a `nested` aggregation may go to the objects of `path`; `false`: the path is not nested.
+fn leads_down(ctx: &ShardCtx<'_>, path: &str) -> EsResult<bool> {
     if !ctx.mapping.nested.contains_key(path) {
-        return Ok(None);
+        return Ok(false);
     }
     if let Some(scope) = ctx.scope_path() {
         if !inside(path, Some(scope)) {
             return Err(not_inside("nested aggregation", path, scope));
         }
+    }
+    Ok(true)
+}
+
+/// [`agg_down`] and [`agg_up`] for who needs no more than the level: it is asked for again for every hit or bucket,
+/// and the rows its objects belong to are a list for all of them.
+pub(crate) fn agg_level<'a>(
+    ctx: &ShardCtx<'a>,
+    st: &SegState,
+    hop: &crate::aggs::Kind,
+    name: &str,
+) -> EsResult<Option<(Arc<ShardCtx<'a>>, SegState)>> {
+    Ok(match hop {
+        crate::aggs::Kind::Nested { path } if leads_down(ctx, path)? => ctx.level(path, st).map(|l| (l.0, l.1)),
+        crate::aggs::Kind::ReverseNested { path } => {
+            let up = leads_up(ctx, st, path.as_deref(), name)?;
+            Some((up.0, up.1))
+        }
+        _ => None,
+    })
+}
+
+/// `nested` aggregation: the objects of `path` (`None` — the path is not nested, or the segment has none).
+pub(crate) fn agg_down<'a>(ctx: &ShardCtx<'a>, st: &SegState, path: &str) -> EsResult<Option<AggLevel<'a>>> {
+    if !leads_down(ctx, path)? {
+        return Ok(None);
     }
     Ok(ctx.table(path, st)?.map(|t| AggLevel {
         ctx: t.ctx,
@@ -1625,6 +1828,21 @@ pub(crate) fn agg_down<'a>(ctx: &ShardCtx<'a>, st: &SegState, path: &str) -> EsR
 /// `reverse_nested` aggregation: from the objects of the level of `ctx` back to their documents, or to the
 /// objects of the enclosing nested `path` they are in.
 pub(crate) fn agg_up<'a>(ctx: &ShardCtx<'a>, st: &SegState, path: Option<&str>, name: &str) -> EsResult<AggLevel<'a>> {
+    let (ctx, st, root, ti) = leads_up(ctx, st, path, name)?;
+    Ok(AggLevel {
+        ctx,
+        st,
+        join: join_rows(&root.seg, ti, path)?.into(),
+    })
+}
+
+/// The context and the table [`agg_up`] leads to, the segment of the documents and the place of the table it comes from.
+fn leads_up<'a>(
+    ctx: &ShardCtx<'a>,
+    st: &SegState,
+    path: Option<&str>,
+    name: &str,
+) -> EsResult<(Arc<ShardCtx<'a>>, SegState, &'a SegState, usize)> {
     let Some(scope) = ctx.scope_path() else {
         return Err(EsError::illegal(format!(
             "Reverse nested aggregation [{name}] can only be used inside a [nested] aggregation"
@@ -1654,7 +1872,7 @@ pub(crate) fn agg_up<'a>(ctx: &ShardCtx<'a>, st: &SegState, path: Option<&str>, 
                 .with_names(ctx.names())
                 .with_runtime(&ctx.runtime);
             c.new_exec = ctx.new_exec;
-            c.knn.k = ctx.knn.k;
+            c.knn = ctx.knn.shared();
             c.until = ctx.until;
             c.agg_kept = ctx.agg_kept.clone();
             (c.dfs_stats, c.dfs_collect) = (ctx.dfs_stats.clone(), ctx.dfs_collect.clone());
@@ -1669,15 +1887,11 @@ pub(crate) fn agg_up<'a>(ctx: &ShardCtx<'a>, st: &SegState, path: Option<&str>, 
     let (up_ctx, up_st) = match path {
         None => (root_ctx, root.clone()),
         Some(p) => {
-            let t = root_ctx.table(p, root)?.ok_or_else(lost)?;
-            (t.ctx, t.st)
+            let t = root_ctx.level(p, root).ok_or_else(lost)?;
+            (t.0, t.1)
         }
     };
-    Ok(AggLevel {
-        ctx: up_ctx,
-        st: up_st,
-        join: join_rows(&root.seg, ti, path)?,
-    })
+    Ok((up_ctx, up_st, root, ti))
 }
 
 /// A `top_hits` hit that is a nested object: `_id` of its document, its `_nested` position, and its
@@ -1690,6 +1904,7 @@ pub(crate) fn top_hit(
     row: u32,
     raw: &[u8],
     source: &crate::search::SourceFilter,
+    exclude_vectors: Option<bool>,
 ) -> EsResult<(String, J, J)> {
     let (id, nested) = identity(ctx, st, row)?;
     let source = source.of_tree()?;
@@ -1700,7 +1915,7 @@ pub(crate) fn top_hit(
     };
     if ctx.index.has_vectors.load(std::sync::atomic::Ordering::Relaxed) {
         let whole = level.wrap(object.clone()).to_string();
-        if let Some(v) = crate::vectors::hit_source(ctx.index, whole.as_bytes(), source, None)? {
+        if let Some(v) = crate::vectors::hit_source(ctx.index, whole.as_bytes(), source, exclude_vectors)? {
             return Ok((id, nested, level.unwrap(Some(v))));
         }
     }

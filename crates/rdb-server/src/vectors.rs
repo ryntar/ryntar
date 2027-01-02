@@ -118,9 +118,10 @@ impl VecSpec {
 
 /// A JSON value as error messages show it: a string without its quotes.
 fn plain(v: &J) -> String {
+    // (a message is copied several times)
     match v {
-        J::String(s) => s.clone(),
-        other => other.to_string(),
+        J::String(s) => crate::util::shortened(s).into_owned(),
+        other => crate::util::shortened(&other.to_string()).into_owned(),
     }
 }
 
@@ -672,7 +673,12 @@ fn parse_raw(elem: Elem, width: Option<usize>, v: &J) -> Result<Raw, String> {
             Ok(Raw::B(out))
         }
         J::String(s) if elem == Elem::Float => {
-            let bytes = base64(s).ok_or_else(|| format!("Failed to parse object: illegal base64 value [{s}]"))?;
+            let bytes = base64(s).ok_or_else(|| {
+                format!(
+                    "Failed to parse object: illegal base64 value [{}]",
+                    crate::util::shortened(s)
+                )
+            })?;
             let half = match width {
                 Some(w) if bytes.len() == w * 4 => false,
                 Some(w) if bytes.len() == w * 2 => true,
@@ -731,7 +737,7 @@ fn parse_raw(elem: Elem, width: Option<usize>, v: &J) -> Result<Raw, String> {
                 Err(HexError::Odd(n)) => Err(format!("string length not even: {n}")),
                 Err(HexError::Digit) => b64
                     .map(Raw::B)
-                    .ok_or_else(|| format!("not a hexadecimal digit in [{s}]")),
+                    .ok_or_else(|| format!("not a hexadecimal digit in [{}]", crate::util::shortened(s))),
             }
         }
         J::Object(_) => Err("Expected text at 1:1 but found START_OBJECT".into()),
@@ -1547,9 +1553,18 @@ fn graph_built(
     let (Some(params), Some(sim)) = (params, sim) else {
         return None;
     };
-    if buf.rows.len() < GRAPH_MIN {
+    // (without a graph all vectors are looked at)
+    if buf.rows.len() < GRAPH_MIN || !hnsw::fits(buf.rows.len(), params.m) {
         return None;
     }
+    // (asked for before the work, which takes minutes: all of the links, and the int8 form)
+    let links = buf.rows.len().saturating_mul(200 * params.m.max(16) / 16);
+    let small = if buf.elem == Elem::Bit {
+        0
+    } else {
+        buf.rows.len() * buf.width
+    };
+    crate::memgov::take(links.saturating_add(small), "<vector_graph>");
     let (i8s, scale, sim) = match buf.elem {
         // (a graph of the floats themselves has the scale 0)
         Elem::Float if buf.width < QUANT_WIDTH => (Vec::new(), 0.0, quantized_sim(sim)),
@@ -1572,6 +1587,20 @@ fn graph_built(
     graph.encode(&mut bytes);
     let quant = (buf.elem == Elem::Float && buf.width >= QUANT_WIDTH).then_some((scale, i8s));
     Some((bytes, quant))
+}
+
+impl FieldBuf {
+    /// Makes room for `n` vectors.
+    fn reserve(&mut self, n: usize) {
+        self.rows.reserve_exact(n);
+        match self.elem {
+            Elem::Float => {
+                self.floats.reserve_exact(n * self.width);
+                self.mags.reserve_exact(n);
+            }
+            _ => self.bytes.reserve_exact(n * self.width),
+        }
+    }
 }
 
 /// The vectors of a field that is to have a graph.
@@ -1720,11 +1749,8 @@ static GRAPH_JOBS: rdb_common::sync::LazyLock<Mutex<rdb_common::sync::mpsc::Send
                         // (a graph may take minutes: not once its segment was merged or its index deleted)
                         let (storage, vec) = (job.storage.clone(), format!("{}vec", job.base));
                         let wanted = move || storage.exists(&vec).unwrap_or(true);
-                        let build = || hnsw::while_wanted(std::sync::Arc::new(wanted), || build_later(&job));
-                        crate::memgov::job(|| {
-                            build();
-                            Ok(())
-                        })
+                        let wanted: std::sync::Arc<dyn Fn() -> bool + Send + Sync> = std::sync::Arc::new(wanted);
+                        crate::memgov::job(|| hnsw::while_wanted(wanted.clone(), || build_later(&job)))
                     };
                     // (one segment that cannot be built does not keep the others from it)
                     let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
@@ -1763,12 +1789,12 @@ pub fn graphs_pending() -> usize {
 }
 
 /// One job of [`GRAPH_JOBS`].
-fn build_later(job: &GraphJob) {
+fn build_later(job: &GraphJob) -> EsResult<()> {
     let (storage, base) = (&*job.storage, job.base.as_str());
     let vec = format!("{base}vec");
     // (the graph is there where only what comes after it was refused)
-    if !storage.exists(&vec).unwrap_or(false) || storage.exists(&format!("{base}vgr")).unwrap_or(false) {
-        return;
+    if !storage.exists(&vec)? || storage.exists(&format!("{base}vgr"))? {
+        return Ok(());
     }
     let one = |buf: &FieldBuf, params: &Option<hnsw::Params>, sim: &Option<Sim>| {
         graph_built(buf, *params, *sim, FLUSH_THREADS).map(|(g, q)| (buf.col, g, q))
@@ -1779,30 +1805,32 @@ fn build_later(job: &GraphJob) {
             Source::Buf(buf) => built.extend(one(buf, params, sim)),
             Source::File(d) => match read_col(storage, base, d) {
                 Ok(c) => built.extend(one(&c.into_buf(d), params, sim)),
-                // (a search tells of it)
-                Err(_) => return,
+                // (a search tells of it, and it will not get better)
+                Err(e) if e.typ == "corrupt_index_exception" => return Ok(()),
+                Err(e) => return Err(e),
             },
         }
     }
     if built.is_empty() {
-        return;
+        return Ok(());
     }
     let graphs: Vec<(u32, &[u8])> = built.iter().map(|(col, g, _)| (*col, &g[..])).collect();
     let (tmp, path) = (format!("{base}vgr.tmp"), format!("{base}vgr"));
-    if write_graphs(storage, &tmp, &graphs).is_err() || storage.rename(&tmp, &path).is_err() {
+    let written = write_graphs(storage, &tmp, &graphs).and_then(|()| Ok(storage.rename(&tmp, &path)?));
+    if let Err(e) = written {
         let _ = storage.delete(&tmp);
-        return;
+        return Err(e);
     }
     drop(graphs);
     // (the segment went while its graph was built: the file goes too)
     if !storage.exists(&vec).unwrap_or(true) {
         let _ = storage.delete(&path);
-        return;
+        return Ok(());
     }
     // the graphs as a search reads them from the file, and the int8 form they were built on, are handed to the
     // segment's first search (which would otherwise decode the file and quantise the vectors again)
     if !searched_lately() {
-        return;
+        return Ok(());
     }
     // (without the memory for it that search reads the file)
     let _ = crate::memgov::guarded(|| {
@@ -1820,6 +1848,7 @@ fn build_later(job: &GraphJob) {
         }
         Ok(())
     });
+    Ok(())
 }
 
 /// Counts the servers this process has had: the jobs that wait for memory are of one of them.
@@ -1899,6 +1928,7 @@ pub fn warm(seg: &crate::index::Seg) {
             let _ = seg.vector_graph(d.col);
         }
     }
+    seg.nested.iter().for_each(|t| warm(&t.seg));
 }
 
 /// Whether a field of a segment is to have a graph (one may still be on its way, see [`GRAPH_JOBS`]).
@@ -1985,6 +2015,9 @@ pub fn write_merged(
         };
         let width = first.width;
         let mut buf = FieldBuf::new(col, elem, width);
+        // (as much as there will be: a buffer that grows takes up to twice that, and a third time while it is copied)
+        let there = |&&(si, r): &&(u32, u32)| inputs[si as usize].as_ref().is_some_and(|c| c.ord(r).is_some());
+        buf.reserve(rows.iter().filter(there).count());
         for (row, &(si, r)) in rows.iter().enumerate() {
             let Some(c) = &inputs[si as usize] else { continue };
             let Some(ord) = c.ord(r) else { continue };
@@ -2270,6 +2303,24 @@ fn write_graphs(storage: &dyn Storage, path: &str, graphs: &[(u32, &[u8])]) -> E
     }
     w.finish()?;
     Ok(())
+}
+
+/// The bytes of each graph in `{base}.vgr`, by column.
+pub(crate) fn graph_sizes(storage: &dyn Storage, base: &str) -> EsResult<Vec<(u32, u64)>> {
+    let file = storage.map(&format!("{base}vgr"))?;
+    let all = file.bytes();
+    let count = all
+        .get(4..8)
+        .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])) as usize;
+    let dir = count
+        .checked_mul(20)
+        .and_then(|n| all.get(8..n.checked_add(8)?))
+        .unwrap_or(&[]);
+    let of = |e: &[u8]| {
+        let len = u64::from_le_bytes(e[12..20].try_into().unwrap_or_default());
+        (u32::from_le_bytes([e[0], e[1], e[2], e[3]]), len.min(all.len() as u64))
+    };
+    Ok(dir.chunks_exact(20).map(of).collect())
 }
 
 /// The graph of a field read from `{base}.vgr` (`graph` `None` — the segment has none for it), with the int8
@@ -2660,9 +2711,19 @@ impl QueryVec {
             (_, J::String(s)) => match hex(s) {
                 Ok(b) if spec.elem != Elem::Float => Raw::B(b),
                 Ok(b) => Raw::F(b.iter().map(|x| *x as i8 as f32).collect()),
-                Err(_) => return Err(format!("failed to parse the query vector [{s}]")),
+                Err(_) => {
+                    return Err(format!(
+                        "failed to parse the query vector [{}]",
+                        crate::util::shortened(s)
+                    ))
+                }
             },
-            (_, other) => return Err(format!("[query_vector] must be an array or a string, found [{other}]")),
+            (_, other) => {
+                return Err(format!(
+                    "[query_vector] must be an array or a string, found [{}]",
+                    plain(other)
+                ))
+            }
         };
         let stored = stored_form(spec, raw, |got| {
             format!(
@@ -3128,9 +3189,15 @@ struct Part {
     best: Vec<Worst>,
     /// (similarity, ordinal) of the candidates of a graph search, best first
     cands: Option<Vec<(f32, u32)>>,
-    /// candidates found on int8 vectors: their exact scores, as `cands` (scored in the segment's own job, side by
+    /// candidates found on int8 vectors: their rows and exact scores, as `cands` (scored in the segment's own job, side by
     /// side with the other segments; only the shard's best by similarity count)
-    exact: Vec<f32>,
+    exact: Vec<(u32, f32)>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Searches read the vectors of a segment after another, as if they did not fit together.
+    pub(crate) static ONE_BY_ONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// A `knn` clause: of the query DSL, or of the top-level `knn` section of a search.
@@ -3186,16 +3253,39 @@ pub struct ShardHits {
 
 /// kNN state of a shard query: the number of hits the request asks for (the default `k` of a `knn` query)
 /// and the clauses already evaluated — a clause is evaluated once per shard, not once per segment.
+///
+/// The contexts of one shard, those of its nested objects too, share what was found: it is kept by the place of the clause
+/// and the path it is asked at.
 pub struct KnnCtx {
     pub k: usize,
-    hits: Mutex<HashMap<usize, Arc<ShardHits>>>,
+    hits: Arc<Mutex<HashMap<ClauseAt, Arc<ShardHits>>>>,
+}
+
+type ClauseAt = (usize, Option<String>);
+
+impl KnnCtx {
+    /// For a search that wants `k` hits.
+    pub(crate) fn of(k: usize) -> KnnCtx {
+        KnnCtx {
+            k,
+            ..Default::default()
+        }
+    }
+
+    /// For another context of the same shard and the same request.
+    pub(crate) fn shared(&self) -> KnnCtx {
+        KnnCtx {
+            k: self.k,
+            hits: self.hits.clone(),
+        }
+    }
 }
 
 impl Default for KnnCtx {
     fn default() -> Self {
         KnnCtx {
             k: 10,
-            hits: Mutex::new(HashMap::new()),
+            hits: Default::default(),
         }
     }
 }
@@ -3233,8 +3323,26 @@ pub fn parse_knn(body: &J, top: bool) -> EsResult<(KnnQ, Option<String>)> {
     };
     let mut inner = None;
     let mut name = None;
+    // (a number may come as a text, and a whole one with a fraction, which is cut off)
+    let number = |k: &str, x: &J| -> EsResult<f64> {
+        let failed = |why: Option<String>| {
+            let mut e = EsError::x_content(format!("[knn] failed to parse field [{k}]"));
+            let cause = |w: String| json!({"type": "number_format_exception", "reason": w});
+            e.extra.extend(why.map(|w| ("caused_by".into(), cause(w))));
+            e
+        };
+        match x {
+            J::String(s) => s
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|n| n.is_finite())
+                .ok_or_else(|| failed(Some(format!("For input string: \"{}\"", crate::util::shortened(s))))),
+            x => x.as_f64().ok_or_else(|| failed(None)),
+        }
+    };
     let count = |k: &str, x: &J| -> EsResult<usize> {
-        match x.as_i64() {
+        match Some(number(k, x)? as i64) {
             Some(n) if n >= 1 => Ok(n as usize),
             Some(_) if top => Err(EsError::illegal(format!("[{k}] must be greater than 0"))),
             Some(_) => Err(EsError::x_content(
@@ -3268,20 +3376,12 @@ pub fn parse_knn(body: &J, top: bool) -> EsResult<(KnnQ, Option<String>)> {
                     outer
                 })?
             }
-            "similarity" => {
-                q.similarity = Some(
-                    x.as_f64()
-                        .ok_or_else(|| EsError::x_content("[knn] failed to parse field [similarity]"))?
-                        as f32,
-                )
-            }
+            "similarity" => q.similarity = Some(number(k, x)? as f32),
             "boost" => {
-                q.boost = x
-                    .as_f64()
-                    // (a negative boost of a section is found when the section runs)
-                    .filter(|b| top || *b >= 0.0)
-                    .ok_or_else(|| EsError::x_content("[knn] failed to parse field [boost]"))?
-                    as f32;
+                // (a negative boost of a section is found when the section runs)
+                q.boost = crate::query::float_option("knn", body, "boost")?
+                    .filter(|b| top || b.is_nan() || *b >= 0.0)
+                    .ok_or_else(|| EsError::x_content("[knn] failed to parse field [boost]").at_value("boost"))?;
                 crate::query::valid_boost(q.boost.abs(), "knn")?;
             }
             "_name" => name = x.as_str().map(String::from),
@@ -3331,12 +3431,37 @@ fn check_candidates(k: Option<usize>, candidates: Option<usize>) -> EsResult<()>
     Ok(())
 }
 
+#[cfg(test)]
+/// The fields of the searches of a shard for the nearest to a clause, one for each.
+pub(crate) static SEARCHED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Evaluates the `knn` queries on documents within a filter.
+fn knn_within(ctx: &ShardCtx<'_>, q: &Q) -> EsResult<()> {
+    match q {
+        Q::Knn(k) if !ctx.mapping.get(&k.field).is_some_and(crate::semantic::is_semantic) => {
+            shard_hits(ctx, k).map(|_| ())
+        }
+        // (at the level of its objects)
+        Q::Nested(_) => Ok(()),
+        q => q.children().into_iter().try_for_each(|c| knn_within(ctx, c)),
+    }
+}
+
 /// The nearest documents of the shard to the clause (evaluated on the first call).
 fn shard_hits(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<Arc<ShardHits>> {
-    let key = q as *const KnnQ as usize;
+    let key = (q as *const KnnQ as usize, ctx.scope_path().map(String::from));
     let cached = ctx.knn.hits.lock().ok().and_then(|m| m.get(&key).cloned());
     if let Some(h) = cached {
         return Ok(h);
+    }
+    // (the segments are searched side by side, and each asks for the filters: what these find over the whole shard is
+    // there before)
+    for inner in q.filter.iter().filter(|_| ctx.scope.is_none()) {
+        knn_within(ctx, inner)?;
+    }
+    #[cfg(test)]
+    if let Ok(mut all) = SEARCHED.lock() {
+        all.push(q.field.clone());
     }
     let h = Arc::new(nearest(ctx, q)?);
     if let Ok(mut m) = ctx.knn.hits.lock() {
@@ -3367,6 +3492,10 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
         // no document has given the field its dimensions yet
         return Ok(out);
     }
+    let now = now_secs();
+    if LAST_KNN.load(std::sync::atomic::Ordering::Relaxed) != now {
+        LAST_KNN.store(now, std::sync::atomic::Ordering::Relaxed);
+    }
     if let Some(path) = &f.nested {
         match ctx.scope_path() {
             Some(p) if p == path => return nearest_objects(ctx, q, f, spec, sim, path),
@@ -3379,10 +3508,6 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
     let trace = crate::obs::current();
     let t_shard = crate::obs::clock(&trace);
     let qv = QueryVec::new(spec, &q.vector).map_err(query_error)?;
-    let now = now_secs();
-    if LAST_KNN.load(std::sync::atomic::Ordering::Relaxed) != now {
-        LAST_KNN.store(now, std::sync::atomic::Ordering::Relaxed);
-    }
     let k = match (q.k, q.num_candidates) {
         _ if spec.flat => usize::MAX,
         (Some(k), _) => k,
@@ -3427,7 +3552,6 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
     };
     let t_load = crate::obs::clock(&trace);
     // (vectors still to be read from their files — the first search of the segments — are read side by side)
-    // (unless they do not fit all together: each looks for room only for itself)
     let unread: usize = match segs.len() {
         1 => 0,
         _ => segs
@@ -3437,8 +3561,13 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
             .map(|d| d.len as usize / 4 * 5)
             .sum(),
     };
-    let loaded: Vec<(Option<Arc<VecCol>>, Option<Arc<VecGraph>>)> = match unread > 0 && crate::memgov::has_room(unread)
-    {
+    // Where they do not fit together a segment is searched after another, and its vectors are let go before those of the
+    // next are read: what this search holds itself cannot be taken from the cache to make room.
+    let apart = unread > 0 && !crate::memgov::has_room(unread);
+    #[cfg(test)]
+    let apart = apart || ONE_BY_ONE.get();
+    let loaded: Vec<(Option<Arc<VecCol>>, Option<Arc<VecGraph>>)> = match unread > 0 {
+        _ if apart => Vec::new(),
         true => {
             use rayon::prelude::*;
             let mode = crate::exec::Mode::current();
@@ -3453,7 +3582,11 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
     // candidates by their approximate similarities (comparable across segments), scored after all segments
     let one = |si: usize, ef: usize, floor: Option<&hnsw::Floor>| -> EsResult<Part> {
         let st = &segs[si];
-        let Some(col) = loaded[si].0.clone() else {
+        let (col, graph) = match loaded.get(si) {
+            Some(l) => l.clone(),
+            None => load(st)?,
+        };
+        let Some(col) = col else {
             return Ok(Part {
                 best: Vec::new(),
                 cands: None,
@@ -3491,7 +3624,6 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
                 top.offer(score, base + row as i64, si, row);
             }
         };
-        let graph = &loaded[si].1;
         let mut cands = Vec::new();
         let searched = graph.as_ref().and_then(|g| {
             graph_scores(
@@ -3533,7 +3665,10 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
         );
         let t_exact = crate::obs::clock(&trace);
         let exact = match (&cands, quantized) {
-            (Some(c), true) => exact_scores(&col, spec, sim, &qv, c),
+            (Some(c), true) => {
+                let scores = exact_scores(&col, spec, sim, &qv, c);
+                c.iter().map(|(_, ord)| col.row(*ord as usize)).zip(scores).collect()
+            }
             _ => Vec::new(),
         };
         if quantized {
@@ -3548,7 +3683,7 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
     let run = |jobs: &[(usize, usize)], floor: &hnsw::Floor| -> Vec<(usize, EsResult<Part>)> {
         // (only a search for all `ef` candidates may raise the floor: its `ef`-th best bounds the shard's)
         let job = |&(i, e): &(usize, usize)| (i, one(i, e, (e == ef).then_some(floor)));
-        if jobs.len() <= 1 {
+        if jobs.len() <= 1 || apart {
             return jobs.iter().map(job).collect();
         }
         // The jobs are taken from a queue in their order (largest segments first) by as many workers as the
@@ -3600,7 +3735,11 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
     order.sort_by_key(|&i| std::cmp::Reverse(segs[i].seg.rows));
     // (a segment scanned on its int8 form because its graph is not built yet costs the same for any number
     // of candidates: it is scanned for all of them at once)
-    let unbuilt = |i: usize| loaded[i].1.as_ref().is_some_and(|g| g.graph.is_none());
+    // (and one whose vectors are read for this search alone is not read twice)
+    let unbuilt = |i: usize| match loaded.get(i) {
+        Some(l) => l.1.as_ref().is_some_and(|g| g.graph.is_none()),
+        None => true,
+    };
     let first: Vec<(usize, usize)> = order
         .iter()
         .map(|&i| (i, if unbuilt(i) { ef } else { share(i) }))
@@ -3639,7 +3778,7 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
     let mut top = TopK::new(k);
     // the candidates found on int8 vectors: the shard's best `rescore` of them by similarity count, with the
     // exact scores their segments' jobs gave them
-    let mut approx: Vec<(f32, usize, u32, f32)> = Vec::new();
+    let mut approx: Vec<(f32, usize, u32, (u32, f32))> = Vec::new();
     for (si, part) in parts {
         let part = part?;
         for w in part.best {
@@ -3649,16 +3788,14 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
             approx.extend(cands.into_iter().zip(part.exact).map(|((a, ord), x)| (a, si, ord, x)));
         }
     }
-    let cmp = |a: &(f32, usize, u32, f32), b: &(f32, usize, u32, f32)| {
+    let cmp = |a: &(f32, usize, u32, (u32, f32)), b: &(f32, usize, u32, (u32, f32))| {
         b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2))
     };
     if approx.len() > rescore {
         approx.select_nth_unstable_by(rescore, cmp);
         approx.truncate(rescore);
     }
-    for &(_, si, ord, score) in &approx {
-        let Some(col) = loaded[si].0.as_deref() else { continue };
-        let row = col.row(ord as usize);
+    for &(_, si, _, (row, score)) in &approx {
         if threshold.is_none_or(|t| score >= t) {
             top.offer(score, bases[si] + row as i64, si, row);
         }
@@ -3798,8 +3935,19 @@ fn nearest_objects(
             );
         }
         let passes = |score: f32| threshold.is_none_or(|t| score >= t);
+        // (told of the segment of the documents, as the profile has those)
+        let count = |n: u64| {
+            if let Some(Ok(mut counts)) = q.scored.as_ref().map(|c| c.lock()) {
+                *counts.entry(Arc::as_ptr(&root.seg) as usize).or_default() += n;
+            }
+        };
+        let of_scan = || match &allowed {
+            Some(a) => a.len().min(col.count as u64),
+            None => col.count as u64,
+        };
         let mut top = TopK::new(k);
         if q.exact {
+            count(of_scan());
             scan_scores(&col, spec, sim, &qv, allowed.as_ref(), |row, score| {
                 if passes(score) {
                     top.offer(score, base + row as i64, si, row);
@@ -3833,7 +3981,10 @@ fn nearest_objects(
                     &mut cands,
                     |row, score| found.push((row, score)),
                 );
-                let Some((_, quantized)) = done else { return false };
+                let Some((looked, quantized)) = done else {
+                    return false;
+                };
+                count(looked);
                 if quantized {
                     let exact = exact_scores(&col, spec, sim, &qv, &cands);
                     found = cands
@@ -3869,7 +4020,10 @@ fn nearest_objects(
         };
         match walked {
             true => found.iter().for_each(|(row, score)| take(*row, *score)),
-            false => scan_scores(&col, spec, sim, &qv, allowed.as_ref(), take),
+            false => {
+                count(of_scan());
+                scan_scores(&col, spec, sim, &qv, allowed.as_ref(), take)
+            }
         }
         if let Some((_, r, s)) = best.filter(|b| passes(b.2)) {
             top.offer(s, base + r as i64, si, r);
@@ -4149,7 +4303,9 @@ pub fn search(
     let mut profiles = Vec::new();
     for (clause, name) in &knn.clauses {
         if clause.boost < 0.0 {
-            return Err(EsError::illegal("negative [boost] are not allowed in [knn]"));
+            return Err(EsError::illegal(
+                "negative [boost] are not allowed in [knn], use a value between 0 and 1 to deboost",
+            ));
         }
         let k = clause.k.unwrap_or(req.size);
         let mut first = SearchReq::parse(&json!({"size": k, "_source": false, "track_total_hits": false}), &[])?;
@@ -4233,8 +4389,8 @@ pub fn search(
                         .pointer(&format!("/profile/shards/{i}/searches/0/query/0"))
                         .cloned()
                         .unwrap_or(json!({}));
-                    query["type"] = json!("ExactKnnQuery");
-                    query["description"] = json!(format!("exact scan of the vectors of [{}]", clause.field));
+                    query["type"] = json!("KnnVectorQuery");
+                    query["description"] = json!(format!("the nearest vectors of [{}]", clause.field));
                     json!({
                         "vector_operations_count": operations,
                         "query": [query],
@@ -4523,7 +4679,11 @@ impl ScriptVec {
                             qb.push(*x as i8 as u8);
                         }
                     }
-                    S::Str(s) => qb = hex(s).map_err(|_| script_error(format!("failed to parse hex string [{s}]")))?,
+                    S::Str(s) => {
+                        qb = hex(s).map_err(|_| {
+                            script_error(format!("failed to parse hex string [{}]", crate::util::shortened(s)))
+                        })?
+                    }
                     _ => {
                         return Err(script_error(
                             "the query vector must be a list of numbers or a hex string",

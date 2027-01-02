@@ -1,7 +1,7 @@
-//! Commands over the whole keyspace; they hold every shard.
+//! Commands over the whole keyspace; they hold every shard, but for `SCAN`.
 use super::{cursor, eq, scan_opts, syntax};
 use crate::ctx::Ctx;
-use crate::db::{Db, SHARDS, SHARD_BITS};
+use crate::db::{Db, Shard, SHARDS, SHARD_BITS};
 use crate::dbs;
 use crate::glob;
 use crate::resp::Reply;
@@ -12,40 +12,45 @@ pub fn keys(c: &mut Ctx, a: &[Bytes]) -> Reply {
     let now = c.now;
     let db = c.db;
     let all = a[1] == b"*";
-    let mut out = Vec::new();
+    let (mut out, mut work, mut room) = (Vec::new(), glob::Work::default(), super::Room::new());
     for g in c.lk.shards() {
         for e in g.all() {
             if e.expired(now) || !dbs::is_of(db, &e.key) {
                 continue;
             }
             let k = dbs::user(&e.key);
-            if all || glob::matches(&a[1], k) {
-                out.push(Reply::Bulk(k.to_vec()));
+            if all || work.matches(&a[1], k) {
+                match room.copy(k) {
+                    Ok(k) => out.push(k),
+                    Err(e) => return e,
+                }
             }
         }
     }
-    Reply::Array(out)
+    match work.done() {
+        Ok(()) => Reply::Array(out),
+        Err(e) => e,
+    }
 }
 
+/// `SCAN`: a shard at a time, as a step needs one or two of them. Where all are held already (a transaction, a script) they
+/// are not taken again.
 pub fn scan(c: &mut Ctx, a: &[Bytes]) -> Reply {
     let cur = match cursor(&a[1]) {
         Ok(x) => x,
         Err(e) => return e,
     };
-    let o = match scan_opts(&a[2..], true) {
+    let o = match scan_opts(&a[2..], "scan") {
         Ok(o) => o,
         Err(e) => return e,
     };
     let now = c.now;
     let db = c.db;
-    let mut out = Vec::new();
+    let (mut out, mut work, mut room) = (Vec::new(), glob::Work::default(), super::Room::new());
     let mut visited = 0usize;
-    let mut next = 0u64;
     let first = Db::shard_of(cur);
-    'shards: for (i, g) in c.lk.shards().enumerate() {
-        if i < first {
-            continue;
-        }
+    // (where the next step goes on, once this one has enough)
+    let mut step = |i: usize, g: &Shard| -> Result<Option<u64>, Reply> {
         let from = if i == first {
             cur
         } else {
@@ -55,8 +60,7 @@ pub fn scan(c: &mut Ctx, a: &[Bytes]) -> Reply {
         for (h, e) in g.from(from) {
             // whole buckets: entries of one hash come in the same reply
             if visited >= o.count && last_h != Some(h) {
-                next = h;
-                break 'shards;
+                return Ok(Some(h));
             }
             visited += 1;
             last_h = Some(h);
@@ -65,7 +69,7 @@ pub fn scan(c: &mut Ctx, a: &[Bytes]) -> Reply {
             }
             let k = dbs::user(&e.key);
             if let Some(p) = &o.pattern {
-                if !glob::matches(p, k) {
+                if !work.matches(p, k) {
                     continue;
                 }
             }
@@ -74,11 +78,20 @@ pub fn scan(c: &mut Ctx, a: &[Bytes]) -> Reply {
                     continue;
                 }
             }
-            out.push(Reply::Bulk(k.to_vec()));
+            out.push(room.copy(k)?);
         }
-        if i + 1 == SHARDS {
-            next = 0;
-        }
+        Ok(None)
+    };
+    let found = match c.lk.all() {
+        true => (c.lk.shards().enumerate().skip(first)).find_map(|(i, g)| step(i, g).transpose()),
+        false => (first..SHARDS).find_map(|i| step(i, &c.kv.db.shard(i)).transpose()),
+    };
+    let next = match found.transpose() {
+        Ok(next) => next.unwrap_or(0),
+        Err(e) => return e,
+    };
+    if let Err(e) = work.done() {
+        return e;
     }
     Reply::Array(vec![Reply::Bulk(next.to_string().into_bytes()), Reply::Array(out)])
 }
@@ -206,7 +219,6 @@ pub fn flushdb(c: &mut Ctx, a: &[Bytes]) -> Reply {
             }
         }
         c.custom_journal = true;
-        c.kv.db.epoch.fetch_add(1, Ordering::Relaxed);
         c.fx.wake = true;
         c.fx.flushed = true;
         // (the indexes are over the keys of database 0)
@@ -217,19 +229,27 @@ pub fn flushdb(c: &mut Ctx, a: &[Bytes]) -> Reply {
     }
     c.fx.flushed = true;
     crate::cmd::search::drop_all(c);
-    let any = c.kv.has_indices();
-    for g in c.lk.shards() {
-        if any {
+    // (what there was is freed by one thread: the other clients wait for the locks meanwhile)
+    const MUCH: usize = 10_000;
+    if c.kv.has_indices() {
+        let mut long = Vec::new();
+        for g in c.lk.shards() {
             g.clear_into(|e| {
                 if matches!(&*e.val, crate::types::Value::Hash(_)) {
                     gone(c.kv, &mut c.fx.hashes, e.key, c.alone);
                 }
+                if e.mem > super::keys::LONG {
+                    long.push(e.val);
+                }
             });
-        } else {
-            g.clear();
         }
+        let much = !long.is_empty();
+        crate::db::free(long, much);
+    } else {
+        let old: Vec<_> = c.lk.shards().map(|g| g.clear()).collect();
+        let much = old.iter().map(|o| o.len()).sum::<usize>() > MUCH;
+        crate::db::free(old, much);
     }
-    c.kv.db.epoch.fetch_add(1, Ordering::Relaxed);
     c.kv.db.used.store(0, Ordering::Relaxed);
     c.journal(vec![b"FLUSHALL".to_vec()]);
     c.fx.wake = true;

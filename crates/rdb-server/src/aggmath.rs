@@ -33,6 +33,15 @@ pub struct Digest {
     compression: f64,
 }
 
+/// What lies `part` of `all` on the way from `a` to `b`, also where their distance is larger than a double can be.
+fn between(a: f64, b: f64, part: f64, all: f64) -> f64 {
+    let x = a + (b - a) * part / all;
+    match x.is_finite() {
+        true => x,
+        false => a * (1.0 - part / all) + b * (part / all),
+    }
+}
+
 /// A value a digest cannot take: only a script gives one.
 #[cold]
 #[inline(never)]
@@ -208,7 +217,7 @@ impl Digest {
         for &(m, w) in &all[1..] {
             // the centroid may grow while it spans less than one unit of the scale function
             if k((done + weight + w) / total) - k_start <= 1.0 {
-                mean += (m - mean) * w / (weight + w);
+                mean = between(mean, m, w, weight + w);
                 weight += w;
             } else {
                 out.push((mean, weight));
@@ -286,7 +295,7 @@ impl Digest {
             let low = index.floor() as usize;
             let high = index.ceil() as usize;
             let w = index - low as f64;
-            return Some(self.vals[low] + (self.vals[high] - self.vals[low]) * w);
+            return Some(between(self.vals[low], self.vals[high], w, 1.0));
         }
         let c = &self.centroids;
         let n = c.len();
@@ -296,20 +305,27 @@ impl Digest {
         }
         let avg = |x1: f64, w1: f64, x2: f64, w2: f64| {
             let x = (x1 * w1 + x2 * w2) / (w1 + w2);
-            x.clamp(x1.min(x2), x1.max(x2))
+            let x = if x.is_finite() { x } else { between(x1, x2, w2, w1 + w2) };
+            // (`clamp` panics where a bound is no number)
+            x.max(x1.min(x2)).min(x1.max(x2))
         };
         let index = q * total;
         if index < 1.0 {
             return Some(self.min);
         }
         if c[0].1 > 1.0 && index < c[0].1 / 2.0 {
-            return Some(self.min + (index - 1.0) / (c[0].1 / 2.0 - 1.0) * (c[0].0 - self.min));
+            return Some(between(self.min, c[0].0, (index - 1.0) / (c[0].1 / 2.0 - 1.0), 1.0));
         }
         if index > total - 1.0 {
             return Some(self.max);
         }
         if c[n - 1].1 > 1.0 && total - index <= c[n - 1].1 / 2.0 {
-            return Some(self.max - (total - index - 1.0) / (c[n - 1].1 / 2.0 - 1.0) * (self.max - c[n - 1].0));
+            // (one of weight 2 has nothing between its middle and the largest value)
+            let left = total - index - 1.0;
+            if left <= 0.0 {
+                return Some(self.max);
+            }
+            return Some(between(self.max, c[n - 1].0, left / (c[n - 1].1 / 2.0 - 1.0), 1.0));
         }
         let mut so_far = c[0].1 / 2.0;
         for i in 0..n - 1 {
@@ -455,13 +471,22 @@ impl ExtMet {
     /// Population variance; `None` for an empty set.
     pub fn variance(&self) -> Option<f64> {
         let n = self.count as f64;
-        (self.count > 0).then(|| ((self.sum_sq.value - self.sum.value * self.sum.value / n) / n).max(0.0))
+        (self.count > 0).then(|| not_below_zero((self.sum_sq.value - self.sum.value * self.sum.value / n) / n))
     }
 
     /// Sampling variance (n − 1 in the denominator); `None` below two values.
     pub fn variance_sampling(&self) -> Option<f64> {
         let n = self.count as f64;
-        (self.count > 1).then(|| ((self.sum_sq.value - self.sum.value * self.sum.value / n) / (n - 1.0)).max(0.0))
+        (self.count > 1).then(|| not_below_zero((self.sum_sq.value - self.sum.value * self.sum.value / n) / (n - 1.0)))
+    }
+}
+
+/// (`f64::max` would make a zero of NaN)
+fn not_below_zero(v: f64) -> f64 {
+    if v < 0.0 {
+        0.0
+    } else {
+        v
     }
 }
 

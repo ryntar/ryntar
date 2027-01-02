@@ -8,10 +8,11 @@ use crate::error::{EsError, EsResult};
 use crate::memgov;
 use ryntar_extract::{Document, Error, Limits};
 use serde_json::{json, Value as J};
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// The first argument of the program that reads one file.
@@ -67,11 +68,11 @@ const MOST_TEXT: usize = 64 << 20;
 /// The stack of the thread that reads a file: elements may lie deep in each other.
 const STACK: usize = 16 << 20;
 
-static PROGRAM: OnceLock<PathBuf> = OnceLock::new();
+static PROGRAM: Mutex<Option<PathBuf>> = Mutex::new(None);
 
-/// Files are read by this program from now on (the first one that is named).
-pub fn read_with(program: PathBuf) {
-    let _ = PROGRAM.set(program);
+/// Files are read by this program from now on; without one, in this process.
+pub fn read_with(program: Option<PathBuf>) {
+    *PROGRAM.lock().unwrap_or_else(|p| p.into_inner()) = program;
 }
 
 /// Base64 as `java.util.Base64` takes it: the padding may be missing, nothing else.
@@ -217,9 +218,10 @@ pub fn read(field: &str, file: &[u8], name: Option<&str>, chars: i64, until: Ins
         content_type: kind.to_string(),
         ..Document::default()
     };
-    let read = match PROGRAM.get() {
+    let program = PROGRAM.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let read = match program {
         _ if file.is_empty() => Ok(nothing("application/octet-stream")),
-        Some(program) => apart(program, file, name, limits, until)?,
+        Some(program) => apart(&program, file, name, limits, until)?,
         None => here(file, name, &limits)?,
     };
     let mut doc = match read {
@@ -314,40 +316,93 @@ fn room() -> Room {
     }
 }
 
-/// How many run, and the memory they may take together.
-static RUNNING: (Mutex<(usize, usize)>, Condvar) = (Mutex::new((0, 0)), Condvar::new());
+/// Those that run and those that wait.
+struct Queue {
+    running: usize,
+    /// the memory they may take together
+    promised: usize,
+    /// who waits, the first one first
+    waiting: VecDeque<u64>,
+    next: u64,
+}
+
+static QUEUE: (Mutex<Queue>, Condvar) = (
+    Mutex::new(Queue {
+        running: 0,
+        promised: 0,
+        waiting: VecDeque::new(),
+        next: 0,
+    }),
+    Condvar::new(),
+);
+
+fn queue() -> MutexGuard<'static, Queue> {
+    QUEUE.0.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// A number in the queue, until the place is taken or given up.
+struct Ticket(u64);
+
+impl Ticket {
+    fn new() -> Ticket {
+        let mut q = queue();
+        q.next += 1;
+        let n = q.next;
+        q.waiting.push_back(n);
+        Ticket(n)
+    }
+}
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        queue().waiting.retain(|n| *n != self.0);
+        QUEUE.1.notify_all();
+    }
+}
 
 /// The place of one process, and what it was promised.
 struct Place(usize);
 
 impl Place {
-    /// Waits for a place and for memory.
+    /// Waits for a place and for memory, behind those that came before.
     fn take(room: &Room, file: usize, until: Instant) -> EsResult<Place> {
         // (what the file itself takes comes on top: see `serve`)
         let takes = room.memory + file;
-        let mut n = RUNNING.0.lock().unwrap_or_else(|p| p.into_inner());
+        let ticket = Ticket::new();
         loop {
+            let of = |q: &Queue| {
+                let next = q.waiting.front() == Some(&ticket.0) && q.running < room.most;
+                next.then_some((q.running, q.promised))
+            };
+            let next = of(&queue());
             // (the first one needs no more than there is for sure)
             // (the others have not taken theirs yet: this process does not see it)
-            if n.0 < room.most && (n.0 == 0 || memgov::fits(n.1 + takes)) {
-                *n = (n.0 + 1, n.1 + takes);
+            // (this may wait for memory to come free: those that end must not wait for it)
+            let fits = next.is_some_and(|(running, promised)| running == 0 || memgov::fits(promised + takes));
+            let mut q = queue();
+            // (only the first takes a place, so there are no more of them than before)
+            if fits && of(&q).is_some() {
+                q.running += 1;
+                q.promised += takes;
                 return Ok(Place(takes));
             }
             if Instant::now() >= until || rdb_common::holders::is_over() {
+                drop(q);
                 return Err(memgov::too_much_held(room.memory));
             }
             let wait = Duration::from_millis(20);
-            n = RUNNING.1.wait_timeout(n, wait).unwrap_or_else(|p| p.into_inner()).0;
+            drop(QUEUE.1.wait_timeout(q, wait).unwrap_or_else(|p| p.into_inner()));
         }
     }
 }
 
 impl Drop for Place {
     fn drop(&mut self) {
-        let mut n = RUNNING.0.lock().unwrap_or_else(|p| p.into_inner());
-        *n = (n.0.saturating_sub(1), n.1.saturating_sub(self.0));
-        drop(n);
-        RUNNING.1.notify_one();
+        let mut q = queue();
+        q.running = q.running.saturating_sub(1);
+        q.promised = q.promised.saturating_sub(self.0);
+        drop(q);
+        QUEUE.1.notify_all();
     }
 }
 
@@ -589,5 +644,38 @@ mod tests {
             of("{\"error\":\"encrypted\"}\n"),
             Some(Err(Failed::Encrypted))
         ));
+    }
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+
+    /// A place goes to the one that waits longest, and who ends does not wait for those that look for memory.
+    #[test]
+    fn places_are_given_in_order() {
+        let room = || Room { most: 1, memory: 1 };
+        let soon = || Instant::now() + Duration::from_secs(20);
+        let first = Place::take(&room(), 0, soon()).unwrap_or_else(|e| panic!("{}", e.reason));
+        let got = Mutex::new(Vec::new());
+        rdb_common::thread::scope(|s| {
+            for i in 0..6 {
+                let got = &got;
+                s.spawn(move || {
+                    let p = Place::take(&room(), 0, soon());
+                    got.lock().unwrap().push(i);
+                    drop(p);
+                });
+                while queue().waiting.len() <= i {
+                    std::thread::yield_now();
+                }
+            }
+            // (one that gives up is not waited for)
+            assert!(Place::take(&room(), 0, Instant::now()).is_err());
+            drop(first);
+        });
+        assert_eq!(*got.lock().unwrap(), [0, 1, 2, 3, 4, 5]);
+        let q = queue();
+        assert_eq!((q.running, q.promised, q.waiting.len()), (0, 0, 0));
     }
 }

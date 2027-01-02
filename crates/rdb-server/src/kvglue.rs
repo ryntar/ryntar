@@ -260,9 +260,9 @@ fn auth_fn(secret: Option<String>) -> Option<Arc<rdb_kv::AuthFn>> {
             let hit = |s: &String| crate::auth::ct_eq(s.as_bytes(), pass.as_bytes());
             return known.iter().any(hit).then_some(true);
         }
-        // (a user with rights on some indices only has none on the keys, over HTTP too)
+        // (who may not read over HTTP may not here: one with rights on some indices only, or one who only watches)
         auth::verify(user, pass)
-            .filter(|r| *r > Role::None)
+            .filter(|r| *r >= Role::Read)
             .map(|r| r >= Role::Write)
     }))
 }
@@ -292,6 +292,33 @@ struct Queue {
     /// when the first one came that was not taken in, in ms: the look for them begins there, however long the queue was
     /// full
     behind: Option<u64>,
+    /// the indices that take nothing now, and what they wait with
+    shut: std::collections::HashMap<Arc<str>, Shut>,
+    /// what the changes in `shut` take, a part of `bytes`
+    shut_bytes: usize,
+}
+
+/// An index that is closed, blocked for writes or away: its changes stand in nobody's way, and one of them is tried now
+/// and then.
+struct Shut {
+    waiting: std::collections::HashSet<Change>,
+    /// As [`Queue::behind`], of this index.
+    behind: Option<u64>,
+    /// Its documents are to be looked through.
+    look: bool,
+    next: Instant,
+    pause: Duration,
+}
+
+/// Where changes come from.
+#[derive(Clone, Copy)]
+enum Origin {
+    /// Commands. `all`: the prefixes of all indices tell their documents.
+    Commands { all: bool },
+    /// They were tried.
+    Again,
+    /// A look at the hashes that changed since this time, in ms.
+    Walk(u64),
 }
 
 /// A change in the queue: told from others by its index and its key.
@@ -332,8 +359,7 @@ impl Pending {
         }
     }
 
-    /// `again`: changes that were not indexed. `all`: the prefixes of all indices tell their documents.
-    fn add(&self, changes: Vec<HashChange>, again: bool, all: bool) {
+    fn add(&self, changes: Vec<HashChange>, from: Origin) {
         // (without the memory for them they are looked for later, like those that are too many)
         let bytes = 3 * changes.iter().map(|c| c.key.capacity() + 160).sum::<usize>();
         let most = match crate::memgov::left() > bytes {
@@ -341,21 +367,119 @@ impl Pending {
             false => 0,
         };
         crate::memgov::granted(bytes);
+        let now = crate::util::now_ms() as u64;
+        // (the time a look for it has to begin at, if it can be found later)
+        let later = |c: &Change| match from {
+            Origin::Commands { all } => (!c.0.gone || all && c.is_found()).then_some(now),
+            Origin::Again => None,
+            Origin::Walk(since) => Some(since),
+        };
         let mut q = self.q.lock().unwrap_or_else(|p| p.into_inner());
-        for c in changes {
-            let c = Arc::new(Change(c));
+        let q = &mut *q;
+        for c in changes.into_iter().map(Change) {
+            if let Some(shut) = q.shut.get_mut(&c.0.index) {
+                if q.shut_bytes >= most / 2 && !shut.waiting.contains(&c) {
+                    if let Some(t) = later(&c) {
+                        shut.behind = Some(shut.behind.map_or(t, |b| b.min(t)));
+                        continue;
+                    }
+                }
+                q.put_aside(c);
+                continue;
+            }
+            let c = Arc::new(c);
             if q.known.contains(&c) {
                 continue;
             }
-            if !again && q.bytes >= most && (!c.0.gone || all && c.is_found()) {
-                q.behind.get_or_insert_with(|| crate::util::now_ms() as u64);
-                continue;
+            // (those of indices that are shut leave half of the room to the others)
+            let full = q.bytes - q.shut_bytes >= most - q.shut_bytes.min(most / 2);
+            if full && matches!(from, Origin::Commands { .. }) {
+                if let Some(t) = later(&c) {
+                    q.behind.get_or_insert(t);
+                    continue;
+                }
             }
             q.bytes += c.bytes();
             q.order.push_back(c.clone());
             q.known.insert(c);
         }
         self.more.notify_one();
+    }
+
+    /// The index takes nothing now: these changes wait with it, and all that come. `look`: its documents are to be looked
+    /// through once it does.
+    fn shut(&self, index: &Arc<str>, changes: Vec<HashChange>, look: bool) {
+        let mut q = self.q.lock().unwrap_or_else(|p| p.into_inner());
+        let shut = q.shut.entry(index.clone()).or_insert_with(|| Shut {
+            waiting: Default::default(),
+            behind: None,
+            look: false,
+            next: Instant::now() + PAUSE,
+            pause: PAUSE,
+        });
+        shut.look |= look;
+        changes.into_iter().for_each(|c| q.put_aside(Change(c)));
+    }
+
+    fn is_shut(&self, index: &str) -> bool {
+        self.q
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .shut
+            .contains_key(index)
+    }
+
+    /// The shut indices it is time to try.
+    fn due(&self) -> Vec<Arc<str>> {
+        let q = self.q.lock().unwrap_or_else(|p| p.into_inner());
+        let now = Instant::now();
+        let due = q.shut.iter().filter(|(_, s)| s.next <= now);
+        due.map(|(n, _)| n.clone()).collect()
+    }
+
+    /// One of the changes that wait with a shut index, to try it with.
+    fn one_of(&self, index: &str) -> Option<HashChange> {
+        let mut q = self.q.lock().unwrap_or_else(|p| p.into_inner());
+        let waiting = &mut q.shut.get_mut(index)?.waiting;
+        let key = waiting.iter().next()?.0.clone();
+        let c = waiting.take(&Change(key))?;
+        q.bytes -= c.bytes();
+        q.shut_bytes -= c.bytes();
+        Some(c.0)
+    }
+
+    /// It is shut still.
+    fn stays_shut(&self, index: &str) {
+        let mut q = self.q.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(s) = q.shut.get_mut(index) {
+            s.pause = (s.pause * 2).min(10 * PAUSE);
+            s.next = Instant::now() + s.pause;
+        }
+    }
+
+    /// It takes changes again: what waited with it is in the queue. Since when its hashes are to be looked for, and
+    /// whether its documents are.
+    fn open(&self, index: &str) -> (Option<u64>, bool) {
+        let mut q = self.q.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(s) = q.shut.remove(index) else {
+            return (None, false);
+        };
+        for c in s.waiting.into_iter().map(Arc::new) {
+            let bytes = c.bytes();
+            q.shut_bytes -= bytes;
+            match q.known.insert(c.clone()) {
+                true => q.order.push_back(c),
+                false => q.bytes -= bytes,
+            }
+        }
+        (s.behind, s.look || s.behind.is_some())
+    }
+
+    /// The indices that do not have all that changed; None: it may be any of them.
+    fn late(&self) -> Option<Vec<Arc<str>>> {
+        let q = self.q.lock().unwrap_or_else(|p| p.into_inner());
+        let rest = q.order.is_empty() && q.moving.is_empty() && q.behind.is_none();
+        rest.then(|| q.shut.keys().cloned().collect())
     }
 
     /// Changes of keys whose slots are on their way here.
@@ -388,8 +512,7 @@ impl Pending {
 
     /// No change waits, or is still to be looked for.
     fn is_done(&self) -> bool {
-        let q = self.q.lock().unwrap_or_else(|p| p.into_inner());
-        q.order.is_empty() && q.moving.is_empty() && q.behind.is_none()
+        self.late().is_some_and(|l| l.is_empty())
     }
 
     fn is_idle(&self) -> bool {
@@ -405,25 +528,40 @@ impl Pending {
         }
     }
 
-    /// Up to `n` changes, the oldest first; waits a little for one.
+    /// Up to `n` changes, the oldest first; waits a little for one. Those of indices that are shut go to the others that
+    /// wait with them.
     fn take(&self, n: usize) -> Vec<HashChange> {
         let q = self.q.lock().unwrap_or_else(|p| p.into_inner());
         let (mut q, _) = self
             .more
             .wait_timeout_while(q, Duration::from_millis(200), |q| q.order.is_empty())
             .unwrap_or_else(|p| p.into_inner());
-        let n = n.min(q.order.len());
-        let part: Vec<Arc<Change>> = q.order.drain(..n).collect();
-        for c in &part {
-            q.known.remove(c);
+        let mut part = Vec::new();
+        while part.len() < n {
+            let Some(c) = q.order.pop_front() else { break };
+            q.known.remove(&c);
             q.bytes -= c.bytes();
+            let Some(c) = Arc::into_inner(c) else { continue };
+            match q.shut.contains_key(&c.0.index) {
+                true => q.put_aside(c),
+                false => part.push(c.0),
+            }
         }
         if q.order.is_empty() {
             (q.order, q.known) = Default::default();
         }
-        part.into_iter()
-            .filter_map(|c| Arc::into_inner(c).map(|c| c.0))
-            .collect()
+        part
+    }
+}
+
+impl Queue {
+    /// Puts a change where its index, which is shut, waits.
+    fn put_aside(&mut self, c: Change) {
+        let bytes = c.bytes();
+        if self.shut.get_mut(&c.0.index).is_some_and(|s| s.waiting.insert(c)) {
+            self.bytes += bytes;
+            self.shut_bytes += bytes;
+        }
     }
 }
 
@@ -434,7 +572,7 @@ impl rdb_kv::Hooks for Indexer {
         let kv = self.1.upgrade();
         let all = kv.is_some_and(|kv| kv.indices().iter().all(|(_, p)| !p.is_empty()));
         self.0.changed.store(true, Ordering::Relaxed);
-        self.0.add(changes, false, all);
+        self.0.add(changes, Origin::Commands { all });
         self.0.is_crowded()
     }
 }
@@ -560,19 +698,22 @@ impl Refused {
     }
 }
 
-/// Whether an item was refused because of the state its index is in, which ends: a write block, or it is closed.
-fn is_shut(error: &J) -> bool {
-    matches!(
-        error["type"].as_str(),
-        Some("cluster_block_exception" | "index_closed_exception")
-    )
+/// Whether an item was refused because of the state its index is in, which ends: a write block, or it is closed or away.
+fn is_shut(status: u64, error: &J) -> bool {
+    status == 503
+        || matches!(
+            error["type"].as_str(),
+            Some("cluster_block_exception" | "index_closed_exception")
+        )
 }
 
 /// What became of hash changes that are not in the index.
 #[derive(Default)]
 struct NotIndexed {
-    /// To try again: the index is busy or away.
+    /// To try again: the server is busy.
     again: Vec<HashChange>,
+    /// Their index takes nothing now.
+    shut: Vec<HashChange>,
     /// Their slots are on the way here.
     moving: Vec<HashChange>,
     /// Another shard has their slots now. What was copied there is indexed there, but a key that was deleted before that
@@ -590,8 +731,15 @@ impl NotIndexed {
             again.extend(kv.pass_on(self.elsewhere));
         }
         p.add_moving(self.moving);
+        let mut shut: std::collections::HashMap<Arc<str>, Vec<HashChange>> = Default::default();
+        for c in self.shut {
+            shut.entry(c.index.clone()).or_default().push(c);
+        }
+        for (index, changes) in shut {
+            p.shut(&index, changes, false);
+        }
         let n = again.len();
-        p.add(again, true, true);
+        p.add(again, Origin::Again);
         n
     }
 }
@@ -613,7 +761,7 @@ fn index_hashes(core: &Core, kv: &rdb_kv::Kv, changes: Vec<HashChange>) -> NotIn
             rdb_kv::Place::Unknown => out.moving.push(c),
         }
     }
-    let (again, refused) = (&mut out.again, &mut out.refused);
+    let (again, shut, refused) = (&mut out.again, &mut out.shut, &mut out.refused);
     // documents of hashes that their index takes no more
     let mut old: Vec<HashChange> = Vec::new();
     let mut parts = vec![mine];
@@ -685,8 +833,8 @@ fn index_hashes(core: &Core, kv: &rdb_kv::Kv, changes: Vec<HashChange>) -> NotIn
             match item["status"].as_u64().unwrap_or(500) {
                 // (404: nothing to delete)
                 0..=299 | 404 if item["error"].is_null() => {}
+                st if is_shut(st, &item["error"]) => shut.push(c),
                 429 | 500.. => again.push(c),
-                _ if is_shut(&item["error"]) => again.push(c),
                 _ => {
                     refused.push(&c, || item["error"].to_string());
                     // (what the hash was before is not what it is)
@@ -718,66 +866,90 @@ fn index_hashes(core: &Core, kv: &rdb_kv::Kv, changes: Vec<HashChange>) -> NotIn
     out
 }
 
-/// Documents of the declared indices whose hashes are gone: deletes that a crash, or the loss of the primary, kept
-/// from the index. Given to `each` in parts; false: an index could not be read whole.
-fn stale_docs(core: &Core, kv: &rdb_kv::Kv, over: &dyn Fn() -> bool, each: &mut dyn FnMut(Vec<HashChange>)) -> bool {
-    let mut whole = true;
-    for (index, prefix) in kv.indices() {
-        // (nothing tells its documents from those that others wrote)
-        if prefix.is_empty() {
-            continue;
+/// How far [`stale_docs`] came.
+#[derive(Debug, PartialEq)]
+enum Seen {
+    All,
+    Part,
+    /// The index takes nothing now.
+    Shut,
+}
+
+/// Documents of a declared index whose hashes are gone: deletes that a crash, or the loss of the primary, kept
+/// from the index. Given to `each` in parts, until that says no.
+fn stale_docs(
+    core: &Core,
+    kv: &rdb_kv::Kv,
+    (index, prefix): (&Arc<str>, &[u8]),
+    over: &dyn Fn() -> bool,
+    each: &mut dyn FnMut(Vec<HashChange>) -> bool,
+) -> Seen {
+    // (nothing tells its documents from those that others wrote)
+    if prefix.is_empty() {
+        return Seen::All;
+    }
+    let mut seen = Seen::All;
+    let first = json!({"size": 1000, "_source": false, "sort": ["_doc"]});
+    let (mut st, mut v) = ask(
+        core,
+        "POST",
+        &format!("/{}/_search", crate::util::url_encode(index)),
+        &[("scroll", "5m")],
+        serde_json::to_vec(&first).unwrap_or_default(),
+    );
+    let mut last = J::Null;
+    loop {
+        if st >= 300 {
+            if is_shut(st.into(), &v["error"]) {
+                seen = Seen::Shut;
+            } else if v["error"]["type"] != "index_not_found_exception" {
+                // (no such index: nothing was indexed yet)
+                seen = Seen::Part;
+            }
+            break;
         }
-        let first = json!({"size": 1000, "_source": false, "sort": ["_doc"]});
-        let (mut st, mut v) = ask(
+        last = v["_scroll_id"].clone();
+        if v["_shards"]["failed"].as_u64().unwrap_or(0) > 0 {
+            seen = Seen::Part;
+        }
+        let hits = v["hits"]["hits"].as_array().cloned().unwrap_or_default();
+        if hits.is_empty() {
+            break;
+        }
+        if over() {
+            seen = Seen::Part;
+            break;
+        }
+        let gone = hits.iter().filter_map(|h| h["_id"].as_str()).filter(|id| {
+            let k = id.as_bytes();
+            // (a key that is not UTF-8 has another text as its id: it is not known here)
+            k.starts_with(prefix) && !id.contains(char::REPLACEMENT_CHARACTER) && kv.holds(k) && !kv.has_hash(k)
+        });
+        let gone: Vec<HashChange> = gone
+            .map(|id| HashChange {
+                index: index.clone(),
+                key: id.as_bytes().to_vec(),
+                gone: true,
+            })
+            .collect();
+        if !gone.is_empty() && !each(gone) {
+            seen = Seen::Shut;
+            break;
+        }
+        let next = json!({"scroll": "5m", "scroll_id": v["_scroll_id"]});
+        (st, v) = ask(
             core,
             "POST",
-            &format!("/{}/_search", crate::util::url_encode(&index)),
-            &[("scroll", "5m")],
-            serde_json::to_vec(&first).unwrap_or_default(),
+            "/_search/scroll",
+            &[],
+            serde_json::to_vec(&next).unwrap_or_default(),
         );
-        let mut last = J::Null;
-        loop {
-            if st >= 300 {
-                // (no such index: nothing was indexed yet)
-                whole &= v["error"]["type"] == "index_not_found_exception";
-                break;
-            }
-            last = v["_scroll_id"].clone();
-            whole &= v["_shards"]["failed"].as_u64().unwrap_or(0) == 0;
-            let hits = v["hits"]["hits"].as_array().cloned().unwrap_or_default();
-            if hits.is_empty() || over() {
-                break;
-            }
-            let gone = hits.iter().filter_map(|h| h["_id"].as_str()).filter(|id| {
-                let k = id.as_bytes();
-                // (a key that is not UTF-8 has another text as its id: it is not known here)
-                k.starts_with(&prefix) && !id.contains(char::REPLACEMENT_CHARACTER) && kv.holds(k) && !kv.has_hash(k)
-            });
-            let gone: Vec<HashChange> = gone
-                .map(|id| HashChange {
-                    index: index.clone(),
-                    key: id.as_bytes().to_vec(),
-                    gone: true,
-                })
-                .collect();
-            if !gone.is_empty() {
-                each(gone);
-            }
-            let next = json!({"scroll": "5m", "scroll_id": v["_scroll_id"]});
-            (st, v) = ask(
-                core,
-                "POST",
-                "/_search/scroll",
-                &[],
-                serde_json::to_vec(&next).unwrap_or_default(),
-            );
-        }
-        if let Some(id) = last.as_str() {
-            let b = serde_json::to_vec(&json!({ "scroll_id": id })).unwrap_or_default();
-            ask(core, "DELETE", "/_search/scroll", &[], b);
-        }
     }
-    whole
+    if let Some(id) = last.as_str() {
+        let b = serde_json::to_vec(&json!({ "scroll_id": id })).unwrap_or_default();
+        ask(core, "DELETE", "/_search/scroll", &[], b);
+    }
+    seen
 }
 
 /// The mark of a data directory whose hashes were all indexed when it was closed.
@@ -786,16 +958,92 @@ const INDEXED: &str = "indexed";
 /// What the store knows of its hashes: all that changed before this time (ms) are in the index. The replicas have it, too:
 /// the next primary begins there with what the queue of this one had.
 const UP_TO: &str = "indexed:upto";
+/// The same of one index, before its name: written for the others while one of them takes nothing, which keeps the time of
+/// all where it is.
+const UP_TO_OF: &str = "indexed:upto:";
 /// How often it is written while hashes change.
 const UP_TO_EVERY: Duration = Duration::from_secs(60);
 /// A change is in the queue a moment after the time it has.
 const UP_TO_SLACK: u64 = 10_000;
 
-/// The time of [`UP_TO`]; 0: nobody wrote one, so any hash may be missing.
-fn up_to(kv: &rdb_kv::Kv) -> u64 {
-    let v = kv.meta_of(UP_TO).into_iter().find(|(rest, _)| rest.is_empty());
-    v.and_then(|(_, v)| std::str::from_utf8(&v).ok()?.parse().ok())
-        .unwrap_or(0)
+/// The time of [`UP_TO`], or of [`UP_TO_OF`] if that is later; 0: nobody wrote one, so any hash may be missing.
+fn up_to(kv: &rdb_kv::Kv, index: &str) -> u64 {
+    let at = |k: &str| {
+        let v = kv.meta_of(k).into_iter().find(|(rest, _)| rest.is_empty());
+        v.and_then(|(_, v)| std::str::from_utf8(&v).ok()?.parse().ok())
+            .unwrap_or(0)
+    };
+    at(UP_TO).max(at(&format!("{UP_TO_OF}{index}")))
+}
+
+/// Deletes the times of single indices that `is_old` names.
+fn forget_up_to(kv: &rdb_kv::Kv, is_old: impl Fn(&str) -> bool) {
+    for (index, _) in kv.meta_of(UP_TO_OF).iter().filter(|(i, _)| is_old(i)) {
+        kv.del_meta(&format!("{UP_TO_OF}{index}"));
+    }
+}
+
+/// Notes that all indices but the `late` ones have what changed before `ms`.
+fn note_up_to(kv: &rdb_kv::Kv, late: &[Arc<str>], ms: u64) {
+    let v = ms.to_string();
+    if late.is_empty() {
+        kv.set_meta(UP_TO, v.as_bytes());
+        return forget_up_to(kv, |_| true);
+    }
+    let there: std::collections::HashSet<Arc<str>> = kv.indices().into_iter().map(|(n, _)| n).collect();
+    forget_up_to(kv, |i| !there.contains(i));
+    for index in there.iter().filter(|i| !late.contains(i)) {
+        kv.set_meta(&format!("{UP_TO_OF}{index}"), v.as_bytes());
+    }
+}
+
+/// A look at all hashes, for those an index may lack: of which version on for each index, and the place that is reached.
+struct Walk {
+    since: std::collections::HashMap<Arc<str>, u64>,
+    at: usize,
+}
+
+/// Puts a look at the hashes of these indices after the one that goes on.
+fn walk_on(walks: &mut Vec<Walk>, of: impl IntoIterator<Item = (Arc<str>, u64)>) {
+    if walks.last().is_none_or(|w| w.at > 0) {
+        let since = Default::default();
+        walks.push(Walk { since, at: 0 });
+    }
+    let Some(w) = walks.last_mut() else { return };
+    for (index, since) in of {
+        w.since.entry(index).and_modify(|s| *s = since.min(*s)).or_insert(since);
+    }
+}
+
+/// Tries an index that took nothing; when it does again, whatever waited with it is a change like others. Since when its
+/// hashes are to be looked for, and whether its documents are; None: it is shut still.
+fn try_shut(core: &Core, kv: &Arc<rdb_kv::Kv>, p: &Pending, index: &str) -> Option<(Option<u64>, bool)> {
+    loop {
+        let Some(one) = p.one_of(index) else {
+            let path = format!("/{}/_search", crate::util::url_encode(index));
+            let (st, v) = ask(core, "POST", &path, &[("size", "0")], Vec::new());
+            if st >= 300 && is_shut(st.into(), &v["error"]) {
+                p.stays_shut(index);
+                return None;
+            }
+            return Some(p.open(index));
+        };
+        let mut left = index_hashes(core, kv, vec![one]);
+        left.shut.append(&mut left.again);
+        // (one that is not for this shard tells nothing of the index)
+        let (shut, other) = (
+            !left.shut.is_empty(),
+            !left.moving.is_empty() || !left.elsewhere.is_empty(),
+        );
+        left.keep(kv, p);
+        if shut {
+            p.stays_shut(index);
+            return None;
+        }
+        if !other {
+            return Some(p.open(index));
+        }
+    }
 }
 
 /// Before hashes that were not taken are sent again.
@@ -805,23 +1053,24 @@ fn indexer(core: Weak<Core>, kv: Arc<rdb_kv::Kv>, p: Arc<Pending>, stop: Arc<Ato
     let mark = kv.cfg.dir.as_ref().map(|d| d.join(INDEXED));
     // (after a crash nobody knows what was still to be indexed: every hash goes again, those that are in are refused
     // by their version)
-    let clean = mark.as_ref().is_none_or(|m| std::fs::remove_file(m).is_ok());
-    // (the hashes to send again, from which version on, and the place that is reached: a part each time nothing else
-    // waits)
-    let mut walk: Option<(u64, usize)> = None;
-    if !clean && !kv.repl.replica.load(Ordering::Relaxed) {
-        walk = Some((0, 0));
-    }
+    // (the mark has to be gone from the disk before the first change: one that came back after a power cut would say that
+    // nothing was left to do)
+    let clean = mark.as_ref().is_none_or(|m| {
+        let dir = m.parent().unwrap_or(std::path::Path::new("."));
+        std::fs::remove_file(m).is_ok() && std::fs::File::open(dir).and_then(|d| d.sync_all()).is_ok()
+    });
     let before = |ms: u64| ms.saturating_sub(600_000) * 1000;
-    let since = |walk: Option<(u64, usize)>| {
-        let t = before(crate::util::now_ms() as u64);
-        Some((walk.map_or(t, |w| w.0.min(t)), 0))
-    };
-    // (when to look for documents without a hash; after a change of the primary once more a little later: what the
-    // former one had sent may still arrive)
-    let mut look: Vec<std::time::Instant> = Vec::new();
+    let all = |since: u64| kv.indices().into_iter().map(move |(n, _)| (n, since));
+    // (the hashes to send again: a part each time nothing else waits)
+    let mut walks: Vec<Walk> = Vec::new();
+    if !clean && !kv.repl.replica.load(Ordering::Relaxed) {
+        walk_on(&mut walks, all(0));
+    }
+    // (when to look for documents without a hash, of one index or of all; after a change of the primary once more a
+    // little later: what the former one had sent may still arrive)
+    let mut look: Vec<(Instant, Option<Arc<str>>)> = Vec::new();
     if !clean {
-        look.push(std::time::Instant::now());
+        look.push((Instant::now(), None));
     }
     let mut replica = kv.repl.replica.load(Ordering::Relaxed);
     let mut until: Option<std::time::Instant> = None;
@@ -830,6 +1079,8 @@ fn indexer(core: Weak<Core>, kv: Arc<rdb_kv::Kv>, p: Arc<Pending>, stop: Arc<Ato
     let mut slots = kv.slots_version();
     let mut looked = std::time::Instant::now();
     let mut noted: Option<std::time::Instant> = None;
+    // (the time of all indices is not written yet: one of them took nothing)
+    let mut owed = false;
     loop {
         if stop.load(Ordering::Relaxed) {
             // (what is left gets a few seconds)
@@ -842,44 +1093,85 @@ fn indexer(core: Weak<Core>, kv: Arc<rdb_kv::Kv>, p: Arc<Pending>, stop: Arc<Ato
         let was = std::mem::replace(&mut replica, kv.repl.replica.load(Ordering::Relaxed));
         if was && !replica {
             // (however long its index took nothing)
-            let from = up_to(&kv).min(crate::util::now_ms() as u64);
-            walk = since(Some((before(from), 0)));
-            let now = std::time::Instant::now();
-            look = vec![now, now + Duration::from_secs(30)];
+            let now = crate::util::now_ms() as u64;
+            let names = kv.indices().into_iter().map(|(n, _)| n);
+            walks.clear();
+            walk_on(
+                &mut walks,
+                names.map(|n| {
+                    let from = before(up_to(&kv, &n).min(now));
+                    (n, from)
+                }),
+            );
+            let now = Instant::now();
+            look = vec![(now, None), (now + Duration::from_secs(30), None)];
         }
-        if !replica && look.first().is_some_and(|t| *t <= std::time::Instant::now()) {
+        if !replica {
+            for index in p.due() {
+                let Some(core) = core.upgrade() else { return };
+                if let Some((behind, looks)) = try_shut(&core, &kv, &p, &index) {
+                    walk_on(&mut walks, behind.map(|t| (index.clone(), before(t))));
+                    if looks {
+                        let now = Instant::now();
+                        look.push((now, Some(index.clone())));
+                        look.push((now + Duration::from_secs(30), Some(index)));
+                    }
+                }
+            }
+        }
+        let due = look.iter().position(|l| l.0 <= Instant::now()).filter(|_| !replica);
+        if let Some((_, one)) = due.map(|i| look.remove(i)) {
             let Some(core) = core.upgrade() else { return };
-            look.remove(0);
             let over = || stop.load(Ordering::Relaxed) || kv.repl.replica.load(Ordering::Relaxed);
-            walk = since(walk);
-            // (this thread is no request: what it reads is refused like that of one, and read again later. There may be
-            // as many as documents: they go as they are found)
-            let mut each = |gone| {
-                index_hashes(&core, &kv, gone).keep(&kv, &p);
-            };
-            let whole = || Ok(stale_docs(&core, &kv, &over, &mut each));
-            // (one that was broken off has not seen all, and must not pass for done at the end)
-            if !crate::api::guarded_reading(whole).unwrap_or(false) || over() {
-                look.push(std::time::Instant::now() + Duration::from_secs(10));
+            let indices = kv.indices().into_iter();
+            for (index, prefix) in indices.filter(|(n, _)| one.as_ref().is_none_or(|o| o == n)) {
+                // (it is looked through once it takes changes)
+                if p.is_shut(&index) {
+                    p.shut(&index, Vec::new(), true);
+                    continue;
+                }
+                walk_on(&mut walks, [(index.clone(), before(crate::util::now_ms() as u64))]);
+                // (this thread is no request: what it reads is refused like that of one, and read again later. There may
+                // be as many as documents: they go as they are found)
+                let mut each = |gone| {
+                    index_hashes(&core, &kv, gone).keep(&kv, &p);
+                    !p.is_shut(&index)
+                };
+                let seen = || Ok(stale_docs(&core, &kv, (&index, &prefix), &over, &mut each));
+                match crate::api::guarded_reading(seen).unwrap_or(Seen::Part) {
+                    Seen::All => {}
+                    // (one that was broken off has not seen all, and must not pass for done at the end)
+                    Seen::Part => look.push((Instant::now() + Duration::from_secs(10), Some(index))),
+                    Seen::Shut => p.shut(&index, Vec::new(), true),
+                }
             }
         }
         if !replica && p.declared.swap(false, Ordering::Relaxed) {
-            walk = Some((0, 0));
+            forget_up_to(&kv, |_| true);
+            walks.clear();
+            walk_on(&mut walks, all(0));
         }
+        // (one index that cannot be looked through does not hold the others)
+        let rests = !replica && walks.is_empty() && look.iter().all(|l| l.1.is_some());
         // (more changed than the queue holds: one look at all of them after the other, however many come meanwhile)
-        if !replica && walk.is_none() && look.is_empty() {
+        if rests {
             if let Some(first) = p.was_behind() {
-                walk = since(Some((before(first), 0)));
-                let now = std::time::Instant::now();
-                look = vec![now, now + Duration::from_secs(30)];
+                walk_on(&mut walks, all(before(first)));
+                let now = Instant::now();
+                look.push((now, None));
+                look.push((now + Duration::from_secs(30), None));
                 continue;
             }
         }
-        if let Some((from, at)) = walk.filter(|_| p.is_idle()) {
-            match crate::api::guarded_reading(|| Ok(kv.hashes(None, from, at))) {
+        if let Some(w) = walks.first_mut().filter(|_| p.is_idle()) {
+            match crate::api::guarded_reading(|| Ok(kv.hashes(&|n| w.since.get(n).copied(), w.at))) {
                 Ok(part) => {
-                    walk = part.next.map(|at| (from, at));
-                    p.add(part.found, true, true);
+                    let from = w.since.values().min().map_or(0, |v| v / 1000);
+                    match part.next {
+                        Some(at) => w.at = at,
+                        None => drop(walks.remove(0)),
+                    }
+                    p.add(part.found, Origin::Walk(from));
                 }
                 Err(_) => std::thread::sleep(PAUSE),
             }
@@ -890,13 +1182,19 @@ fn indexer(core: Weak<Core>, kv: Arc<rdb_kv::Kv>, p: Arc<Pending>, stop: Arc<Ato
             looked = std::time::Instant::now();
             p.moved();
         }
-        if !replica && walk.is_none() && look.is_empty() && noted.is_none_or(|t| t.elapsed() > UP_TO_EVERY) {
+        if rests && walks.is_empty() && noted.is_none_or(|t| t.elapsed() > UP_TO_EVERY) {
             let now = crate::util::now_ms() as u64;
             // (in this order: a change that comes meanwhile is noted the next time)
             let changed = noted.is_none() || p.changed.swap(false, Ordering::Relaxed);
-            if changed && !kv.indices().is_empty() && kv.no_writes().is_none() {
-                if p.is_done() {
-                    kv.set_meta(UP_TO, now.saturating_sub(UP_TO_SLACK).to_string().as_bytes());
+            let late = p.late().map(|mut l| {
+                l.extend(look.iter().filter_map(|l| l.1.clone()));
+                l
+            });
+            let whole = late.as_ref().is_some_and(|l| l.is_empty());
+            if (changed || owed && whole) && !kv.indices().is_empty() && kv.no_writes().is_none() {
+                if let Some(late) = late {
+                    note_up_to(&kv, &late, now.saturating_sub(UP_TO_SLACK));
+                    owed = !whole;
                     noted = Some(std::time::Instant::now());
                 } else {
                     p.changed.store(true, Ordering::Relaxed);
@@ -906,7 +1204,7 @@ fn indexer(core: Weak<Core>, kv: Arc<rdb_kv::Kv>, p: Arc<Pending>, stop: Arc<Ato
         let batch = p.take(1000);
         kv.crowded.store(p.is_crowded(), Ordering::Relaxed);
         if batch.is_empty() {
-            if walk.is_some() {
+            if !walks.is_empty() {
                 continue;
             }
             if stop.load(Ordering::Relaxed) {
@@ -1091,7 +1389,11 @@ fn longest_entry() -> usize {
     (100 << 20).min(crate::memgov::longest_doc())
 }
 
-/// Puts an entry that the index will never take into the stream of those, so that the entries after it go on.
+/// The most bytes of fields that are kept with the error: the stream of those has a limit of entries, not of bytes.
+const MOST_ASIDE: usize = 64 << 10;
+
+/// Puts an entry that the index will never take into the stream of those, so that the entries after it go on. Of one with
+/// long fields only the id and the error: it is in its own stream still.
 fn set_aside(kv: &Arc<rdb_kv::Kv>, s: &Sink, id: &[u8], error: &J, fields: &[Reply]) -> Result<(), String> {
     let mut add = [
         "XADD",
@@ -1109,7 +1411,8 @@ fn set_aside(kv: &Arc<rdb_kv::Kv>, s: &Sink, id: &[u8], error: &J, fields: &[Rep
     ]
     .map(b)
     .to_vec();
-    add.extend(fields.iter().filter_map(|f| match f {
+    let short = fields.iter().map(Reply::mem).sum::<usize>() <= MOST_ASIDE;
+    add.extend(fields.iter().filter(|_| short).filter_map(|f| match f {
         Reply::Bulk(v) => Some(v.clone()),
         _ => None,
     }));
@@ -1133,7 +1436,7 @@ fn sink_part(kv: &Arc<rdb_kv::Kv>, core: &Core, s: &Sink, g: &str, entries: &[Re
     if entries.is_empty() {
         return Ok(0);
     }
-    let (mut ids, mut sent) = (Vec::new(), Vec::new());
+    let (mut ids, mut sent, mut refused) = (Vec::new(), Vec::new(), 0);
     let made = crate::api::guarded_reading(|| {
         let mut body = Vec::new();
         for e in entries {
@@ -1177,17 +1480,26 @@ fn sink_part(kv: &Arc<rdb_kv::Kv>, core: &Core, s: &Sink, g: &str, entries: &[Re
         };
         if r["errors"].as_bool() == Some(true) {
             let mut later = None;
+            // (acknowledged one by one: what fails after it must not bring it here again)
+            let aside = |id: &Vec<u8>, error: &J, fields: &[Reply]| {
+                set_aside(kv, s, id, error, fields)?;
+                acknowledge(kv, s, g, vec![id.clone()])
+            };
             for ((id, fields), item) in sent.iter().zip(r["items"].as_array().into_iter().flatten()) {
                 let item = &item["index"];
                 match item["status"].as_u64().unwrap_or(500) {
                     0..=299 => {}
                     // (the index is busy or away: the entry stays pending and comes again)
-                    st if matches!(st, 429 | 500..) || is_shut(&item["error"]) => {
+                    st if matches!(st, 429 | 500..) || is_shut(st, &item["error"]) => {
                         later = Some(item["error"].to_string());
                         ids.retain(|x| x != *id);
                     }
                     // (it will never be taken: set aside, so that those after it go on)
-                    _ => set_aside(kv, s, id, &item["error"], fields)?,
+                    _ => {
+                        aside(id, &item["error"], fields)?;
+                        refused += 1;
+                        ids.retain(|x| x != *id);
+                    }
                 }
             }
             if let Some(e) = later {
@@ -1198,7 +1510,10 @@ fn sink_part(kv: &Arc<rdb_kv::Kv>, core: &Core, s: &Sink, g: &str, entries: &[Re
             }
         }
     }
-    let n = ids.len();
+    let n = ids.len() + refused;
+    if ids.is_empty() {
+        return Ok(n);
+    }
     acknowledge(kv, s, g, ids).map(|()| n)
 }
 
@@ -1650,6 +1965,7 @@ fn apply_wanted(node: &crate::cluster::Node) -> bool {
         } else {
             json!({"count": want, "members": members, "slots": slots})
         };
+        let l = with_restore(&s, l);
         if !change(node, &s, "shards", Some(l)) {
             return true;
         }
@@ -1669,6 +1985,11 @@ static FAILED: Mutex<crate::btree::BTreeMap<u16, (std::time::Instant, Duration)>
 /// next round tries again).
 fn reshard_step(node: &crate::cluster::Node, auth: Option<&(String, String)>) -> bool {
     let s = node.sm.get();
+    // (the keys of all shards are being replaced: what is copied now would be a part of them)
+    let restore = restore_of(&s);
+    if restores(node, &s, &restore) {
+        return false;
+    }
     let (count, _) = layout(&s);
     let table = slot_table(&s, count);
     let target = target_of(&s, count);
@@ -1680,11 +2001,12 @@ fn reshard_step(node: &crate::cluster::Node, auth: Option<&(String, String)>) ->
             let _entry = SHARDS.wait();
             let s = node.sm.get();
             let (now, members) = layout(&s);
-            if (now, target_of(&s, now)) != (count, target) || slot_table(&s, now) != table {
+            if (now, target_of(&s, now)) != (count, target) || slot_table(&s, now) != table || restore_of(&s) != restore
+            {
                 return false;
             }
             let slots: Vec<J> = table.iter().map(|&(a, b, i)| json!([a, b, i])).collect();
-            let l = json!({"count": target, "members": members, "slots": slots});
+            let l = with_restore(&s, json!({"count": target, "members": members, "slots": slots}));
             let done = change(node, &s, "shards", Some(l));
             if done {
                 rdb_common::log!(Module::Core, Level::Info, "kv shards removed"; count = target as u64, previous = count as u64);
@@ -1723,7 +2045,8 @@ fn reshard_step(node: &crate::cluster::Node, auth: Option<&(String, String)>) ->
             primary_of(&s, &primary_key(now, i)).is_some_and(|p| s.nodes.get(&p).is_some_and(|n| n.kv == *a))
         });
         let leads = node.raft.as_ref().is_some_and(|r| r.leads_now());
-        if !leads || !same || !sides || shard >= target_of(&s, now) {
+        // (keys that were replaced while they were copied are not all there)
+        if !leads || !same || !sides || shard >= target_of(&s, now) || restore_of(&s) != restore {
             let _ = call(&src, &["RYNTAR.UNBLOCK", &f, &t, &token]);
             return false;
         }
@@ -1735,6 +2058,7 @@ fn reshard_step(node: &crate::cluster::Node, auth: Option<&(String, String)>) ->
         if target_of(&s, now) < now {
             l["target"] = json!(target_of(&s, now));
         }
+        let l = with_restore(&s, l);
         if !change(node, &s, "shards", Some(l)) {
             // (it may still come true: the source ends the block itself when it sees who has the slots,
             // `Kv::settle_moves`)
@@ -1936,8 +2260,7 @@ fn dump_nodes(
         let one = || -> EsResult<(u64, u64, J)> {
             let addr = addr.as_ref().ok_or_else(|| no_primary(i))?;
             let r = node.post_long(addr, "/_internal/kv/dump", &{
-                let slots: Vec<J> = table.iter().filter(|r| r.2 == i).map(|r| json!([r.0, r.1])).collect();
-                json!({"name": name, "slots": slots})
+                json!({"name": name, "slots": slots_in(table, i)})
             })?;
             let blob = crate::snaprepo::kv_name(uuid, i);
             let from = || node.store.open(&name)?.ok_or_else(|| bad(i, "are missing"));
@@ -1969,12 +2292,124 @@ fn dump_nodes(
     Ok(out)
 }
 
+/// The last restore of the keys of all shards, as the entry `shards` has it: its `id`, the `node` that runs it, and
+/// whether it is `on`. It stays there when it is over: a range that was copied meanwhile is known by it.
+fn restore_of(s: &crate::cluster::CState) -> J {
+    let l = s.meta.get("kv").and_then(|m| m.get("shards"));
+    l.map_or(J::Null, |l| l["restore"].clone())
+}
+
+/// A new entry `shards` with the restore of the one it replaces.
+fn with_restore(s: &crate::cluster::CState, mut l: J) -> J {
+    let r = restore_of(s);
+    if !r.is_null() {
+        l["restore"] = r;
+    }
+    l
+}
+
+/// The restores of kv keys this node runs.
+static RESTORES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn runs_here(id: &str) -> bool {
+    let r = RESTORES.lock().unwrap_or_else(|p| p.into_inner());
+    r.iter().any(|x| x == id)
+}
+
+/// Whether the restore `r` of the state still goes on: the node that ran it may have gone, or started again.
+fn restores(node: &crate::cluster::Node, s: &crate::cluster::CState, r: &J) -> bool {
+    let (Some(id), true) = (r["id"].as_str(), r["on"] == json!(true)) else {
+        return false;
+    };
+    let name = r["node"].as_str().unwrap_or("");
+    if name == node.conf.id {
+        return runs_here(id);
+    }
+    let Some(n) = s.nodes.get(name).filter(|n| n.alive) else {
+        return false;
+    };
+    // (one that does not answer now may still run it)
+    node.post(&n.addr, "/_internal/kv/restore", &json!({ "goes_on": id }))
+        .map_or(true, |a| a["goes_on"] != json!(false))
+}
+
+/// Keeps the slots of the kv shards where they are while the keys of all shards are replaced.
+struct SlotsHeld<'a> {
+    node: &'a crate::cluster::Node,
+    id: String,
+}
+
+impl<'a> SlotsHeld<'a> {
+    fn new(node: &'a crate::cluster::Node, end: Instant) -> EsResult<SlotsHeld<'a>> {
+        let held = SlotsHeld {
+            node,
+            id: crate::util::uuid(),
+        };
+        RESTORES.lock().unwrap_or_else(|p| p.into_inner()).push(held.id.clone());
+        loop {
+            let s = node.sm.get();
+            let entry = s.meta.get("kv").and_then(|m| m.get("shards"));
+            // (one shard: no slot ever moves)
+            let Some(entry) = entry else { return Ok(held) };
+            let other = restores(node, &s, &restore_of(&s));
+            if !other {
+                let mut l = (**entry).clone();
+                l["restore"] = json!({"id": held.id, "node": node.conf.id, "on": true});
+                change(node, &s, "shards", Some(l));
+                // (the state of this node may come a moment later)
+                let seen = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < seen {
+                    if held.is_held() {
+                        return Ok(held);
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+            if Instant::now() > end {
+                let why = match other {
+                    true => "the kv keys of another snapshot are being restored",
+                    false => "the slots of the kv shards could not be held in their places",
+                };
+                return Err(EsError::new(503, "snapshot_restore_exception", why));
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+
+    fn is_held(&self) -> bool {
+        let r = restore_of(&self.node.sm.get());
+        r["id"] == json!(self.id) && r["on"] == json!(true)
+    }
+}
+
+impl Drop for SlotsHeld<'_> {
+    fn drop(&mut self) {
+        // (should none of these reach the masters: they ask this node, which does not run it any more)
+        for _ in 0..10 {
+            if !self.is_held() {
+                break;
+            }
+            let s = self.node.sm.get();
+            if let Some(entry) = s.meta.get("kv").and_then(|m| m.get("shards")) {
+                let mut l = (**entry).clone();
+                l["restore"]["on"] = json!(false);
+                if change(self.node, &s, "shards", Some(l)) {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let mut r = RESTORES.lock().unwrap_or_else(|p| p.into_inner());
+        r.retain(|x| *x != self.id);
+    }
+}
+
 /// Loads the kv keys of a snapshot into the shards there are now, however many there were.
 pub(crate) fn restore_shards(node: &crate::cluster::Node, st: &Store, blobs: &[(&str, Option<u32>)]) -> EsResult<()> {
-    let nodes = shard_nodes(node)?;
-    if nodes.is_empty() {
+    if shard_nodes(node)?.is_empty() {
         return Ok(());
     }
+    let held = SlotsHeld::new(node, Instant::now() + SHARDS_WAIT)?;
     let mut way = OnTheWay(node, Vec::new());
     let id = crate::util::uuid();
     let crcs: Vec<Option<u32>> = blobs.iter().map(|b| b.1).collect();
@@ -1987,17 +2422,53 @@ pub(crate) fn restore_shards(node: &crate::cluster::Node, st: &Store, blobs: &[(
         way.1.push(name.clone());
         crate::snapshot::copy_all(&|| st.open(b)?.ok_or_else(missing), &node.store, &name)?;
     }
+    // (the slots are held, but a leader of an earlier version does not know that; and a primary that went may have left the
+    // new keys to nobody)
+    for _ in 0..3 {
+        let (table, nodes) = (table_now(node), shard_nodes(node)?);
+        load_nodes(node, &nodes, &table, &way.1, &crcs)?;
+        if (table_now(node), shard_nodes_now(node)) == (table, nodes.into_iter().map(Some).collect())
+            && (held.is_held() || layout(&node.sm.get()).0 == 1)
+        {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    let why = "the slots of the kv shards, or their primaries, changed while the keys were loaded, and some keys may be missing: \
+               restore them once the shards are at rest";
+    Err(EsError::new(503, "snapshot_restore_exception", why))
+}
+
+fn table_now(node: &crate::cluster::Node) -> Vec<(u16, u16, usize)> {
+    let s = node.sm.get();
+    slot_table(&s, layout(&s).0)
+}
+
+/// The ranges of slots of a shard, as a node is told them.
+fn slots_in(table: &[(u16, u16, usize)], shard: usize) -> Vec<J> {
+    let of = table.iter().filter(|r| r.2 == shard);
+    of.map(|r| json!([r.0, r.1])).collect()
+}
+
+/// Has the primaries of all shards load the keys of these objects that are in their slots.
+fn load_nodes(
+    node: &crate::cluster::Node,
+    nodes: &[String],
+    table: &[(u16, u16, usize)],
+    names: &[String],
+    crcs: &[Option<u32>],
+) -> EsResult<()> {
     // (all are asked first whether they can: each throws away the keys it has. A node of an earlier version does not know
     // the question, and loads them twice)
     for (at, addr) in nodes.iter().enumerate() {
-        let b = json!({ "names": way.1, "crc32": crcs, "only_look": true });
+        let b = json!({ "names": names, "crc32": crcs, "only_look": true });
         node.post_long(addr, "/_internal/kv/restore", &b).map_err(|mut e| {
             e.reason = format!("the keys of kv shard [{at}] cannot be restored: {}", e.reason);
             e
         })?;
     }
     for (at, addr) in nodes.iter().enumerate() {
-        let b = json!({ "names": way.1, "crc32": crcs });
+        let b = json!({ "names": names, "crc32": crcs, "slots": slots_in(table, at) });
         node.post_long(addr, "/_internal/kv/restore", &b).map_err(|mut e| {
             if at > 0 {
                 e.reason = format!(
@@ -2014,6 +2485,9 @@ pub(crate) fn restore_shards(node: &crate::cluster::Node, st: &Store, blobs: &[(
 
 /// `/_internal/kv/dump` and `/_internal/kv/restore`: the part of the primary of a shard.
 pub(crate) fn shard_snapshot(node: &crate::cluster::Node, what: &str, b: &J) -> EsResult<J> {
+    if let Some(id) = b["goes_on"].as_str() {
+        return Ok(json!({ "goes_on": runs_here(id) }));
+    }
     let kv = node.server.kv.get().filter(|k| !k.repl.replica.load(Ordering::Relaxed));
     let kv = kv.ok_or_else(|| {
         EsError::new(
@@ -2024,30 +2498,9 @@ pub(crate) fn shard_snapshot(node: &crate::cluster::Node, what: &str, b: &J) -> 
     })?;
     if what == "dump" {
         let name = b["name"].as_str().unwrap_or("");
-        // (this node may hear of the last move of slots a little later than the one that asks: it would leave out keys
-        // that no other shard has any more)
-        if let Some(r) = b["slots"].as_array() {
-            let mut want = vec![false; rdb_kv::cluster::SLOTS as usize];
-            for r in r {
-                let at = |i: usize| r[i].as_u64().unwrap_or(0) as usize;
-                if let Some(w) = want.get_mut(at(0)..=at(1)) {
-                    w.fill(true);
-                }
-            }
-            let end = Instant::now() + Duration::from_secs(5);
-            while kv.slots_here().is_some_and(|h| h != want) {
-                if Instant::now() > end {
-                    return Err(EsError::new(
-                        503,
-                        "snapshot_exception",
-                        "the slots of this kv shard are changing",
-                    ));
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-        }
+        wait_slots(kv, &b["slots"])?;
         let all = kv.dump().map_err(no_capture)?;
-        let (keys, _, crc) = crate::snapshot::put_kv(&node.store, kv, name, &all)?;
+        let (keys, _, crc) = crate::snapshot::put_kv(&node.store, kv, name, &all, None)?;
         return Ok(json!({"keys": keys, "crc32": crc}));
     }
     let crc = |i: usize| b["crc32"][i].as_u64().and_then(|c| u32::try_from(c).ok());
@@ -2058,8 +2511,36 @@ pub(crate) fn shard_snapshot(node: &crate::cluster::Node, what: &str, b: &J) -> 
         .enumerate()
         .filter_map(|(i, n)| Some((n.as_str()?, crc(i))))
         .collect();
+    wait_slots(kv, &b["slots"])?;
     crate::snaprestore::load_kv(&node.store, kv, &names, b["only_look"] == true)?;
     Ok(json!({"acknowledged": true}))
+}
+
+/// Waits until this node knows that these are the slots of its shard: it may hear of their last move a little later than
+/// the one that asks, and would leave out keys that no other shard takes.
+fn wait_slots(kv: &rdb_kv::Kv, slots: &J) -> EsResult<()> {
+    let Some(r) = slots.as_array() else {
+        return Ok(());
+    };
+    let mut want = vec![false; rdb_kv::cluster::SLOTS as usize];
+    for r in r {
+        let at = |i: usize| r[i].as_u64().unwrap_or(0) as usize;
+        if let Some(w) = want.get_mut(at(0)..=at(1)) {
+            w.fill(true);
+        }
+    }
+    let end = Instant::now() + Duration::from_secs(5);
+    while kv.slots_here().is_some_and(|h| h != want) {
+        if Instant::now() > end {
+            return Err(EsError::new(
+                503,
+                "snapshot_exception",
+                "the slots of this kv shard are changing",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok(())
 }
 
 /// How long a kv primary takes writes after it asked the leader of the masters for that right. Above the time an
@@ -2109,6 +2590,22 @@ pub(crate) fn may_lead(node: &crate::cluster::Node, id: &str, history: Option<&s
         }
 }
 
+/// What the master at `addr` says to [`may_lead`]; None: nothing.
+fn ask_lease(node: &crate::cluster::Node, addr: &str, me: &str, history: &str) -> Option<J> {
+    let r = node
+        .internal_get(addr, "/_internal/kv/lease")
+        .query("node", me)
+        .query("history", history)
+        .timeout(Duration::from_millis(800))
+        .call();
+    crate::jsonin::from_str(&r.ok()?.into_string().ok()?).ok()
+}
+
+/// Whether a master that said this is one of a majority (one of 1.6 does not say).
+fn in_touch(said: &Option<J>) -> bool {
+    said.as_ref().is_some_and(|v| v["majority"] != json!(false))
+}
+
 /// Renews the lease of this node while the masters give it. In a thread of its own: the work of [`cluster`] can take
 /// longer than the lease.
 fn lease(kv: Arc<rdb_kv::Kv>, core: Weak<Core>, stop: Arc<AtomicBool>) {
@@ -2116,6 +2613,8 @@ fn lease(kv: Arc<rdb_kv::Kv>, core: Weak<Core>, stop: Arc<AtomicBool>) {
     let (t, ms) = now();
     // (none before the masters were asked)
     kv.grant(t, ms, Duration::ZERO);
+    // (when a replica last asked whether the masters are there)
+    let mut asked: Option<Instant> = None;
     while !stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(300));
         let Some(c) = core.upgrade() else { break };
@@ -2123,30 +2622,35 @@ fn lease(kv: Arc<rdb_kv::Kv>, core: Weak<Core>, stop: Arc<AtomicBool>) {
             continue;
         };
         drop(c);
-        if kv.repl.replica.load(Ordering::Relaxed) {
-            continue;
+        if let Some(r) = &node.raft {
+            kv.majority.store(r.in_step(), Ordering::Relaxed);
         }
         let me = &node.conf.id;
+        if kv.repl.replica.load(Ordering::Relaxed) {
+            if node.raft.is_none() && asked.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
+                asked = Some(Instant::now());
+                let any = node
+                    .conf
+                    .masters
+                    .iter()
+                    .any(|(_, a)| in_touch(&ask_lease(&node, a, me, "")));
+                kv.majority.store(any, Ordering::Relaxed);
+            }
+            continue;
+        }
         let (t, ms) = now();
         let history = kv.repl.id();
+        let mut touch = false;
         let granted = may_lead(&node, me, Some(&history))
             || node.conf.masters.iter().filter(|(id, _)| id != me).any(|(_, addr)| {
-                match node
-                    .internal_get(addr, "/_internal/kv/lease")
-                    .query("node", me)
-                    .query("history", &history)
-                    .timeout(Duration::from_millis(800))
-                    .call()
-                {
-                    Ok(r) => r
-                        .into_string()
-                        .ok()
-                        .and_then(|b| crate::jsonin::from_str::<J>(&b).ok())
-                        .is_some_and(|v| v["granted"] == json!(true)),
-                    // (also a master of a version without leases: it cannot say who the primary is)
-                    Err(_) => false,
-                }
+                let said = ask_lease(&node, addr, me, &history);
+                touch |= in_touch(&said);
+                // (none also from a master of a version without leases: it cannot say who the primary is)
+                said.is_some_and(|v| v["granted"] == json!(true))
             });
+        if node.raft.is_none() {
+            kv.majority.store(granted || touch, Ordering::Relaxed);
+        }
         if granted && kv.repl.id() == history {
             kv.grant(t, ms, LEASE);
         }
@@ -2430,9 +2934,11 @@ pub(crate) fn elect(node: Arc<crate::cluster::Node>) {
 /// `host:port` as a node of a view; None when it is not one.
 fn addr_node(name: &str, addr: &str) -> Option<rdb_kv::cluster::Node> {
     let (h, p) = addr.rsplit_once(':')?;
+    // (clients are told the bare address of IPv6)
+    let bare = h.strip_prefix('[').and_then(|x| x.strip_suffix(']'));
     Some(rdb_kv::cluster::Node {
         id: rdb_kv::cluster::node_id(name),
-        host: h.to_string(),
+        host: bare.unwrap_or(h).to_string(),
         port: p.parse().ok()?,
         offset: 0,
     })
@@ -2446,6 +2952,7 @@ fn views(
     count: usize,
     members: &crate::btree::BTreeMap<String, usize>,
     sentinel_name: &str,
+    version: u64,
 ) -> (Option<rdb_kv::cluster::View>, Option<rdb_kv::sentinel::View>) {
     let live = |name: &String| s.nodes.get(name).filter(|n| n.alive && !n.kv.is_empty());
     if count > 1 {
@@ -2474,7 +2981,7 @@ fn views(
         let view = rdb_kv::cluster::View {
             shards,
             me: rdb_kv::cluster::node_id(me),
-            epoch: 1,
+            epoch: version,
             extra,
         };
         return (Some(view), None);
@@ -2575,7 +3082,7 @@ fn cluster(
             warned = true;
             rdb_common::log!(Module::Core, Level::Warn, "kv shards of the cluster differ from this node's settings; the cluster's count is used"; cluster = count as u64, settings = want_shards as u64);
         }
-        let (cv, sv) = views(&s, &me, count, &members, &sentinel_name);
+        let (cv, sv) = views(&s, &me, count, &members, &sentinel_name, node.sm.version());
         kv.set_cluster(cv);
         kv.set_sentinel(sv);
         let proxy = count > 1 && !node.conf.data;
@@ -2837,6 +3344,7 @@ pub fn reply_json(r: Reply) -> J {
     match r {
         Reply::Ok => json!("OK"),
         Reply::Simple(s) | Reply::Verbatim(s) => J::String(s),
+        Reply::VerbatimAs(_, b) | Reply::BigNumber(b) => J::String(own(b)),
         Reply::Err(e) => object([("error", J::String(e))]),
         Reply::Int(i) => json!(i),
         Reply::Bool(b) => json!(b),
@@ -2845,8 +3353,11 @@ pub fn reply_json(r: Reply) -> J {
         Reply::Array(a) | Reply::Set(a) | Reply::Push(a) | Reply::Several(a) => {
             J::Array(a.into_iter().map(reply_json).collect())
         }
-        Reply::Map(m) => J::Object(
-            m.into_iter()
+        Reply::Map(m) => {
+            let plain = |k: &Reply| matches!(k, Reply::Bulk(b) if std::str::from_utf8(b).is_ok());
+            let all_plain = m.iter().all(|(k, _)| plain(k));
+            let pairs: Vec<(String, J)> = m
+                .into_iter()
                 .map(|(k, v)| {
                     let k = match k {
                         Reply::Bulk(b) => own(b),
@@ -2854,8 +3365,24 @@ pub fn reply_json(r: Reply) -> J {
                     };
                     (k, reply_json(v))
                 })
-                .collect(),
-        ),
+                .collect();
+            // (names that are not UTF-8 may look the same as text: an object would keep one of them)
+            let names = |p: &[(String, J)]| {
+                p.iter()
+                    .map(|(k, _)| k.as_str())
+                    .collect::<std::collections::HashSet<_>>()
+                    .len()
+            };
+            match all_plain || names(&pairs) == pairs.len() {
+                true => J::Object(pairs.into_iter().collect()),
+                false => J::Array(
+                    pairs
+                        .into_iter()
+                        .map(|(k, v)| J::Array(vec![J::String(k), v]))
+                        .collect(),
+                ),
+            }
+        }
         // (JSON has no infinity: as RESP writes it)
         Reply::Double(d) if !d.is_finite() => json!(d.to_string().to_ascii_lowercase()),
         Reply::Double(d) => json!(d),
@@ -2912,6 +3439,19 @@ pub fn is_kv_path(path: &str) -> bool {
     first == "_kv" || first == "_queue"
 }
 
+/// Held from reading what is declared to the declaration that was checked against it.
+static DECLARING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The documents under the prefix it had would stay for ever: nothing tells the index of their hashes any more.
+fn same_prefix(name: &str, was: Option<&str>, prefix: &str) -> EsResult<()> {
+    match was {
+        Some(w) if w != prefix => Err(EsError::illegal(format!(
+            "[{name}] is declared with the prefix [{w}]: delete that declaration first (DELETE /_kv/_index/{name}), and the documents it made"
+        ))),
+        _ => Ok(()),
+    }
+}
+
 /// The sink `name` beside those there are.
 fn new_sink(name: &str, stream: &str, index: &str, there: &[Sink]) -> EsResult<Sink> {
     crate::api::valid_index_name(index)?;
@@ -2947,7 +3487,7 @@ fn shared_api(
     let done = || Ok(out(200, json!({"acknowledged": true})));
     let missing = |what: &str| Err(EsError::illegal(what.to_string()));
     match (m, name) {
-        ("GET", None) => {
+        ("GET" | "HEAD", None) => {
             let named = |(n, mut j): (String, J)| {
                 j["name"] = json!(n);
                 j
@@ -2962,13 +3502,32 @@ fn shared_api(
                 };
                 crate::api::valid_index_name(name)?;
                 declared(name, "prefix", prefix, there.iter().map(|(n, _)| n.as_str()))?;
+                let was = there.iter().find(|(n, _)| n == name);
+                same_prefix(name, was.and_then(|(_, j)| j["prefix"].as_str()), prefix)?;
                 json!({ "prefix": prefix })
             } else {
                 let (Some(stream), Some(index)) = (body["stream"].as_str(), body["index"].as_str()) else {
                     return missing("[stream] and [index] are required");
                 };
                 let sinks: Vec<Sink> = there.iter().filter_map(|(n, j)| Sink::of(n.clone(), j)).collect();
-                new_sink(name, stream, index, &sinks)?.declaration()
+                let was = sinks.iter().find(|x| x.name == name);
+                let mut new = new_sink(name, stream, index, &sinks)?;
+                // (two at once for one index do not see each other here. So each says first that its ids have the name of
+                // the stream, and takes that back where it is alone after that: the later one sees the other)
+                if !new.named && was != Some(&new) {
+                    let plain = new.declaration();
+                    new.named = true;
+                    let key = format!("{kind}{name}");
+                    node.server.meta_put("kv", &key, new.declaration())?;
+                    let now = shared(&node.sm.get(), kind);
+                    let beside = |(n, j): &(String, J)| n != name && j["index"] == index && j["stream"] != stream;
+                    if !now.iter().any(beside) {
+                        node.server
+                            .meta_replace("kv", &key, Some(&new.declaration()), Some(plain))?;
+                    }
+                    return done();
+                }
+                new.declaration()
             };
             node.server.meta_put("kv", &format!("{kind}{name}"), new)?;
             done()
@@ -3040,6 +3599,20 @@ pub fn http(core: &Arc<Core>, req: &Request, role: Role) -> Option<Response> {
             "this node is a replica of its kv shard: send this to the primary (GET /_kv/_shards)",
         ));
     }
+    if matches!(parts.as_slice(), ["_kv", "_index" | "_sink", _]) && matches!(m, "PUT" | "DELETE") {
+        if let Some(e) = kv.no_writes() {
+            return Some(kv_reply(e));
+        }
+    }
+    // (a declaration is a write: it is acknowledged once its record is as safe as asked)
+    let kept = |seq: u64| match kv.wait_durable(seq) {
+        true => None,
+        false => Some(err(
+            503,
+            "kv_exception",
+            "the journal cannot be written: the declaration is not on disk",
+        )),
+    };
     Some(match (m, parts.as_slice()) {
         ("POST", ["_kv", "_command"]) => {
             let argv: EsResult<Vec<Vec<u8>>> = crate::api::guarded_reading(|| {
@@ -3069,9 +3642,9 @@ pub fn http(core: &Arc<Core>, req: &Request, role: Role) -> Option<Response> {
             }
             kv_reply(kv.call_routed(argv))
         }
-        ("GET", ["_kv", "_shards"]) => shards_api(core, None),
+        ("GET" | "HEAD", ["_kv", "_shards"]) => shards_api(core, None),
         ("PUT", ["_kv", "_shards"]) => shards_api(core, Some(&req.body)),
-        ("GET", ["_kv", "_index"]) => out(
+        ("GET" | "HEAD", ["_kv", "_index"]) => out(
             200,
             json!(kv
                 .indices()
@@ -3097,18 +3670,27 @@ pub fn http(core: &Arc<Core>, req: &Request, role: Role) -> Option<Response> {
                     crate::http::error_body(e.status, &e.typ, &e.reason),
                 ));
             }
+            let one = DECLARING.lock().unwrap_or_else(|p| p.into_inner());
             let there = kv.indices();
-            if let Err(e) = declared(name, "prefix", prefix, there.iter().map(|(n, _)| &**n)) {
+            let was = there.iter().find(|(n, _)| **n == **name).map(|(_, p)| text(p));
+            if let Err(e) = declared(name, "prefix", prefix, there.iter().map(|(n, _)| &**n))
+                .and_then(|()| same_prefix(name, was.as_deref(), prefix))
+            {
                 return Some(err(e.status, &e.typ, e.reason));
             }
             drop(there);
-            kv.declare_index(name, prefix.as_bytes());
+            forget_up_to(&kv, |i| i == *name);
+            let seq = kv.declare_index(name, prefix.as_bytes());
+            drop(one);
+            if let Some(r) = kept(seq) {
+                return Some(r);
+            }
             let mut n = 0;
             let mut lost = Refused::default();
             let mut at = Some(0);
             while let Some(from) = at {
                 // (it is declared by now; what it reads can be refused all the same, and the request sent again)
-                let part = match crate::api::guarded_reading(|| Ok(kv.hashes(Some(name), 0, from))) {
+                let part = match crate::api::guarded_reading(|| Ok(kv.hashes(&|n| (n == *name).then_some(0), from))) {
                     Ok(p) => p,
                     Err(e) => return Some(err(e.status, &e.typ, e.reason)),
                 };
@@ -3121,7 +3703,7 @@ pub fn http(core: &Arc<Core>, req: &Request, role: Role) -> Option<Response> {
                     why: long
                         .map(|k| {
                             format!(
-                                "{name}/{k}...: the key is longer than {most} bytes, no document may have such an id"
+                                "{name}/{k}...: the key is longer than {most} bytes or not UTF-8, no document may have such an id"
                             )
                         })
                         .collect(),
@@ -3130,6 +3712,7 @@ pub fn http(core: &Arc<Core>, req: &Request, role: Role) -> Option<Response> {
                 let take = |found| {
                     let mut x = index_hashes(core, &kv, found);
                     x.again.append(&mut x.moving);
+                    x.again.append(&mut x.shut);
                     (x.again, x.refused)
                 };
                 let (mut left, mut refused) = take(part.found);
@@ -3160,10 +3743,10 @@ pub fn http(core: &Arc<Core>, req: &Request, role: Role) -> Option<Response> {
             out(200, r)
         }
         ("DELETE", ["_kv", "_index", name]) => {
-            kv.drop_index(name);
-            out(200, json!({"acknowledged": true}))
+            let seq = kv.drop_index(name);
+            kept(seq).unwrap_or_else(|| out(200, json!({"acknowledged": true})))
         }
-        ("GET", ["_kv", "_sink"]) => out(
+        ("GET" | "HEAD", ["_kv", "_sink"]) => out(
             200,
             json!(sinks_of(&kv)
                 .into_iter()
@@ -3182,6 +3765,7 @@ pub fn http(core: &Arc<Core>, req: &Request, role: Role) -> Option<Response> {
                     "[stream] and [index] are required",
                 ));
             };
+            let one = DECLARING.lock().unwrap_or_else(|p| p.into_inner());
             let there = sinks_of(&kv);
             let s = match new_sink(name, stream, index, &there) {
                 Ok(s) => s,
@@ -3208,13 +3792,16 @@ pub fn http(core: &Arc<Core>, req: &Request, role: Role) -> Option<Response> {
                     return Some(err(400, "kv_exception", e));
                 }
             }
-            kv.set_meta(&format!("sink:{name}"), s.declaration().to_string().as_bytes());
-            out(200, json!({"acknowledged": true}))
+            let seq = kv.set_meta(&format!("sink:{name}"), s.declaration().to_string().as_bytes());
+            drop(one);
+            kept(seq).unwrap_or_else(|| out(200, json!({"acknowledged": true})))
         }
         ("DELETE", ["_kv", "_sink", name]) => {
-            kv.del_meta(&format!("sink:{name}"));
-            out(200, json!({"acknowledged": true}))
+            let seq = kv.del_meta(&format!("sink:{name}"));
+            kept(seq).unwrap_or_else(|| out(200, json!({"acknowledged": true})))
         }
+        // (these are no keys)
+        (_, ["_kv", "_command" | "_shards" | "_index" | "_sink"]) => no_endpoint(m, req),
         ("GET" | "HEAD", ["_kv", key]) => match kv.call_routed(vec![b("GET"), b(key)]) {
             Reply::Bulk(v) => {
                 let mut r = Response::json(200, v);
@@ -3257,13 +3844,14 @@ pub fn http(core: &Arc<Core>, req: &Request, role: Role) -> Option<Response> {
             Reply::Nil => Response::json(204, Vec::new()),
             o => kv_reply(o),
         },
-        ("GET", ["_queue", name]) => kv_reply(kv.call_routed(vec![b("LLEN"), b(name)])),
-        _ => err(
-            405,
-            "illegal_argument_exception",
-            format!("no kv endpoint for [{m} {}]", req.path),
-        ),
+        ("GET" | "HEAD", ["_queue", name]) => kv_reply(kv.call_routed(vec![b("LLEN"), b(name)])),
+        _ => no_endpoint(m, req),
     })
+}
+
+fn no_endpoint(m: &str, req: &Request) -> Response {
+    let why = format!("no kv endpoint for [{m} {}]", req.path);
+    err(405, "illegal_argument_exception", why)
 }
 
 /// `GET /_kv/_shards`: the shards of kv, their nodes and slots; `PUT /_kv/_shards {"count": N}`: another number.
@@ -3324,7 +3912,11 @@ fn shards_api(core: &Arc<Core>, body: Option<&[u8]>) -> Response {
     let table = slot_table(&s, count);
     let shards: Vec<J> = (0..count)
         .map(|i| {
-            let nodes: Vec<&String> = members.iter().filter(|(_, j)| **j == i).map(|(n, _)| n).collect();
+            // (one shard is on every node with kv, and nothing is written of who is in it)
+            let nodes: Vec<&String> = match count {
+                1 => s.nodes.iter().filter(|(_, n)| !n.kv.is_empty()).map(|(n, _)| n).collect(),
+                _ => members.iter().filter(|(_, j)| **j == i).map(|(n, _)| n).collect(),
+            };
             let slots: Vec<J> = table.iter().filter(|r| r.2 == i).map(|r| json!([r.0, r.1])).collect();
             let n: u64 = table.iter().filter(|r| r.2 == i).map(|r| (r.1 - r.0) as u64 + 1).sum();
             json!({"shard": i, "primary": primary_of(&s, &primary_key(count, i)), "nodes": nodes, "slots": slots, "slot_count": n})
@@ -3414,6 +4006,14 @@ mod chosen_tests {
 mod pending_tests {
     use super::*;
 
+    #[test]
+    fn clients_are_told_the_bare_address_of_ipv6() {
+        let host = |a: &str| addr_node("a", a).map(|n| (n.host, n.port));
+        assert_eq!(host("[::1]:6379"), Some(("::1".into(), 6379)));
+        assert_eq!(host("10.0.0.1:6379"), Some(("10.0.0.1".into(), 6379)));
+        assert_eq!(addr_node("a", "[::1]:6379").unwrap().addr(), "[::1]:6379");
+    }
+
     /// A queue that stays full: what it did not take is looked for from the first of them on, not from the last.
     #[test]
     fn what_a_full_queue_drops_is_looked_for_from_the_first_on() {
@@ -3425,13 +4025,13 @@ mod pending_tests {
         };
         let mut k = 0;
         while p.q.lock().unwrap().behind.is_none() {
-            p.add((k..k + 1000).map(change).collect(), false, true);
+            p.add((k..k + 1000).map(change).collect(), Origin::Commands { all: true });
             k += 1000;
             assert!(k < 100_000, "the queue has no limit");
         }
         let first = p.q.lock().unwrap().behind;
         std::thread::sleep(Duration::from_millis(20));
-        p.add(vec![change(k)], false, true);
+        p.add(vec![change(k)], Origin::Commands { all: true });
         assert!(!p.is_done());
         assert_eq!(p.was_behind(), None, "changes wait");
         while !p.take(1000).is_empty() {}
@@ -3455,10 +4055,13 @@ mod pending_tests {
             k
         };
         p.add_moving(vec![change("a", false), change("b", false), change("a", true)]);
-        p.add(vec![change("b", false), change("c", false)], false, true);
+        p.add(
+            vec![change("b", false), change("c", false)],
+            Origin::Commands { all: true },
+        );
         assert_eq!(keys(&p), ["b", "c"]);
         assert!(p.is_idle() && !p.is_done());
-        p.add(vec![change("b", false)], false, true);
+        p.add(vec![change("b", false)], Origin::Commands { all: true });
         p.moved();
         assert_eq!(keys(&p), ["a", "b"]);
         assert!(p.is_done());
@@ -3488,9 +4091,62 @@ mod pending_tests {
     #[test]
     fn a_new_primary_knows_how_far_the_index_is() {
         let kv = rdb_kv::Kv::open(rdb_kv::Config::default()).unwrap();
-        assert_eq!(up_to(&kv), 0);
+        assert_eq!(up_to(&kv, "a"), 0);
         kv.set_meta("indexed:uptown", b"7");
         kv.set_meta(UP_TO, b"1234");
-        assert_eq!(up_to(&kv), 1234);
+        assert_eq!(up_to(&kv, "a"), 1234);
+        // (one of them takes nothing: the time of all stays, for versions that know no other)
+        for i in ["a", "ab", "b"] {
+            kv.declare_index(i, i.as_bytes());
+        }
+        note_up_to(&kv, &["a".into()], 2000);
+        let all = |kv: &rdb_kv::Kv| ["a", "ab", "b"].map(|i| up_to(kv, i));
+        assert_eq!(all(&kv), [1234, 2000, 2000]);
+        kv.drop_index("b");
+        note_up_to(&kv, &["a".into()], 2500);
+        assert_eq!(all(&kv), [1234, 2500, 1234]);
+        note_up_to(&kv, &[], 3000);
+        assert_eq!(all(&kv), [3000; 3]);
+        assert!(kv.meta_of(UP_TO_OF).is_empty());
+    }
+
+    /// An index that takes nothing waits alone: however much changes under it, the changes of the others are taken in.
+    #[test]
+    fn a_shut_index_waits_alone() {
+        let p = Pending::default();
+        let change = |i: &str, k: usize| HashChange {
+            index: i.into(),
+            key: format!("{k:0>4000}").into_bytes(),
+            gone: false,
+        };
+        let commands = Origin::Commands { all: true };
+        // (what is in the queue when it is found shut, too)
+        p.add(vec![change("a", 0), change("b", 0), change("a", 1)], commands);
+        p.shut(&"a".into(), vec![change("a", 2)], false);
+        let got = p.take(9);
+        assert_eq!(got.iter().map(|c| &*c.index).collect::<Vec<_>>(), ["b"]);
+        assert!(p.is_idle() && !p.is_done());
+        assert_eq!(p.late().unwrap(), ["a".into()]);
+        for k in 0..60 {
+            p.add((k * 1000..(k + 1) * 1000).map(|k| change("a", k)).collect(), commands);
+        }
+        assert!(!p.is_crowded());
+        p.add(vec![change("b", 1)], commands);
+        assert_eq!(p.take(9).len(), 1);
+        assert_eq!(p.was_behind(), None);
+        // (a look at older hashes that finds it shut begins there again)
+        p.add(vec![change("a", 99_999)], Origin::Walk(5));
+        let one = p.one_of("a").unwrap();
+        p.shut(&"a".into(), vec![one], false);
+        let n = p.q.lock().unwrap().shut["a"].waiting.len();
+        assert_eq!(p.open("a"), (Some(5), true));
+        let mut all = 0;
+        while !p.is_idle() {
+            all += p.take(1000).len();
+        }
+        assert_eq!(all, n);
+        assert!(p.is_done());
+        let q = p.q.lock().unwrap();
+        assert_eq!((q.bytes, q.shut_bytes), (0, 0));
     }
 }

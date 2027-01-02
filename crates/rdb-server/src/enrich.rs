@@ -87,11 +87,6 @@ pub fn route(srv: &Server, req: &Request, parts: &[&str]) -> EsResult<Response> 
             ok(json!({"status": {"phase": "COMPLETE"}}))
         }
         ("GET", ["_stats"]) => ok(stats(srv)),
-        (m, ["policy"] | ["policy", _] | ["policy", _, "_execute"] | ["_stats"]) => Err(EsError::new(
-            405,
-            "illegal_argument_exception",
-            format!("Incorrect HTTP method for uri [{}] and method [{m}]", req.path),
-        )),
         _ => Err(EsError::illegal(format!(
             "request [{}] contains unrecognized parameter or endpoint: not supported by this server",
             req.path
@@ -452,7 +447,7 @@ fn remove_indices(srv: &Server, policy: &str, goes: impl Fn(u128) -> bool) {
 // ---------------------------------------------------------------------------------------------------------
 // running a policy
 
-const ACTION: &str = "policy_execution";
+pub(crate) const ACTION: &str = "policy_execution";
 
 /// The policies this node works on now, with the node (a process may have several) and since when.
 static RUNNING: LazyLock<Mutex<BTreeMap<(String, String), (u64, Instant)>>> = LazyLock::new(Default::default);
@@ -468,7 +463,7 @@ struct Running((String, String));
 impl Running {
     fn of(srv: &Server, policy: &str) -> EsResult<Running> {
         // (a server without a cluster is told by its own id of the cluster)
-        let node = format!("{}/{}", srv.node_name_of_ids(), srv.cluster_uuid);
+        let node = format!("{}/{}", srv.node_name_of_ids(), srv.run_uuid);
         let key = (node, policy.to_string());
         crate::memgov::commit();
         let mut all = running();
@@ -643,7 +638,14 @@ fn execute(srv: &Server, name: &str) -> EsResult<()> {
     };
     let ask = |method: &str, what: &str, query: &[(&str, &str)], body: J| {
         let query = query.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
-        let (status, v) = crate::memgov::apart(|| srv.call(method, &format!("/{new}/{what}"), query, &body));
+        let (status, v) = crate::memgov::apart(|| {
+            srv.call(
+                method,
+                &format!("/{}/{what}", crate::util::url_encode(&new)),
+                query,
+                &body,
+            )
+        });
         failed(status, &v)
     };
     let mut fields = texts(&policy, "enrich_fields");
@@ -657,6 +659,7 @@ fn execute(srv: &Server, name: &str) -> EsResult<()> {
     let named = named.join(",");
     for s in &sources {
         for shard in 0..s.shards {
+            crate::tasks::go_on()?;
             let whole = match s.itself {
                 true => crate::scope::with_names([s.name.clone()], || {
                     crate::byquery::copy(srv, &s.name, shard, json!({"query": query, "_source": fields}), &new)
@@ -682,7 +685,14 @@ fn execute(srv: &Server, name: &str) -> EsResult<()> {
         // (a copy that is late is made all the same, and the others are searched until then)
         let wait = [("wait_for_status", "green"), ("timeout", "30s")];
         let query = wait.map(|(k, v)| (k.to_string(), v.to_string())).to_vec();
-        let _ = crate::memgov::apart(|| srv.call("GET", &format!("/_cluster/health/{new}"), query, &J::Null));
+        let _ = crate::memgov::apart(|| {
+            srv.call(
+                "GET",
+                &format!("/_cluster/health/{}", crate::util::url_encode(&new)),
+                query,
+                &J::Null,
+            )
+        });
     }
     // (a run on another node that began later may have taken it for one that was left behind, and a write made it anew)
     if srv.cat().indices.get(&new).is_none_or(|i| i.uuid != index.uuid) {
@@ -733,12 +743,16 @@ struct Cache {
     found: Compiled<Found, KEPT>,
     /// the indices of the policies (their uuids) the results are of
     of: BTreeMap<String, String>,
+    /// those that were looked up before a document asked for them, and not read since
+    ahead: std::collections::HashSet<String>,
 }
 
 static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Default::default);
 
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
+/// (one may be for many values)
+static SEARCHES: AtomicU64 = AtomicU64::new(0);
 static EVICTIONS: AtomicU64 = AtomicU64::new(0);
 static HIT_NANOS: AtomicU64 = AtomicU64::new(0);
 static MISS_NANOS: AtomicU64 = AtomicU64::new(0);
@@ -771,7 +785,7 @@ fn stats(srv: &Server) -> J {
         let c = cache();
         (c.found.len(), c.found.bytes())
     };
-    let here = format!("{node}/{}", srv.cluster_uuid);
+    let here = format!("{node}/{}", srv.run_uuid);
     let running: Vec<J> = running()
         .iter()
         .filter(|((n, _), _)| *n == here)
@@ -787,7 +801,7 @@ fn stats(srv: &Server) -> J {
         "executing_policies": running,
         "coordinator_stats": [{
             "node_id": node, "queue_size": 0, "remote_requests_current": 0,
-            "remote_requests_total": of(&MISSES), "executed_searches_total": of(&MISSES)
+            "remote_requests_total": of(&SEARCHES), "executed_searches_total": of(&SEARCHES)
         }],
         "cache_stats": [{
             "node_id": node, "count": count, "hits": of(&HITS), "misses": of(&MISSES), "evictions": of(&EVICTIONS),
@@ -938,7 +952,7 @@ fn shape(v: &J, left: bool) -> EsResult<J> {
             Err(EsError::new(500, typ, why))
         }
         J::String(s) if s.contains('(') => {
-            let read = crate::esql::wkt_geojson(s);
+            let read = crate::esql::wkt_geojson(s, false);
             read.ok_or_else(|| {
                 let name = s.split('(').next().unwrap_or_default().trim().to_ascii_lowercase();
                 EsError::illegal(match WKT.contains(&name.as_str()) {
@@ -1020,7 +1034,12 @@ fn search(srv: &Server, index: &str, body: &J) -> EsResult<J> {
     crate::scope::with_names([index.to_string()], || {
         crate::memgov::apart(|| {
             crate::util::names_anew(|| {
-                let (status, r) = srv.call("POST", &format!("/{index}/_search"), vec![], body);
+                let (status, r) = srv.call(
+                    "POST",
+                    &format!("/{}/_search", crate::util::url_encode(index)),
+                    vec![],
+                    body,
+                );
                 match status {
                     0..400 => crate::join::whole(r),
                     _ => Err(cause(status, &r)),
@@ -1076,6 +1095,10 @@ fn found(srv: &Server, cfg: &J, value: &J) -> EsResult<Found> {
                 }
             }
             if let Some(f) = c.found.get(&key) {
+                // (it was counted as a miss when it was looked up)
+                if c.ahead.remove(&key) {
+                    return Ok(f);
+                }
                 HITS.fetch_add(1, Ordering::Relaxed);
                 HIT_NANOS.fetch_add(since(start), Ordering::Relaxed);
                 return Ok(f);
@@ -1097,6 +1120,7 @@ fn found(srv: &Server, cfg: &J, value: &J) -> EsResult<Found> {
         let size = size_of(&all);
         crate::memgov::made(size, "<enrich>");
         let all = Arc::new(all);
+        SEARCHES.fetch_add(1, Ordering::Relaxed);
         MISSES.fetch_add(1, Ordering::Relaxed);
         MISS_NANOS.fetch_add(since(start), Ordering::Relaxed);
         keep(key, all.clone(), size);
@@ -1216,11 +1240,20 @@ fn several(srv: &Server, name: &str, max: i64, mut values: BTreeSet<String>) -> 
             return Ok(());
         }
     }
+    SEARCHES.fetch_add(1, Ordering::Relaxed);
     MISSES.fetch_add(found.len() as u64, Ordering::Relaxed);
     MISS_NANOS.fetch_add(since(start), Ordering::Relaxed);
     for (v, all) in found {
-        let size = size_of(&all);
-        keep(key(&uuid, &how, &J::String(v)), Arc::new(all), size);
+        let (size, key) = (size_of(&all), key(&uuid, &how, &J::String(v)));
+        {
+            let ahead = &mut cache().ahead;
+            // (those of requests that ended early are never read)
+            if ahead.len() > 16 * AHEAD {
+                ahead.clear();
+            }
+            ahead.insert(key.clone());
+        }
+        keep(key, Arc::new(all), size);
     }
     Ok(())
 }

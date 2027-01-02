@@ -42,6 +42,14 @@ names of the keys are copied in 1024 parts, each when it is written or before a 
 loses nothing that was acknowledged in `always` mode, and at most about a second in `everysec`
 (`scripts/kv-kill.py` checks both).
 
+The directory belongs to one server at a time, which holds the file `lock` in it, and its files are for the user of that
+server alone. A snapshot ends with a checksum: one that is damaged or cut short, or a directory that lacks its snapshot or
+one of its journals, stops the start with an error instead of an emptier store (snapshots of versions before 1.7 have no
+checksum and are read as before). A record that a crash left unfinished at the end of a journal, zeros included, is cut off
+and kept in `journal.<n>.cut`. When the disk failed to take the end of a journal (`journal.<n>.unsynced` says so), what was
+written after that is put aside too: it may depend on what is missing. An automatic snapshot that fails is tried again after
+10 seconds, then later and later, up to 10 minutes.
+
 A replica that has to take all keys of its primary keeps the files of its last whole copy until the new keys are on disk:
 the journal that goes with these is called `journal.<n>.new` until then, and a start without their snapshot removes
 it. Meanwhile `SAVE`, `BGSAVE` and `BGREWRITEAOF` are errors there. In memory it has the keys already, and `INFO
@@ -49,7 +57,8 @@ replication` says so: it can become the primary, and takes writes once they are 
 
 Streams longer than 64 MB of entries keep the older entries in segment files under `<data dir>/kv/streams`
 and only their ids in memory (28 bytes an entry), so a stream may be larger than memory; reads of old
-entries then go to disk. The files are a spill, not a record: the journal and snapshots hold every entry.
+entries then go to disk. The files are a spill, not a record: the journal and snapshots hold every entry. A file of which
+three quarters are deleted is written anew without them.
 
 Snapshots of ryntar with `include_global_state` (the default) take the keys of kv as well, at the same
 moment as the shards; a restore with `include_global_state: true` replaces the keys with those of the
@@ -60,7 +69,9 @@ In a cluster the primary of every kv shard writes its keys when the files of the
 (each shard at one moment of its own). A snapshot waits up to 30 seconds for a shard without a primary and for slots
 that move, then it fails; with `partial: true` it is made without that shard and names it. Such a snapshot is restored
 with its global state only with `partial: true`. A restore puts each key into the shard that has its slot now, however
-many shards there were.
+many shards there were. Slots stay where they are while it runs, and a second restore of kv keys waits up to 30 seconds
+for the first, then it fails. When slots or primaries change all the same (a failover), the keys are loaded again, and
+after three times the restore fails and says so.
 
 ## In a cluster
 
@@ -89,11 +100,12 @@ With one shard (the default) all keys are on the primary: kv in a cluster gives 
 or more writes than one node. Clients that find the primary through Sentinels (redis-py `Sentinel`, Jedis
 `JedisSentinelPool`, Lettuce `RedisURI.sentinel`) can be given any nodes as Sentinels: every node answers
 `SENTINEL get-master-addr-by-name`, `masters`, `master`, `replicas`, `sentinels`, `myid` and `ckquorum`
-for the name `--kv-sentinel-name`, and publishes `+switch-master` on a failover.
+for the name `--kv-sentinel-name`, and publishes `+switch-master` on a failover. `ckquorum` answers `NOQUORUM` on a node
+that is not in touch with a majority of the masters: no other primary can be chosen then.
 
 ### Shards
 
-With `--kv-shards N` (N > 1, the same on every node) the 16384 hash slots of Redis Cluster are split in N
+With `--kv-shards N` (from 2 to 1024, the same on every node) the 16384 hash slots of Redis Cluster are split in N
 even ranges, and each data node with kv holds the keys of one shard: the cluster puts a new node in the
 shard with the fewest nodes, and chooses a primary per shard, as above. Each shard fails over on its own;
 with `always` an acknowledged write is on its primary and one replica of its shard, so give each shard two
@@ -110,7 +122,8 @@ Redis Cluster clients (`redis-cli -c`, redis-py `RedisCluster`, Jedis `JedisClus
 `MOVED <slot> <host:port>`, keys of several slots in one command with `CROSSSLOT`, a shard without a
 primary with `CLUSTERDOWN`; hash tags (`{user1}:a`) keep keys in one slot; `READONLY` lets a replica
 answer reads; `SELECT` other than 0 is refused, as in Redis Cluster. `PUBLISH` reaches subscribers on all
-nodes.
+nodes. The epoch in `CLUSTER INFO` and `NODES` is the version of the cluster state, the same for all shards. In
+`CLUSTER SHARDS` a node tells the `replication-offset` of itself; the others have 0.
 
 More shards on a running cluster: `PUT /_kv/_shards {"count": N}` (admin; N larger than now, up to 1024). New shards take
 nodes that join, or a replica of the shard with the most nodes (it drops its keys first); then the leader moves
@@ -144,16 +157,18 @@ other user may take the keys that way.
 When the server has users (`RYNTAR_AUTH_FILE`, `RYNTAR_PASSWORD`), kv asks for them: `AUTH user password`, or
 `AUTH password` for the users `default` and then `elastic`. Users made through the API (`_security/user`) and API keys
 cannot log in to kv. A user needs a role everywhere: roles on some indices alone
-say nothing about keys, so such a user cannot log in to kv. Users with the role `read` or `monitor` may run only
+say nothing about keys, so such a user cannot log in to kv, and neither can one with the role `monitor`, who may read no keys
+over HTTP either. Users with the role `read` may run only
 commands that do not write; `CONFIG SET`, `SAVE`, `BGREWRITEAOF`, `PUBLISH`, `CLIENT KILL`, `SCRIPT FLUSH`, `FUNCTION
 LOAD` and the like are writes in this sense (`NOPERM` otherwise), also inside scripts and transactions. `write` and
-`admin` may run everything.
+`admin` may run everything. After 10 wrong passwords a connection is closed; the log tells of them once a second at most.
 
 ## Commands
 
 The replies are those of Redis 7.4, byte for byte: `scripts/kv-diff.py` sends
-`crates/rdb-kv/tests/diff/cases.txt` (some 540 commands with their edge cases, RESP2 and RESP3) to Redis and
-to ryntar and compares the raw replies. The order of members in hashes and sets follows the compact
+`crates/rdb-kv/tests/diff/cases.txt` (some 700 commands with their edge cases, RESP2 and RESP3) to Redis and
+to ryntar and compares the raw replies, once a week too. It has cases for all groups below but `JSON`, `Search`, `Pub/Sub`
+and most of `Connection and server`, which the tests compare with replies written down; `DUMP` has a format of its own. The order of members in hashes and sets follows the compact
 encodings of Redis (insertion order up to 128 entries, sorted integers in small sets) as Redis does.
 
 - **Strings:** `GET SET (NX XX GET EX PX EXAT PXAT KEEPTTL) SETNX SETEX PSETEX GETSET GETDEL GETEX MGET MSET
@@ -197,15 +212,35 @@ encodings of Redis (insertion order up to 128 entries, sorted integers in small 
 ### Limits and errors
 
 - A value, the result of a script and the matches of a JSON path take at most 512 MB each, and so does a reply: a
-  quarter of the memory of the server when that is less. The replies of one `EXEC` share this limit. `XREAD`,
+  quarter of the memory of the server when that is less: a larger one is the error `the reply would be larger than ...`, and
+  a command that would have removed what it returns (`SPOP`, `LPOP` with a count) removes nothing. The replies of one `EXEC` share this limit. `XREAD`,
   `XREADGROUP` and `XAUTOCLAIM` return the entries that fit, one at least, as with a smaller `COUNT`.
 - A proxy refuses `CLIENT TRACKING`, and commands over all keys (`DBSIZE`, `KEYS`, `FLUSHALL`) inside `MULTI`. In a
   transaction it runs what is about the client's connection or the server (`CLIENT`, `SUBSCRIBE`, `INFO`, `CONFIG`)
   itself, after the shard ran the rest.
+- The commands that are about the connection or the server are counted and listed (`COMMAND`, `INFO commandstats`) by their names
+  alone, without subcommands. `COMMAND DOCS` is empty, and `COMMAND LIST FILTERBY ACLCAT` is refused.
+- `SLOWLOG` keeps the last 128 commands that took 10 ms or more (`slowlog-max-len`, `slowlog-log-slower-than`).
+- `CONFIG SET` refuses a setting that cannot be changed here (`it cannot be changed on this server`), `appendfsync` without a
+  journal among them.
+- Scripts that were sent stay until there are 100,000 of them or 64 MB: then those of `EVAL` go first, the longest unused
+  before the others, and `EVALSHA` answers `NOSCRIPT`. A proxy refuses `SCRIPT LOAD`, `SCRIPT FLUSH` and `FUNCTION LOAD`,
+  `DELETE`, `FLUSH` and `RESTORE` inside `MULTI`: they are for every shard.
+- In scripts `cjson`, `cmsgpack`, `bit` and `struct` are there. Settings of `cjson` hold for the run that made them.
+  `redis.set_repl` takes `REPL_ALL` alone: what a script changes is always written down. `redis.log` writes at most 20 lines a
+  second from the level `NOTICE` on. The flags `no-cluster` and `allow-cross-slot-keys` mean what they do in Redis;
+  `allow-stale` changes nothing.
 - A script that a user with read rights only runs ends after 5 seconds (`ERR the script ran out of the time of its call`): it
   holds up all others, and such a user cannot stop it.
 - An index of `FT.CREATE` has at most 1024 fields, 128 of them `TEXT`, 1024 prefixes and 65,536 stopwords; `FT.SEARCH` takes 1024 `FILTER`s. A query takes at most 5 seconds (`Timeout limit was reached`),
   1024 words with `*` or `%` and 50,000 words in all.
+- What the fields of an index read of one document is at most 8 times its size and 1 MB more: past that, which takes a
+  schema that names one long value many times, the values of a field are not indexed. `RETURN` and `LOAD` find also what
+  is not in the schema, in JSON documents by path (`$` is the whole document); a path that names several values gives the first.
+- A pattern of `KEYS`, `SCAN` and the like, `PUBSUB CHANNELS` or `PSUBSCRIBE` with `?` or `[...]` after a `*`, held against names of tens of kilobytes
+  that it nearly matches everywhere, ends with `ERR the pattern takes too long to match against names this long`.
+- Once a script or a transaction has changed something, it is not stopped for `maxmemory` or `min-replicas-to-write` any
+  more, as in Redis, where this holds for scripts; a command of it still gets `OOM` when the server itself has no memory for it.
 - In scripts `unpack` gives fewer than 8000 values, `cmsgpack.unpack` at most 4000, and a pattern (`string.find` and
   the like) has at most 200 of `? * + - ( )`.
 - The kv port has no TLS, whatever `--tls-cert` says: clients' passwords and the data go over it in clear, also
@@ -214,7 +249,8 @@ encodings of Redis (insertion order up to 128 entries, sorted integers in small 
   while such a cluster is updated, replication goes on once both nodes have the new version.
 - `HSCAN` and `SSCAN` return about `COUNT` members of a large value per call, with a cursor; `ZSCAN` returns a
   whole sorted set at once, whatever `COUNT` says.
-- A subscriber that does not read loses its connection once 32 MB wait for it. Publishers never wait for subscribers.
+- A subscriber that does not read loses its connection once 32 MB wait for it, and not before: a slow one is not cut off
+  for the time it takes. Publishers never wait for subscribers.
 - When the journal cannot be written (a full disk), writes are answered with `MISCONF Errors writing to the AOF file`
   until it can be written again; reads go on.
 - `EXEC` runs its commands in one piece, whatever they are: no other client sees a part of them, and the journal has all
@@ -238,9 +274,20 @@ name, with the reasons: `crates/rdb-kv/tests/redis-suite/skip.txt`.
 - In search: dialects other than 1 (the number is taken, `PARAMS` work), scorers other than TFIDF, languages other than
   English. `FT.CREATE` refuses `FILTER`, `TEMPORARY`, `LANGUAGE_FIELD` and `PAYLOAD_FIELD`; `FT.SEARCH` refuses
   `HIGHLIGHT`, `SUMMARIZE`, `GEOFILTER`, `SLOP`, `INORDER`, `EXPANDER`, `PAYLOAD`, `WITHPAYLOADS`, `WITHSORTKEYS` and
-  `EXPLAINSCORE`. With several shards the `FT.*` commands, `SCAN` and `RANDOMKEY` need a connection to a node of a shard.
+  `EXPLAINSCORE`. `FT.CREATE` also refuses `SKIPINITIALSCAN`, `NOFIELDS` and `NOFREQS`, and for a field `PHONETIC`, `INDEXEMPTY` and
+  `INDEXMISSING`; `MAXTEXTFIELDS`, `NOOFFSETS`, `NOHL` and `WITHSUFFIXTRIE` are taken and change nothing. With several shards the `FT.*` commands, `SCAN` and `RANDOMKEY` need a connection to a node of a shard.
 - `INCRBYFLOAT` and `HINCRBYFLOAT` compute with 64-bit doubles, Redis on x86-64 with 80-bit ones: `0.1` and `0.2` give
   `0.30000000000000004` here and `0.3` there, and past 17 significant digits Redis may answer with more digits.
+- A JSON value of another type than the field of its index (a number under `TEXT`, a string of digits under `NUMERIC`) is indexed as
+  the text it is written as; RediSearch leaves such a document out.
+- In a filter of JSONPath the operator `=~` (a regular expression) is a syntax error.
+- A legacy path (`.a..b`, without `$`) that names several values changes the first of them alone; RedisJSON changes
+  all of them and answers with the last result. The journal and the replicas of older versions have such commands as they were sent, and have to come to
+  the same values.
+- Numbers in hexadecimal (`ZADD z 0x10 a`), which Redis reads with `strtod`: an error here, also in `INCRBYFLOAT` and as
+  the end of a range of scores. Nodes of older versions could not read them in the journal.
+- In database 0, names of keys that begin with the bytes `FF FE` and one of `01` to `0F`: keys of the other databases are
+  kept under such names, so the key shows up in that database instead. Such bytes are no UTF-8 text.
 - A `BYLEX` range over members of different scores: undefined in Redis, and the results differ.
 
 ## What only ryntar has
@@ -257,14 +304,19 @@ curl 'localhost:9200/users/_search?q=city:Oslo'
 The index belongs to the hashes: after a crash, or a change of the primary, documents under the prefix whose hash is
 gone are deleted (with an empty prefix none are, as nothing would tell them from documents written by others). The hashes that exist when the index is declared are indexed at once; the answer counts them in `indexed`,
 and those the index does not take (a value that does not fit the mapping) in `refused`, with the first errors.
+Hashes of the databases 1 to 15 are in no index.
 Prefixes may overlap: a hash is a document of every index whose prefix its key has.
-A key is the `_id` of its document, which may have 512 bytes: hashes with longer keys are not indexed, and the log says so.
+A key is the `_id` of its document, which is text of at most 512 bytes: hashes with longer keys, or with keys that are not UTF-8,
+are not indexed, and the log says so.
+The prefix of a declared index cannot be changed, as nothing would delete the documents of the first one: delete the declaration
+and the documents, and declare it again.
 
 Changes wait in a queue until they are indexed. When too many wait, the module notes only that it is behind, and looks
 through the hashes and the documents once the queue is empty. Deleted hashes that nothing would find that way have to stay in
 the queue; while it is full of them, commands that take memory get `OOM command not allowed: too many deleted hashes still
-have to leave their indexes, try again later.` Once a minute the store notes up to when all changes are in the index, and
-the replicas get that: a new primary begins there, however long the index took nothing. When slots move to another shard,
+have to leave their indexes, try again later.` An index that is closed, blocked for writes or away waits alone, with at most half of that queue, and is
+tried again every 5 seconds or sooner; the others go on. Once a minute the store notes up to when all changes are in the indexes (of each index by itself, while one of them takes nothing), and
+the replicas get that: a new primary begins there, however long an index took nothing. When slots move to another shard,
 that shard is told of the changes that still waited here.
 
 **A stream into an index.** A sink reads a stream with a consumer group and bulk-indexes its entries; an
@@ -272,7 +324,7 @@ entry is acknowledged once its document is in, so a crash between the two sends 
 An entry the index will never take goes to the stream `{<stream>}:failed:<sink>` (the last 10,000 or so) with `sink`,
 `id`, `error` and its fields, and the sink goes on (a name with a hash tag `{...}` gets no braces, and one with braces
 that are no tag gets a tag of the same slot before it). An entry of more than 100 MB, or about a sixth of the memory, is
-not tried: it goes there without its fields, which stay in the stream; while the index is busy, away, closed or blocked for writes the entries wait.
+not tried: it goes there without its fields, as does any with more than 64 KB of them; they stay in the stream; while the index is busy, away, closed or blocked for writes the entries wait.
 An entry with a single field `doc` holding a JSON object becomes that object; otherwise the fields are the
 document.
 
@@ -296,7 +348,7 @@ declaration does not wait for the hashes there are. `GET /_kv/_index`, `GET /_kv
 | `GET /_kv/{key}` | the value of a string key (404 when there is none) |
 | `PUT /_kv/{key}?ttl=10m` | sets it, with an optional time to live |
 | `DELETE /_kv/{key}` | |
-| `POST /_kv/_command` | any command as a JSON array, `["HGETALL","user:1"]`; the reply as JSON |
+| `POST /_kv/_command` | any command as a JSON array, `["HGETALL","user:1"]`; the reply as JSON. Bytes that are not UTF-8 become `U+FFFD`; where two names of a hash are the same after that, the reply is an array of `[name, value]` |
 | `POST /_queue/{name}` | appends the body to a list |
 | `POST /_queue/{name}/_pop` | takes the first element (204 when the queue is empty) |
 | `GET /_queue/{name}` | the length |

@@ -206,9 +206,25 @@ impl Write for Talk<'_> {
     }
 }
 
+/// Whether the other side has closed a connection on which nothing is awaited.
+fn has_closed(s: &TcpStream) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut b = 0u8;
+    // SAFETY: an open descriptor, and room for the one byte asked for.
+    let n = unsafe {
+        libc::recv(
+            s.as_raw_fd(),
+            (&raw mut b).cast(),
+            1,
+            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+        )
+    };
+    n == 0 || n < 0 && io::Error::last_os_error().kind() != io::ErrorKind::WouldBlock
+}
+
 /// A peer that vanished without a word is noticed by the system, within half a minute: when it answers no probe, and
 /// (on Linux) when it takes nothing of what was sent.
-fn keep_alive(s: &TcpStream) {
+pub(crate) fn keep_alive(s: &TcpStream) {
     use std::os::fd::AsRawFd;
     let set = |level: libc::c_int, name: libc::c_int, v: libc::c_int| {
         // SAFETY: an open descriptor, and a pointer to an int with its size.
@@ -244,6 +260,8 @@ pub struct Upstreams {
     v3: bool,
     /// How many connections were made.
     made: u64,
+    /// The next command is for the connection there is: the shard knows what was watched on it.
+    pub same: bool,
 }
 
 impl Upstreams {
@@ -251,6 +269,11 @@ impl Upstreams {
         if self.v3 != v3 {
             self.conns.clear();
             self.v3 = v3;
+        }
+        // (a shard that started again, or closed what was silent for long: nothing was sent yet, and another connection
+        // does as well)
+        if !std::mem::take(&mut self.same) && self.conns.get(addr).is_some_and(|u| has_closed(&u.s)) {
+            self.conns.remove(addr);
         }
         if !self.conns.contains_key(addr) {
             let sa = std::net::ToSocketAddrs::to_socket_addrs(addr)?

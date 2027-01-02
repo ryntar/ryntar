@@ -38,7 +38,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ryntar = Client::new(&url)?
         .before(only_allowed_countries)
         .before(cap_size)
-        .after(log_search);
+        .after(log_search)
+        .on_error(log_failure);
     let app = Router::new()
         .route("/cities/{country}", get(cities))
         .route("/population", get(population))
@@ -109,6 +110,12 @@ fn log_search(call: &Call<'_>, found: &Found) -> Result<(), Error> {
         found.bytes().len()
     );
     Ok(())
+}
+
+/// A search that failed is in the log too, with the user.
+fn log_failure(call: &Call<'_>, e: &Error) {
+    let who = call.get::<User>().map_or("-", |u| u.name.as_str());
+    eprintln!("search index={} user={who} error={e}", call.index);
 }
 
 /// A row of the list, as stored in `_source` and as sent to the browser.

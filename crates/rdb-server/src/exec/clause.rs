@@ -237,7 +237,7 @@ pub fn compile(ctx: &ShardCtx, q: &Q, st: &SegState, scored: bool) -> EsResult<B
         | Q::Terms { field, .. }
         | Q::Exists { field, .. }
         | Q::Prefix { field, .. }
-            if field == "_ignored" =>
+            if field == "_ignored" || field == crate::doccount::FIELD =>
         {
             return legacy()
         }
@@ -341,10 +341,7 @@ pub fn compile(ctx: &ShardCtx, q: &Q, st: &SegState, scored: bool) -> EsResult<B
             must_not,
             msm,
             boost,
-        } => match conj::compile_bool(ctx, st, must, filter, should, must_not, msm.as_ref(), *boost, need)? {
-            Some(c) => c,
-            None => return legacy(),
-        },
+        } => conj::compile_bool(ctx, st, must, filter, should, must_not, msm.as_ref(), *boost, need)?,
         // `match` over a keyword, numeric, date or boolean field is a `term` query of the text (`eval_match`)
         Q::Match {
             field,
@@ -505,6 +502,7 @@ fn keyword_multi_term(ctx: &ShardCtx, q: &Q, st: &SegState, need: bool) -> EsRes
             if meta.ty != rdb_format::ColType::Keyword {
                 return Ok(None);
             }
+            st.seg.reads(f.col, crate::usage::TERMS);
             let n = meta.kw.as_ref().map_or(0, |k| k.dict_count);
             // the values that start with the literal start of the pattern
             let p = matcher.literal_prefix().as_bytes();
@@ -599,14 +597,15 @@ fn terms_pred_cached(ctx: &ShardCtx, f: &FieldDef, values: &Arc<Vec<J>>) -> EsRe
         return Ok(done.clone());
     }
     let mut keys = None;
-    let pred = terms_pred(f, values)?.map(|p| match p {
-        Pred::In(c, mut vs) if vs.iter().all(|v| v.as_bytes().is_some()) => {
-            sort_dedup_by_bytes(&mut vs, |v| v.as_bytes().unwrap_or_default());
-            // the same values packed for the dictionary walks of the segments
-            keys = SortedKeys::from_sorted(vs.iter().filter_map(|v| v.as_bytes())).map(Arc::new);
-            Arc::new(Pred::In(c, vs))
+    let pred = terms_pred(f, values)?.map(|mut p| {
+        if let Pred::In(_, vs) = &mut p {
+            if vs.iter().all(|v| v.as_bytes().is_some()) {
+                sort_dedup_by_bytes(vs, |v| v.as_bytes().unwrap_or_default());
+                // the same values packed for the dictionary walks of the segments
+                keys = SortedKeys::from_sorted(vs.iter().filter_map(|v| v.as_bytes())).map(Arc::new);
+            }
         }
-        p => Arc::new(p),
+        Arc::new(p)
     });
     *slot = Some((pred.clone(), keys.clone()));
     Ok((pred, keys))

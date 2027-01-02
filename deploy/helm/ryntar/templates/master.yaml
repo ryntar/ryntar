@@ -36,6 +36,7 @@ spec:
         {{- end }}
     spec:
       {{- include "ryntar.serviceAccount" . | nindent 6 }}
+      {{- with include "ryntar.placement" (list . .Values.master) | trim }}{{ . | nindent 6 }}{{ end }}
       terminationGracePeriodSeconds: 30
       securityContext: {{ toYaml .Values.podSecurityContext | nindent 8 }}
       affinity:
@@ -50,12 +51,9 @@ spec:
           args: ["--http-addr", "0.0.0.0:9200", "--data-dir", "/data", "--roles", "master",
                  "--advertise", "$(POD_NAME).{{ .Release.Name }}-master.{{ .Release.Namespace }}.svc:9200", "--memory-limit", "60%", "--drain-timeout-s", "15"]
           env:
-{{ include "ryntar.env" . | indent 12 }}
+{{ include "ryntar.allEnv" . | indent 12 }}
           ports: [{name: http, containerPort: 9200}]
-          startupProbe:
-            httpGet: {path: /_health/live, port: http{{ include "ryntar.probeScheme" . }}}
-            periodSeconds: 2
-            failureThreshold: 60
+{{ include "ryntar.startupProbe" . | indent 10 }}
           livenessProbe:
             httpGet: {path: /_health/live, port: http{{ include "ryntar.probeScheme" . }}}
             periodSeconds: 10
@@ -74,7 +72,8 @@ spec:
 {{ include "ryntar.authVolume" . | indent 8 }}
   volumeClaimTemplates:
     - metadata: {name: data}
-      spec: {accessModes: [ReadWriteOnce], resources: {requests: {storage: {{ .Values.master.persistence.size }}}}}
+      spec:
+{{ include "ryntar.claim" .Values.master.persistence | indent 8 }}
 {{- if ge (int .Values.master.replicas) 3 }}
 ---
 apiVersion: policy/v1

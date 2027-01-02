@@ -1,0 +1,37 @@
+# Tests of the rules: `promtool test rules ryntar-rules-test.yaml` (scripts/check_deploy.sh).
+rule_files: [ryntar-rules.yaml]
+evaluation_interval: 1m
+tests:
+  - name: a kv replica that goes away is told of, kv without replicas is not
+    interval: 1m
+    input_series:
+      - {series: 'ryntar_kv_replicas{namespace="a",pod="a-0"}', values: "1x20 0x20"}
+      - {series: 'ryntar_kv_replicas{namespace="b",pod="b-0"}', values: "0x40"}
+      # (a failover: another node has the replicas)
+      - {series: 'ryntar_kv_replicas{namespace="c",pod="c-0"}', values: "1x21 stale"}
+      - {series: 'ryntar_kv_replicas{namespace="c",pod="c-1"}', values: "_x20 1x20"}
+    alert_rule_test:
+      - {eval_time: 15m, alertname: RyntarKvReplicaGone, exp_alerts: []}
+      - eval_time: 35m
+        alertname: RyntarKvReplicaGone
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: a}
+            exp_annotations:
+              summary: "ryntar [a]: 0 kv replicas are connected, fewer than before: a node that fails now may have the only copy of the last writes"
+  - name: a disk that fills is told of with and without Kubernetes, once
+    interval: 1m
+    input_series:
+      - {series: 'ryntar_disk_free_bytes{instance="one:9200"}', values: "10x20"}
+      - {series: 'ryntar_disk_size_bytes{instance="one:9200"}', values: "100x20"}
+      - {series: 'ryntar_disk_free_bytes{instance="two:9200"}', values: "50x20"}
+      - {series: 'ryntar_disk_size_bytes{instance="two:9200"}', values: "100x20"}
+      - {series: 'kubelet_volume_stats_available_bytes{namespace="old",persistentvolumeclaim="data-r-data-0"}', values: "10x20"}
+      - {series: 'kubelet_volume_stats_capacity_bytes{namespace="old",persistentvolumeclaim="data-r-data-0"}', values: "100x20"}
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: RyntarDiskLow
+        exp_alerts:
+          - exp_labels: {severity: warning, instance: "one:9200"}
+            exp_annotations: {summary: "ryntar one:9200: < 15% disk free"}
+          - exp_labels: {severity: warning, namespace: old, persistentvolumeclaim: data-r-data-0}
+            exp_annotations: {summary: "ryntar [old] data-r-data-0: < 15% disk free"}

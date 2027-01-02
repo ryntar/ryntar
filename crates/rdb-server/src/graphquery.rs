@@ -285,7 +285,8 @@ struct Builder<'a, 'b> {
     phrases: bool,
 }
 
-/// A query of `should` (or, with `and`, of `must`) clauses.
+/// A query of `should` (or, with `and`, of `must`) clauses. (A number of `should` clauses that have to match is also asked
+/// for where there are none: nothing is found then, as in Elasticsearch.)
 fn bool_of(parts: Vec<Q>, and: bool, msm: Option<J>) -> Q {
     let (must, should) = if and { (parts, vec![]) } else { (vec![], parts) };
     Q::Bool {
@@ -293,7 +294,7 @@ fn bool_of(parts: Vec<Q>, and: bool, msm: Option<J>) -> Q {
         filter: vec![],
         should,
         must_not: vec![],
-        msm: msm.filter(|_| !and),
+        msm,
         boost: 1.0,
     }
 }
@@ -552,8 +553,8 @@ impl ShardCtx<'_> {
             Q::BoolPrefix { query, boost, more, .. } if more.analyzer.is_none() => (query, &more.and, &more.msm, boost),
             _ => return Ok(None),
         };
-        // (Elasticsearch splits no text for a field with a normalizer)
-        let split = split && root.normalizer.is_none();
+        // (no text is split for the normalizer every index has)
+        let split = split && root.normalizer.as_deref() != Some("lowercase");
         if !split || !query.contains(crate::folding::is_space) {
             return Ok(None);
         }
@@ -623,6 +624,9 @@ impl ShardCtx<'_> {
     /// What a query on a `sparse_vector` field stands for, and a full-text query when its text gives a token graph; `None` when it does not, and the
     /// query is one of a plain row of words.
     pub(crate) fn graph_query(&self, q: &Q) -> EsResult<Option<Q>> {
+        if self.elsewhere(q) {
+            return Ok(Some(Q::MatchNone));
+        }
         if let Some(s) = crate::semantic::form(self, q)? {
             return Ok(Some(s));
         }

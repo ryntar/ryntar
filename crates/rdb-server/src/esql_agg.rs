@@ -109,8 +109,8 @@ struct Geo {
     /// `ST_CENTROID_AGG` over shapes: the dimension summed and the sum of the weights
     dim: Option<u8>,
     weight: f64,
-    /// `ST_EXTENT_AGG`: min x, max x, min y, max y
-    ext: Option<(f64, f64, f64, f64)>,
+    /// `ST_EXTENT_AGG`
+    ext: crate::geo::Extent,
 }
 
 /// Elasticsearch's `CompensatedSum`.
@@ -390,7 +390,8 @@ impl Agg {
             (AggKind::Centroid, Some(More::Geo(g))) if g.weight != 0.0 => V::P(g.y.0 / g.weight, g.x.0 / g.weight),
             (AggKind::Extent, Some(More::Geo(g))) => g
                 .ext
-                .map_or(V::Null, |(minx, maxx, miny, maxy)| boxed(minx, maxx, miny, maxy)),
+                .sides()
+                .map_or(V::Null, |(south, north, west, east)| boxed(west, east, south, north)),
             _ => V::Null,
         }
     }
@@ -414,7 +415,7 @@ impl Geo {
                 self.weight += 1.0;
             }
             V::Shape(s) => {
-                let Some((dim, wt, lat, lon)) = crate::geo::shape_centroid(&s.rings()) else {
+                let Some((dim, wt, lat, lon)) = crate::geo::shape_centroid(s.rings()) else {
                     return false;
                 };
                 if self.dim.is_none_or(|d| dim > d) {
@@ -432,16 +433,7 @@ impl Geo {
     }
 
     fn extent(&mut self, v: &V) -> bool {
-        let (miny, maxy, minx, maxx) = match v {
-            V::P(lat, lon) => (*lat, *lat, *lon, *lon),
-            V::Shape(s) => crate::geo::bbox(&s.rings()),
-            _ => return false,
-        };
-        self.ext = Some(match self.ext {
-            None => (minx, maxx, miny, maxy),
-            Some((a, b, c, d)) => (a.min(minx), b.max(maxx), c.min(miny), d.max(maxy)),
-        });
-        true
+        add_extent(&mut self.ext, v)
     }
 }
 

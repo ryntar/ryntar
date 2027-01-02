@@ -495,7 +495,8 @@ impl P<'_> {
             }
         }
         let t = std::str::from_utf8(&self.s[st..self.i]).unwrap_or("0");
-        if !float {
+        // (an integer has no zero below zero)
+        if !float && t != "-0" {
             if let Ok(i) = t.parse::<i64>() {
                 return Ok(J::Int(i));
             }

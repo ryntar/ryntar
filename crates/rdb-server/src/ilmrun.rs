@@ -4,8 +4,8 @@
 //! An index enters a phase once its age (since creation, `index.lifecycle.origination_date` or its rollover)
 //! reaches the phase's `min_age`, then runs the phase's actions in Elasticsearch's order. Actions that wait
 //! (rollover conditions, shard copies of `migrate`) are checked again every `indices.lifecycle.poll_interval`.
-//! Actions this server cannot run (`shrink`, `downsample`, `searchable_snapshot`, `wait_for_snapshot`) put
-//! the index in the `ERROR` step with the reason.
+//! Actions this server cannot run (`shrink`, `downsample`, `searchable_snapshot`) put the index in the
+//! `ERROR` step with the reason.
 //!
 //! The state of each index is kept as a cluster-wide document of the section `ilm_state`, by index name.
 
@@ -24,7 +24,8 @@ use crate::index::Index;
 pub(crate) const STATE: &str = "ilm_state";
 
 /// Definitions of phases that are too long to be in the state of every index that is in them, by their hash. An index
-/// keeps the one it entered the phase with, whatever becomes of the policy.
+/// keeps the one it entered the phase with, until a policy with the same actions in the phase takes its place
+/// ([`renew_phases`]).
 pub(crate) const DEFS: &str = "ilm_phases";
 
 /// The longest definition (as text) that is in the state of the index itself, where versions before 1.3.1 look for it.
@@ -61,6 +62,48 @@ fn enter_phase(srv: &Server, st: &mut Map<String, J>, policy: &str, stored: &J, 
     Ok(())
 }
 
+/// A new version of a policy is there: the indices that are in a phase which has the same actions as before go on with
+/// its new definition (as in Elasticsearch: with other actions an index ends the phase as it was when it entered).
+pub(crate) fn renew_phases(srv: &Server, policy: &str, stored: &J) -> EsResult<()> {
+    let states = srv.meta(STATE);
+    let names = |phase: &str, def: &J| actions_of(phase, def).into_iter().map(|a| a.0).collect::<Vec<_>>();
+    for phase in PHASES {
+        let Some(def) = stored["policy"]["phases"].get(phase) else {
+            continue;
+        };
+        let actions = names(phase, def);
+        let is_in = |st: &Map<String, J>| get_str(st, "policy") == policy && get_str(st, "phase") == phase;
+        let goes_on = |st: &Map<String, J>| is_in(st) && names(phase, &phase_def(srv, st)) == actions;
+        let of = states.iter().filter(|(_, s)| s.as_object().is_some_and(goes_on));
+        let of: Vec<&str> = of.map(|(n, _)| n.as_str()).collect();
+        if of.is_empty() {
+            continue;
+        }
+        let mut new = Map::new();
+        enter_phase(srv, &mut new, policy, stored, def)?;
+        for some in of.chunks(500) {
+            let done = srv.meta_change_all(STATE, some, |_, old| {
+                let gone = || EsError::new(404, "resource_not_found_exception", "the state of an index has gone");
+                let mut st = old.cloned().ok_or_else(gone)?;
+                // (it may have gone on since)
+                if let Some(s) = st.as_object_mut().filter(|s| is_in(s)) {
+                    for k in ["phase_execution", "phase_def", "phase_ref"] {
+                        s.remove(k);
+                    }
+                    s.extend(new.clone());
+                }
+                Ok(st)
+            });
+            match done {
+                // (an index was deleted: the others have the definition of before, which is no harm)
+                Err(e) if e.status == 404 => {}
+                r => r?,
+            }
+        }
+    }
+    Ok(())
+}
+
 fn def_id(text: &str) -> String {
     let hash = <sha1::Sha1 as sha1::Digest>::digest(text.as_bytes());
     hash.iter().map(|b| format!("{b:02x}")).collect()
@@ -73,6 +116,11 @@ fn def_id(text: &str) -> String {
 /// that one is what was asked for, and it stays.
 fn keep_state(srv: &Server, index: &str, seen: Option<&J>, st: Map<String, J>) -> EsResult<bool> {
     let of = st.get("phase_ref").and_then(J::as_str).map(String::from);
+    // (an index that waits is looked at again and again: what stays as it was is not written)
+    let same = seen.and_then(J::as_object) == Some(&st);
+    if same && of.as_ref().is_none_or(|id| srv.meta_doc(DEFS, id).is_some()) {
+        return Ok(srv.meta_doc(STATE, index).as_deref() == seen);
+    }
     if !srv.meta_replace(STATE, index, seen, Some(J::Object(st.clone())))? {
         return Ok(false);
     }
@@ -193,7 +241,7 @@ fn update(srv: &Server, i: &Arc<Index>, v: J) -> EsResult<()> {
     srv.update_settings_shared(i, &v)
 }
 
-fn created(i: &Index) -> u64 {
+pub(crate) fn created(i: &Index) -> u64 {
     i.settings.read().map(|s| s.creation.parse().unwrap_or(0)).unwrap_or(0)
 }
 
@@ -332,21 +380,30 @@ fn merges() -> rdb_common::sync::MutexGuard<'static, HashMap<String, Option<EsRe
 
 /// Merges `i` into `n` segments; `false`: that goes on.
 fn merge(srv: &Server, i: &Arc<Index>, n: usize) -> EsResult<bool> {
-    let work = {
+    apart(srv, i, "indices:admin/forcemerge", {
         let i = i.clone();
         move |srv: &Server| match srv.node.get() {
             // (the primaries are on the nodes: the cluster's force merge reaches them)
             Some(_) => srv
                 .dispatch(
                     "POST",
-                    &format!("/{}/_forcemerge", i.name),
+                    &format!("/{}/_forcemerge", crate::util::url_encode(&i.name)),
                     vec![("max_num_segments".into(), n.to_string())],
                     &J::Null,
                 )
                 .map(drop),
             None => i.force_merge(n),
         }
-    };
+    })
+}
+
+/// Runs work that takes long, one for an index at a time; `false`: it goes on.
+fn apart(
+    srv: &Server,
+    i: &Arc<Index>,
+    what: &'static str,
+    work: impl FnOnce(&Server) -> EsResult<()> + Send + 'static,
+) -> EsResult<bool> {
     // (who calls it without the loop waits)
     let Some(shared) = srv.shared().filter(|_| RUNNER.load(Ordering::Relaxed)) else {
         return work(srv).map(|()| true);
@@ -370,7 +427,7 @@ fn merge(srv: &Server, i: &Arc<Index>, n: usize) -> EsResult<bool> {
         merges().insert(uuid, Some(r));
         Ok(json!({}))
     };
-    let started = crate::tasks::spawn(srv, "indices:admin/forcemerge", format!("ILM: [{}]", i.name), run);
+    let started = crate::tasks::spawn(srv, what, format!("ILM: [{}]", i.name), run);
     if let Err(e) = started {
         merges().remove(&i.uuid);
         return Err(e);
@@ -386,6 +443,24 @@ enum Outcome {
     Deleted,
 }
 
+/// A moment as Java prints a `Date`.
+fn java_date(ms: i64) -> String {
+    const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let (days, s) = (ms.div_euclid(86_400_000), ms.div_euclid(1000).rem_euclid(86_400));
+    let (y, m, d) = crate::util_fmt::civil_from_days(days);
+    format!(
+        "{} {} {d:02} {:02}:{:02}:{:02} GMT {y}",
+        DAYS[days.rem_euclid(7) as usize],
+        MONTHS[(m - 1) as usize],
+        s / 3600,
+        s / 60 % 60,
+        s % 60
+    )
+}
+
 /// Runs an action on an index.
 fn run_action(
     srv: &Server,
@@ -395,13 +470,16 @@ fn run_action(
     p: &J,
     st: &mut Map<String, J>,
 ) -> EsResult<Outcome> {
+    // (also where it has been done: the index has the name of what would be made of it)
+    if action == "downsample" && downsampled(i, p)?.is_none() {
+        return Ok(Outcome::Done);
+    }
     if matches!(
         action,
         "readonly" | "forcemerge" | "shrink" | "downsample" | "searchable_snapshot"
     ) {
         // (its documents go on coming)
-        let writes = |ds: &J| crate::datastream::indices_of(ds).last() == Some(&i.name);
-        if let Some((name, _)) = crate::datastream::all(srv).into_iter().find(|(_, ds)| writes(ds)) {
+        if let Some((name, _, true)) = crate::datastream::stream_of(srv, &i.name) {
             let why = format!(
                 "index [{}] is the write index for data stream [{name}], pausing ILM execution until this index is no longer the write index for the data stream via manual or automated rollover",
                 i.name
@@ -484,24 +562,22 @@ fn run_action(
             }
         }
         "rollover" => rollover(srv, i, p, st),
+        "downsample" => downsample(srv, i, phase, p, st),
         "delete" => {
             // the write index of a data stream goes with the stream when it is its only one, else it stays until a
             // rollover
-            let stream = crate::datastream::all(srv)
-                .into_iter()
-                .find(|(_, ds)| crate::datastream::indices_of(ds).last() == Some(&i.name));
+            let stream = crate::datastream::stream_of(srv, &i.name).filter(|s| s.2);
             let gone = match stream {
-                Some((name, ds)) if crate::datastream::indices_of(&ds).len() == 1 => {
-                    crate::datastream::delete_with(srv, &name, i)
-                }
-                Some((name, _)) => {
+                Some((name, 1, _)) => crate::datastream::delete_with(srv, &name, i),
+                Some((name, ..)) => {
                     let why = format!(
                         "index [{}] is the write index for data stream [{name}]. stopping execution of lifecycle as a data stream's write index cannot be deleted. manually rolling over the index will resume the execution of the policy as the index will not be the data stream's write index anymore",
                         i.name
                     );
                     return Ok(Outcome::Wait("delete", Some(json!({ "message": why }))));
                 }
-                None => srv.delete_this_index(i),
+                // (and then its state)
+                None => crate::index::more_changes(1, || srv.delete_this_index(i)),
             };
             match gone {
                 Ok(()) => Ok(Outcome::Deleted),
@@ -512,8 +588,101 @@ fn run_action(
                 Err(e) => Err(e),
             }
         }
+        "wait_for_snapshot" => {
+            use crate::slmrun::Saved;
+            let policy = p["policy"].as_str().unwrap_or_default();
+            let since = st.get("action_time").and_then(J::as_i64).unwrap_or(i64::MAX);
+            let why = match crate::slmrun::has_saved(srv, policy, since, i)? {
+                Saved::Yes => return Ok(Outcome::Done),
+                Saved::NotYet => format!(
+                    "waiting for policy '{policy}' to be executed since {}",
+                    java_date(since)
+                ),
+                // (with the next snapshot it may be there)
+                Saved::Without(last) => {
+                    format!("the last successful snapshot [{last}] of policy '{policy}' does not hold this index")
+                }
+                Saved::NoPolicy => {
+                    let why = format!("the snapshot lifecycle policy [{policy}] does not exist");
+                    return Err(EsError::new(500, "illegal_state_exception", why));
+                }
+            };
+            Ok(Outcome::Wait(first_step(action), Some(json!({ "message": why }))))
+        }
         other => Err(EsError::unsupported(format!("the ILM action [{other}]"))),
     }
+}
+
+/// The name of the index that the action makes of this one; `None`: there is nothing to do.
+fn downsampled(i: &Index, p: &J) -> EsResult<Option<String>> {
+    let s = i.settings.read().map_err(|_| EsError::illegal("settings"))?;
+    let interval = p["fixed_interval"].as_str().unwrap_or_default();
+    let target = crate::downsample::target_name(&s, &i.name, interval);
+    Ok((crate::downsample::is_time_series(&s) && target != i.name).then_some(target))
+}
+
+/// A downsampled index takes the place of this one.
+fn downsample(srv: &Server, i: &Arc<Index>, phase: &str, p: &J, st: &Map<String, J>) -> EsResult<Outcome> {
+    use crate::downsample::{begin, end_time, finish, made_of, swap_aliases, swap_in_stream, Config, Method};
+    let Some(target) = downsampled(i, p)? else {
+        return Ok(Outcome::Done);
+    };
+    let end = i.settings.read().ok().and_then(|s| end_time(&s));
+    if let Some(end) = end.filter(|end| (now() as i64) < *end) {
+        let why = format!(
+            "The [index.time_series.end_time] setting for index [{}] is [{end}]. Waiting until the index's time series end time lapses before proceeding with action [downsample] as the index can still accept writes.",
+            i.name
+        );
+        return Ok(Outcome::Wait(
+            "check-ts-end-time-passed",
+            Some(json!({ "message": why })),
+        ));
+    }
+    let Some(made) = made_of(srv, i, &target)? else {
+        if !flag(i, "index.blocks.write") {
+            update(srv, i, json!({"index.blocks.write": true}))?;
+        }
+        let method = Method::of(p["sampling_method"].as_str().unwrap_or("aggregate"))?;
+        let cfg = Config::new(p["fixed_interval"].as_str().unwrap_or_default(), method)?;
+        let (name, to) = (i.name.clone(), target.clone());
+        let work = move |srv: &Server| finish(begin(srv, &name, &to, cfg)?);
+        return match apart(srv, i, "indices:admin/xpack/downsample", work)? {
+            // (the next look goes on with what was made)
+            true if srv.cat().indices.contains_key(&target) => downsample(srv, i, phase, p, st),
+            _ => Ok(Outcome::Wait("downsample", None)),
+        };
+    };
+    let force = p.get("force_merge_index").and_then(crate::sparse::boolean) == Some(true);
+    if force && !merge(srv, &made, 1)? {
+        return Ok(Outcome::Wait("forcemerge", None));
+    }
+    // the new index goes on behind this action, as old as the one it is made of
+    let policy = get_str(st, "policy").to_string();
+    let mut next = st.clone();
+    next.insert("uuid".into(), made.uuid.as_str().into());
+    next.insert("lifecycle_date".into(), lifecycle_date(i, st).into());
+    let def = phase_def(srv, st);
+    let mut actions = actions_of(phase, &def).into_iter().skip_while(|a| a.0 != "downsample");
+    match actions.nth(1) {
+        Some((a, _)) => set_step(&mut next, Some(a), first_step(a)),
+        None => set_step(&mut next, Some("complete"), "complete"),
+    }
+    let old = srv.meta_doc(STATE, &made.name);
+    if old.as_ref().is_none_or(|o| o["uuid"] != made.uuid.as_str()) {
+        keep_state(srv, &made.name, old.as_deref(), next)?;
+    }
+    if setting_str(&made, "index.lifecycle.name").as_deref() != Some(&policy) {
+        update(srv, &made, json!({ "index.lifecycle.name": policy }))?;
+    }
+    match crate::datastream::stream_of(srv, &i.name) {
+        Some((name, ..)) => swap_in_stream(srv, &name, i, &made)?,
+        // (it took the place in the stream already, and the source was to go)
+        None if crate::datastream::stream_of(srv, &made.name).is_some() => {
+            crate::index::more_changes(1, || srv.delete_this_index(i))?
+        }
+        None => swap_aliases(srv, i, &made)?,
+    }
+    Ok(Outcome::Deleted)
 }
 
 fn rollover(srv: &Server, i: &Arc<Index>, p: &J, st: &mut Map<String, J>) -> EsResult<Outcome> {
@@ -523,9 +692,7 @@ fn rollover(srv: &Server, i: &Arc<Index>, p: &J, st: &mut Map<String, J>) -> EsR
     }
     let conditions = crate::datastream::parse_conditions(&json!({ "conditions": conds }))?;
     // a backing index of a data stream rolls the stream over
-    let stream = crate::datastream::all(srv)
-        .into_iter()
-        .find(|(_, ds)| crate::datastream::indices_of(ds).contains(&i.name));
+    let stream = crate::datastream::stream_of(srv, &i.name);
     let (go, _) = crate::datastream::conditions_met(srv, Some(i), &conditions)?;
     // (`UpdateRolloverLifecycleDateStep`: the age counts from the rollover, whoever asked for it; from now when the
     // index was marked as complete by hand, or was rolled over by a version that kept no date)
@@ -541,14 +708,14 @@ fn rollover(srv: &Server, i: &Arc<Index>, p: &J, st: &mut Map<String, J>) -> EsR
         st.insert("lifecycle_date".into(), json!(at.unwrap_or_else(now)));
         Ok(Outcome::Done)
     };
-    if let Some((name, ds)) = stream {
-        if complete || crate::datastream::indices_of(&ds).last() != Some(&i.name) {
+    if let Some((name, _, writes)) = stream {
+        if complete || !writes {
             return finish(&name);
         }
-        if !go {
+        // (one that a client has done since is enough: the next look sees it)
+        if !go || !crate::datastream::rollover_from(srv, &name, &i.name)? {
             return Ok(Outcome::Wait("check-rollover-ready", None));
         }
-        crate::datastream::rollover(srv, &name, false, &[])?;
         finish(&name)
     } else {
         let alias = setting_str(i, "index.lifecycle.rollover_alias")
@@ -576,10 +743,9 @@ fn rollover(srv: &Server, i: &Arc<Index>, p: &J, st: &mut Map<String, J>) -> EsR
                 i.name
             )));
         }
-        if !go {
+        if !go || !crate::datastream::rollover_alias_from(srv, &alias, &i.name)? {
             return Ok(Outcome::Wait("check-rollover-ready", None));
         }
-        crate::datastream::rollover_alias(srv, &alias, None, &J::Null, false, &[])?;
         finish(&alias)
     }
 }
@@ -587,7 +753,7 @@ fn rollover(srv: &Server, i: &Arc<Index>, p: &J, st: &mut Map<String, J>) -> EsR
 /// The state document of an index, fresh when there is none or it belongs to an older index of the name or
 /// another policy.
 pub(crate) fn load(srv: &Server, i: &Index, policy: &str) -> Map<String, J> {
-    let st = srv.meta(STATE).get(&i.name).and_then(|s| s.as_object().cloned());
+    let st = srv.meta_doc(STATE, &i.name).and_then(|s| s.as_object().cloned());
     match st {
         Some(s)
             if s.get("uuid").and_then(|u| u.as_str()) == Some(&i.uuid)
@@ -691,7 +857,7 @@ fn advance_some(srv: &Server, i: &Arc<Index>) -> EsResult<bool> {
             .meta_replace(STATE, &i.name, seen, Some(J::Object(st)))
             .map(|_| false);
     }
-    let Some(stored) = srv.meta("ilm_policies").get(&policy).cloned() else {
+    let Some(stored) = srv.meta_doc("ilm_policies", &policy) else {
         st.insert("step".into(), json!("ERROR"));
         st.insert("missing_policy".into(), json!(true));
         st.insert(
@@ -898,7 +1064,8 @@ pub fn runner(srv: Arc<Server>, stop: Arc<AtomicBool>) {
         }
         // states of indices that are gone
         for n in states.keys().filter(|n| !names.contains(*n)) {
-            let _ = srv.meta_delete(STATE, n);
+            // (what there is no memory for now is for the next look)
+            let _ = crate::memgov::job(|| srv.meta_delete(STATE, n));
         }
         checked.retain(|n, _| names.contains(n));
         let uuids: HashSet<String> = srv.cat().indices.values().map(|i| i.uuid.clone()).collect();
@@ -915,7 +1082,7 @@ pub fn runner(srv: Arc<Server>, stop: Arc<AtomicBool>) {
                 // (an index may have entered the phase since)
                 let now = || srv.meta(STATE).values().any(|s| s["phase_ref"].as_str() == Some(d));
                 if old && !now() {
-                    let _ = srv.meta_delete(DEFS, d);
+                    let _ = crate::memgov::job(|| srv.meta_delete(DEFS, d));
                 }
             }
         }
@@ -1030,11 +1197,80 @@ pub fn remove(srv: &Server, target: &str) -> EsResult<J> {
     let indices = srv.cat().resolve(target, false)?;
     // (at once: after the first of many changes the request could not be refused any more)
     let own = ["name", "indexing_complete", "rollover_alias"].map(|k| (format!("index.lifecycle.{k}"), J::Null));
+    if srv.node.get().is_none() {
+        crate::memgov::reserve(srv.cat().change_size());
+    }
     srv.update_all_settings_shared(&indices, &own.into_iter().collect())?;
     for i in &indices {
         srv.meta_delete(STATE, &i.name)?;
     }
     Ok(json!({"has_failures": false, "failed_indexes": []}))
+}
+
+/// The steps of an action after its first one.
+fn other_steps(action: &str) -> &'static [&'static str] {
+    match action {
+        "rollover" => &["attempt-rollover"],
+        "migrate" => &["check-migration"],
+        _ => &[],
+    }
+}
+
+/// The two steps that `_ilm/move` is given, as the parser of Elasticsearch takes them.
+fn check_move(body: &J, raw: &[u8]) -> EsResult<()> {
+    use crate::error::{position, Spot};
+    let at = |path: &str, spot: Spot| match position(raw, path, spot) {
+        Some((l, c)) => format!("{l}:{c}"),
+        None => "1:1".into(),
+    };
+    for (of, parser) in [("current_step", "stepkey"), ("next_step", "step_specification")] {
+        let Some(step) = body.get(of) else {
+            return Err(EsError::illegal(format!("Required [{of}]")));
+        };
+        let token = crate::docapi::token_name;
+        let Some(fields) = step.as_object() else {
+            return Err(EsError::x_content(format!(
+                "[{}] [move_to_step_request] {of} doesn't support values of type: {}",
+                at(of, Spot::Value),
+                token(step)
+            )));
+        };
+        let failed = |place: String, cause: EsError, inner: bool| {
+            let why = format!("[{place}] [move_to_step_request] failed to parse field [{of}]");
+            let mut e = EsError::x_content(why);
+            e.extra.push(("caused_by".into(), J::Object(cause.cause())));
+            if inner {
+                e.inner = Some(Box::new(cause));
+            }
+            Err(e)
+        };
+        for (k, v) in fields {
+            let path = format!("{of}\0{k}");
+            let place = at(&path, Spot::Value);
+            if !matches!(k.as_str(), "phase" | "action" | "name") {
+                let why = format!("[{}] [{parser}] unknown field [{k}]", at(&path, Spot::Key));
+                return failed(place, EsError::x_content(why), true);
+            }
+            if !v.is_string() {
+                let why = format!("[{place}] [{parser}] {k} doesn't support values of type: {}", token(v));
+                return failed(place, EsError::x_content(why), true);
+            }
+        }
+        let needed: &[&str] = match of {
+            "current_step" => &["phase", "action", "name"],
+            _ => &["phase"],
+        };
+        if let Some(k) = needed.iter().find(|k| !fields.contains_key(**k)) {
+            return failed(at(of, Spot::End), EsError::illegal(format!("Required [{k}]")), false);
+        }
+        if fields.contains_key("name") && !fields.contains_key("action") {
+            let mut e = EsError::x_content(format!("Failed to build [{parser}] after last required field arrived"));
+            let why = EsError::illegal("phase; phase and action; or phase, action, and step must be provided, but a step name was specified without a corresponding action");
+            e.extra.push(("caused_by".into(), J::Object(why.cause())));
+            return failed(at(of, Spot::End), e, true);
+        }
+    }
+    Ok(())
 }
 
 /// The step an index is on is written by the leader: who read it from another node may be ahead of this one.
@@ -1045,7 +1281,8 @@ fn see_steps(srv: &Server) {
 }
 
 /// `POST _ilm/move/<index>`: from the current step to another one.
-pub fn move_to(srv: &Server, index: &str, body: &J) -> EsResult<J> {
+pub fn move_to(srv: &Server, index: &str, body: &J, raw: &[u8]) -> EsResult<J> {
+    check_move(body, raw)?;
     see_steps(srv);
     let i = srv
         .cat()
@@ -1083,11 +1320,22 @@ pub fn move_to(srv: &Server, index: &str, body: &J) -> EsResult<J> {
         .get(&policy)
         .cloned()
         .ok_or_else(|| EsError::illegal(format!("policy [{policy}] does not exist")))?;
-    let def = stored["policy"]["phases"].get(phase).cloned().ok_or_else(|| {
-        EsError::illegal(format!(
-            "step [{{\"phase\":\"{phase}\"}}] for index [{index}] with policy [{policy}] does not exist"
-        ))
-    })?;
+    let name = next.get("name").and_then(|v| v.as_str());
+    // (it is told as it was asked for)
+    let unknown = || {
+        let mut key = format!("{{\"phase\":{}", json!(phase));
+        for (k, v) in [("action", next.get("action")), ("name", next.get("name"))] {
+            if let Some(v) = v {
+                key.push_str(&format!(",\"{k}\":{v}"));
+            }
+        }
+        key.push('}');
+        EsError::illegal(match name {
+            Some(_) => format!("step [{key}] for index [{index}] with policy [{policy}] does not exist"),
+            None => format!("cannot move index [{index}] with policy [{policy}]: unable to determine concrete step key from target next step key: {key}"),
+        })
+    };
+    let def = stored["policy"]["phases"].get(phase).cloned().ok_or_else(unknown)?;
     let actions = actions_of(phase, &def);
     let action = next
         .get("action")
@@ -1096,9 +1344,11 @@ pub fn move_to(srv: &Server, index: &str, body: &J) -> EsResult<J> {
         .or_else(|| actions.first().map(|a| a.0.to_string()))
         .unwrap_or_else(|| "complete".into());
     if action != "complete" && !actions.iter().any(|(a, _)| *a == action.as_str()) {
-        return Err(EsError::illegal(format!(
-            "step [{{\"phase\":\"{phase}\",\"action\":\"{action}\"}}] for index [{index}] with policy [{policy}] does not exist"
-        )));
+        return Err(unknown());
+    }
+    // (an index would stay for ever in a step that nobody does)
+    if name.is_some_and(|n| n != first_step(&action) && !other_steps(&action).contains(&n)) {
+        return Err(unknown());
     }
     enter_phase(srv, &mut st, &policy, &stored, &def)?;
     st.insert("phase".into(), json!(phase));
@@ -1140,30 +1390,45 @@ pub fn users(srv: &Server, policy: &str) -> Vec<String> {
     list.into_iter().map(|(_, n)| n).collect()
 }
 
-/// Composable templates whose settings name a policy, and the data streams made from them.
-pub fn template_users(srv: &Server, policy: &str) -> (Vec<String>, Vec<String>) {
-    let templates: Vec<String> = srv
-        .templates()
-        .index
-        .iter()
-        .filter(|(n, _)| {
+/// What uses a policy: indices, composable templates whose settings name it, and the data streams made from them.
+#[derive(Clone, Default)]
+pub struct Users {
+    pub indices: Vec<String>,
+    pub templates: Vec<String>,
+    pub streams: Vec<String>,
+}
+
+/// The users of every policy, from one look at the indices, templates and streams.
+pub fn users_of_all(srv: &Server) -> HashMap<String, Users> {
+    let mut out: HashMap<String, Users> = HashMap::new();
+    let mut list: Vec<(u64, String, String)> = Vec::new();
+    for i in srv.cat().indices.values() {
+        if let Some(p) = setting_str(i, "index.lifecycle.name") {
+            list.push((created(i), i.name.clone(), p));
+        }
+    }
+    list.sort();
+    for (_, name, policy) in list {
+        out.entry(policy).or_default().indices.push(name);
+    }
+    let mut of_template: HashMap<String, String> = HashMap::new();
+    srv.with_templates(|t| {
+        for n in t.index.keys() {
+            crate::util::in_time();
             let mut flat = crate::btree::BTreeMap::new();
-            let own = J::Object(srv.with_templates(|t| t.settings_and_meta(n).0));
-            crate::mapping::flatten_settings("", &own, &mut flat);
-            flat.get("index.lifecycle.name").and_then(|v| v.as_str()) == Some(policy)
-        })
-        .map(|(n, _)| n.clone())
-        .collect();
-    let streams = crate::datastream::all(srv)
-        .into_iter()
-        .filter(|(_, ds)| {
-            ds["template"]
-                .as_str()
-                .is_some_and(|t| templates.iter().any(|x| x == t))
-        })
-        .map(|(n, _)| n)
-        .collect();
-    (templates, streams)
+            crate::mapping::flatten_settings("", &J::Object(t.settings_and_meta(n, &J::Null).0), &mut flat);
+            if let Some(p) = flat.get("index.lifecycle.name").and_then(|v| v.as_str()) {
+                out.entry(p.to_string()).or_default().templates.push(n.clone());
+                of_template.insert(n.clone(), p.to_string());
+            }
+        }
+    });
+    for (n, ds) in crate::datastream::all(srv) {
+        if let Some(p) = ds["template"].as_str().and_then(|t| of_template.get(t)) {
+            out.entry(p.clone()).or_default().streams.push(n);
+        }
+    }
+    out
 }
 
 #[cfg(test)]

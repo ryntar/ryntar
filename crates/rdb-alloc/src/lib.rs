@@ -13,12 +13,13 @@ pub fn on_failure(f: fn()) -> bool {
     {
         static F: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
         F.get_or_init(|| f);
+        use std::io::Write as _;
         std::alloc::set_alloc_error_hook(|layout| {
             if let Some(f) = F.get() {
                 f();
             }
-            // (what the hook of the standard library says)
-            eprintln!("memory allocation of {} bytes failed", layout.size());
+            // (what the hook of the standard library says, which does not panic either where nobody reads it)
+            let _ = writeln!(std::io::stderr(), "memory allocation of {} bytes failed", layout.size());
         });
         true
     }

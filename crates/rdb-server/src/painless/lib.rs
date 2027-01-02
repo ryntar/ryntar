@@ -19,7 +19,7 @@ fn simple(class: &str) -> &str {
 
 /// One that is allowed and is not here.
 #[cold]
-fn missing(m: &Member) -> EsError {
+pub fn missing(m: &Member) -> EsError {
     EsError::unsupported(format!("[{}.{}] in a script", class_of(m).replace('$', "."), m.name))
 }
 
@@ -49,7 +49,7 @@ pub fn hash(v: &V) -> EsResult<i32> {
     Ok(match v {
         V::List(l) if matches!(l.kind(), Kind::ArrayDeque | Kind::Heap) => v.identity() as i32,
         V::List(l) => list(&l.borrow())?,
-        V::Vals(d) if d.2 == Read::Doc => list(&d.list())?,
+        V::Vals(d) if d.2 == Read::Doc => list(&d.list()?)?,
         V::Map(m) | V::View(m, Part::Entries) => {
             let m = m.borrow();
             let mut h = 0i32;
@@ -119,7 +119,7 @@ fn found(run: &mut Run, v: &V, m: &Member, a: &[V], var: bool) -> EsResult<Optio
         V::Doc(d) => on_doc(d, name, a)?,
         V::Rng(r) => on_random(r, name, a)?,
         V::Fn(f) => on_fun(run, v, f, m, a)?,
-        V::Arr(l, ty) => coll::on_array(l, *ty, name)?,
+        V::Arr(..) => None,
         V::Char(c) => match (name, a) {
             ("charValue", []) => Some(v.clone()),
             ("compareTo", [V::Char(o)]) => Some(V::I32(*c as i32 - *o as i32)),
@@ -251,6 +251,17 @@ fn on_fun(run: &mut Run, v: &V, f: &Shared<Fun>, m: &Member, a: &[V]) -> EsResul
         super::made(64);
         Ok(Some(V::fun(f)))
     };
+    let then = |g: V| match &*f.borrow() {
+        // (two nulls are equal for what comes after it too)
+        Fun::Nulls(first, by) => Fun::Nulls(
+            *first,
+            Some(match by {
+                Some(by) => V::fun(Fun::Then(by.clone(), g)),
+                None => g,
+            }),
+        ),
+        _ => Fun::Then(v.clone(), g),
+    };
     // (what is made of functions calls them within each other)
     stack()?;
     if a.iter().any(|x| matches!(x, V::Null)) && matches!(m.name, "andThen" | "compose" | "and" | "or") {
@@ -261,21 +272,21 @@ fn on_fun(run: &mut Run, v: &V, f: &Shared<Fun>, m: &Member, a: &[V]) -> EsResul
             face @ Some(Class {
                 fun: Some("accept"), ..
             }) => some(Fun::Both(this(), g.clone(), face)),
-            _ => some(Fun::Chain(this(), g.clone())),
+            _ => some(Fun::Chain(this(), g.clone(), m.ret.class())),
         },
-        ("compose", [g]) => some(Fun::Chain(g.clone(), this())),
-        ("and", [g]) => some(Fun::And(this(), g.clone())),
-        ("or", [g]) => some(Fun::Or(this(), g.clone())),
-        ("negate", []) => some(Fun::Not(this())),
+        ("compose", [g]) => some(Fun::Chain(g.clone(), this(), m.ret.class())),
+        ("and", [g]) => some(Fun::And(this(), g.clone(), m.ret.class())),
+        ("or", [g]) => some(Fun::Or(this(), g.clone(), m.ret.class())),
+        ("negate", []) => some(Fun::Not(this(), m.ret.class())),
         ("reversed", []) => some(Fun::Reversed(this())),
-        ("thenComparing", [g]) => some(Fun::Then(this(), g.clone())),
+        ("thenComparing", [g]) => some(then(g.clone())),
         ("thenComparing", [key, by]) => {
             let by = V::fun(Fun::Keyed(key.clone(), Some(by.clone())));
-            some(Fun::Then(this(), by))
+            some(then(by))
         }
         ("thenComparingInt" | "thenComparingLong" | "thenComparingDouble", [key]) => {
             let by = V::fun(Fun::Keyed(key.clone(), None));
-            some(Fun::Then(this(), by))
+            some(then(by))
         }
         ("equals" | "hashCode" | "toString", _) => Ok(None),
         _ => run.call(v, a).map(Some),
@@ -325,7 +336,7 @@ pub fn fixed(run: &mut Run, m: &Member, a: &[V]) -> EsResult<V> {
         "java.util.function.BinaryOperator" => Some(V::fun(Fun::Best(name == "maxBy", a[0].clone()))),
         "org.elasticsearch.painless.api.Json" => json(name, a)?,
         "org.elasticsearch.painless.api.Debug" => return Err(explained(&a[0])),
-        "org.elasticsearch.ingest.common.Processors" => host::processor(name, a)?,
+        "org.elasticsearch.ingest.common.Processors" => host::processor(run, name, a)?,
         "org.elasticsearch.search.aggregations.pipeline.MovingFunctions" => host::moving(name, a)?,
         c if c.ends_with("ScriptUtils") => return sql_call(run, name, a),
         c if c.starts_with("java.util.stream.") => stream::fixed(class, name, a)?,
@@ -389,6 +400,7 @@ pub fn constant(m: &Member) -> EsResult<V> {
             _ => None,
         },
         ("java.lang.Character", n) => text::letter_constant(n, m.ret),
+        ("java.util.Collections", n) => coll::empty(n),
         ("java.time.Year", n) => Some(V::I32(if n == "MAX_VALUE" { 999_999_999 } else { -999_999_999 })),
         ("org.elasticsearch.script.field.vectors.DenseVector", _) => Some(V::obj(Obj::Vector(Vec::new(), 0))),
         (c, n) => Time::constant(simple(c), n).or_else(|| misc::constant(c, n)),
@@ -408,11 +420,7 @@ pub fn math(name: &str, a: &[V]) -> Option<V> {
         "floor" => x.floor(),
         "ceil" => x.ceil(),
         "sqrt" => x.sqrt(),
-        "pow" => match (x.abs() == 1.0 && y.is_infinite(), y.is_nan()) {
-            (true, _) => f64::NAN,
-            (_, true) => f64::NAN,
-            _ => x.powf(y),
-        },
+        "pow" => crate::script::java_pow(x, y),
         "log" => x.ln(),
         "log10" => x.log10(),
         "exp" => x.exp(),
@@ -646,21 +654,39 @@ fn system(name: &str, a: &[V]) -> EsResult<Option<V>> {
         "nanoTime" => V::Int(crate::util::now_ms() as i64 * 1_000_000),
         "arraycopy" => {
             let (V::Arr(from, t), V::Arr(to, u)) = (&a[0], &a[2]) else {
-                return Err(match (&a[0], &a[2]) {
-                    (V::Null, _) | (_, V::Null) => coll::null(),
-                    _ => thrown("array_store_exception", "arraycopy: source type is not an array"),
-                });
+                let (what, v) = match (&a[0], &a[2]) {
+                    (V::Null, _) | (_, V::Null) => return Err(coll::null()),
+                    (V::Arr(..), to) => ("destination", to),
+                    (from, _) => ("source", from),
+                };
+                let why = format!("arraycopy: {what} type {} is not an array", v.java_name());
+                return Err(thrown("array_store_exception", why));
             };
-            if t.prim() != u.prim() {
-                return Err(thrown("array_store_exception", "arraycopy: type mismatch"));
+            let named = |t: &types::Ty| t.item().prim().map_or("object array", |p| num::NAMES[p as usize]);
+            if t.item().prim() != u.item().prim() {
+                let why = format!(
+                    "arraycopy: type mismatch: can not copy {}[] into {}[]",
+                    named(t),
+                    named(u)
+                );
+                return Err(thrown("array_store_exception", why));
             }
             let int = |i: usize| num::int(&a[i]).unwrap_or(0);
             let (i, j, n) = (int(1), int(3), int(4));
             let (have, room) = (from.borrow().len() as i64, to.borrow().len() as i64);
-            if i < 0 || j < 0 || n < 0 || i + n > have || j + n > room {
+            let (from_end, to_end) = (format!("{}[{have}]", named(t)), format!("{}[{room}]", named(u)));
+            let why = match () {
+                _ if i < 0 => format!("source index {i} out of bounds for {from_end}"),
+                _ if j < 0 => format!("destination index {j} out of bounds for {to_end}"),
+                _ if n < 0 => format!("length {n} is negative"),
+                _ if i + n > have => format!("last source index {} out of bounds for {from_end}", i + n),
+                _ if j + n > room => format!("last destination index {} out of bounds for {to_end}", j + n),
+                _ => String::new(),
+            };
+            if !why.is_empty() {
                 return Err(thrown(
                     "array_index_out_of_bounds_exception",
-                    format!("arraycopy: last source index {} out of bounds for length {have}", i + n),
+                    format!("arraycopy: {why}"),
                 ));
             }
             copied(n as usize)?;
@@ -690,25 +716,14 @@ fn comparator(name: &str, a: &[V]) -> Option<V> {
 
 /// `j` with the levels set in. (Those may take many times what the values do.)
 fn pretty(j: &J) -> EsResult<String> {
-    struct Out(Vec<u8>);
-    impl std::io::Write for Out {
-        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-            if self.0.len() + b.len() > MAX_STRING_LEN || work_checked(b.len() / PIECE).is_err() {
-                return Err(std::io::ErrorKind::OutOfMemory.into());
-            }
-            self.0.extend_from_slice(b);
-            Ok(b.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut out = Out(Vec::new());
-    if serde_json::to_writer_pretty(&mut out, j).is_err() {
-        work_checked(0)?;
-        check_len(MAX_STRING_LEN + 1)?;
-    }
-    Ok(String::from_utf8(out.0).unwrap_or_default())
+    let text = j.to_string();
+    let n = crate::pretty::len(text.as_bytes());
+    work_checked(n / PIECE)?;
+    check_len(n)?;
+    let mut out = crate::pretty::pretty(text.as_bytes())?;
+    // (the end of the line)
+    out.pop();
+    Ok(String::from_utf8(out).unwrap_or_default())
 }
 
 fn json(name: &str, a: &[V]) -> EsResult<Option<V>> {
@@ -764,13 +779,13 @@ fn sql_call(run: &mut Run, name: &str, a: &[V]) -> EsResult<V> {
             }
             match call::doc_field(d, &f)? {
                 V::Vals(l) if l.len() == 0 => Ok(V::Null),
-                V::Vals(l) => Ok(l.at(0)),
+                V::Vals(l) => l.at(0),
                 v => Ok(v),
             }
         }
         ("multiValueDocValues", [V::Doc(d), f, test]) => {
             if let V::Vals(l) = call::doc_field(d, &f.text()?)? {
-                for v in l.list() {
+                for v in l.list()? {
                     if run.test(test, &[v])? {
                         return Ok(V::Bool(true));
                     }
@@ -876,7 +891,7 @@ pub fn kept(run: &mut Run, v: &V, name: &str, a: &[V]) -> EsResult<Option<V>> {
             return coll::method(run, &l, "get", &[num::to(Prim::Int, i)], false);
         }
         (V::Vals(d), "get", [i, or]) => match num::int(i).and_then(|i| usize::try_from(i).ok()) {
-            Some(i) if i < d.len() => d.at(i),
+            Some(i) if i < d.len() => d.at(i)?,
             _ => or.clone(),
         },
         (V::Str(s), "strip", []) => V::str(s.trim_matches(text::java_space)),
@@ -899,9 +914,7 @@ pub fn kept(run: &mut Run, v: &V, name: &str, a: &[V]) -> EsResult<Option<V>> {
 pub fn kept_get(v: &V, name: &str) -> EsResult<Option<V>> {
     Ok(match (v, name) {
         (V::Str(s), "length") => Some(V::I32(text::len(s) as i32)),
-        (V::List(_) | V::Set(_) | V::View(..) | V::Vals(_), "length" | "size") => {
-            Some(V::I32(v.items()?.map_or(0, |l| l.len()) as i32))
-        }
+        (V::List(_) | V::Set(_) | V::View(..) | V::Vals(_), "length" | "size") => Some(V::I32(v.count() as i32)),
         (V::List(l), "value") => Some(l.borrow().first().cloned().unwrap_or(V::Null)),
         _ => None,
     })

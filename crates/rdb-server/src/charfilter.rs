@@ -42,14 +42,6 @@ impl CharFilter {
         }
     }
 
-    /// What it counts for a unit of the text at worst: the longest rule may go on from each.
-    pub fn steps(&self) -> usize {
-        match self {
-            CharFilter::Mapping(m) => 8 * m.rules.keys().map(Vec::len).max().unwrap_or(0),
-            CharFilter::IterationMark { .. } => 0,
-        }
-    }
-
     pub fn apply(&self, text: &str) -> Filtered {
         match self {
             CharFilter::Mapping(m) => m.apply(text),
@@ -84,10 +76,8 @@ pub fn apply_all(filters: &[CharFilter], text: &str) -> Filtered {
 #[derive(Debug, Default)]
 pub struct Mapping {
     rules: HashMap<Vec<u16>, Vec<u16>>,
-    /// the rules as a tree: from a node (0 is the root) by a unit to the next one
-    next: HashMap<(u32, u16), u32>,
-    /// by node: whether a rule ends there
-    ends: Vec<bool>,
+    /// what the rules replace
+    left: crate::endmatch::Matcher,
 }
 
 impl Mapping {
@@ -104,8 +94,7 @@ impl Mapping {
             let (left, right) = crate::tokengraph::split_rule(rule)
                 .ok_or_else(|| (RUNTIME, format!("Invalid Mapping Rule : [{rule}]")))?;
             let [left, right] = [left, right].map(|x| x.trim_matches(|c: char| c <= ' '));
-            // (the rule, a node of the tree for each unit of it)
-            crate::analysis::charge(160 + 4 * rule.len() + 40 * left.len());
+            crate::analysis::charge(160 + 4 * rule.len() + crate::endmatch::UNIT * left.len());
             let left = crate::tokengraph::unescape_units(left).map_err(|e| (RUNTIME, e))?;
             let right = crate::tokengraph::unescape_units(right).map_err(|e| (RUNTIME, e))?;
             if left.is_empty() {
@@ -117,20 +106,9 @@ impl Mapping {
                     format!("match \"{}\" was already added", String::from_utf16_lossy(&left)),
                 ));
             }
-            if map.ends.is_empty() {
-                map.ends.push(false);
-            }
-            let mut at = 0;
-            for u in &left {
-                let new = map.ends.len() as u32;
-                at = *map.next.entry((at, *u)).or_insert(new);
-                if at == new {
-                    map.ends.push(false);
-                }
-            }
-            map.ends[at as usize] = true;
             map.rules.insert(left, right);
         }
+        map.left = crate::endmatch::Matcher::of(map.rules.keys().map(Vec::as_slice));
         Ok(map)
     }
 
@@ -145,23 +123,12 @@ impl Mapping {
             Some(last) if last.0 == at => last.1 = shift,
             _ => shifts.push((at, shift)),
         };
+        let longest = self.left.at_each(&units);
         let mut shift = 0i64;
         let mut i = 0;
         while i < units.len() {
-            // the longest rule from here
-            let (mut at, mut longest) = (0, 0);
-            for (k, u) in units[i..].iter().enumerate() {
-                crate::analysis::work(8);
-                let Some(n) = self.next.get(&(at, *u)) else { break };
-                at = *n;
-                if self.ends[at as usize] {
-                    longest = k + 1;
-                }
-            }
-            let found = (longest > 0)
-                .then(|| self.rules.get(&units[i..i + longest]).map(|r| (longest, r)))
-                .flatten();
-            let Some((n, replacement)) = found else {
+            let n = longest[i] as usize;
+            let Some(replacement) = self.rules.get(&units[i..i + n]).filter(|_| n > 0) else {
                 out.push(units[i]);
                 i += 1;
                 continue;

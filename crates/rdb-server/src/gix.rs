@@ -273,8 +273,8 @@ pub(crate) fn max_angle(lat: f64, lon: f64, s: f64, n: f64, w: f64, e: f64) -> f
     to_center + ((n - s) / 2.0).to_radians() + ml.to_radians().cos().abs() * ((e - w) / 2.0).to_radians()
 }
 
-/// The points whose `geo::haversine_m` distance to a center is at most `meters` and whose latitude is within
-/// `band` of the center's: the legacy `geo_distance` (arc) and `geo_shape` circle predicates.
+/// The points in a circle (`geo::in_circle`), whose latitude is within `band` of the center's. Its rounding is less than
+/// the meter on both sides of the edge within which a point is uncertain.
 pub struct CircleRegion {
     lat: f64,
     lon: f64,
@@ -689,7 +689,25 @@ pub fn search(vx: &ValueIndex, r: &dyn Region) -> Found {
                 }
                 f.range_entries += n;
             }
-            Rel::Crosses if n <= SCAN || level >= 64 => vx.for_each(lo, hi, |k, row| {
+            // (one point, which any number of rows may have)
+            Rel::Crosses if level >= 64 => {
+                let (la, lon) = point(lo);
+                match r.test(la, lon) {
+                    Hit::In => {
+                        match f.ranges.last_mut() {
+                            Some(last) if last.1.checked_add(1) == Some(lo) => last.1 = hi,
+                            _ => f.ranges.push((lo, hi)),
+                        }
+                        f.range_entries += n;
+                    }
+                    Hit::Out => {}
+                    Hit::Maybe => vx.for_each(lo, hi, |_, row| {
+                        crate::util::paced(1);
+                        f.maybe.push(row);
+                    }),
+                }
+            }
+            Rel::Crosses if n <= SCAN => vx.for_each(lo, hi, |k, row| {
                 let (la, lo) = point(k);
                 match r.test(la, lo) {
                     Hit::In => {
@@ -736,6 +754,7 @@ pub fn path_of(seg: &Seg, col: u32) -> String {
 /// The geo index of the `geo_point` field whose latitude column is `col` (opened once, then cached in the
 /// segment). `None`: no row of the segment has a point, or the segment was written before geo indexes.
 pub fn open(seg: &Seg, col: u32) -> EsResult<Option<Arc<ValueIndex>>> {
+    seg.reads(col, crate::usage::POINTS);
     let ck = col | CACHE_FLAG;
     if let Some(v) = seg.vix_cache.lock().unwrap_or_else(|e| e.into_inner()).get(&ck) {
         return Ok(v.clone());
@@ -1017,9 +1036,9 @@ mod tests {
             (0.0, 0.0, 19_000_000.0),
             (45.0, 45.0, 1.0),
         ] {
-            let band = m / 111_194.9 + 1e-9;
+            let band = geo::circle_band(m);
             let r = CircleRegion::new(lat, lon, m, band);
-            let exact = |y: f64, x: f64| (y - lat).abs() <= band && geo::haversine_m(lat, lon, y, x) <= m;
+            let exact = |y: f64, x: f64| geo::in_circle(lat, lon, m, y, x);
             let spread = (m / 111_194.9 * 3.0).clamp(1e-3, 360.0);
             check_region(&r, &exact, &mut g, (lat, lon, spread));
         }
@@ -1110,6 +1129,44 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// Any number of rows at one point are one question to the region, and none of them is lost.
+    #[test]
+    fn many_rows_at_one_point_are_asked_once() {
+        struct Point(Hit, std::sync::atomic::AtomicUsize);
+        impl Region for Point {
+            fn relate(&self, c: &Cell) -> Rel {
+                let holds = c.lat0 <= 5 && 5 <= c.lat1 && c.lon0 <= 7 && 7 <= c.lon1;
+                if holds {
+                    Rel::Crosses
+                } else {
+                    Rel::Disjoint
+                }
+            }
+            fn test(&self, _: i32, _: i32) -> Hit {
+                self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.0
+            }
+        }
+        let st: Arc<dyn rdb_format::storage::Storage> = Arc::new(rdb_format::storage::MemStorage::new());
+        let mut w = VxWriter::new(&st, "x", VxKind::I64).unwrap();
+        for row in 0..1000 {
+            w.push(key(5, 7), row).unwrap();
+        }
+        w.finish().unwrap();
+        let vx = ValueIndex::open(&st, "x").unwrap();
+        for hit in [Hit::In, Hit::Maybe, Hit::Out] {
+            let r = Point(hit, Default::default());
+            let f = search(&vx, &r);
+            let (sure, maybe) = match hit {
+                Hit::In => (1000, 0),
+                Hit::Maybe => (0, 1000),
+                Hit::Out => (0, 0),
+            };
+            assert_eq!((f.range_entries, f.maybe.len()), (sure, maybe));
+            assert_eq!(r.1.into_inner(), 1);
         }
     }
 }

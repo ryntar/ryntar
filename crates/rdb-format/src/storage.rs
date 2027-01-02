@@ -60,6 +60,10 @@ pub trait Storage: Send + Sync + 'static {
             "{path}: this storage has no files to append to"
         )))
     }
+    /// What a file holds, written by whom it may be, outlives a loss of power after this (if the storage is durable).
+    fn sync(&self, _path: &str) -> Result<()> {
+        Ok(())
+    }
     /// Open an immutable file for repeated reads. `None` — the storage provides no separate handle,
     /// the reader will call `read_at(path, ..)`.
     fn open_read(&self, _path: &str) -> Result<Option<Arc<dyn ReadAt>>> {
@@ -244,6 +248,8 @@ pub struct LocalFs {
 #[derive(Default)]
 struct MapCache {
     live: HashMap<String, Weak<Mapping>>,
+    /// Counts the changes of files: what was opened before one is not kept after it.
+    forgotten: u64,
     /// Size at which dead entries are pruned next.
     prune_at: usize,
 }
@@ -258,7 +264,8 @@ impl LocalFs {
     /// `mmap` — read through a file mapping; `durable` — fsync when finishing a write and on rename.
     pub fn with_options(root: impl Into<PathBuf>, mmap: bool, durable: bool) -> Result<Self> {
         let root = root.into();
-        io_ctx!(std::fs::create_dir_all(&root), "create data dir {}", root.display())?;
+        rdb_common::dirs::make(&root, durable, Some(0o700))
+            .map_err(|e| Error::io(format!("create data dir {}", root.display()), e))?;
         Ok(LocalFs {
             root,
             mmap,
@@ -294,27 +301,24 @@ impl LocalFs {
     fn make_dir_of(&self, file: &Path) -> Result<()> {
         let dir = file.parent().unwrap_or(&self.root);
         let _one = self.dirs.lock().unwrap_or_else(|p| p.into_inner());
-        let new: Vec<&Path> = dir.ancestors().take_while(|d| !d.exists()).collect();
-        if new.is_empty() {
-            return Ok(());
-        }
-        io_ctx!(std::fs::create_dir_all(dir), "mkdir {}", dir.display())?;
-        if self.durable {
-            let synced = new.iter().filter_map(|d| d.parent()).try_for_each(sync_dir);
-            if synced.is_err() {
-                // (the next one has to find them missing, or it would not sync them)
-                for d in &new {
-                    let _ = std::fs::remove_dir(d);
-                }
-            }
-            synced?;
-        }
-        Ok(())
+        io_ctx!(
+            rdb_common::dirs::make(dir, self.durable, None),
+            "mkdir {}",
+            dir.display()
+        )
     }
     fn forget(&self, path: &str) {
         if let Ok(mut m) = self.maps.lock() {
             m.live.remove(path);
+            m.forgotten += 1;
         }
+    }
+    /// Forgets the mappings of `paths` before they change, and after it those of who opened a file in between.
+    fn changing<R>(&self, paths: &[&str], change: impl FnOnce() -> R) -> R {
+        paths.iter().for_each(|p| self.forget(p));
+        let r = change();
+        paths.iter().for_each(|p| self.forget(p));
+        r
     }
 
     /// `Storage::map` with an access pattern hint. The hint is applied when the mapping is created; a mapping
@@ -329,9 +333,13 @@ impl LocalFs {
                 .lock()
                 .map_err(|_| Error::Unavailable("map cache lock poisoned".into()))
         };
-        if let Some(m) = lock()?.live.get(path).and_then(Weak::upgrade) {
-            return Ok(m);
-        }
+        let forgotten = {
+            let c = lock()?;
+            if let Some(m) = c.live.get(path).and_then(Weak::upgrade) {
+                return Ok(m);
+            }
+            c.forgotten
+        };
         // created outside the lock: mmap of a large file is slow
         let full = self.full(path)?;
         let file = self.open_file(path)?;
@@ -342,6 +350,9 @@ impl LocalFs {
         let mut c = lock()?;
         if let Some(other) = c.live.get(path).and_then(Weak::upgrade) {
             return Ok(other); // a concurrent caller won; ours is unmapped on drop
+        }
+        if c.forgotten != forgotten {
+            return Ok(m); // (of a file that may have been replaced since: for this caller alone)
         }
         c.live.insert(path.to_string(), Arc::downgrade(&m));
         if c.live.len() >= c.prune_at {
@@ -415,11 +426,7 @@ impl Append for LocalAppend {
 
 /// Makes the entries of a directory durable, where the filesystem can.
 fn sync_dir(p: &Path) -> Result<()> {
-    match File::open(p).and_then(|d| d.sync_all()) {
-        // (a filesystem that cannot sync a directory: the entries are as durable as it makes them)
-        Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL) | Some(libc::ENOTSUP)) => Ok(()),
-        r => io_ctx!(r, "fsync dir {}", p.display()),
-    }
+    io_ctx!(rdb_common::dirs::sync(p), "fsync dir {}", p.display())
 }
 
 struct LocalFile {
@@ -465,6 +472,14 @@ impl ReadAt for LocalFile {
 }
 
 impl Storage for LocalFs {
+    fn sync(&self, path: &str) -> Result<()> {
+        if !self.durable {
+            return Ok(());
+        }
+        let full = self.full(path)?;
+        let file = io_ctx!(File::open(&full), "open {}", full.display())?;
+        io_ctx!(file.sync_all(), "fsync {}", full.display())
+    }
     fn append(&self, path: &str) -> Result<Box<dyn Append>> {
         let full = self.full(path)?;
         self.make_dir_of(&full)?;
@@ -541,30 +556,21 @@ impl Storage for LocalFs {
         self.create_with(path, self.durable, 4 << 10)
     }
     fn rename(&self, from: &str, to: &str) -> Result<()> {
-        let (f, t) = (self.full(from)?, self.full(to)?);
-        self.make_dir_of(&t)?;
-        self.forget(from);
-        self.forget(to);
-        io_ctx!(std::fs::rename(&f, &t), "rename {} -> {}", f.display(), t.display())?;
-        if self.durable {
-            if let Some(p) = t.parent() {
-                sync_dir(p)?;
-            }
+        self.rename_unsynced(from, to)?;
+        if let Some(p) = self.full(to)?.parent().filter(|_| self.durable) {
+            sync_dir(p)?;
         }
         Ok(())
     }
     fn rename_unsynced(&self, from: &str, to: &str) -> Result<()> {
         let (f, t) = (self.full(from)?, self.full(to)?);
         self.make_dir_of(&t)?;
-        self.forget(from);
-        self.forget(to);
-        io_ctx!(std::fs::rename(&f, &t), "rename {} -> {}", f.display(), t.display())?;
-        Ok(())
+        let done = self.changing(&[from, to], || std::fs::rename(&f, &t));
+        io_ctx!(done, "rename {} -> {}", f.display(), t.display())
     }
     fn delete(&self, path: &str) -> Result<()> {
-        self.forget(path);
         let full = self.full(path)?;
-        match std::fs::remove_file(&full) {
+        match self.changing(&[path], || std::fs::remove_file(&full)) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(Error::io(format!("delete {}", full.display()), e)),
@@ -600,12 +606,19 @@ impl Storage for LocalFs {
             full.display()
         )?;
         // SAFETY: flock is called with a valid open descriptor and does not touch process memory.
-        let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if rc != 0 {
-            return Err(Error::Unavailable(format!(
-                "{} is locked by another writer (process or table handle)",
-                full.display()
-            )));
+        while unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            let e = std::io::Error::last_os_error();
+            match e.kind() {
+                std::io::ErrorKind::Interrupted => {}
+                std::io::ErrorKind::WouldBlock => {
+                    return Err(Error::Unavailable(format!(
+                        "{} is locked by another writer (process or table handle)",
+                        full.display()
+                    )))
+                }
+                // (a filesystem without locks is not one that somebody else uses)
+                _ => return Err(Error::io(format!("lock {}", full.display()), e)),
+            }
         }
         Ok(Box::new(f)) // the lock is released when the file is closed
     }
@@ -812,11 +825,11 @@ impl FaultyStorage {
     pub fn fail_reads_after(&self, n: i64) {
         self.reads_left.store(n, Ordering::SeqCst);
     }
-    /// Corrupt every `n`-th read (0 — turn off).
     /// Reads counted so far while corruption injection is on (lets a test measure reads per operation).
     pub fn reads_counted(&self) -> i64 {
         self.read_counter.load(Ordering::Relaxed)
     }
+    /// Corrupt every `n`-th read (0 — turn off).
     pub fn corrupt_every(&self, n: i64) {
         self.corrupt_every.store(n, Ordering::SeqCst);
     }
@@ -850,6 +863,8 @@ struct FaultyAppend {
     inner: Box<dyn Append>,
     budget: Arc<AtomicI64>,
     crashed: Arc<AtomicBool>,
+    /// A full disk refuses what has no room, and goes on.
+    full: bool,
 }
 impl Append for FaultyAppend {
     fn write_all(&mut self, buf: &[u8]) -> Result<()> {
@@ -860,7 +875,13 @@ impl Append for FaultyAppend {
         let n = buf.len() as i64;
         let left = self.budget.fetch_sub(n, Ordering::SeqCst);
         if left < n {
-            self.inner.write_all(&buf[..left.max(0) as usize])?;
+            let fits = left.max(0);
+            match self.full {
+                // (what was written of it has its room)
+                true => drop(self.budget.fetch_add(n - fits, Ordering::SeqCst)),
+                false => self.crashed.store(true, Ordering::SeqCst),
+            }
+            self.inner.write_all(&buf[..fits as usize])?;
             return Err(refused());
         }
         self.inner.write_all(buf)
@@ -948,6 +969,9 @@ impl StorageWrite for FullWriter {
 }
 
 impl Storage for FaultyStorage {
+    fn sync(&self, path: &str) -> Result<()> {
+        self.inner.sync(path)
+    }
     fn append(&self, path: &str) -> Result<Box<dyn Append>> {
         if !self.disk_full.load(Ordering::SeqCst) {
             self.check(1)?;
@@ -956,6 +980,7 @@ impl Storage for FaultyStorage {
             inner: self.inner.append(path)?,
             budget: self.budget.clone(),
             crashed: self.crashed.clone(),
+            full: self.disk_full.load(Ordering::SeqCst),
         }))
     }
     fn read_at(&self, path: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
@@ -963,15 +988,14 @@ impl Storage for FaultyStorage {
         if delay > 0 {
             std::thread::sleep(std::time::Duration::from_micros(delay as u64));
         }
-        let left = self.reads_left.load(Ordering::SeqCst);
-        if left == 0 {
+        // (many read at a time: the last one that is left is for one of them)
+        let one_less = |n: i64| (n > 0).then_some(n - 1);
+        let left = self.reads_left.try_update(Ordering::SeqCst, Ordering::SeqCst, one_less);
+        if left == Err(0) {
             return Err(Error::io(
                 format!("read {path}"),
                 std::io::Error::other("injected read error (EIO)"),
             ));
-        }
-        if left > 0 {
-            self.reads_left.fetch_sub(1, Ordering::SeqCst);
         }
         let mut b = self.inner.read_at(path, offset, len)?;
         let every = self.corrupt_every.load(Ordering::Relaxed);

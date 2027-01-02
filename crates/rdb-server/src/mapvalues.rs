@@ -53,6 +53,9 @@ fn one_of(name: &str, v: &J, known: &[&str]) -> EsResult<()> {
 
 /// `name`: of the field. The error is the cause of the one that is answered.
 pub(crate) fn check(name: &str, path: &str, ty: &str, o: &Map<String, J>) -> EsResult<()> {
+    if ty == crate::aggmetric::TYPE {
+        crate::aggmetric::check(name, path, o)?;
+    }
     for (k, v) in o {
         let k = k.as_str();
         // (those of vectors are objects, and are looked at with them)
@@ -71,6 +74,7 @@ pub(crate) fn check(name: &str, path: &str, ty: &str, o: &Map<String, J>) -> EsR
             ],
             ("geo_point", "time_series_metric") => &["position"],
             ("histogram", "time_series_metric") => &["histogram"],
+            (crate::aggmetric::TYPE, "time_series_metric") => &["gauge"],
             (_, "time_series_metric") => &["gauge", "counter"],
             _ => &[],
         };
@@ -80,7 +84,7 @@ pub(crate) fn check(name: &str, path: &str, ty: &str, o: &Map<String, J>) -> EsR
             let shaped = matches!(
                 k,
                 "meta" | "position_increment_gap" | "orientation" | "scaling_factor" | "format" | "max_shingle_size"
-            ) || k == "value" && ty == "constant_keyword";
+            ) || matches!((ty, k), ("constant_keyword", "value") | ("join", "relations"));
             if flag || whole_number.is_some() || shaped || !words.is_empty() && k != "time_series_metric" {
                 return Err(EsError::mapper_parsing(format!(
                     "[{k}] on mapper [{name}] of type [{ty}] must not have a [null] value"
@@ -99,6 +103,11 @@ pub(crate) fn check(name: &str, path: &str, ty: &str, o: &Map<String, J>) -> EsR
             }
         }
         match k {
+            "relations" if ty == "join" && !v.is_object() => {
+                let class = crate::ingest::type_name(v);
+                let why = format!("relations should be a map but was of type: class {class}");
+                return Err(EsError::new(400, "parse_exception", why));
+            }
             "max_shingle_size" => {
                 let n = whole(v)?;
                 if !(2..=4).contains(&n) {
@@ -264,13 +273,30 @@ fn null_value(ty: &str, v: &J, o: &Map<String, J>) -> EsResult<()> {
         "boolean" => crate::mapcheck::flag_value(v).map(|_| ()),
         "long" | "integer" | "short" | "byte" | "token_count" => {
             let n = text.parse::<f64>().map_err(|_| no_number(&text))?;
-            match n.fract() == 0.0 {
-                true => Ok(()),
-                false => Err(EsError::illegal(format!("Value [{text}] has a decimal part"))),
+            if n.fract() != 0.0 && n.is_finite() {
+                return Err(EsError::illegal(format!("Value [{text}] has a decimal part")));
+            }
+            let (bits, a) = match ty {
+                "byte" => (8, "a byte"),
+                "short" => (16, "a short"),
+                "long" => (64, "a long"),
+                _ => (32, "an integer"),
+            };
+            let most = 1i128 << (bits - 1);
+            match crate::util_fmt::whole_part(&text) {
+                Some(n) if (-most..most).contains(&n) => Ok(()),
+                _ => Err(EsError::illegal(format!("Value [{text}] is out of range for {a}"))),
             }
         }
         "double" | "float" | "half_float" | "scaled_float" | "rank_feature" => {
             let n = text.parse::<f64>().map_err(|_| no_number(&text))?;
+            let n = if ty == "float" { f64::from(n as f32) } else { n };
+            if !n.is_finite() {
+                let shown = crate::util_fmt::java_double_string(n);
+                return Err(EsError::illegal(format!(
+                    "[{ty}] supports only finite values, but got [{shown}]"
+                )));
+            }
             if ty == "rank_feature" && (n as f32) < f32::MIN_POSITIVE {
                 return Err(EsError::illegal(format!(
                     "[null_value] must be a positive normal float for field of type [rank_feature], got {n:?} which is less than the minimum positive normal float: 1.1754944E-38"
@@ -278,7 +304,8 @@ fn null_value(ty: &str, v: &J, o: &Map<String, J>) -> EsResult<()> {
             }
             Ok(())
         }
-        "date" => {
+        "unsigned_long" => crate::index::unsigned_long(text.trim()).map(|_| ()),
+        "date" | "date_nanos" => {
             let format = o.get("format").and_then(J::as_str).unwrap_or("");
             match crate::index::parse_date_as(&J::String(text.clone()), format) {
                 Some(_) => Ok(()),
@@ -376,6 +403,7 @@ pub(crate) fn kept(ty: &str, name: &str, v: &J) -> Option<J> {
         "term_vector" if text == "no" => return None,
         "scaling_factor" => float(v),
         "value" if ty == "constant_keyword" => J::String(text),
+        "relations" if ty == "join" => crate::join::printed(v),
         "orientation" => match text.to_lowercase().as_str() {
             "left" | "clockwise" | "cw" => J::from("LEFT"),
             "right" | "counterclockwise" | "ccw" => J::from("RIGHT"),

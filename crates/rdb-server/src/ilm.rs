@@ -109,22 +109,14 @@ fn validation(msg: String) -> EsError {
 }
 
 /// ES parses `min_age` as a TimeValue when the policy is put.
-fn check_min_age(v: &J) -> EsResult<()> {
-    let text = match v {
-        J::String(s) => s.clone(),
-        other => other.to_string(),
-    };
-    let t = text.trim();
-    if t == "0" || t == "-1" || crate::util::parse_duration(t).is_some() {
-        return Ok(());
+fn check_min_age(v: &J, at: &str) -> EsResult<()> {
+    match v {
+        J::String(s) => crate::util::time_value("min_age", s).map(drop),
+        other => {
+            let token = crate::docapi::token_name(other);
+            Err(EsError::illegal(format!("Expected text at {at} but found {token}")))
+        }
     }
-    Err(EsError::new(
-        400,
-        "illegal_argument_exception",
-        format!(
-            "failed to parse setting [min_age] with value [{text}] as a time value: unit is missing or unrecognized"
-        ),
-    ))
 }
 
 /// What the value of a parameter of an action is read as.
@@ -208,24 +200,25 @@ fn parameters(action: &str) -> Option<(&str, &'static [(&'static str, Kind)])> {
 }
 
 /// Refuses parameters of an action that Elasticsearch refuses when the policy is put, and not when an index comes to the
-/// action: with the error of the parser of the action, and where it stops.
-fn check_action(action: &str, params: &J, raw: &[u8]) -> Result<(), Box<(String, EsError)>> {
+/// action: with the error of the parser of the action, and where it stops. `path`: where the action is in the body.
+/// (Places are looked for when there is an error: each search reads the body from its beginning.)
+fn check_action(action: &str, params: &J, raw: &[u8], path: &str) -> Result<(), Box<(String, EsError)>> {
     let Some((parser, known)) = parameters(action) else {
         return Ok(());
     };
     let Some(given) = params.as_object() else {
-        let at = pos(raw, action, true);
+        let at = pos(raw, path, true);
         let token = crate::docapi::token_name(params);
         let e = format!("[{at}] [{parser}] Expected START_OBJECT but was: {token}");
         return Err(Box::new((at, EsError::x_content(e))));
     };
     for (k, v) in given {
-        let at = pos(raw, k, true);
+        let of = format!("{path}\0{k}");
         let Some((_, kind)) = known.iter().find(|(name, _)| name == k) else {
             let names: Vec<&str> = known.iter().map(|(name, _)| *name).collect();
             let hint = crate::query::did_you_mean(k, &names);
-            let e = format!("[{}] [{parser}] unknown field [{k}]{hint}", pos(raw, k, false));
-            return Err(Box::new((at, EsError::x_content(e))));
+            let e = format!("[{}] [{parser}] unknown field [{k}]{hint}", pos(raw, &of, false));
+            return Err(Box::new((pos(raw, &of, true), EsError::x_content(e))));
         };
         let whole = |least: i64, most: i64| {
             let n = v.as_i64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()));
@@ -241,15 +234,22 @@ fn check_action(action: &str, params: &J, raw: &[u8]) -> Result<(), Box<(String,
             Kind::Words => v
                 .as_object()
                 .is_some_and(|o| o.values().all(|x| !x.is_object() && !x.is_array())),
-            Kind::Age => text.is_some_and(|t| matches!(t, "0" | "-1") || crate::util::parse_duration(t).is_some()),
-            Kind::Size => {
-                text.is_some_and(|t| matches!(t, "0" | "-1" | "-1b") || crate::datastream::byte_size(t).is_some())
+            Kind::Age | Kind::Size => {
+                let size = matches!(kind, Kind::Size);
+                text.is_some_and(|t| crate::datastream::limit_of(t, size).is_some())
             }
         };
-        if fits {
+        let method = v.as_str().filter(|_| k == "sampling_method");
+        let method = method.map_or(Ok(()), |m| crate::downsample::Method::of(m).map(drop));
+        if fits && method.is_ok() {
             continue;
         }
+        let at = pos(raw, &of, true);
         let mut e = EsError::x_content(format!("[{at}] [{parser}] failed to parse field [{k}]"));
+        if let Err(why) = method {
+            e.extra.push(("caused_by".into(), J::Object(why.cause())));
+            return Err(Box::new((at, e)));
+        }
         let what = match kind {
             Kind::Age => "a time value",
             Kind::Size => "a size in bytes",
@@ -264,7 +264,7 @@ fn check_action(action: &str, params: &J, raw: &[u8]) -> Result<(), Box<(String,
         return Err(Box::new((at, e)));
     }
     // the values together, as the constructor of the action has them
-    let at = end_of(raw, action);
+    let at = || end_of(raw, path);
     let get = |k: &str| given.get(k).filter(|v| !v.is_null());
     let int = |k: &str| get(k).and_then(|v| v.as_i64().or_else(|| v.as_str()?.trim().parse().ok()));
     let missing = |k: &str| (!given.contains_key(k)).then(|| format!("Required [{k}]"));
@@ -280,7 +280,7 @@ fn check_action(action: &str, params: &J, raw: &[u8]) -> Result<(), Box<(String,
         _ => None,
     };
     if let Some(why) = absent {
-        return Err(Box::new((at, EsError::illegal(why))));
+        return Err(Box::new((at(), EsError::illegal(why))));
     }
     let bad = match action {
         "set_priority" if int("priority").is_some_and(|n| n < 0) => "[priority] must be 0 or greater".to_string(),
@@ -333,7 +333,7 @@ fn check_action(action: &str, params: &J, raw: &[u8]) -> Result<(), Box<(String,
     let mut e = EsError::x_content(format!("Failed to build [{action}] after last required field arrived"));
     e.extra
         .push(("caused_by".into(), J::Object(EsError::illegal(bad).cause())));
-    Err(Box::new((at, e)))
+    Err(Box::new((at(), e)))
 }
 
 /// Checks a policy and fills the defaults Elasticsearch prints.
@@ -346,9 +346,38 @@ fn normalize(body: &J, raw: &[u8]) -> EsResult<J> {
     if let Some(k) = obj.keys().find(|k| *k != "policy") {
         return Err(unknown("put_lifecycle_request", k));
     }
-    let Some(policy) = obj.get("policy").and_then(|p| p.as_object()) else {
-        return Err(EsError::illegal("Required [policy]"));
+    // (a value of another kind than its field has, as the parser of the object above tells it)
+    let other = |parser: &str, path: &str, v: &J| {
+        let (at, k) = (pos(raw, path, true), path.rsplit('\0').next().unwrap_or(path));
+        let token = crate::docapi::token_name(v);
+        (
+            at.clone(),
+            EsError::x_content(format!("[{at}] [{parser}] {k} doesn't support values of type: {token}")),
+        )
     };
+    let policy = match obj.get("policy") {
+        Some(J::Object(p)) => p,
+        Some(v) => return Err(other("put_lifecycle_request", "policy", v).1),
+        None => return Err(EsError::illegal("Required [policy]")),
+    };
+    const POLICY: (&str, &str) = ("put_lifecycle_request", "policy");
+    for k in ["phases", "_meta"] {
+        match policy.get(k) {
+            Some(J::Object(_)) => {}
+            None if k == "_meta" => {}
+            None => {
+                return Err(nested(
+                    &end_of(raw, "policy"),
+                    &[POLICY],
+                    EsError::illegal("Required [phases]"),
+                ))
+            }
+            Some(v) => {
+                let (at, leaf) = other("lifecycle_policy", &format!("policy\0{k}"), v);
+                return Err(nested(&at, &[POLICY], leaf));
+            }
+        }
+    }
     let mut out = Map::new();
     let mut phases_out = Map::new();
     for (k, v) in policy {
@@ -358,28 +387,40 @@ fn normalize(body: &J, raw: &[u8]) -> EsResult<J> {
             }
             "phases" => {
                 for (name, phase) in v.as_object().into_iter().flatten() {
-                    let po = phase.as_object().cloned().unwrap_or_default();
+                    let here = format!("policy\0phases\0{name}");
+                    let of_phase = [POLICY, ("lifecycle_policy", "phases"), ("phases", name.as_str())];
+                    let Some(po) = phase.as_object() else {
+                        let at = pos(raw, &here, true);
+                        let token = crate::docapi::token_name(phase);
+                        let e = EsError::x_content(format!("[{at}] [phase] Expected START_OBJECT but was: {token}"));
+                        return Err(nested(&at, &of_phase, e));
+                    };
                     let mut ph = Map::new();
                     let min_age = po.get("min_age").cloned().unwrap_or_else(|| json!("0ms"));
-                    check_min_age(&min_age)?;
+                    let age_at = || pos(raw, &format!("{here}\0min_age"), true);
+                    if check_min_age(&min_age, "").is_err() {
+                        let at = age_at();
+                        let of_age = [of_phase[0], of_phase[1], of_phase[2], ("phase", "min_age")];
+                        check_min_age(&min_age, &at).map_err(|e| nested(&at, &of_age, e))?;
+                    }
                     ph.insert("min_age".into(), min_age);
-                    let Some(actions) = po.get("actions").and_then(|a| a.as_object()) else {
+                    let actions = match po.get("actions") {
+                        Some(J::Object(a)) => a,
+                        Some(v) => {
+                            let (at, leaf) = other("phase", &format!("{here}\0actions"), v);
+                            return Err(nested(&at, &of_phase, leaf));
+                        }
                         // (reported where the phase object ends)
-                        let at = end_of(raw, name);
-                        return Err(nested(
-                            &at,
-                            &[
-                                ("put_lifecycle_request", "policy"),
-                                ("lifecycle_policy", "phases"),
-                                ("phases", name),
-                            ],
-                            EsError::illegal("Required [actions]"),
-                        ));
+                        None => {
+                            let why = EsError::illegal("Required [actions]");
+                            return Err(nested(&end_of(raw, &here), &of_phase, why));
+                        }
                     };
                     let mut acts = Map::new();
                     for (a, params) in actions {
+                        let there = format!("{here}\0actions\0{a}");
                         if !ACTIONS.contains(&a.as_str()) {
-                            let at = pos(raw, a, false);
+                            let at = pos(raw, &there, false);
                             let leaf = EsError::new(
                                 400,
                                 "named_object_not_found_exception",
@@ -397,7 +438,7 @@ fn normalize(body: &J, raw: &[u8]) -> EsResult<J> {
                                 leaf,
                             ));
                         }
-                        check_action(a, params, raw).map_err(|e| {
+                        check_action(a, params, raw, &there).map_err(|e| {
                             let (at, leaf) = *e;
                             let path = [
                                 ("put_lifecycle_request", "policy"),
@@ -414,10 +455,17 @@ fn normalize(body: &J, raw: &[u8]) -> EsResult<J> {
                                 m.entry("delete_searchable_snapshot").or_insert(J::Bool(true));
                             }
                         }
+                        if a == "downsample" {
+                            if let J::Object(m) = &mut p {
+                                m.entry("wait_timeout").or_insert_with(|| json!("1d"));
+                            }
+                        }
                         acts.insert(a.clone(), p);
                     }
                     if let Some(k) = po.keys().find(|k| *k != "min_age" && *k != "actions") {
-                        return Err(unknown("phase", k));
+                        let key = format!("{here}\0{k}");
+                        let e = EsError::x_content(format!("[{}] [phase] unknown field [{k}]", pos(raw, &key, false)));
+                        return Err(nested(&pos(raw, &key, true), &of_phase, e));
                     }
                     if !PHASES.contains(&name.as_str()) {
                         return Err(validation(format!(
@@ -463,14 +511,51 @@ fn normalize(body: &J, raw: &[u8]) -> EsResult<J> {
             ordered.insert(p.into(), v);
         }
     }
+    check_downsampling(&ordered)?;
     let mut policy = Map::new();
     policy.insert("phases".into(), J::Object(ordered));
     policy.extend(out);
     Ok(J::Object(policy))
 }
 
+/// An index that has been downsampled in one phase can only be made coarser in the next.
+fn check_downsampling(phases: &Map<String, J>) -> EsResult<()> {
+    use crate::downsample::{Config, Method};
+    let mut last: Option<(&str, Config)> = None;
+    for (name, phase) in phases {
+        let p = &phase["actions"]["downsample"];
+        let method = Method::of(p["sampling_method"].as_str().unwrap_or("aggregate"))?;
+        // (an interval that is none is found when an index comes to it)
+        let Some(now) = p["fixed_interval"].as_str().and_then(|i| Config::new(i, method).ok()) else {
+            continue;
+        };
+        if let Some((before, was)) = &last {
+            let must = match now.about() {
+                n if n <= was.about() => "greater than",
+                n if n % was.about() != 0 => "a multiple of",
+                _ => "",
+            };
+            if !must.is_empty() {
+                return Err(validation(format!(
+                    "Downsampling interval [{}] for phase [{name}] must be {must} the interval [{}] for phase [{before}]",
+                    now.interval, was.interval
+                )));
+            }
+            if method.name() != was.method.name() {
+                return Err(validation(format!(
+                    "Downsampling method [{}] for phase [{name}] must be compatible with the method [{}] for phase [{before}]",
+                    method.name(),
+                    was.method.name()
+                )));
+            }
+        }
+        last = Some((name, now));
+    }
+    Ok(())
+}
+
 /// `line:col` just past the object that is the value of `key`.
-fn end_of(raw: &[u8], key: &str) -> String {
+pub(crate) fn end_of(raw: &[u8], key: &str) -> String {
     let Some((line, col)) = position(raw, key, Spot::Value) else {
         return "1:1".into();
     };
@@ -517,22 +602,47 @@ fn not_found(name: &str) -> EsError {
     )
 }
 
+/// The names Elasticsearch takes for a policy.
+fn check_name(name: &str) -> EsResult<()> {
+    let wrong = match name {
+        _ if name.contains(',') => "must not contain ','".to_string(),
+        _ if name.contains(' ') => "must not contain spaces".into(),
+        _ if name.starts_with('_') => "must not start with '_'".into(),
+        _ if name.len() > 255 => format!("name is too long, ({} > 255)", name.len()),
+        _ => return Ok(()),
+    };
+    Err(EsError::illegal(format!("invalid policy name [{name}]: {wrong}")))
+}
+
 /// `PUT _ilm/policy/<name>`.
 pub fn put(srv: &Server, name: &str, raw: &[u8]) -> EsResult<J> {
+    check_name(name)?;
     let body: J = crate::jsonin::from_slice(raw).map_err(|e| EsError::parsing(e.to_string()))?;
     let policy = normalize(&body, raw)?;
-    let version = srv
-        .meta(SECTION)
-        .get(name)
-        .and_then(|p| p["version"].as_u64())
-        .unwrap_or(0)
-        + 1;
-    let date = crate::util::now_ms();
-    srv.meta_put(
-        SECTION,
-        name,
-        json!({"version": version, "modified_date": date, "policy": policy}),
-    )?;
+    for (phase, def) in policy["phases"].as_object().into_iter().flatten() {
+        let saved_by = def["actions"]["wait_for_snapshot"]["policy"].as_str();
+        if let Some(of) = saved_by.filter(|of| srv.meta_doc(crate::slm::POLICIES, of).is_none()) {
+            return Err(EsError::illegal(format!(
+                "no such snapshot lifecycle policy [{of}], the snapshot lifecycle policy referenced by the \
+                 [wait_for_snapshot] action in the [{phase}] phase must exist before it can be referenced by an ILM policy"
+            )));
+        }
+    }
+    let stored = std::cell::RefCell::new(None);
+    // (each change has a version of its own, and the same policy again is no change)
+    crate::rights::changed(srv, SECTION, name, |old| {
+        stored.take();
+        if let Some(same) = old.filter(|o| o["policy"] == policy) {
+            return Ok(Some(same.clone()));
+        }
+        let version = old.and_then(|p| p["version"].as_u64()).unwrap_or(0) + 1;
+        let new = json!({"version": version, "modified_date": crate::util::now_ms(), "policy": policy});
+        *stored.borrow_mut() = Some(new.clone());
+        Ok(Some(new))
+    })?;
+    if let Some(new) = stored.take() {
+        crate::ilmrun::renew_phases(srv, name, &new)?;
+    }
     Ok(json!({"acknowledged": true}))
 }
 
@@ -546,10 +656,12 @@ pub fn get(srv: &Server, names: Option<&str>) -> EsResult<J> {
             return Err(not_found(w));
         }
     }
+    let used = crate::ilmrun::users_of_all(srv);
     for (n, p) in &all {
         if !wanted.is_empty() && !wanted.iter().any(|w| crate::util::named(w, n)) {
             continue;
         }
+        let used = used.get(n).cloned().unwrap_or_default();
         let date = p["modified_date"].as_u64().unwrap_or(0);
         out.insert(
             n.clone(),
@@ -558,9 +670,7 @@ pub fn get(srv: &Server, names: Option<&str>) -> EsResult<J> {
                 "modified_date": crate::util_fmt::date_string(date as i64),
                 "policy": p["policy"],
                 "in_use_by": {
-                    "indices": crate::ilmrun::users(srv, n),
-                    "data_streams": crate::ilmrun::template_users(srv, n).1,
-                    "composable_templates": crate::ilmrun::template_users(srv, n).0
+                    "indices": used.indices, "data_streams": used.streams, "composable_templates": used.templates
                 }
             }),
         );
@@ -570,16 +680,26 @@ pub fn get(srv: &Server, names: Option<&str>) -> EsResult<J> {
 
 /// `DELETE _ilm/policy/<name>`.
 pub fn delete(srv: &Server, name: &str) -> EsResult<J> {
-    let mut users = crate::ilmrun::users(srv, name);
-    users.sort();
-    if !users.is_empty() {
-        return Err(EsError::illegal(format!(
-            "Cannot delete policy [{name}]. It is in use by one or more indices: [{}]",
-            users.join(", ")
-        )));
-    }
+    let unused = || {
+        let mut users = crate::ilmrun::users(srv, name);
+        users.sort();
+        match users.is_empty() {
+            true => Ok(()),
+            false => Err(EsError::illegal(format!(
+                "Cannot delete policy [{name}]. It is in use by one or more indices: [{}]",
+                users.join(", ")
+            ))),
+        }
+    };
+    unused()?;
+    let old = srv.meta_doc(SECTION, name);
     if !srv.meta_delete(SECTION, name)? {
         return Err(not_found(name));
+    }
+    // (an index may have come under it meanwhile: it is put back, if nobody has put another one)
+    if let (Err(e), Some(old)) = (unused(), old) {
+        srv.meta_replace(SECTION, name, None, Some((*old).clone()))?;
+        return Err(e);
     }
     Ok(json!({"acknowledged": true}))
 }
@@ -812,9 +932,11 @@ mod min_age_tests {
 
     #[test]
     fn rejects_bad_min_age() {
-        assert!(check_min_age(&json!("30d")).is_ok());
-        assert!(check_min_age(&json!("0")).is_ok());
-        assert!(check_min_age(&json!("30 days")).is_err());
-        assert!(check_min_age(&json!(30)).is_err());
+        for fine in ["30d", "0", "-1", "30D", "30 d"] {
+            assert!(check_min_age(&json!(fine), "").is_ok(), "{fine}");
+        }
+        for bad in [json!("30 days"), json!("30M"), json!("-2d"), json!(30), J::Null] {
+            assert!(check_min_age(&bad, "").is_err(), "{bad}");
+        }
     }
 }

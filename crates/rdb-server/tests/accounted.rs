@@ -55,7 +55,8 @@ impl Client {
                 b.truncate(b.len() - 2);
                 texts.push(b);
             }
-            Some(b'*') => (0..n().max(0)).for_each(|_| texts.extend(self.reply().1)),
+            Some(b'*' | b'>') => (0..n().max(0)).for_each(|_| texts.extend(self.reply().1)),
+            Some(b'%') => (0..2 * n().max(0)).for_each(|_| texts.extend(self.reply().1)),
             Some(b'+') => texts.push(line[1..].into()),
             _ => {}
         }
@@ -104,6 +105,7 @@ fn command(text: &str) -> Args {
 /// The values the commands change: each is made anew for each of them.
 const VALUES: &[(&str, &str)] = &[
     ("str", "SET str <4000000*x>"),
+    ("mortal", "SET mortal <4000000*x> EX 100000"),
     ("list", "RPUSH list {v#}!"),
     ("list2", "RPUSH list2 {w#}!"),
     ("set", "SADD set {v#}!"),
@@ -118,6 +120,7 @@ const VALUES: &[(&str, &str)] = &[
     ("arr", "JSON.SET arr $ <[|N*#,|0]>"),
     ("empties", "JSON.SET empties $ <[|N*{},|{}]>"),
     ("lists", "JSON.SET lists $ <[|N*[],|[]]>"),
+    ("triples", "JSON.SET triples $ <[|N*[1,2,3],|[1,2,3]]>"),
     ("objs", "JSON.SET objs $ <[|N*{\"a\":1},|{}]>"),
     ("texts", "JSON.SET texts $ <[|N*\"t\",|\"\"]>"),
     ("bools", "JSON.SET bools $ <[|N*true,|true]>"),
@@ -138,7 +141,7 @@ const CASES: &[&str] = &[
     "PSETEX new 100000 <4000000*y>",
     "GETSET str <4000000*y>",
     "GETDEL str",
-    "GETEX str PERSIST",
+    "GETEX mortal PERSIST",
     "GETEX str EX 100",
     "MSET {k# v#}!",
     "MSET {k#-of-a-longer-name-than-the-value v}!",
@@ -161,7 +164,7 @@ const CASES: &[&str] = &[
     "EXPIREAT set 99999999999",
     "EXPIREAT set 1",
     "PEXPIREAT set 99999999999999",
-    "PERSIST set",
+    "PERSIST mortal",
     "RENAME hash new",
     "RENAME hash zset",
     "RENAMENX hash new",
@@ -333,9 +336,9 @@ const CASES: &[&str] = &[
     "JSON.ARRINSERT arr $ 0 {#}!",
     "JSON.ARRINSERT lists $[*] 0 {\"a\":1}",
     "JSON.ARRPOP arr $ 0",
-    "JSON.ARRPOP lists $[*]",
+    "JSON.ARRPOP triples $[*]",
     "JSON.ARRTRIM arr $ 5 39990",
-    "JSON.ARRTRIM lists $[*] 0 1",
+    "JSON.ARRTRIM triples $[*] 0 1",
     "JSON.TOGGLE bools $[*]",
     "JSON.CLEAR arr $",
     "JSON.CLEAR objs $[*]",
@@ -436,9 +439,11 @@ fn run(crowded: bool) {
         for all in ["PSUBSCRIBE *", "CLIENT TRACKING ON BCAST"] {
             let mut l = Client::new(at);
             if all.starts_with("CLIENT") {
-                l.call(&command("HELLO 3"));
+                let r = l.call(&command("HELLO 3")).0;
+                assert!(r.starts_with('%'), "HELLO 3: {r}");
             }
-            l.send(&command(all));
+            let r = l.call(&command(all)).0;
+            assert!(r == "+OK" || r == "*3", "{all}: {r}");
             let mut from = l.0.get_ref().try_clone().unwrap();
             from.set_read_timeout(None).unwrap();
             listeners.push(l);
@@ -468,12 +473,14 @@ fn run(crowded: bool) {
                     // (every block of it holds a few)
                     let text = "x".repeat(20_000);
                     for i in 0..400 {
-                        c.call(&command(&format!("XADD long 1-{} f {text}", i + 1)));
+                        let r = c.call(&command(&format!("XADD long 1-{} f {text}", i + 1))).0;
+                        assert!(r.starts_with('$'), "XADD long: {r}");
                     }
                 } else if *key == "log" {
                     for i in 0..N {
                         c.send(&command(&format!("XADD log 1-{} f v{i}", i + 1)));
-                        c.reply();
+                        let r = c.reply().0;
+                        assert!(r.starts_with('$'), "XADD log: {r}");
                     }
                     for x in [
                         "XGROUP CREATE log g 0",
@@ -488,7 +495,8 @@ fn run(crowded: bool) {
                     assert!(!r.starts_with('-'), "{key}: {r}");
                 }
                 if shared {
-                    c.call(&command(&format!("COPY {key} copy-of-{key}")));
+                    let r = c.call(&command(&format!("COPY {key} copy-of-{key}"))).0;
+                    assert_eq!(r, ":1", "COPY {key}");
                 }
                 if case.contains("dump:") {
                     let d = c.call(&command(&format!("DUMP {key}"))).1.remove(0);
@@ -503,7 +511,8 @@ fn run(crowded: bool) {
                 c.call(&command(&format!("FT.DROPINDEX i{i}")));
                 if crowded || case.starts_with("FT.") {
                     assert_eq!(c.call(&command(&format!("FT.CREATE i{i} SCHEMA t TEXT"))).0, "+OK");
-                    c.call(&command(&format!("FT.SEARCH i{i} a")));
+                    let r = c.call(&command(&format!("FT.SEARCH i{i} a"))).0;
+                    assert!(r.starts_with('*'), "FT.SEARCH: {r}");
                 }
             }
             if ON_ALL.iter().any(|x| case.starts_with(x)) {
@@ -535,6 +544,9 @@ fn run(crowded: bool) {
                     format!("-not refused: {r}")
                 };
             }
+            if case.starts_with("PERSIST") && r != ":1" {
+                r = format!("-nothing was done: {r}");
+            }
             // (what follows the reply)
             c.call(&command("PING"));
             rdb_server::watch_unstoppable(0);
@@ -555,6 +567,8 @@ fn args_of_a_script(a: &[u8]) -> bool {
 /// `n` times `x` with commas between them, `«n^x»` for the same without; `#` in them for the number of each, `¶` for the
 /// end of a line.
 const REQUESTS: &[(&str, &str)] = &[
+    ("", "PUT /_synonyms/s {\"synonyms_set\":[«N*{\"id\":\"r#\",\"synonyms\":\"a#, b#\"}»]}"),
+    ("PUT /_synonyms/s {\"synonyms_set\":[«N*{\"id\":\"r#\",\"synonyms\":\"a#, b#\"}»]}", "PUT /_synonyms/s/r1 {\"synonyms\":\"x, y\"}"),
     ("", "PUT /i {\"aliases\":{«N*\"a#\":{}»}}"),
     ("", "PUT /i {\"aliases\":{«2000*\"a#\":{\"filter\":{\"term\":{\"k\":\"«1000^x»\"}}}»}}"),
     ("", "PUT /i {\"mappings\":{\"_meta\":{«N*\"m#\":[1,{}]»}}}"),
@@ -582,6 +596,10 @@ const REQUESTS: &[(&str, &str)] = &[
     ),
     ("", "PUT /_scripts/s {\"script\":{\"lang\":\"mustache\",\"source\":\"«60000^x»\"}}"),
     ("", "PUT /_ilm/policy/p {\"policy\":{\"_meta\":{«N*\"m#\":[1,{}]»},\"phases\":{}}}"),
+    (
+        "PUT /_snapshot/r {\"type\":\"fs\",\"settings\":{\"location\":\"REPO\"}}",
+        "PUT /_slm/policy/p {\"name\":\"s\",\"schedule\":\"0 0 1 1 1 ? 2090\",\"repository\":\"r\",\"config\":{«N*\"m#\":[1,{}]»}}",
+    ),
     ("", "PUT /_cluster/settings {\"persistent\":{\"logger\":{\"«10000^k»\":{«1000*\"a#\":1»}}}}"),
     ("", "PUT /_cluster/settings?flat_settings=true {\"persistent\":{\"logger\":{\"«10000^k»\":{«1000*\"a#\":1»}}}}"),
     ("", "PUT /_cluster/settings {\"persistent\":{\"logger\":{\"«10000^k»\":{«500*\"a#\":1»}}},\"transient\":{\"logger\":{\"«10000^k»\":{«500*\"a#\":1»}}}}"),
@@ -605,7 +623,7 @@ const REQUESTS: &[(&str, &str)] = &[
     ("", "POST /i/_bulk «N^{\"index\":{}}¶{\"a\":#}¶»"),
     ("", "POST /_bulk «100^{\"index\":{\"_index\":\"i#\"}}¶{\"a\":#}¶»"),
     ("", "POST /i/_bulk «N^{\"index\":{\"_id\":\"#\"}}¶{\"a\"¶»"),
-    ("", "POST /i/_bulk «N^{\"delete\":{\"_id\":\"#\"}}¶»"),
+    ("PUT /i", "POST /i/_bulk «N^{\"delete\":{\"_id\":\"#\"}}¶»"),
     ("", "POST /i/_bulk «5000^{\"update\":{\"_id\":\"#\"}}¶{\"doc\":{\"a\":#},\"doc_as_upsert\":true}¶»"),
     ("DOCS", "POST /i/_delete_by_query {\"query\":{\"match_all\":{}}}"),
     ("DOCS", "POST /i/_update_by_query"),
@@ -624,7 +642,65 @@ const REQUESTS: &[(&str, &str)] = &[
         "POST /_kv/_command [\"ZADD\",\"z\",«N*#,\"m#\"»];POST /_kv/_command [\"HSET\",\"h\",«N*\"f#\",\"v#\"»];PUT /_snapshot/r {\"type\":\"fs\",\"settings\":{\"location\":\"REPO\"}};PUT /_snapshot/r/s?wait_for_completion=true",
         "POST /_snapshot/r/s/_restore?wait_for_completion=true {\"include_global_state\":true}",
     ),
+    ("", "PUT /_security/user/u {\"password\":\"of-this-test\",\"roles\":[«2000*\"r#\"»]}"),
+    ("", "PUT /_security/role/r {\"indices\":[{\"names\":[«N*\"n#\"»],\"privileges\":[\"read\"]}]}"),
+    ("", "PUT /_security/privilege {\"app\":{«2000*\"p#\":{\"actions\":[\"a:b#\"]}»}}"),
+    ("", "POST /_security/api_key {\"name\":\"k\",\"role_descriptors\":{\"r\":{\"indices\":[{\"names\":[«N*\"n#\"»],\"privileges\":[\"read\"]}]}}}"),
+    ("PUT /i", "PUT /_transform/x {\"source\":{\"index\":\"i\"},\"dest\":{\"index\":\"j\"},\"_meta\":{«N*\"m#\":[1,{}]»},\"pivot\":{\"group_by\":{\"k\":{\"terms\":{\"field\":\"k\"}}},\"aggs\":{\"n\":{\"value_count\":{\"field\":\"k\"}}}}}"),
+    ("", "PUT /_inference/text_embedding/e {\"service\":\"openai\",\"service_settings\":{\"api_key\":\"k\",\"model_id\":\"«10000^m»\",\"url\":\"SERVICE\",\"dimensions\":4}}"),
+    ("PUT /_index_template/t {\"index_patterns\":[\"t*\"],\"data_stream\":{},\"template\":{\"aliases\":{«N*\"a#\":{}»}}}", "PUT /_data_stream/t1"),
+    ("PUT /_index_template/t {\"index_patterns\":[\"t*\"],\"data_stream\":{}};PUT /_data_stream/t1;PUT /i {\"aliases\":{«N*\"a#\":{}»}}", "DELETE /_data_stream/t1"),
+    ("PUT /_index_template/t {\"index_patterns\":[\"t*\"],\"data_stream\":{}};PUT /_data_stream/t1", "PUT /_data_stream/t1/_mappings {\"_meta\":{«N*\"m#\":[1,{}]»}}"),
+    ("PUT /_index_template/t {\"index_patterns\":[\"t*\"],\"data_stream\":{}};PUT /_data_stream/t1;PUT /i {\"mappings\":{\"properties\":{\"@timestamp\":{\"type\":\"date\"}}}}", "POST /_data_stream/_modify {\"actions\":[«N*{\"add_backing_index\":{\"data_stream\":\"t1\",\"index\":\"i\"}}»]}"),
+    ("PUT /_index_template/t {\"index_patterns\":[\"t*\"],\"data_stream\":{}};PUT /i {\"mappings\":{\"_meta\":{«N*\"m#\":1»},\"properties\":{\"@timestamp\":{\"type\":\"date\"}}},\"aliases\":{\"tw\":{\"is_write_index\":true}}}", "POST /_data_stream/_migrate/tw"),
+    ("PUT /i {\"aliases\":{\"w\":{\"is_write_index\":true}}}", "POST /w/_rollover/i2 {\"aliases\":{«N*\"a#\":{}»},\"mappings\":{\"_meta\":{«N*\"m#\":[1,{}]»}}}"),
+    ("PUT /i;POST /_aliases {\"actions\":[«N*{\"add\":{\"index\":\"i\",\"alias\":\"a#\"}}»]}", "POST /i/_close"),
+    ("PUT /i;POST /_aliases {\"actions\":[«N*{\"add\":{\"index\":\"i\",\"alias\":\"a#\"}}»]};POST /i/_close", "POST /i/_open"),
+    ("", "POST /_queue/q «4000000^x»"),
+    (MOVED, "POST /_ilm/move/i {\"current_step\":{\"phase\":\"new\",\"action\":\"complete\",\"name\":\"complete\"},\"next_step\":{\"phase\":\"hot\"}}"),
     ("", "POST /_mcp [{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"run\",\"arguments\":{\"code\":\"return redis('SET','a','b')\"}}},{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"«4000000^m»\"}]"),
+    (BLOCKED, "POST /i/_clone/j {\"aliases\":{«N*\"a#\":{}»}}"),
+    (BLOCKED, "POST /i/_split/j {\"settings\":{\"index.number_of_shards\":2}}"),
+    (SHARDS, "POST /i/_shrink/j"),
+    (SERIES, "POST /i/_downsample/j {\"fixed_interval\":\"1h\"}"),
+];
+
+const SHARDS: &str =
+    "PUT /i {\"settings\":{\"number_of_shards\":2}};DOCS;PUT /i/_settings {\"index.blocks.write\":true}";
+const BLOCKED: &str = "DOCS;PUT /i/_settings {\"index.blocks.write\":true}";
+
+/// Each document is a series of its own: as many come out as go in.
+const SERIES: &str = "PUT /i {\"settings\":{\"index\":{\"mode\":\"time_series\",\"routing_path\":[\"h\"],\"time_series\":{\"start_time\":\"2026-01-01T00:00:00Z\",\"end_time\":\"2026-01-02T00:00:00Z\"}}},\"mappings\":{\"properties\":{\"@timestamp\":{\"type\":\"date\"},\"h\":{\"type\":\"keyword\",\"time_series_dimension\":true},\"c\":{\"type\":\"double\",\"time_series_metric\":\"gauge\"}}}};POST /i/_bulk?refresh=true «N^{\"create\":{}}¶{\"@timestamp\":\"2026-01-01T01:00:00Z\",\"h\":\"h#\",\"c\":#}¶»;PUT /i/_settings {\"index.blocks.write\":true}";
+
+const MOVED: &str = "PUT /_ilm/policy/p {\"policy\":{\"_meta\":{«N*\"m#\":[1,{}]»},\"phases\":{\"hot\":{\"min_age\":\"1000d\",\"actions\":{\"set_priority\":{\"priority\":«1^1»}}}}}};PUT /i {\"settings\":{\"index.lifecycle.name\":\"p\"}}";
+
+/// First words of the paths that no [`REQUESTS`] are of, and words behind the name of an index: why there is none.
+const NO_REQUEST: &[(&str, &str)] = &[
+    (
+        "_internal",
+        "another node asks, for the request of a client that is here",
+    ),
+    (
+        "_async_search",
+        "it only reads; what it keeps is its answer, which is moved",
+    ),
+    ("_lifecycle", "it only reads"),
+    ("_monitoring", "nothing is done"),
+    ("_disk_usage _field_usage_stats _info _shard_stores", "they only read"),
+    ("_query", "it only reads, and a view has at most 10,000 characters"),
+    ("_create", "as `_doc`"),
+    ("_eql", "it only reads; what it keeps is its answer"),
+    (
+        "_all _analyze _cache _cat _count _dashboard _field_caps _flush _health _health_report _license _mget _msearch \
+         _mtermvectors _mvt _nodes _prometheus _rank_eval _recovery _remote _render _resolve _ryntar _script_context \
+         _script_language _search _search_shards _segments _sql _ssl _stats _streams _tasks _validate _xpack",
+        "they read, or change nothing that grows with the request",
+    ),
+    ("_open", "REQUESTS has it with an index before it"),
+    (
+        "_mapping _settings _alias _template",
+        "as those of an index, or of an index template",
+    ),
 ];
 
 /// What [`REQUESTS`] calls `DOCS`.
@@ -652,6 +728,84 @@ fn fill(text: &str) -> String {
     before.replace('¶', "\n") + &all + &fill(after)
 }
 
+/// A kind of request that writes has a line in [`REQUESTS`], or a reason in [`NO_REQUEST`]: each first word of a path
+/// that the API serves, and each that stands behind an index.
+#[test]
+fn every_kind_of_request_that_writes_is_there() {
+    let of = |file: &str| {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(file);
+        std::fs::read_to_string(path).expect("a source")
+    };
+    let words = |text: &str| -> BTreeSet<String> {
+        let quoted = text.split('"').skip(1).step_by(2);
+        quoted.filter(|w| w.starts_with('_')).map(String::from).collect()
+    };
+    let routes = of("routes.rs");
+    let roots = routes.split("API_ROOTS: &[&str] = &[").nth(1).expect("the list");
+    let mut kinds = words(roots.split("];").next().unwrap_or(""));
+    assert!(kinds.len() > 40, "{kinds:?}");
+    for file in ["api.rs", "cluster.rs", "ixopts.rs"] {
+        for l in of(file).lines().map(str::trim) {
+            let Some((methods, path)) = l.strip_prefix("(\"").and_then(|l| l.split_once(", [")) else {
+                continue;
+            };
+            let index = ["idx, ", "target, ", "_, "].iter().find_map(|i| path.strip_prefix(i));
+            if methods.contains("GET") || index.is_none() {
+                continue;
+            }
+            kinds.extend(words(index.and_then(|p| p.split(']').next()).unwrap_or("")));
+        }
+    }
+    assert!(
+        kinds.contains("_update_by_query") && kinds.contains("_rollover"),
+        "{kinds:?}"
+    );
+    let asked: BTreeSet<&str> = REQUESTS
+        .iter()
+        .flat_map(|(_, r)| r.split(' ').nth(1).unwrap_or("").split(['/', '?']))
+        .collect();
+    let without: BTreeSet<&str> = NO_REQUEST.iter().flat_map(|(w, _)| w.split_whitespace()).collect();
+    let missing: Vec<&String> = kinds
+        .iter()
+        .filter(|k| !asked.contains(k.as_str()) && !without.contains(k.as_str()))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "no request in REQUESTS, and no reason in NO_REQUEST: {missing:?}"
+    );
+}
+
+/// The attacks of `memory.rs` go to each first word of a path, but for these: nothing that is sent to them, or that they
+/// answer, gets longer than a path or the list of what there is.
+const NOT_ATTACKED: &str =
+    "_cache _close _dashboard _flush _health_report _info _internal _license _monitoring _nodes _open _prometheus _recovery _remote \
+                            _resolve _ryntar _script_context _script_language _search_shards _segments _shard_stores _ssl _streams _tasks _xpack";
+
+#[test]
+fn every_part_of_the_api_is_attacked() {
+    let of = |file: &str| {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file);
+        std::fs::read_to_string(path).expect("a source")
+    };
+    let (routes, attacks) = (of("src/routes.rs"), of("tests/memory.rs"));
+    let roots = routes.split("API_ROOTS: &[&str] = &[").nth(1).expect("the list");
+    let roots = roots.split("];").next().unwrap_or("").split('"').skip(1).step_by(2);
+    // (a whole word: `_search` is not in `_search_shards`)
+    let attacked: BTreeSet<&str> = attacks.split(|c: char| !c.is_alphanumeric() && c != '_').collect();
+    let out: BTreeSet<&str> = NOT_ATTACKED.split_whitespace().collect();
+    let missing: Vec<&str> = roots
+        .filter(|r| r.starts_with('_') && !attacked.contains(r) && !out.contains(r))
+        .collect();
+    assert!(missing.is_empty(), "no attack in memory.rs: {missing:?}");
+}
+
+/// What an answer with a good status says of a part that was not done.
+fn undone(request: &str, said: &str) -> bool {
+    // (lines that are broken on purpose, and a method that there is not)
+    let errors = said.contains("\"errors\":true") != request.contains("{\"a\"¶");
+    errors || said.contains("\"failures\":[{") || said.contains("\"isError\":true")
+}
+
 /// The status of the answer and its beginning.
 fn ask(at: SocketAddr, request: &str) -> (u16, String) {
     let mut words = request.splitn(3, ' ');
@@ -665,8 +819,9 @@ fn ask(at: SocketAddr, request: &str) -> (u16, String) {
     } else {
         "application/json"
     };
+    // (`basic:of this test only`)
     let head = format!(
-        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\r\n",
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic YmFzaWM6b2YgdGhpcyB0ZXN0IG9ubHk=\r\nConnection: close\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\r\n",
         body.len()
     );
     c.write_all(head.as_bytes()).expect("send");
@@ -676,6 +831,31 @@ fn ask(at: SocketAddr, request: &str) -> (u16, String) {
     let text = String::from_utf8_lossy(&answer[..answer.len().min(200_000)]).into_owned();
     let status = text.split(' ').nth(1).and_then(|s| s.parse().ok()).expect("a status");
     (status, text.split_once("\r\n\r\n").map_or("", |t| t.1).to_string())
+}
+
+/// The address of a service that has the same vector of four numbers for every text.
+fn service() -> String {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+    let url = format!("http://{}", l.local_addr().expect("a port"));
+    rdb_common::thread::spawn(move || {
+        for mut c in l.incoming().flatten() {
+            // (the head of a request and its body, which ends with a brace)
+            let (mut b, mut buf) = (Vec::new(), [0; 4096]);
+            while !(b.ends_with(b"}") && b.windows(4).any(|w| w == b"\r\n\r\n")) {
+                match c.read(&mut buf) {
+                    Ok(n) if n > 0 => b.extend_from_slice(&buf[..n]),
+                    _ => break,
+                }
+            }
+            let one = r#"{"object":"list","data":[{"object":"embedding","index":0,"embedding":[0.5,0.5,0.5,0.5]}],"model":"m","usage":{"prompt_tokens":1,"total_tokens":1}}"#;
+            let _ = write!(
+                c,
+                "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{one}",
+                one.len()
+            );
+        }
+    });
+    url
 }
 
 fn run_requests(cluster: bool) {
@@ -707,6 +887,13 @@ fn run_requests(cluster: bool) {
             ..KvConfig::default()
         }),
         mcp: Some(rdb_server::McpConfig::default()),
+        inference_hosts: vec!["127.0.0.1:*".into()],
+        // (the API of users and keys is there only with some)
+        credentials: vec![rdb_server::Credential::new(
+            "basic",
+            "of this test only",
+            rdb_server::Role::Admin,
+        )],
         ..Config::default()
     })
     .start()
@@ -717,7 +904,9 @@ fn run_requests(cluster: bool) {
         assert!(Instant::now() < end, "it does not get ready");
         std::thread::sleep(Duration::from_millis(100));
     }
+    let service = service();
     for (before, request) in REQUESTS {
+        ask(at, "DELETE /_data_stream/*");
         let (status, said) = ask(at, "DELETE /*");
         assert!(status < 300, "{status} {said}");
         ask(at, "DELETE /_index_template/t");
@@ -725,16 +914,25 @@ fn run_requests(cluster: bool) {
         ask(at, "DELETE /_enrich/policy/p");
         for r in before.split(';').filter(|r| !r.is_empty()) {
             let r = r.replace("REPO", &dir.join("repo").display().to_string());
-            let (status, said) = ask(at, if r == "DOCS" { DOCS } else { &r });
-            assert!(status < 300, "{r:.100}: {status} {said}");
+            let docs = r == "DOCS";
+            let (status, said) = ask(at, if docs { DOCS } else { &r });
+            assert!(status < 300 && !undone(&r, &said), "{r:.100}: {status} {said:.1000}");
+            if docs {
+                let said = ask(at, "GET /i/_count").1;
+                assert!(said.contains(&format!("\"count\":{N},")), "{said}");
+            }
         }
         eprintln!("CASE {request}");
         rdb_server::watch_unstoppable(MOST);
-        let (status, said) = ask(at, request);
+        let (status, said) = ask(at, &request.replace("SERVICE", &service));
         rdb_server::watch_unstoppable(0);
         eprintln!(
             "SAID {}{}",
-            if status < 300 { "" } else { "-" },
+            if status < 300 && !undone(request, &said) {
+                ""
+            } else {
+                "-"
+            },
             said.chars().take(300).collect::<String>().replace('\n', " ")
         );
     }
@@ -779,7 +977,7 @@ fn child(name: &str, kind: &str) -> String {
             }
             // (threads that work for all requests, a little at a time: where the machine is slow they do it meanwhile)
             let head = part.lines().next().unwrap_or("");
-            if head.contains("`catalog-saver`") || head.contains("`refresher`") {
+            if head.contains("`catalog-saver`") || head.contains("`refresher") {
                 continue;
             }
             let ours = |l: &&str| l.contains("rdb_kv::") || l.contains("rdb_server::");
@@ -845,7 +1043,9 @@ fn programs_give_back_their_memory() {
         let at = server.addr();
         let run = |code: &str| {
             let call = r#"POST /_mcp {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run","arguments":{"code":"CODE"}}}"#;
-            ask(at, &call.replace("CODE", code)).1
+            let (status, said) = ask(at, &call.replace("CODE", code));
+            assert_eq!(status, 200, "{code}: {said}");
+            said
         };
         let used = || -> f64 {
             let all = ask(at, "GET /_prometheus/metrics").1;
@@ -853,25 +1053,56 @@ fn programs_give_back_their_memory() {
             let n = line.and_then(|l| l.rsplit(' ').next()?.parse().ok());
             n.expect("the memory")
         };
-        run("return 1");
+        let said = run("return 1");
+        assert!(
+            said.contains("\"text\":\"1\"") && said.contains("\"isError\":false"),
+            "{said}"
+        );
         let before = used();
-        for code in [
-            "let a = []; for (let i = 0; i < 300; i++) a.push('x'.repeat(100000) + i); return a.length",
-            "let a = []; for (;;) a.push([1, 2, 3]);",
-            "return 'x'.repeat(3000000)",
-            "for (let i = 0; i < 20; i++) es('GET', '/' + 'a'.repeat(1000000)); throw 'x'.repeat(3000000)",
-            "return es('GET', '/?' + '&a'.repeat(14000000))",
-            r#"return 'я'.repeat(14000000).length"#,
-            r#"return es('GET', '/' + 'я'.repeat(14000000))"#,
-            r#"return es('PUT', '/few/_doc/3', '{\"a\":\"' + 'x'.repeat(14000000) + '\"}')"#,
-            r#"return es('PUT', '/few/_doc/4', 'x'.repeat(14000000))"#,
-            r#"return es('PUT', '/few/_doc/3', '{\"a\":\"' + 'я'.repeat(14000000) + '\"}')"#,
-            "const e = new Error('x'.repeat(14000000)); e.stack = 'я'.repeat(14000000); throw e",
-            "console.log('x'.repeat(14000000)); return 1",
-            "JSON.stringify = () => 'x'.repeat(14000000); return 1",
+        // (while a program has it, it is there in the numbers)
+        let over = std::sync::atomic::AtomicBool::new(false);
+        let most = rdb_common::thread::scope(|s| {
+            let look = s.spawn(|| {
+                let mut most = 0.0;
+                while !over.load(std::sync::atomic::Ordering::Relaxed) {
+                    most = used().max(most);
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                most
+            });
+            let said = run(
+                "const a = []; for (let i = 0; i < 20; i++) a.push('x'.repeat(1000000 + i)); \
+                 const end = Date.now() + 1000; while (Date.now() < end); return a.length",
+            );
+            over.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert!(said.contains("\"text\":\"20\""), "{said}");
+            look.join().expect("the numbers")
+        });
+        assert!(
+            most - before > (16 << 20) as f64,
+            "20 MB of a program were {} bytes more",
+            most - before
+        );
+        // (each with the beginning of its answer)
+        for (code, want) in [
+            ("let a = []; for (let i = 0; i < 300; i++) a.push('x'.repeat(100000) + i); return a.length", r#"300""#),
+            ("let a = []; for (;;) a.push([1, 2, 3]);", r#"the program threw"#),
+            ("return 'x'.repeat(3000000)", r#"\"xxx"#),
+            ("for (let i = 0; i < 20; i++) { try { es('GET', '/' + 'a'.repeat(1000000)) } catch (e) {} } throw 'x'.repeat(3000000)", r#"xxx"#),
+            ("return es('GET', '/?' + '&a'.repeat(14000000))", r#"the path is 28000002 characters, more than 16384"#),
+            (r#"return 'я'.repeat(14000000).length"#, r#"14000000""#),
+            (r#"return es('GET', '/' + 'я'.repeat(14000000))"#, r#"the path is 14000001 characters, more than 16384"#),
+            (r#"return es('PUT', '/few/_doc/3', '{\"a\":\"' + 'x'.repeat(14000000) + '\"}')"#, r#"{\"_index\":\"few\",\"_id\":\"3\""#),
+            (r#"return es('PUT', '/few/_doc/4', 'x'.repeat(14000000))"#, r#"400: [1:1] failed to parse"#),
+            (r#"return es('PUT', '/few/_doc/3', '{\"a\":\"' + 'я'.repeat(14000000) + '\"}')"#, r#"{\"_index\":\"few\",\"_id\":\"3\""#),
+            ("const e = new Error('x'.repeat(14000000)); e.stack = 'я'.repeat(14000000); throw e", r#"xxx"#),
+            ("console.log('x'.repeat(14000000)); return 1", r#"1\n--- log\nxxx"#),
+            ("JSON.stringify = () => 'x'.repeat(14000000); return 1", r#"1""#),
         ] {
             for _ in 0..8 {
-                run(code);
+                let said = run(code);
+                let text = said.split_once("\"text\":\"").map_or("", |t| t.1);
+                assert!(text.starts_with(want), "{code}: {said:.300}");
             }
             // (documents wait for their segment, and one that is being built goes when it is done)
             ask(at, "DELETE /few");

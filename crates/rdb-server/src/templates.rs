@@ -34,6 +34,48 @@ pub struct Templates {
     pub legacy: Docs,
 }
 
+/// The field of the time of a data stream has to be a date that is indexed, and of every document.
+pub(crate) fn check_time(def: &J) -> EsResult<()> {
+    let wrong = |what: String| {
+        Err(EsError::illegal(format!(
+            "data stream timestamp field [@timestamp] {what}"
+        )))
+    };
+    let Some(def) = def.as_object() else { return Ok(()) };
+    let is = |k: &str, v: bool| def.get(k).and_then(crate::sparse::boolean) == Some(v);
+    match def.get("type").and_then(J::as_str) {
+        None | Some("object" | "nested") => return wrong("does not exist".into()),
+        Some("date" | "date_nanos") => {}
+        Some(t) => return wrong(format!("is of type [{t}], but [date,date_nanos] is expected")),
+    }
+    if is("index", false) {
+        return wrong("indexing can't be explicitly disabled".into());
+    }
+    if is("doc_values", false) {
+        return wrong("doesn't have doc values".into());
+    }
+    if is("ignore_malformed", true) {
+        return wrong("has disallowed [ignore_malformed] attribute specified".into());
+    }
+    if def.contains_key("null_value") {
+        return wrong("has disallowed [null_value] attribute specified".into());
+    }
+    const MAY: [&str; 7] = [
+        "type",
+        "meta",
+        "format",
+        "locale",
+        "index",
+        "doc_values",
+        "ignore_malformed",
+    ];
+    let more: Vec<&str> = def.keys().map(String::as_str).filter(|k| !MAY.contains(k)).collect();
+    match more.is_empty() {
+        true => Ok(()),
+        false => wrong(format!("has disallowed attributes: [{}]", more.join(", "))),
+    }
+}
+
 impl Templates {
     /// Stands for all of them, the same on every node.
     pub fn digest(&self) -> String {
@@ -113,6 +155,18 @@ fn shown_settings<'a>(settings: impl IntoIterator<Item = (&'a String, &'a J)>) -
 
 /// A template as it is shown: what was not given of it stands there with its default.
 fn shown(kind: Kind, mut t: J) -> J {
+    if let (Kind::Legacy, J::Object(o)) = (kind, &mut t) {
+        let mut all = Map::new();
+        all.insert("order".into(), o.remove("order").unwrap_or_else(|| 0.into()));
+        for k in ["version", "index_patterns"] {
+            all.extend(o.remove(k).map(|v| (k.to_string(), v)));
+        }
+        for k in ["settings", "mappings", "aliases"] {
+            all.insert(k.into(), o.remove(k).unwrap_or_else(|| json!({})));
+        }
+        all.append(o);
+        *o = all;
+    }
     let part = match kind {
         Kind::Legacy => Some(&mut t),
         _ => t.get_mut("template"),
@@ -162,12 +216,12 @@ pub fn read(kind: Kind, mut body: J) -> EsResult<J> {
             let why = format!("[{{pos}}] [{what}] {k} doesn't support values of type: {}", token(v));
             Err(EsError::x_content(why).at_value(k))
         };
-        let failed = |why: String| {
+        let failed_by = |why: EsError| {
             let mut e = EsError::x_content(format!("[{{pos}}] [{what}] failed to parse field [{k}]")).at_value(k);
-            e.extra
-                .push(("caused_by".into(), J::Object(EsError::illegal(why).cause())));
+            e.extra.push(("caused_by".into(), J::Object(why.cause())));
             Err(e)
         };
+        let failed = |why: String| failed_by(EsError::illegal(why));
         match (k.as_str(), kind) {
             ("template", _) => match v {
                 J::Object(t) => read_template(what, t)?,
@@ -176,7 +230,19 @@ pub fn read(kind: Kind, mut body: J) -> EsResult<J> {
             ("version", _) | ("priority", Kind::Index) => match v {
                 J::Number(_) | J::String(_) => match whole(v) {
                     Some(n) => *v = n.into(),
-                    None => return failed(format!("For input string: \"{}\"", v.as_str().unwrap_or_default())),
+                    None => {
+                        return match &*v {
+                            J::String(s) if s.trim().parse::<f64>().is_ok_and(f64::is_finite) => {
+                                failed(format!("Value [{s}] is out of range for a long"))
+                            }
+                            J::String(s) => failed(format!("For input string: \"{s}\"")),
+                            n => failed_by(EsError::x_content(format!(
+                                "Numeric value ({n}) out of range of long ({} - {})",
+                                i64::MIN,
+                                i64::MAX
+                            ))),
+                        }
+                    }
                 },
                 _ => return wrong(v),
             },
@@ -288,10 +354,12 @@ fn read_legacy(o: &mut Map<String, J>) -> EsResult<()> {
                 }
             },
             "order" => {
-                let n = match &*v {
+                let n: i32 = match &*v {
+                    J::Number(n) if n.is_f64() => return Err(EsError::illegal(format!("{n} is not an integer value"))),
                     J::Number(n) => n
                         .as_i64()
-                        .ok_or_else(|| EsError::illegal(format!("{n} is not an integer value")))?,
+                        .and_then(|n| n.try_into().ok())
+                        .ok_or_else(|| EsError::new(400, "arithmetic_exception", "integer overflow"))?,
                     J::String(s) => s.trim().parse().map_err(|_| {
                         EsError::new(400, "number_format_exception", format!("For input string: \"{s}\""))
                     })?,
@@ -339,11 +407,47 @@ fn priority(body: &J) -> u64 {
 
 /// A whole number, also given as text; a fraction is cut off, as Elasticsearch does it.
 fn whole(v: &J) -> Option<i64> {
+    // (2^63 as a float is the first one that is too large)
+    let cut = |f: f64| (f >= i64::MIN as f64 && f < i64::MAX as f64).then_some(f as i64);
     match v {
-        J::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
-        J::String(s) => s.trim().parse().ok(),
+        J::Number(n) => n.as_i64().or_else(|| n.as_f64().and_then(cut)),
+        J::String(s) => {
+            let s = s.trim();
+            s.parse().ok().or_else(|| s.parse().ok().and_then(cut))
+        }
         _ => None,
     }
+}
+
+/// Whether the patterns of a template have this name among them. What is for all indices (`*`) is not for hidden ones.
+fn fits(t: &J, index: &str, hidden: bool) -> bool {
+    let all: &[J] = match t.get("index_patterns") {
+        Some(J::Array(a)) => a,
+        Some(one) => std::slice::from_ref(one),
+        None => &[],
+    };
+    if hidden && is_for_all(t) {
+        return false;
+    }
+    all.iter().any(|p| match p {
+        J::String(p) => crate::util::named(p, index),
+        // (a number is the name it is written as)
+        p => crate::util::named(&p.to_string(), index),
+    })
+}
+
+fn is_for_all(t: &J) -> bool {
+    match t.get("index_patterns") {
+        Some(J::Array(a)) => a.iter().any(|p| p == "*"),
+        p => p.is_some_and(|p| p == "*"),
+    }
+}
+
+/// What settings say of `index.hidden`, in any of the ways to write it.
+fn hides(settings: Option<&J>) -> Option<bool> {
+    let s = settings?;
+    let all = [&s["index.hidden"], &s["hidden"], &s["index"]["hidden"]];
+    all.into_iter().find_map(crate::sparse::boolean)
 }
 
 /// Refuses a `priority` that is none.
@@ -433,7 +537,13 @@ fn flat_settings(v: &J) -> Map<String, J> {
         crate::mapping::flatten_settings("", v, &mut out);
         // (a template of an older version may have them by their dotted names)
         if let Err(e) = crate::ixsettings::gather_analysis(&mut out) {
-            eprintln!("analysis settings of a template: {}", e.reason);
+            // (the templates are read for each index that is made: each reason once)
+            static TOLD: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+            let mut told = TOLD.lock().unwrap_or_else(|p| p.into_inner());
+            if told.len() < 100 && !told.contains(&e.reason) {
+                rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Warn, "analysis settings of a template are not read"; error = e.reason.as_str());
+                told.push(e.reason);
+            }
         }
     }
     out.into_iter().collect()
@@ -578,6 +688,8 @@ struct Layers {
     mappings: J,
     aliases: J,
     lifecycle: Option<Map<String, J>>,
+    /// `data_stream_options`
+    options: Option<Map<String, J>>,
     /// of legacy templates: their mappings are joined as texts are, whatever they define
     legacy: bool,
 }
@@ -589,12 +701,18 @@ impl Layers {
             mappings: json!({}),
             aliases: json!({}),
             lifecycle: None,
+            options: None,
             legacy,
         }
     }
 
     /// Adds one layer: an object with `settings`, `mappings` and `aliases`.
     fn add(&mut self, part: &J) {
+        self.add_settings(part);
+        self.add_others(part);
+    }
+
+    fn add_settings(&mut self, part: &J) {
         if let Some(s) = part.get("settings") {
             for (k, v) in flat_settings(s) {
                 match self.settings.get_mut(&k).filter(|_| k == "index.analysis") {
@@ -610,6 +728,9 @@ impl Layers {
                 }
             }
         }
+    }
+
+    fn add_others(&mut self, part: &J) {
         if let Some(m) = part.get("mappings") {
             let m = m.get("_doc").filter(|_| only_key(m).is_some()).unwrap_or(m);
             if let J::Object(m) = m {
@@ -619,6 +740,15 @@ impl Layers {
         if let Some(J::Object(l)) = part.get("lifecycle") {
             let all = self.lifecycle.get_or_insert_with(Map::new);
             all.extend(l.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        if let Some(J::Object(l)) = part.get("data_stream_options") {
+            let all = self.options.get_or_insert_with(Map::new);
+            for (k, v) in l {
+                match v.is_null() {
+                    true => drop(all.shift_remove(k)),
+                    false => drop(all.insert(k.clone(), v.clone())),
+                }
+            }
         }
         if let (Some(J::Object(a)), J::Object(all)) = (part.get("aliases"), &mut self.aliases) {
             // (an alias is defined as a whole)
@@ -955,17 +1085,17 @@ impl Templates {
     }
 
     /// The composable template that applies to an index name: the matching one of the highest priority.
-    fn winner(&self, index: &str) -> Option<(&String, &Arc<J>)> {
+    fn winner(&self, index: &str, hidden: bool) -> Option<(&String, &Arc<J>)> {
         self.index
             .iter()
-            .filter(|(_, b)| patterns(b).iter().any(|p| crate::util::wildcard(p, index)))
+            .filter(|(_, b)| fits(b, index, hidden))
             .max_by_key(|(n, b)| (priority(b), std::cmp::Reverse((*n).clone())))
     }
 
     /// The template of a data stream of this name: the composable template that applies, when it declares
     /// `data_stream`.
     pub fn data_stream_template(&self, name: &str) -> Option<String> {
-        self.winner(name)
+        self.winner(name, false)
             .filter(|(_, t)| t.get("data_stream").is_some())
             .map(|(n, _)| n.clone())
     }
@@ -977,22 +1107,66 @@ impl Templates {
         if crate::mapping::json_word(&t["data_stream"]["hidden"]) == "true" {
             out.insert("hidden".into(), true.into());
         }
-        if let Some(l) = self.composed(t).lifecycle {
+        let all = self.composed(t);
+        if let Some(l) = all.lifecycle {
             out.insert("lifecycle".into(), J::Object(l));
+        }
+        if let Some(o) = all.options.filter(|o| !o.is_empty()) {
+            out.insert(crate::dschange::OPTIONS.into(), J::Object(o));
         }
         out
     }
 
-    /// The settings that a template gives, by their whole names, and its `_meta`.
-    pub fn settings_and_meta(&self, template: &str) -> (Map<String, J>, Option<J>) {
-        match self.index.get(template) {
-            Some(t) => (self.composed(t).settings, t.get("_meta").cloned()),
-            None => Default::default(),
+    /// The template of the data stream `name` as it is now: another one may have come to match it since it was made.
+    pub(crate) fn template_of_stream(&self, name: &str, ds: &J) -> String {
+        let made = || ds["template"].as_str().unwrap_or_default().to_string();
+        self.data_stream_template(name).unwrap_or_else(made)
+    }
+
+    /// What the next index of the data stream `name` is made with: its template, and over it the settings and mappings of
+    /// the stream itself.
+    pub(crate) fn of_next_index(&self, name: &str, ds: &J) -> J {
+        self.apply(name, &crate::dschange::own_layer(ds))
+    }
+
+    /// The same as it is shown. `own`: what of it is new, and is checked.
+    pub(crate) fn of_stream(&self, name: &str, ds: &J, own: Option<&J>) -> Result<J, (bool, Box<EsError>)> {
+        let template = self.template_of_stream(name, ds);
+        let Some(t) = self.index.get(&template) else {
+            return Ok(json!({}));
+        };
+        let layer = crate::dschange::own_layer(ds);
+        if let Some(own) = own {
+            let mut all = self.composed(t);
+            all.add(&layer);
+            let body = all.body();
+            crate::api::check_index_body(&body, own)?;
+            let wrong = |e: EsError| (false, Box::new(e));
+            check_time(&body["mappings"]["properties"]["@timestamp"]).map_err(wrong)?;
+            if crate::sparse::boolean(&body["mappings"]["_routing"]["required"]) == Some(true) {
+                return Err(wrong(EsError::illegal("contradicting `_routing.required` settings")));
+            }
         }
+        Ok(self.shown_body(t, Some(&layer)).0)
+    }
+
+    /// The settings that a template gives, by their whole names, and its `_meta`.
+    /// `over`: what is laid over them.
+    pub fn settings_and_meta(&self, template: &str, over: &J) -> (Map<String, J>, Option<J>) {
+        let Some(t) = self.index.get(template) else {
+            return Default::default();
+        };
+        let mut all = self.composed(t);
+        all.add_settings(over);
+        (all.settings, t.get("_meta").cloned())
     }
 
     /// What a composable template and its components give.
     fn composed(&self, t: &J) -> Layers {
+        self.composed_by(t, |all, part| all.add(part))
+    }
+
+    fn composed_by(&self, t: &J, add: impl Fn(&mut Layers, &J)) -> Layers {
         let mut out = Layers::new(false);
         // (one that is named again is laid over the others once, where it comes last)
         let mut of = names(t.get("composed_of"));
@@ -1002,31 +1176,68 @@ impl Templates {
         for c in of.into_iter().rev() {
             crate::util::in_time();
             if let Some(part) = self.component.get(&c).and_then(|c| c.get("template")) {
-                out.add(part);
+                add(&mut out, part);
             }
         }
         if let Some(part) = t.get("template") {
-            out.add(part);
+            add(&mut out, part);
         }
         out
     }
 
     /// What the templates contribute to an index of this name, and the name of the composable template used.
-    fn resolve(&self, index: &str) -> (Layers, Option<String>) {
-        if let Some((name, t)) = self.winner(index) {
-            return (self.composed(t), Some(name.clone()));
+    /// `hidden`: what the request says of `index.hidden`.
+    fn resolve(&self, index: &str, hidden: Option<bool>) -> (Layers, Option<String>) {
+        self.resolve_by(index, hidden, |all, part| all.add(part))
+    }
+
+    /// The settings of an index of this name, without those of the analysis. (It is asked for each document of an index
+    /// that is not there yet: nothing else of the templates is put together.)
+    pub fn plain_settings(&self, index: &str) -> Map<String, J> {
+        fn plain(o: &Map<String, J>) -> Map<String, J> {
+            let others = o.iter().filter(|(k, _)| !k.contains("analysis"));
+            let of = |(k, v): (&String, &J)| match v {
+                J::Object(below) if k == "index" => (k.clone(), J::Object(plain(below))),
+                _ => (k.clone(), v.clone()),
+            };
+            others.map(of).collect()
+        }
+        let add = |all: &mut Layers, part: &J| {
+            if let Some(J::Object(s)) = part.get("settings") {
+                all.add_settings(&json!({"settings": plain(s)}));
+            }
+        };
+        self.resolve_by(index, None, add).0.settings
+    }
+
+    fn resolve_by(&self, index: &str, hidden: Option<bool>, add: impl Fn(&mut Layers, &J)) -> (Layers, Option<String>) {
+        if let Some((name, t)) = self.winner(index, hidden == Some(true)) {
+            return (self.composed_by(t, add), Some(name.clone()));
         }
         let mut legacy: Vec<(&String, &Arc<J>)> = self
             .legacy
             .iter()
-            .filter(|(_, b)| patterns(b).iter().any(|p| crate::util::wildcard(p, index)))
+            .filter(|(_, b)| fits(b, index, hidden == Some(true)))
             .collect();
         legacy.sort_by_key(|(n, b)| (b.get("order").and_then(whole).unwrap_or(0), (*n).clone()));
+        // (a template may hide the index, too: the last one that says it)
+        let by_template = || legacy.iter().rev().find_map(|(_, t)| hides(t.get("settings")));
+        if hidden.is_none() && by_template() == Some(true) {
+            legacy.retain(|(_, t)| !is_for_all(t));
+        }
         let mut out = Layers::new(true);
         for (_, t) in legacy {
-            out.add(t);
+            add(&mut out, t);
         }
         (out, None)
+    }
+
+    /// The template from which a new index of this name gets the alias.
+    pub(crate) fn giving_alias(&self, index: &str, alias: &str) -> Option<String> {
+        let (all, winner) = self.resolve(index, None);
+        all.aliases.get(alias)?;
+        let of = |(_, b): &(&String, &Arc<J>)| b["aliases"].get(alias).is_some() && fits(b, index, false);
+        winner.or_else(|| self.legacy.iter().find(of).map(|(n, _)| n.clone()))
     }
 
     /// Whether what `body` of this kind and name gives can make an index, alone and, for a component, with the index
@@ -1037,6 +1248,25 @@ impl Templates {
             l.add(part);
             crate::api::check_index_body(&l.body(), part).map_err(|(_, e)| *e)
         };
+        let own = match kind {
+            Kind::Legacy => body.get("settings"),
+            _ => body["template"].get("settings"),
+        };
+        if kind != Kind::Component && is_for_all(body) && hides(own).is_some() {
+            let why = "templates may not specify the setting index.hidden;";
+            return Err(match kind {
+                Kind::Legacy => EsError::new(
+                    400,
+                    "invalid_index_template_exception",
+                    format!("index_template [{name}] invalid, cause [Validation Failed: 1: global {why}]"),
+                ),
+                _ => EsError::new(
+                    400,
+                    "action_request_validation_exception",
+                    format!("Validation Failed: 1: global composable {why}"),
+                ),
+            });
+        }
         match kind {
             Kind::Legacy => alone(body),
             Kind::Index => self.check_composed(name, body, &body["template"]),
@@ -1065,21 +1295,28 @@ impl Templates {
     }
 
     fn check_composed(&self, name: &str, t: &J, own: &J) -> EsResult<()> {
-        crate::api::check_index_body(&self.composed(t).body(), own).map_err(|(of_mapping, e)| {
-            let e = match of_mapping {
-                true => because(format!("invalid composite mappings for [{name}]"), &e),
-                false => *e,
-            };
-            let of = names(t.get("composed_of"));
-            let of = match of.is_empty() {
-                true => String::new(),
-                false => format!(" with component templates [{}]", of.join(", ")),
-            };
-            because(
-                format!("composable template [{name}] template after composition{of} is invalid"),
-                &e,
-            )
-        })
+        let body = self.composed(t).body();
+        let time = || match t.get("data_stream") {
+            Some(_) => check_time(&body["mappings"]["properties"]["@timestamp"]).map_err(|e| (true, Box::new(e))),
+            None => Ok(()),
+        };
+        crate::api::check_index_body(&body, own)
+            .and_then(|()| time())
+            .map_err(|(of_mapping, e)| {
+                let e = match of_mapping {
+                    true => because(format!("invalid composite mappings for [{name}]"), &e),
+                    false => *e,
+                };
+                let of = names(t.get("composed_of"));
+                let of = match of.is_empty() {
+                    true => String::new(),
+                    false => format!(" with component templates [{}]", of.join(", ")),
+                };
+                because(
+                    format!("composable template [{name}] template after composition{of} is invalid"),
+                    &e,
+                )
+            })
     }
 
     /// Those of the data streams that no template makes.
@@ -1103,7 +1340,7 @@ impl Templates {
 
     /// The error of a write that would make an index whose template says it is not made so.
     pub fn check_auto_create(&self, index: &str) -> EsResult<()> {
-        match self.winner(index) {
+        match self.winner(index, false) {
             Some((_, t)) if t.get("allow_auto_create").is_some_and(is_false) => {
                 let mut e = EsError::index_not_found(index);
                 e.reason = format!(
@@ -1116,31 +1353,13 @@ impl Templates {
         }
     }
 
-    /// Whether any template sets a default or final pipeline (a pre-check the write paths run per request, so
-    /// it only looks at keys and allocates nothing). May say yes for a field of that name, never a wrong no.
-    pub fn mentions_pipeline(&self) -> bool {
-        fn has(v: &J) -> bool {
-            match v {
-                J::Object(o) => o
-                    .iter()
-                    .any(|(k, x)| k.ends_with("default_pipeline") || k.ends_with("final_pipeline") || has(x)),
-                _ => false,
-            }
-        }
-        self.index
-            .values()
-            .chain(self.component.values())
-            .chain(self.legacy.values())
-            .any(|t| has(t))
-    }
-
     /// The body an index of this name is created with: the templates, then the request on top.
     /// A request to an index no template matches is returned unchanged.
     pub fn apply(&self, index: &str, request: &J) -> J {
         if self.index.is_empty() && self.legacy.is_empty() {
             return request.clone();
         }
-        let (mut all, _) = self.resolve(index);
+        let (mut all, _) = self.resolve(index, hides(request.get("settings")));
         if all.settings.is_empty() && all.mappings == json!({}) && all.aliases == json!({}) {
             return request.clone();
         }
@@ -1168,14 +1387,14 @@ impl Templates {
     }
 
     /// `POST /_index_template/_simulate_index/{name}`: what an index of this name would get.
-    /// `more`: a template that is looked at as if it was put.
-    pub fn simulate_index(&self, index: &str, more: Option<J>) -> EsResult<J> {
+    /// `more`: a template that is looked at as if it was put; `stream`: the data stream of this name.
+    pub fn simulate_index(&self, index: &str, more: Option<J>, stream: Option<&J>) -> EsResult<J> {
         if let Some(body) = more {
             let made = format!("simulate_index_template_{}", crate::util::uuid().to_lowercase());
-            return self.with(&made, body)?.simulate_index(index, None);
+            return self.with(&made, body)?.simulate_index(index, None, stream);
         }
-        match self.winner(index) {
-            Some((name, t)) => self.simulated(name, t),
+        match self.winner(index, false) {
+            Some((name, t)) => self.simulated(name, t, stream.map(crate::dschange::own_layer).as_ref()),
             None => Ok(json!({})),
         }
     }
@@ -1190,13 +1409,13 @@ impl Templates {
                     "unable to simulate template [{name}] that does not exist"
                 )));
             };
-            return self.simulated(name, t);
+            return self.simulated(name, t, None);
         };
         let made = format!("simulate_template_{}", crate::util::uuid().to_lowercase());
         let name = name.unwrap_or(&made);
         let with = self.with(name, body)?;
         match with.index.get(name) {
-            Some(t) => with.simulated(name, t),
+            Some(t) => with.simulated(name, t, None),
             None => Ok(json!({})),
         }
     }
@@ -1213,10 +1432,14 @@ impl Templates {
         Ok(with)
     }
 
-    fn simulated(&self, name: &str, t: &J) -> EsResult<J> {
-        let mine = patterns(t);
+    /// The `template` that a template and its components make, with `over` laid over it, as it is shown; and its lifecycle
+    /// and options.
+    fn shown_body(&self, t: &J, over: Option<&J>) -> (J, Option<Map<String, J>>, Option<Map<String, J>>) {
         let of_stream = t.get("data_stream").is_some();
         let mut all = self.composed(t);
+        if let Some(over) = over {
+            all.add(over);
+        }
         let tier = if of_stream { "data_hot" } else { "data_content" };
         all.settings
             .entry("index.routing.allocation.include._tier_preference")
@@ -1232,9 +1455,18 @@ impl Templates {
         if all.mappings != json!({}) {
             template["mappings"] = shown_mapping(&all.mappings);
         }
-        if let Some(mut l) = all.lifecycle {
+        (template, all.lifecycle, all.options)
+    }
+
+    fn simulated(&self, name: &str, t: &J, over: Option<&J>) -> EsResult<J> {
+        let mine = patterns(t);
+        let (mut template, lifecycle, options) = self.shown_body(t, over);
+        if let Some(mut l) = lifecycle {
             l.retain(|_, v| !v.is_null());
             template["lifecycle"] = J::Object(l);
+        }
+        if let Some(o) = options {
+            template["data_stream_options"] = J::Object(o);
         }
         let mut steps = MOST_STEPS;
         let mut overlapping = Vec::new();
@@ -1276,23 +1508,142 @@ mod tests {
         t
     }
 
+    /// The pipelines of an index that is not there yet are found by these names (see `ingest::has_pipeline`).
     #[test]
-    fn mentions_pipeline_finds_every_spelling() {
+    fn pipelines_are_found_in_every_spelling() {
         let with = |b: J| {
-            Templates {
-                index: [("t".to_string(), Arc::new(b))].into(),
-                ..Default::default()
-            }
-            .mentions_pipeline()
+            let mut t = Templates::default();
+            let mut all = json!({"index_patterns": ["a*"]});
+            all.as_object_mut().unwrap().extend(b.as_object().unwrap().clone());
+            t.put(Kind::Index, "t", all, false).unwrap();
+            let s = t.plain_settings("a1");
+            s.get("index.default_pipeline")
+                .or(s.get("index.final_pipeline"))
+                .cloned()
         };
-        assert!(with(json!({"template": {"settings": {"index.default_pipeline": "p"}}})));
-        assert!(with(
-            json!({"template": {"settings": {"index": {"final_pipeline": "p"}}}})
-        ));
-        assert!(with(json!({"template": {"settings": {"default_pipeline": "p"}}})));
-        assert!(!with(
-            json!({"_meta": {"note": "no default_pipeline here"}, "template": {"settings": {"a": 1}}})
-        ));
+        let p = Some(json!("p"));
+        assert_eq!(
+            with(json!({"template": {"settings": {"index.default_pipeline": "p"}}})),
+            p
+        );
+        assert_eq!(
+            with(json!({"template": {"settings": {"index": {"final_pipeline": "p"}}}})),
+            p
+        );
+        assert_eq!(with(json!({"template": {"settings": {"default_pipeline": "p"}}})), p);
+        let other =
+            json!({"_meta": {"note": "no default_pipeline here"}, "template": {"settings": {"index.priority": 1}}});
+        assert_eq!(with(other), None);
+        let other = json!({"_meta": {"default_pipeline": "x"}, "template": {"mappings": {"properties": {"final_pipeline": {"type": "long"}}}}});
+        assert_eq!(with(other), None);
+    }
+
+    /// The body of a request as it is kept, or what it was refused with.
+    fn read_as(kind: Kind, body: J) -> Result<J, (String, String)> {
+        let text = |v: &J| v.as_str().unwrap_or_default().to_string();
+        read(kind, body).map_err(|e| {
+            let c = J::Object(e.cause());
+            match c["caused_by"].is_object() {
+                true => (text(&c["caused_by"]["type"]), text(&c["caused_by"]["reason"])),
+                false => (e.typ, e.reason),
+            }
+        })
+    }
+
+    /// (asked of Elasticsearch 9.5.7, which answers the order that is too large with 500)
+    #[test]
+    fn numbers_have_their_ranges() {
+        let of = |p: J| {
+            read_as(Kind::Index, json!({"index_patterns": ["a*"], "priority": p})).map(|b| b["priority"].clone())
+        };
+        assert_eq!((of(json!("1.5")), of(json!(1.5))), (Ok(json!(1)), Ok(json!(1))));
+        let long = "out of range of long (-9223372036854775808 - 9223372036854775807)";
+        let typ = || "x_content_parse_exception".to_string();
+        assert_eq!(
+            of(json!(1e30)),
+            Err((
+                typ(),
+                format!("Numeric value (1e30) {long}").replace("1e30", &json!(1e30).to_string())
+            ))
+        );
+        assert_eq!(
+            of(json!(1u64 << 63)),
+            Err((typ(), format!("Numeric value (9223372036854775808) {long}")))
+        );
+        let illegal = |t: &str| Err(("illegal_argument_exception".to_string(), t.to_string()));
+        assert_eq!(of(json!("1e30")), illegal("Value [1e30] is out of range for a long"));
+        assert_eq!(of(json!("x")), illegal("For input string: \"x\""));
+        let of =
+            |p: J| read_as(Kind::Legacy, json!({"index_patterns": ["a*"], "order": p})).map(|b| b["order"].clone());
+        assert_eq!((of(json!(7)), of(json!("-7"))), (Ok(json!(7)), Ok(json!(-7))));
+        assert_eq!(of(json!(3_000_000_000u64)).unwrap_err().1, "integer overflow");
+        assert_eq!(of(json!(1.5)).unwrap_err().1, "1.5 is not an integer value");
+        assert_eq!(of(json!("1.5")).unwrap_err().0, "number_format_exception");
+    }
+
+    #[test]
+    fn a_template_for_all_indices_is_not_for_hidden_ones() {
+        let mut t = Templates::default();
+        t.put(
+            Kind::Index,
+            "all",
+            json!({"index_patterns": ["*"], "template": {"settings": {"index.number_of_shards": 3}}}),
+            false,
+        )
+        .unwrap();
+        let shards = |t: &Templates, settings: J| {
+            t.apply("h", &json!({"settings": settings}))["settings"]["index.number_of_shards"].clone()
+        };
+        assert_eq!(shards(&t, json!({"index.refresh_interval": "5s"})), 3);
+        for hidden in [
+            json!({"index.hidden": true}),
+            json!({"index": {"hidden": "true"}}),
+            json!({"hidden": true}),
+        ] {
+            assert_eq!(shards(&t, hidden), J::Null);
+        }
+        let mut t = Templates::default();
+        t.put(
+            Kind::Legacy,
+            "all",
+            json!({"index_patterns": ["*"], "settings": {"index.number_of_shards": 3}}),
+            false,
+        )
+        .unwrap();
+        assert_eq!(shards(&t, json!({"index.hidden": false})), 3);
+        assert_eq!(shards(&t, json!({"index.hidden": true})), J::Null);
+        t.put(
+            Kind::Legacy,
+            "hides",
+            json!({"index_patterns": ["h*"], "settings": {"index.hidden": true}}),
+            false,
+        )
+        .unwrap();
+        assert_eq!(shards(&t, json!({"index.hidden": false})), 3);
+        assert_eq!(shards(&t, json!({"index.refresh_interval": "5s"})), J::Null);
+        let refused = |kind, body: J| t.check(kind, "x", &body).unwrap_err().reason;
+        assert_eq!(
+            refused(
+                Kind::Index,
+                json!({"index_patterns": ["a", "*"], "template": {"settings": {"index": {"hidden": true}}}})
+            ),
+            "Validation Failed: 1: global composable templates may not specify the setting index.hidden;"
+        );
+        assert_eq!(
+            refused(Kind::Legacy, json!({"index_patterns": ["*"], "settings": {"index.hidden": false}})),
+            "index_template [x] invalid, cause [Validation Failed: 1: global templates may not specify the setting index.hidden;]"
+        );
+    }
+
+    #[test]
+    fn a_legacy_template_is_shown_with_its_defaults() {
+        let mut t = Templates::default();
+        t.put(Kind::Legacy, "t", json!({"index_patterns": ["x-*"]}), false)
+            .unwrap();
+        assert_eq!(
+            t.get(Kind::Legacy, Some("t")).unwrap().to_string(),
+            r#"{"t":{"order":0,"index_patterns":["x-*"],"settings":{},"mappings":{},"aliases":{}}}"#
+        );
     }
 
     #[test]
@@ -1458,7 +1809,7 @@ mod tests {
         );
         assert_eq!(t.delete(Kind::Legacy, "a*").unwrap_err().status, 404);
         t.delete(Kind::Legacy, "*").unwrap();
-        let sim = t.simulate_index("logs-app-7", None).unwrap();
+        let sim = t.simulate_index("logs-app-7", None, None).unwrap();
         assert_eq!(sim["template"]["settings"]["index"]["number_of_shards"], json!("1"));
         assert_eq!(sim["overlapping"][0]["name"], json!("logs"));
         t.delete(Kind::Index, "logs*").unwrap();

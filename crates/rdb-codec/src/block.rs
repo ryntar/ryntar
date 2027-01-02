@@ -427,9 +427,27 @@ impl EncodedBlock {
         })
     }
 
-    /// The block with every `-0.0` of it as `0.0`: encoded anew, so that every way to read it gives them.
-    pub fn with_one_zero(self) -> Result<Self> {
+    /// The block with every `-0.0` of it as `0.0`, for every way to read it.
+    pub fn with_one_zero(mut self) -> Result<Self> {
         let negative = (-0.0f64).to_bits();
+        // (where the bytes of each value have a place of their own they are changed there: encoded anew the block might
+        // become one without random access)
+        let of_bits = match &self.fast {
+            _ if matches!(self.presence, Presence::None) => None,
+            // (of the first byte of each value to the next of its bytes, and to the next value)
+            Fast::RawF(off) => Some((*off, 1, 8)),
+            Fast::BssF(off) => Some((*off, self.nvals, 1)),
+            _ => None,
+        };
+        if let Some((off, byte, value)) = of_bits {
+            for first in (0..self.nvals).map(|i| off + i * value) {
+                let bits = (0..8).fold(0u64, |v, b| v | (self.raw[first + b * byte] as u64) << (8 * b));
+                if bits == negative {
+                    self.raw[first + 7 * byte] = 0;
+                }
+            }
+            return Ok(self);
+        }
         let mut values = Vec::new();
         if self.kind != Kind::F64 {
             return Ok(self);
@@ -944,6 +962,47 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
+    /// Every way to read a block that may be damaged.
+    fn read_all(kind: Kind, rows: usize, stored: &[u8]) {
+        let Ok(b) = EncodedBlock::parse(kind, rows, stored) else {
+            return;
+        };
+        let (mut out, mut valid) = (vec![0.0; rows], vec![0; rows.div_ceil(64)]);
+        for step in [1, 7] {
+            let some: Vec<u32> = (0..rows as u32).step_by(step).collect();
+            let _ = b.gather_f64(&some, &mut out, &mut valid);
+            let _ = b.gather_int(&some, &mut vec![0; rows], &mut valid, |v| v);
+            let _ = b.gather_f64_dense(&some, &mut Vec::new());
+        }
+        for i in 0..rows {
+            let _ = b.get_f64(i);
+            let _ = b.get_i64(i);
+        }
+        let _ = b.decode_f64(&mut Vec::new());
+        let _ = b.decode_i64(&mut Vec::new());
+        let _ = b.decode_u32(&mut Vec::new());
+        let _ = b.validity();
+        let _ = b.with_one_zero();
+    }
+
+    #[test]
+    fn a_block_with_random_access_keeps_it_without_negative_zeros() {
+        let noise = |i: usize| f64::from_bits(rdb_common::hash::hash_u64(i as u64) >> 2);
+        let mut values: Vec<f64> = (0..500).map(noise).collect();
+        for i in [0, 7, 499] {
+            values[i] = -0.0;
+        }
+        for stored in super::access_tests::of_doubles(&values, &[double::F64Scheme::Raw, double::F64Scheme::Bss]) {
+            let blk = EncodedBlock::parse(Kind::F64, 500, &stored).unwrap();
+            let blk = blk.with_one_zero().unwrap();
+            assert!(!blk.fast.heap().1, "{:?}", blk.fast);
+            for (i, v) in values.iter().enumerate() {
+                let want = if *v == 0.0 { 0.0 } else { *v };
+                assert_eq!(blk.get_f64(i).unwrap().map(f64::to_bits), Some(want.to_bits()), "{i}");
+            }
+        }
+    }
+
     fn check_f64(values: &[f64], valid: &[bool], comp: Compression) -> usize {
         let bm = Bitmap::from_fn(values.len(), |i| valid[i]);
         let validity = (!bm.all()).then_some(&bm);
@@ -1078,10 +1137,20 @@ mod tests {
         }
         #[test]
         fn garbage_never_panics(bytes in proptest::collection::vec(any::<u8>(), 0..300), rows in 0usize..3000, f in any::<bool>()) {
-            if let Ok(b) = EncodedBlock::parse(if f { Kind::F64 } else { Kind::I64 }, rows, &bytes) {
-                let _ = b.decode_f64(&mut Vec::new());
-                let _ = b.validity();
-                for i in [0, rows / 2, rows.saturating_sub(1)] { let _ = b.get_f64(i); }
+            read_all(if f { Kind::F64 } else { Kind::I64 }, rows, &bytes);
+            // (one in some hundred thousand has a header by chance)
+            let mut headed = vec![0, [P_ALL, P_BITMAP, P_COMPACT, P_SPARSE, P_NONE][rows % 5]];
+            headed.extend_from_slice(&bytes);
+            read_all(if f { Kind::F64 } else { Kind::I64 }, rows % 200, &headed);
+        }
+        #[test]
+        fn bitflips_of_every_codec_never_panic(seed in any::<u64>(), rows in 1usize..300, flips in proptest::collection::vec((any::<usize>(), 0u8..8), 1..4)) {
+            for (kind, mut stored) in super::access_tests::every_codec(rows, seed) {
+                for (i, bit) in &flips {
+                    let i = i % stored.len();
+                    stored[i] ^= 1 << bit;
+                }
+                read_all(kind, rows, &stored);
             }
         }
         #[test]
@@ -1092,10 +1161,7 @@ mod tests {
             encode_block_f64(&values, Some(&bm), Compression::Lz4, &mut stored);
             let i = flip % stored.len();
             stored[i] ^= 1 << bit;
-            if let Ok(b) = EncodedBlock::parse(Kind::F64, values.len(), &stored) {
-                let _ = b.decode_f64(&mut Vec::new());
-                for r in 0..values.len() { let _ = b.get_f64(r); }
-            }
+            read_all(Kind::F64, values.len(), &stored);
         }
     }
 }
@@ -1248,8 +1314,52 @@ mod access_tests {
         out
     }
 
+    /// The doubles without nulls in each of the codecs.
+    pub(super) fn of_doubles(values: &[f64], schemes: &[F64Scheme]) -> Vec<Vec<u8>> {
+        let valid = vec![true; values.len()];
+        let of = |s: &F64Scheme| build(&[], Some(values), &valid, IntScheme::Auto, *s);
+        schemes.iter().map(of).collect()
+    }
+
+    /// Blocks of `rows` rows of every codec and every kind of presence.
+    pub(super) fn every_codec(rows: usize, seed: u64) -> Vec<(Kind, Vec<u8>)> {
+        let mut rng = Rng(seed | 1);
+        let mut out = Vec::new();
+        for valid in presences(rows, &mut rng) {
+            for (v, s) in int_data(rows, &mut rng).iter().zip([
+                IntScheme::For,
+                IntScheme::For,
+                IntScheme::Delta,
+                IntScheme::Auto,
+                IntScheme::Rle,
+            ]) {
+                out.push((Kind::I64, build(v, None, &valid, s, F64Scheme::Auto)));
+            }
+            let doubles = f64_data(rows, &mut rng);
+            for (i, s) in [
+                F64Scheme::Alp,
+                F64Scheme::Bss,
+                F64Scheme::Xor,
+                F64Scheme::Raw,
+                F64Scheme::IntBits,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let v = &doubles[(i + seed as usize % doubles.len()) % doubles.len()];
+                out.push((Kind::F64, build(&[], Some(v), &valid, IntScheme::Auto, s)));
+            }
+        }
+        out
+    }
+
     fn words_of(v: Option<Bitmap>, rows: usize) -> Vec<u64> {
         v.unwrap_or_else(|| Bitmap::new(rows, true)).words().to_vec()
+    }
+
+    thread_local! {
+        /// The blocks that [`EncodedBlock::gather_f64_dense`] took.
+        static DENSE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     /// Everything about one block; returns "presence/codec".
@@ -1344,6 +1454,17 @@ mod access_tests {
                 }
             }
         }
+        // (only where the codec allows it, and then a null is anything)
+        let some: Vec<u32> = (0..rows as u32).rev().step_by(3).collect();
+        let mut dense = vec![1.0; 2];
+        if blk.gather_f64_dense(&some, &mut dense) {
+            assert_eq!(dense.len(), some.len());
+            for (r, v) in some.iter().zip(&dense).filter(|(r, _)| valid[**r as usize]) {
+                assert_eq!(v.to_bits(), a[*r as usize].to_bits(), "{what} gather_f64_dense {r}");
+            }
+            DENSE.with(|n| n.set(n.get() + 1));
+        }
+        assert!(!blk.gather_f64_dense(&[rows as u32], &mut dense));
         assert!(blk
             .gather_f64(&[rows as u32], &mut vec![0.0; rows], &mut vec![0; rows.div_ceil(64)])
             .is_err());
@@ -1490,6 +1611,7 @@ mod access_tests {
                 }
             }
         }
+        assert!(DENSE.with(|n| n.get()) > 0);
         if cfg!(miri) {
             return;
         }

@@ -10,7 +10,7 @@ use crate::db::{Capture, Entry};
 use crate::resp::{self, Parsed, Part, Reply};
 use crate::types::{Bytes, Value};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, Read, Seek, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -49,13 +49,15 @@ impl Fsync {
 }
 
 struct State {
-    file: File,
+    file: Arc<File>,
     gen: u64,
     buf: Vec<u8>,
     /// Records appended (the sequence number of the last).
     seq: u64,
     /// Bytes of the current journal file, written or buffered.
     size: u64,
+    /// Bytes of the journals before it that no snapshot holds yet.
+    older: u64,
     /// A record went past the buffer ([`Aof::append_long`]): it still has to reach the disk.
     long: bool,
     /// See [`Aof::outdated`].
@@ -163,6 +165,8 @@ pub struct Aof {
     pub rewriting: AtomicBool,
     /// The last snapshot in the background failed: the next one waits a while. Taken by who starts them.
     pub rewrite_failed: AtomicBool,
+    /// The last snapshot made beside the clients failed (`INFO`).
+    pub last_failed: AtomicBool,
     /// Size of the last snapshot, for the automatic rewrite.
     pub snapshot_size: AtomicU64,
     pub last_save: AtomicU64,
@@ -186,6 +190,45 @@ fn apart_path(dir: &Path, gen: u64) -> PathBuf {
 }
 
 const APART: &str = ".new";
+
+/// There when the journals before `gen` may have lost their end: a sync of them failed, and `gen` was begun all the same.
+fn doubt_path(dir: &Path, gen: u64) -> PathBuf {
+    dir.join(format!("journal.{gen}{DOUBT}"))
+}
+
+const DOUBT: &str = ".unsynced";
+
+/// For files that hold keys: nobody but the user of the server reads them.
+pub(crate) fn private() -> OpenOptions {
+    #[allow(unused_mut)]
+    let mut o = OpenOptions::new();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    o
+}
+
+/// Makes a directory for such files, if it is not there.
+pub(crate) fn private_dir(dir: &Path) -> io::Result<()> {
+    rdb_common::dirs::make(dir, true, Some(0o700))
+}
+
+/// Keeps other processes out of the directory as long as it lives: two that write one journal would mix their records.
+pub(crate) fn lock_dir(dir: &Path) -> io::Result<File> {
+    let p = dir.join("lock");
+    let f = private().create(true).truncate(false).write(true).open(&p)?;
+    match f.try_lock() {
+        Ok(()) => Ok(f),
+        Err(fs::TryLockError::WouldBlock) => Err(io::Error::other(format!(
+            "{} is locked: another process uses this directory",
+            p.display()
+        ))),
+        // (a filesystem without locks)
+        Err(fs::TryLockError::Error(_)) => Ok(f),
+    }
+}
+
+/// The note after the head of a snapshot: one of its sum stands at the end.
+const SUMMED: &[u8] = b"#summed";
 
 /// Journals in the directory, by generation.
 fn journals(dir: &Path) -> io::Result<Vec<u64>> {
@@ -220,16 +263,44 @@ enum Next {
 /// Reads the records of a file one by one, each argument right into the memory it stays in: a value may be as large as
 /// half of the memory there is, and a copy of the bytes it came in would be the other half.
 struct Records {
-    r: io::BufReader<File>,
+    r: io::BufReader<io::Take<File>>,
+    /// The place in the file, and where it is over.
+    at: u64,
+    len: u64,
     line: Vec<u8>,
+    /// Of a snapshot with a note of its sum: that of the bytes before the last line, and of all.
+    sums: Option<(crc32fast::Hasher, crc32fast::Hasher)>,
 }
 
 impl Records {
+    /// The first `len` bytes of a file, from `at` on.
+    fn of(path: &Path, at: u64, len: u64) -> io::Result<Records> {
+        let mut f = File::open(path)?;
+        io::Seek::seek(&mut f, io::SeekFrom::Start(at))?;
+        Ok(Records {
+            r: io::BufReader::with_capacity(256 << 10, f.take(len.saturating_sub(at))),
+            at,
+            len,
+            line: Vec::new(),
+            sums: None,
+        })
+    }
+
+    fn sum(&mut self, b: &[u8]) {
+        if let Some((_, all)) = &mut self.sums {
+            all.update(b);
+        }
+    }
+
     /// Reads a line into `self.line`, without its end; false when the file ends within it.
-    fn line(&mut self, n: &mut u64) -> io::Result<bool> {
+    fn line(&mut self) -> io::Result<bool> {
         self.line.clear();
         let most = resp::MAX_INLINE as u64 + 2;
-        *n += (&mut self.r).take(most).read_until(b'\n', &mut self.line)? as u64;
+        self.at += (&mut self.r).take(most).read_until(b'\n', &mut self.line)? as u64;
+        if let Some((before, all)) = &mut self.sums {
+            before.clone_from(all);
+            all.update(&self.line);
+        }
         if self.line.last() != Some(&b'\n') {
             return match self.line.len() as u64 == most {
                 true => Err(io::Error::other("a line that does not end")),
@@ -243,11 +314,11 @@ impl Records {
         Ok(true)
     }
 
-    /// The next record; `n`: the bytes it takes in the file.
-    fn next(&mut self, n: &mut u64) -> io::Result<Next> {
+    /// The next record.
+    fn next(&mut self) -> io::Result<Next> {
         let what = |s: &str| io::Error::other(s.to_string());
         let count = |l: &[u8]| std::str::from_utf8(l).ok().and_then(|s| s.parse::<i64>().ok());
-        if !self.line(n)? {
+        if !self.line()? {
             return Ok(Next::End);
         }
         let Some(args) = self.line.strip_prefix(b"*") else {
@@ -265,7 +336,7 @@ impl Records {
         }
         let mut out: Vec<Bytes> = Vec::with_capacity(args.min(1024) as usize);
         for _ in 0..args {
-            if !self.line(n)? {
+            if !self.line()? {
                 return Ok(Next::End);
             }
             let len = self.line.strip_prefix(b"$").and_then(count);
@@ -277,8 +348,7 @@ impl Records {
                 v.reserve_exact(len as usize);
             } else {
                 // (a length that is none: the file is not as long)
-                let at = self.r.stream_position()?;
-                if self.r.get_ref().metadata()?.len() < at.saturating_add(len) {
+                if self.len < self.at.saturating_add(len) {
                     return Ok(Next::End);
                 }
                 // (the value of a `SET` stays as it is, others are taken apart)
@@ -292,12 +362,14 @@ impl Records {
                 v.reserve_exact(len as usize);
             }
             let got = (&mut self.r).take(len).read_to_end(&mut v)? as u64;
-            *n += got;
+            self.at += got;
+            self.sum(&v);
             let mut end = [0u8; 2];
             if got < len || !filled(&mut self.r, &mut end)? {
                 return Ok(Next::End);
             }
-            *n += 2;
+            self.at += 2;
+            self.sum(&end);
             if end != *b"\r\n" {
                 return Err(what("a value that is longer than it says"));
             }
@@ -320,28 +392,67 @@ fn filled(r: &mut impl Read, b: &mut [u8]) -> io::Result<bool> {
 /// one ends. A cut-off last record (a crash in the middle of a write) is left out when `cut` allows it; damage
 /// elsewhere is an error, and so is an error of `f`.
 fn each_record(path: &Path, cut: bool, f: &mut dyn FnMut(Vec<Bytes>, u64) -> io::Result<()>) -> io::Result<u64> {
-    let mut r = Records {
-        r: io::BufReader::with_capacity(256 << 10, File::open(path)?),
-        line: Vec::new(),
-    };
+    let len = fs::metadata(path)?.len();
+    let mut r = Records::of(path, 0, len)?;
     let bad = |kind: io::ErrorKind, what: &str, at: u64| {
         io::Error::new(kind, format!("{}: {what} at byte {at}", path.display()))
     };
-    let mut at = 0u64;
+    // (whether a note of the sum is still to come, and was there)
+    let (mut owed, mut had) = (false, false);
     loop {
-        let mut n = 0;
-        let next = r.next(&mut n).map_err(|e| match e.kind() {
+        let at = r.at;
+        let next = match r.next() {
+            Err(e) if cut && e.kind() == io::ErrorKind::Other && ends_in_zeros(path, at, len)? => return Ok(at),
+            r => r,
+        };
+        let next = next.map_err(|e| match e.kind() {
             io::ErrorKind::Other => bad(io::ErrorKind::InvalidData, &e.to_string(), at),
             k => bad(k, &e.to_string(), at),
         })?;
         match next {
+            Next::Rec(_) if had => return Err(bad(io::ErrorKind::InvalidData, "a record after the end", at)),
             Next::Rec(a) => f(a, at)?,
+            Next::Empty if r.line == SUMMED => {
+                owed = true;
+                r.sums = Some(Default::default());
+            }
+            Next::Empty if owed && r.line.starts_with(b"#end ") => {
+                let sum = r.sums.take().map_or(0, |(before, _)| before.finalize());
+                if r.line[5..] != *format!("{sum:08x}").as_bytes() {
+                    return Err(bad(
+                        io::ErrorKind::InvalidData,
+                        "the bytes before are not those written",
+                        at,
+                    ));
+                }
+                (owed, had) = (false, true);
+            }
             Next::Empty => {}
-            Next::End if n > 0 && !cut => return Err(bad(io::ErrorKind::InvalidData, "cut off", at)),
+            Next::End if owed || r.at > at && !cut => return Err(bad(io::ErrorKind::InvalidData, "cut off", at)),
             Next::End => return Ok(at),
         }
-        at += n;
     }
+}
+
+/// Whether the file holds, from `at` on, a part of one record and then zeros alone: some filesystems leave that of a
+/// write that a power loss cut.
+fn ends_in_zeros(path: &Path, at: u64, len: u64) -> io::Result<bool> {
+    let mut f = File::open(path)?;
+    let mut b = vec![0u8; 64 << 10];
+    let mut end = len;
+    let last = loop {
+        if end <= at {
+            return Ok(len > at);
+        }
+        let n = (end - at).min(b.len() as u64);
+        io::Seek::seek(&mut f, io::SeekFrom::Start(end - n))?;
+        f.read_exact(&mut b[..n as usize])?;
+        if let Some(i) = b[..n as usize].iter().rposition(|x| *x != 0) {
+            break end - n + i as u64 + 1;
+        }
+        end -= n;
+    };
+    Ok(last < len && matches!(Records::of(path, at, last)?.next(), Ok(Next::End)))
 }
 
 /// Gives the records of a file written by [`Dump::write_to`](crate::Dump::write_to) or of a journal to `f`.
@@ -353,6 +464,8 @@ pub fn records(path: &Path, f: &mut dyn FnMut(Vec<Bytes>) -> io::Result<()>) -> 
 pub struct Replay {
     aof: Arc<Aof>,
     snapshot: Option<PathBuf>,
+    /// Those before the snapshot, and those after it.
+    held: Vec<PathBuf>,
     journals: Vec<PathBuf>,
 }
 
@@ -369,6 +482,10 @@ impl Replay {
                 }
                 Ok(())
             })?;
+        }
+        // (what the snapshot holds of the journals goes now that it was read)
+        for p in &self.held {
+            let _ = fs::remove_file(p);
         }
         f(vec![b"RYNTAR.JOURNAL".to_vec()]);
         // (a journal is synced after the next one was made: a power loss between the two leaves the older one cut and the
@@ -410,7 +527,8 @@ impl Replay {
                     let keep = || {
                         let mut from = File::open(p)?;
                         io::Seek::seek(&mut from, io::SeekFrom::Start(end))?;
-                        io::copy(&mut from, &mut File::create(&aside)?)
+                        let mut to = private().create(true).truncate(true).write(true).open(&aside)?;
+                        io::copy(&mut from, &mut to)
                     };
                     let kept = match keep() {
                         Ok(_) => format!("they are kept in {}", aside.display()),
@@ -440,11 +558,11 @@ impl Replay {
 impl Aof {
     /// Opens the directory: returns the journal and what is to be replayed before anything is appended.
     pub fn open(dir: &Path, fsync: Fsync) -> io::Result<(Arc<Aof>, Replay)> {
-        fs::create_dir_all(dir)?;
+        private_dir(dir)?;
         let mut first_gen = 1;
         let snap = dir.join("snapshot.resp");
         let mut snapshot_size = 0;
-        let has_snapshot = snap.exists();
+        let has_snapshot = snap.try_exists()?;
         if has_snapshot {
             snapshot_size = fs::metadata(&snap)?.len();
             // (its first record names the journal that follows)
@@ -468,18 +586,50 @@ impl Aof {
                 let _ = fs::remove_file(from);
             }
         }
-        let gens = journals(dir)?;
-        let live: Vec<u64> = gens.iter().copied().filter(|&g| g >= first_gen).collect();
-        let last = live.last().copied().unwrap_or(first_gen);
-        // journals a snapshot already holds
-        for g in gens.iter().filter(|&&g| g < first_gen) {
-            let _ = fs::remove_file(journal_path(dir, *g));
+        let (held, mut live): (Vec<u64>, Vec<u64>) = journals(dir)?.into_iter().partition(|&g| g < first_gen);
+        // (each goes on from the one before: without one of them, or without the snapshot, some of the keys are missing)
+        let missing = live.iter().zip(first_gen..).find(|(g, want)| *g != want);
+        if let Some((g, want)) = missing {
+            let after = match has_snapshot {
+                false if want == 1 => format!("there is neither {} nor journal.1.resp", snap.display()),
+                _ => format!("{} is missing", journal_path(dir, want).display()),
+            };
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{after}, but journal.{g}.resp is there: a part of the files is lost"),
+            ));
         }
+        for g in named(dir, DOUBT)? {
+            let Some(i) = live.iter().position(|x| *x == g).filter(|i| *i > 0) else {
+                continue;
+            };
+            let before = journal_path(dir, live[i - 1]);
+            if each_record(&before, true, &mut |_, _| Ok(()))? == fs::metadata(&before)?.len() {
+                continue;
+            }
+            // (none of what follows was promised to be on disk, and it has no place without what is lost)
+            for g in live.split_off(i) {
+                let p = journal_path(dir, g);
+                let aside = dir.join(format!("journal.{g}.cut"));
+                fs::rename(&p, &aside)?;
+                crate::rdb_log(&format!(
+                    "kv: {} lost its end when the disk failed: what was written after it is left out, it is kept in {}",
+                    before.display(),
+                    aside.display()
+                ));
+            }
+            break;
+        }
+        let last = live.last().copied().unwrap_or(first_gen);
         let _ = fs::remove_file(dir.join("snapshot.tmp"));
         let path = journal_path(dir, last);
-        let file = OpenOptions::new().create(true).append(true).open(&path)?;
-        sync_dir(dir)?;
+        let file = Arc::new(private().create(true).append(true).open(&path)?);
+        rdb_common::dirs::sync(dir)?;
         let size = file.metadata()?.len();
+        let mut older = 0;
+        for g in live.iter().filter(|g| **g != last) {
+            older += fs::metadata(journal_path(dir, *g))?.len();
+        }
         let aof = Arc::new(Aof {
             dir: dir.to_path_buf(),
             fsync: AtomicU8::new(fsync as u8),
@@ -489,6 +639,7 @@ impl Aof {
                 buf: Vec::new(),
                 seq: 0,
                 size,
+                older,
                 long: false,
                 outdated: false,
                 apart: false,
@@ -505,6 +656,7 @@ impl Aof {
             done: Condvar::new(),
             rewriting: AtomicBool::new(false),
             rewrite_failed: AtomicBool::new(false),
+            last_failed: AtomicBool::new(false),
             snapshot_size: AtomicU64::new(snapshot_size),
             last_save: AtomicU64::new(now_secs()),
             failed: AtomicBool::new(false),
@@ -514,6 +666,7 @@ impl Aof {
         let replay = Replay {
             aof: aof.clone(),
             snapshot: has_snapshot.then_some(snap),
+            held: held.iter().map(|g| journal_path(dir, *g)).collect(),
             journals: live.iter().map(|g| journal_path(dir, *g)).collect(),
         };
         Ok((aof, replay))
@@ -572,10 +725,10 @@ impl Aof {
         let mut w = self.wlock.lock();
         let mut st = self.st.lock().unwrap_or_else(|p| p.into_inner());
         let st = &mut *st;
-        let r = Aof::put(&mut st.file, &mut w, &st.buf).and_then(|()| {
+        let r = Aof::put(&st.file, &mut w, &st.buf).and_then(|()| {
             st.buf = Vec::new();
             w.torn = true;
-            let mut out = io::BufWriter::with_capacity(64 << 10, &st.file);
+            let mut out = io::BufWriter::with_capacity(64 << 10, &*st.file);
             for r in recs {
                 resp::write_cmd(&mut out, r)?;
             }
@@ -684,7 +837,7 @@ impl Aof {
             };
             if let Err(e) = self.flush(sync || stopping) {
                 self.failed.store(true, Ordering::Relaxed);
-                eprintln!("kv: journal write failed: {e}");
+                crate::rdb_log(&format!("kv: journal write failed: {e}"));
                 self.done.notify_all();
                 std::thread::sleep(Duration::from_millis(100));
             } else if sync {
@@ -697,7 +850,7 @@ impl Aof {
     }
 
     /// Appends `buf` to the file: whole, or not at all (what a failed write left is cut off).
-    fn put(file: &mut File, w: &mut Written, buf: &[u8]) -> io::Result<()> {
+    fn put(mut file: &File, w: &mut Written, buf: &[u8]) -> io::Result<()> {
         if w.torn {
             file.set_len(w.len)?;
             w.torn = false;
@@ -722,12 +875,11 @@ impl Aof {
     /// [`Aof::flush`] by who has the turn.
     pub fn flush_in(&self, _turn: &Turn, sync: bool) -> io::Result<()> {
         let mut w = self.wlock.lock();
-        let (buf, seq, gen, mut file) = {
+        let (buf, seq, gen, file) = {
             let mut st = self.st.lock().unwrap_or_else(|p| p.into_inner());
-            let f = st.file.try_clone()?;
-            (std::mem::take(&mut st.buf), st.seq, st.gen, f)
+            (std::mem::take(&mut st.buf), st.seq, st.gen, st.file.clone())
         };
-        if let Err(e) = Aof::put(&mut file, &mut w, &buf) {
+        if let Err(e) = Aof::put(&file, &mut w, &buf) {
             let mut st = self.st.lock().unwrap_or_else(|p| p.into_inner());
             let later = std::mem::replace(&mut st.buf, buf);
             st.buf.extend(later);
@@ -809,7 +961,7 @@ impl Aof {
         let mut w = self.wlock.lock();
         let mut st = self.st.lock().unwrap_or_else(|p| p.into_inner());
         let st = &mut *st;
-        Aof::put(&mut st.file, &mut w, &st.buf)?;
+        Aof::put(&st.file, &mut w, &st.buf)?;
         st.buf.clear();
         let gen = st.gen + 1;
         // (what follows belongs to the snapshot that is made now, not to the keys of the older files)
@@ -818,13 +970,13 @@ impl Aof {
             true => apart_path(&self.dir, gen),
             false => journal_path(&self.dir, gen),
         };
-        let new = OpenOptions::new().create(true).append(true).open(path)?;
+        let new = Arc::new(private().create(true).append(true).open(path)?);
         st.outdated = false;
         st.apart = apart;
         let old = std::mem::replace(&mut st.file, new);
         w.len = 0;
         st.gen = gen;
-        st.size = 0;
+        st.older += std::mem::take(&mut st.size);
         Ok(Rotated {
             aof: self,
             w,
@@ -834,38 +986,59 @@ impl Aof {
         })
     }
 
+    /// Bytes of all journals that no snapshot holds.
     pub fn journal_size(&self) -> u64 {
-        self.st.lock().unwrap_or_else(|p| p.into_inner()).size
+        let st = self.st.lock().unwrap_or_else(|p| p.into_inner());
+        st.older + st.size
     }
 
-    /// Writes a snapshot of `entries` (the state when journal `gen` started) and drops the journals before `gen`.
-    pub(crate) fn write_snapshot(&self, gen: u64, entries: &Capture, meta: Vec<crate::MetaRec>) -> io::Result<()> {
+    /// Writes a snapshot of `entries` (the state when journal `gen` started) and drops the journals before `gen`. Given up
+    /// when `over`.
+    pub(crate) fn write_snapshot(
+        &self,
+        gen: u64,
+        entries: &Capture,
+        meta: Vec<crate::MetaRec>,
+        over: &dyn Fn() -> bool,
+    ) -> io::Result<()> {
         let tmp = self.dir.join("snapshot.tmp");
         // (what did not fit has taken the rest of the disk, and the journal needs that)
         let _tmp = crate::replica::Removed(tmp.clone());
-        let mut f = io::BufWriter::new(File::create(&tmp)?);
+        let file = private().create(true).truncate(true).write(true).open(&tmp)?;
         let mut buf = Vec::new();
         resp::encode_cmd(&mut buf, &[b"RYNTAR.SNAPSHOT".to_vec(), gen.to_string().into_bytes()]);
-        f.write_all(&buf)?;
+        buf.extend_from_slice(SUMMED);
+        buf.extend_from_slice(b"\r\n");
+        (&file).write_all(&buf)?;
+        // (the sum is of what comes after this)
+        let mut f = io::BufWriter::new(Summed(file, Default::default()));
         for r in &meta {
             r.write(&mut f)?;
         }
         for i in 0..Capture::PARTS {
+            if over() {
+                return Err(io::Error::other("the server stops"));
+            }
             for e in entries.part(i).map_err(io::Error::other)?.iter() {
                 write_entry(&mut f, e)?;
             }
         }
-        let f = f.into_inner().map_err(|e| e.into_error())?;
+        let Summed(f, sum) = f.into_inner().map_err(|e| e.into_error())?;
+        (&f).write_all(format!("#end {:08x}\r\n", sum.finalize()).as_bytes())?;
         f.sync_all()?;
         drop(f);
         let dst = self.dir.join("snapshot.resp");
         fs::rename(&tmp, &dst)?;
         // (first: with the next journal in its place and the older snapshot there, its records would go to the wrong keys)
-        sync_dir(&self.dir)?;
+        rdb_common::dirs::sync(&self.dir)?;
         self.join(gen)?;
         self.snapshot_size
             .store(fs::metadata(&dst).map(|m| m.len()).unwrap_or(0), Ordering::Relaxed);
         self.last_save.store(now_secs(), Ordering::Relaxed);
+        self.st.lock().unwrap_or_else(|p| p.into_inner()).older = 0;
+        for g in named(&self.dir, DOUBT)?.into_iter().filter(|&g| g <= gen) {
+            let _ = fs::remove_file(doubt_path(&self.dir, g));
+        }
         for g in journals(&self.dir)?.into_iter().filter(|&g| g < gen) {
             let _ = fs::remove_file(journal_path(&self.dir, g));
         }
@@ -884,7 +1057,21 @@ impl Aof {
         fs::rename(apart_path(&self.dir, gen), journal_path(&self.dir, gen))?;
         st.apart = false;
         drop(st);
-        sync_dir(&self.dir)
+        rdb_common::dirs::sync(&self.dir)
+    }
+}
+
+/// A file, and the sum of what was written to it.
+struct Summed(File, crc32fast::Hasher);
+
+impl Write for Summed {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        let n = self.0.write(b)?;
+        self.1.update(&b[..n]);
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
     }
 }
 
@@ -944,7 +1131,7 @@ pub fn each_record_of(e: &Entry, f: &mut dyn FnMut(&[Part]) -> io::Result<()>) -
                 B(b"MAXDELETEDID"),
                 Own(st.max_deleted.fmt()),
             ])?;
-            for (g, grp) in &st.groups {
+            for (g, grp) in st.groups.iter() {
                 f(&[
                     B(b"XGROUP"),
                     B(b"CREATE"),
@@ -1021,20 +1208,11 @@ pub(crate) fn write_entry(w: &mut dyn Write, e: &Entry) -> io::Result<()> {
     Ok(())
 }
 
-/// Makes the entries of a directory durable (after a rename into it). Filesystems that cannot sync a directory
-/// (`EINVAL`, `ENOTSUP`) are no error: there the rename is as durable as they make it.
-fn sync_dir(dir: &std::path::Path) -> std::io::Result<()> {
-    match File::open(dir).and_then(|d| d.sync_all()) {
-        Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL) | Some(libc::ENOTSUP)) => Ok(()),
-        r => r,
-    }
-}
-
 /// A journal file that was just replaced by the next one.
 pub struct Rotated<'a> {
     aof: &'a Aof,
     w: Held<'a, Written>,
-    old: File,
+    old: Arc<File>,
     seq: u64,
     pub gen: u64,
 }
@@ -1043,7 +1221,22 @@ impl Rotated<'_> {
     /// Puts the old file on disk (the keys need not be locked for this). An error leaves the journal refused: what
     /// the old file lost of its end cannot be written again.
     pub fn settle(mut self) -> io::Result<u64> {
-        if let Err(e) = self.old.sync_data().and_then(|()| sync_dir(&self.aof.dir)) {
+        let synced = self
+            .old
+            .sync_data()
+            .and_then(|()| rdb_common::dirs::sync(&self.aof.dir));
+        // (a sync that succeeds after one that failed says nothing of what that one lost)
+        if synced.is_err() || self.w.sync_failed_in == self.gen - 1 {
+            let doubt = private()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(doubt_path(&self.aof.dir, self.gen));
+            let _ = doubt
+                .and_then(|f| f.sync_all())
+                .and_then(|()| rdb_common::dirs::sync(&self.aof.dir));
+        }
+        if let Err(e) = synced {
             self.w.sync_failed_in = self.gen - 1;
             self.aof.lost.store(true, Ordering::Relaxed);
             self.aof.failed.store(true, Ordering::Relaxed);
@@ -1122,8 +1315,26 @@ mod tests {
         ] {
             assert!(read(bad.as_bytes(), true).is_err(), "{bad:?}");
         }
-        // (no line ends in what a power loss left)
-        assert!(read(&[0; 100 << 10], true).is_err());
+        // (a power loss may leave zeros where the end of a write was to be: in a line, in a value, or from the start)
+        for at in [0, 1, 12, 1000, ends[1] as usize + 1, ends[2] as usize + 40] {
+            let n = ends.iter().filter(|e| **e <= at as u64).count() - 1;
+            for zeros in [1, 4000, 400 << 10] {
+                let mut f = b[..at].to_vec();
+                f.resize(at + zeros, 0);
+                let (got, end) = read(&f, true).unwrap();
+                assert_eq!((got.len(), end), (n, ends[n]), "{zeros} zeros at {at}");
+                assert!(read(&f, false).is_err(), "{zeros} zeros at {at}");
+                // (something after them: that is no end)
+                f.extend_from_slice(&b[..ends[1] as usize]);
+                if zeros > 300 << 10 {
+                    assert!(read(&f, true).is_err(), "{zeros} zeros at {at} in the middle");
+                }
+            }
+        }
+        // (a record that is none does not become the end of one by zeros after it)
+        let mut f = b"*1\r\n$1\r\nabc\r\n".to_vec();
+        f.resize(5000, 0);
+        assert!(read(&f, true).is_err());
         assert_eq!(read(b"*1\r\n$99999999\r\nabc", true).unwrap().1, 0);
         fs::remove_dir_all(&d).unwrap();
     }
@@ -1205,14 +1416,14 @@ mod tests {
         a.append(&[rec("SET a 1")]);
         a.flush(true).unwrap();
         // (a file that cannot be written, with the start of a record in the journal as a full disk leaves it)
-        let good = a.st.lock().unwrap().file.try_clone().unwrap();
-        a.st.lock().unwrap().file = File::open(journal_path(&d, 1)).unwrap();
+        let good = a.st.lock().unwrap().file.clone();
+        a.st.lock().unwrap().file = Arc::new(File::open(journal_path(&d, 1)).unwrap());
         let seq = a.append(&[rec("SET b 1")]);
         assert!(a.flush(true).is_err());
         a.failed.store(true, Ordering::Relaxed);
         assert!(!a.wait(seq));
         assert!(a.refusal().is_some());
-        (&good).write_all(b"*3\r\n$3\r\nSE").unwrap();
+        (&*good).write_all(b"*3\r\n$3\r\nSE").unwrap();
         a.st.lock().unwrap().file = good;
         a.append(&[rec("SET c 1")]);
         a.flush(true).unwrap();
@@ -1239,7 +1450,7 @@ mod tests {
         assert!(!a.wait(seq) && a.refusal().is_some());
         let db = crate::db::Db::new();
         let none = db.capture(&mut db.lock_all());
-        a.write_snapshot(gen, &none, Vec::new()).unwrap();
+        a.write_snapshot(gen, &none, Vec::new(), &|| false).unwrap();
         a.whole_again(gen);
         a.flush(true).unwrap();
         assert!(a.wait(seq) && a.refusal().is_none());
@@ -1256,8 +1467,8 @@ mod tests {
         let seq = a.append(&[long("b")]);
         a.flush(true).unwrap();
         assert!(a.wait(seq));
-        let good = a.st.lock().unwrap().file.try_clone().unwrap();
-        a.st.lock().unwrap().file = File::open(journal_path(&d, 1)).unwrap();
+        let good = a.st.lock().unwrap().file.clone();
+        a.st.lock().unwrap().file = Arc::new(File::open(journal_path(&d, 1)).unwrap());
         a.append(&[rec("SET c 1")]);
         a.append(&[long("d")]);
         assert!(a.flush(true).is_err());
@@ -1353,7 +1564,7 @@ mod tests {
         assert_eq!(gen2, gen + 1);
         let db = crate::db::Db::new();
         let none = db.capture(&mut db.lock_all());
-        a.write_snapshot(gen2, &none, Vec::new()).unwrap();
+        a.write_snapshot(gen2, &none, Vec::new(), &|| false).unwrap();
         assert!(!a.owed());
         // (the process ends between the two names)
         copy(&c);
@@ -1366,6 +1577,168 @@ mod tests {
         for d in [&d, &c] {
             let _ = fs::remove_dir_all(d);
         }
+    }
+
+    /// A snapshot that lost its end, or has another byte than was written, is not taken for all of the keys; one of 1.6
+    /// has no sum.
+    #[test]
+    fn a_damaged_snapshot_is_not_read() {
+        let d = temp("sum");
+        let open = || {
+            crate::Kv::open(crate::Config {
+                dir: Some(d.clone()),
+                ..Default::default()
+            })
+        };
+        let kv = open().unwrap();
+        for i in 0..100 {
+            kv.call(rec(&format!("SET k{i} v")));
+        }
+        kv.rewrite(true).unwrap();
+        kv.release();
+        drop(kv);
+        let p = d.join("snapshot.resp");
+        let good = fs::read(&p).unwrap();
+        let old = journal_path(&d, 1);
+        let at = |what: &[u8]| good.windows(what.len()).rposition(|w| w == what).unwrap();
+        let mut other = good.clone();
+        other[at(b"v\r\n")] = b'w';
+        for bad in [&good[..at(b"#end")], &good[..at(b"*3")], &other] {
+            fs::write(&p, bad).unwrap();
+            fs::write(&old, b"").unwrap();
+            assert!(open().is_err());
+            // (nothing is thrown away for a snapshot that cannot be read)
+            assert!(old.exists());
+        }
+        let (head, rest) = (at(SUMMED), at(b"#end"));
+        let plain = [&good[..head], &good[head + SUMMED.len() + 2..rest]].concat();
+        for whole in [&good, &plain] {
+            fs::write(&p, whole).unwrap();
+            let kv = open().unwrap();
+            assert_eq!(kv.db.len(), 100);
+            assert!(!old.exists());
+            kv.release();
+        }
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_directory_without_some_of_its_files_is_not_opened() {
+        let d = temp("missing");
+        private_dir(&d).unwrap();
+        let mut set = Vec::new();
+        resp::encode_cmd(&mut set, &rec("SET a 1"));
+        fs::write(journal_path(&d, 5), &set).unwrap();
+        assert!(Aof::open(&d, Fsync::No).is_err());
+        let snap = |gen: &str| {
+            let mut b = Vec::new();
+            resp::encode_cmd(&mut b, &rec(&format!("RYNTAR.SNAPSHOT {gen}")));
+            fs::write(d.join("snapshot.resp"), b).unwrap();
+        };
+        snap("4");
+        assert!(Aof::open(&d, Fsync::No).is_err());
+        snap("5");
+        assert_eq!(all(&d), ["SET a 1"]);
+        fs::write(journal_path(&d, 7), &set).unwrap();
+        assert!(Aof::open(&d, Fsync::No).is_err());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn files_are_for_the_user_of_the_server_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = temp("mode");
+        let kv = crate::Kv::open(crate::Config {
+            dir: Some(d.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        kv.call(rec("SET a 1"));
+        kv.rewrite(true).unwrap();
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&d), 0o700);
+        let mut n = 0;
+        for e in fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_file() {
+                assert_eq!(mode(&p), 0o600, "{p:?}");
+                n += 1;
+            }
+        }
+        assert!(n >= 2);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// The disk failed for the end of a journal when the next one had begun, and then the power went.
+    #[test]
+    fn what_follows_a_journal_that_lost_its_end_is_put_aside() {
+        let d = temp("doubt");
+        let (a, _) = Aof::open(&d, Fsync::Always).unwrap();
+        a.append(&[rec("SET a 1"), rec("SET b 1")]);
+        a.flush(true).unwrap();
+        // (as a failed sync leaves it)
+        a.lost.store(true, Ordering::Relaxed);
+        a.wlock.lock().sync_failed_in = 1;
+        a.rotate().unwrap().settle().unwrap();
+        a.append(&[rec("SET c 1")]);
+        a.flush(true).unwrap();
+        drop(a);
+        // (the process alone ended: nothing is lost)
+        assert_eq!(all(&d), ["SET a 1", "SET b 1", "SET c 1"]);
+        let p = journal_path(&d, 1);
+        let len = fs::metadata(&p).unwrap().len();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&p)
+            .unwrap()
+            .set_len(len - 5)
+            .unwrap();
+        assert_eq!(all(&d), ["SET a 1"]);
+        assert!(d.join("journal.2.cut").exists());
+        let (a, r) = Aof::open(&d, Fsync::Always).unwrap();
+        r.each(&mut |_| {}).unwrap();
+        a.append(&[rec("SET e 1")]);
+        a.flush(true).unwrap();
+        assert_eq!(all(&d), ["SET a 1", "SET e 1"]);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// The journals that a snapshot which failed was to replace still count, here and after a start.
+    #[test]
+    fn journals_count_until_a_snapshot_has_them() {
+        let d = temp("older");
+        let (a, _) = Aof::open(&d, Fsync::No).unwrap();
+        let size = || {
+            (1..4)
+                .map(|g| fs::metadata(journal_path(&d, g)).map_or(0, |m| m.len()))
+                .sum::<u64>()
+        };
+        a.append(&[rec("SET a 1")]);
+        a.rotate().unwrap().settle().unwrap();
+        a.append(&[rec("SET b 1"), rec("SET c 1")]);
+        a.flush(true).unwrap();
+        assert_eq!(a.journal_size(), size());
+        let (b, r) = Aof::open(&d, Fsync::No).unwrap();
+        r.each(&mut |_| {}).unwrap();
+        assert_eq!(b.journal_size(), size());
+        let gen = a.rotate().unwrap().settle().unwrap();
+        let db = crate::db::Db::new();
+        let none = db.capture(&mut db.lock_all());
+        a.write_snapshot(gen, &none, Vec::new(), &|| false).unwrap();
+        assert_eq!(a.journal_size(), 0);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// An open journal is written without another descriptor.
+    #[test]
+    fn a_flush_opens_nothing() {
+        let d = temp("fds");
+        let (a, _) = Aof::open(&d, Fsync::No).unwrap();
+        a.append(&[rec("SET a 1")]);
+        let held = Arc::downgrade(&a.st.lock().unwrap().file);
+        a.flush(true).unwrap();
+        assert!(Arc::ptr_eq(&held.upgrade().unwrap(), &a.st.lock().unwrap().file));
+        let _ = fs::remove_dir_all(&d);
     }
 
     /// Who takes it without a pause does not keep others waiting.

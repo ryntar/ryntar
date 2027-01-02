@@ -452,7 +452,8 @@ fn a_transform_that_fails_says_why() {
     def["source"]["index"] = "later".into();
     def["dest"]["index"] = "out2".into();
     def["settings"] = json!({"num_failure_retries": 1});
-    good(&s, "PUT /later", "");
+    let whos = r#"{"mappings": {"properties": {"who": {"type": "keyword"}}}}"#;
+    good(&s, "PUT /later", whos);
     put(&s, "gone", &def);
     good(&s, "POST /_transform/gone/_start", "");
     good(&s, "DELETE /later", "");
@@ -463,12 +464,167 @@ fn a_transform_that_fails_says_why() {
         (&json!("yellow"), &json!("started")),
         "{st}"
     );
+    good(&s, "PUT /later", whos);
     good(&s, "PUT /later/_doc/1?refresh=true", r#"{"who": "x", "sum": 1}"#);
-    let whos = r#"{"properties": {"who": {"type": "text", "fielddata": true}}}"#;
-    let _ = call(&s, "PUT /later/_mapping", whos);
-    good(&s, "DELETE /later", "");
     again(&s);
-    assert_eq!(stats(&s, "gone")["state"], "failed");
+    let st = stats(&s, "gone");
+    assert_eq!(
+        (&st["health"]["status"], &st["state"]),
+        (&json!("green"), &json!("stopped")),
+        "{st}"
+    );
+    assert_eq!(sums(&s, "out2", "who"), vec![(json!("x"), json!(1.0))]);
+    // (it goes for good: what failed before is not counted any more)
+    good(&s, "POST /_transform/gone/_start", "");
+    good(&s, "DELETE /later", "");
+    once(&s);
+    assert_eq!(stats(&s, "gone")["state"], "started");
+    again(&s);
+    let st = stats(&s, "gone");
+    assert_eq!(st["state"], "failed");
+    assert!(st["reason"].as_str().unwrap().contains("more than 1 failures"), "{st}");
+}
+
+/// What another request does in the middle of this one.
+fn meanwhile(at: &'static str, does: impl FnOnce(&Server) + 'static) {
+    super::MEANWHILE.with(|m| *m.borrow_mut() = Some((at, Box::new(does))));
+}
+
+fn plain(dest: &str) -> J {
+    json!({
+        "source": {"index": "shop"}, "dest": {"index": dest},
+        "pivot": {"group_by": {"who": {"terms": {"field": "who"}}}, "aggs": {"v": {"sum": {"field": "sum"}}}}
+    })
+}
+
+#[test]
+fn a_put_leaves_the_state_of_the_one_that_was_first() {
+    let s = shop();
+    meanwhile("put", |s| {
+        put(s, "t", &plain("out"));
+        good(s, "POST /_transform/t/_start", "");
+    });
+    refused(
+        &s,
+        "PUT /_transform/t",
+        &plain("out").to_string(),
+        400,
+        "already exists",
+    );
+    assert_eq!(s.meta_doc(super::STATE, "t").unwrap()["started"], true);
+}
+
+#[test]
+fn what_is_deleted_at_this_moment_leaves_nothing() {
+    let s = shop();
+    put(&s, "t", &plain("out"));
+    good(&s, "POST /_transform/t/_start", "");
+    meanwhile("begin", |s| {
+        good(s, "DELETE /_transform/t?force=true&delete_dest_index=true", "");
+    });
+    once(&s);
+    assert_eq!(call(&s, "GET /out", "").0, 404);
+    assert!(s.meta_doc(super::STATE, "t").is_none());
+    put(&s, "t", &plain("out"));
+    meanwhile("start", |s| {
+        good(s, "DELETE /_transform/t", "");
+    });
+    refused(&s, "POST /_transform/t/_start", "", 404, "could not be found");
+    assert!(s.meta_doc(super::STATE, "t").is_none());
+}
+
+#[test]
+fn a_panic_is_a_failure_and_the_transform_goes_on() {
+    let s = shop();
+    put(&s, "t", &plain("out"));
+    good(&s, "POST /_transform/t/_start", "");
+    meanwhile("begin", |_| panic!("on purpose"));
+    once(&s);
+    let st = stats(&s, "t");
+    assert_eq!(
+        (&st["state"], &st["health"]["status"]),
+        (&json!("started"), &json!("yellow"))
+    );
+    assert!(
+        st["health"]["issues"][0]["details"]
+            .as_str()
+            .unwrap()
+            .contains("on purpose"),
+        "{st}"
+    );
+    again(&s);
+    assert_eq!(good(&s, "GET /out/_count", "")["count"], 7);
+}
+
+/// Failures with a page written between them are not in a row.
+#[test]
+fn a_page_that_is_written_ends_a_row_of_failures() {
+    let s = shop();
+    let mut def = plain("out");
+    def["pivot"]["group_by"] = json!({"at": {"terms": {"field": "at"}}});
+    def["settings"] = json!({"num_failure_retries": 1, "max_page_search_size": 10});
+    put(&s, "t", &def);
+    good(&s, "POST /_transform/t/_start", "");
+    for round in 0..3 {
+        meanwhile("page", |_| panic!("on purpose"));
+        again(&s);
+        let st = stats(&s, "t");
+        assert_eq!(st["state"], "started", "{round}: {st}");
+        assert_eq!(st["health"]["issues"][0]["count"], 1, "{round}: {st}");
+    }
+    again(&s);
+    let st = stats(&s, "t");
+    assert_eq!(
+        (&st["state"], &st["health"]["status"]),
+        (&json!("stopped"), &json!("green")),
+        "{st}"
+    );
+}
+
+#[test]
+fn the_destination_behind_an_alias_is_deleted() {
+    let s = shop();
+    good(&s, "PUT /one", r#"{"aliases": {"two": {}, "both": {}}}"#);
+    good(&s, "PUT /other", r#"{"aliases": {"both": {"is_write_index": true}}}"#);
+    for (dest, gone) in [("both", "other"), ("two", "one")] {
+        put(&s, "t", &plain(dest));
+        good(&s, "DELETE /_transform/t?delete_dest_index=true", "");
+        assert_eq!(call(&s, &format!("GET /{gone}"), "").0, 404, "{dest}");
+    }
+}
+
+#[test]
+fn the_source_of_many_is_asked_once_and_for_a_table_not_at_all() {
+    let s = shop();
+    for id in ["a", "b", "c"] {
+        run(&s, id, &plain(&format!("out-{id}")));
+    }
+    let asked = || super::shape::ASKED.with(|n| n.replace(0));
+    asked();
+    assert_eq!(good(&s, "GET /_transform/_stats", "")["count"], 3);
+    assert_eq!(asked(), 1);
+    let t = good(&s, "GET /_cat/transforms?format=json&s=create_time,id:desc", "");
+    assert_eq!(asked(), 0);
+    assert_eq!(t.as_array().unwrap().len(), 3);
+    assert_eq!(t[0].as_object().unwrap().len(), 7);
+}
+
+/// The script that failed is told, not only that all shards did.
+#[test]
+fn the_cause_of_a_failed_search_is_told() {
+    let s = shop();
+    let mut def = plain("out");
+    def["source"]["query"] = json!({"script": {"script": "1000 / (doc['n'].value - doc['n'].value) >= 0"}});
+    good(&s, "PUT /_transform/t?defer_validation=true", &def.to_string());
+    super::change_or_make(&s, "t", true, |st| {
+        st.insert("started".into(), true.into());
+        st.insert("run".into(), "r".into());
+        Ok(())
+    })
+    .unwrap();
+    once(&s);
+    let st = stats(&s, "t").to_string();
+    assert!(st.contains("/ by zero"), "{st}");
 }
 
 /// A pass that ends in the middle goes on there, with what it had counted.
@@ -531,8 +687,40 @@ fn an_upgrade_pauses_all_and_previews_write_nothing() {
     good(&s, "POST /_transform/set_upgrade_mode?enabled=true", "");
     once(&s);
     assert_eq!(good(&s, "GET /out/_count", "")["count"], 0);
-    refused(&s, "POST /_transform/t/_start", "", 409, "is upgrading");
+    for line in [
+        "POST /_transform/t/_start",
+        "POST /_transform/t/_stop",
+        "POST /_transform/t/_reset",
+        "POST /_transform/t/_schedule_now",
+        "DELETE /_transform/t",
+    ] {
+        refused(&s, line, "", 409, "is upgrading");
+    }
+    refused(
+        &s,
+        "POST /_transform/t/_update",
+        r#"{"description": "x"}"#,
+        409,
+        "is upgrading",
+    );
+    refused(&s, "PUT /_transform/t2", &def.to_string(), 409, "is upgrading");
     good(&s, "POST /_transform/set_upgrade_mode?enabled=false", "");
+    // (one that writes and does not stop is not passed over)
+    let busy = |on: bool| {
+        super::change(&s, "t", |st| {
+            st.insert("busy".into(), on.into());
+            Ok(())
+        })
+        .unwrap()
+    };
+    busy(true);
+    let short = "POST /_transform/set_upgrade_mode?enabled=true&timeout=10ms";
+    refused(&s, short, "", 408, "still writing");
+    busy(false);
+    good(&s, short, "");
+    good(&s, "POST /_transform/set_upgrade_mode?enabled=false", "");
+    refused(&s, "POST /_transform/t/_stop?timeout=abc", "", 400, "timeout");
+    assert_eq!(s.meta_doc(super::STATE, "t").unwrap()["started"], true);
     once(&s);
     assert_eq!(good(&s, "GET /out/_count", "")["count"], 7);
     let table = crate::medium_tests::good(&s, "GET /_cat/transforms?format=json", "");

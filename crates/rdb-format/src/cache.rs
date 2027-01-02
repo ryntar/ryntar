@@ -53,11 +53,22 @@ struct Entry {
     value: CacheValue,
     weight: usize,
     referenced: bool,
+    /// The slots of the entries of the same file before and after this one (`NONE`: there is none).
+    before: u32,
+    after: u32,
 }
+
+const NONE: u32 = u32::MAX;
+
+/// What an entry takes beside its value: its slot, its place in the map of keys (which is half empty on average) and the
+/// counts of its `Arc`, with what an allocator adds. Lists of a few rows would fill several times their weight without it.
+const ENTRY: usize = 160;
 
 #[derive(Default)]
 struct Shard {
     map: KeyMap,
+    /// The slot of the first entry of each file: a segment that goes must not cost a walk over all there is.
+    files: HashMap<u64, u32, std::hash::BuildHasherDefault<KeyHasher>>,
     slots: Vec<Option<Entry>>,
     free: Vec<usize>,
     hand: usize,
@@ -65,22 +76,52 @@ struct Shard {
 }
 
 impl Shard {
+    /// Puts an entry into a free slot, in front of the others of its file.
+    fn put(&mut self, mut e: Entry) {
+        let at = self.free.pop().unwrap_or_else(|| {
+            self.slots.push(None);
+            self.slots.len() - 1
+        });
+        let first = self.files.insert(e.key.file, at as u32).unwrap_or(NONE);
+        (e.before, e.after) = (NONE, first);
+        if let Some(Some(f)) = self.slots.get_mut(first as usize) {
+            f.before = at as u32;
+        }
+        self.map.insert(e.key, at);
+        self.bytes += e.weight;
+        self.slots[at] = Some(e);
+    }
+
+    /// Takes the entry of a slot out.
+    fn take(&mut self, at: usize) -> Option<Entry> {
+        let e = self.slots.get_mut(at)?.take()?;
+        if let Some(Some(b)) = self.slots.get_mut(e.before as usize) {
+            b.after = e.after;
+        } else if e.after == NONE {
+            self.files.remove(&e.key.file);
+        } else {
+            self.files.insert(e.key.file, e.after);
+        }
+        if let Some(Some(a)) = self.slots.get_mut(e.after as usize) {
+            a.before = e.before;
+        }
+        self.map.remove(&e.key);
+        self.free.push(at);
+        self.bytes -= e.weight;
+        Some(e)
+    }
+
     /// Moves the entries together once most slots are empty: whoever looks for one to evict goes over all slots.
     fn close_up(&mut self) {
         if self.map.len() > self.slots.len() / 4 {
             return;
         }
-        let mut to = 0;
-        for from in 0..self.slots.len() {
-            if let Some(e) = &self.slots[from] {
-                self.map.insert(e.key, to);
-                self.slots.swap(to, from);
-                to += 1;
-            }
-        }
-        self.slots.truncate(to);
         self.free.clear();
+        self.files.clear();
         self.hand = 0;
+        self.bytes = 0;
+        let all = std::mem::take(&mut self.slots);
+        all.into_iter().flatten().for_each(|e| self.put(e));
     }
 }
 
@@ -152,10 +193,7 @@ impl BlockCache {
                 e.referenced = false;
                 continue;
             }
-            if let Some(e) = s.slots[hand].take() {
-                s.map.remove(&e.key);
-                s.free.push(hand);
-                s.bytes -= e.weight;
+            if let Some(e) = s.take(hand) {
                 self.bytes.fetch_sub(e.weight, Ordering::Relaxed);
                 self.budget.release(Pool::Cache, e.weight);
                 METRICS.cache_evictions_total.inc();
@@ -167,13 +205,18 @@ impl BlockCache {
     }
 
     /// Insert a value. If it does not fit (larger than a shard or the budget is exhausted even after eviction),
-    /// the value is simply not cached — the caller still gets its own `Arc`.
+    /// the value is simply not cached — the caller still gets its own `Arc`. `weight`: what the value takes, without
+    /// what the cache adds to it.
     pub fn insert(&self, k: CacheKey, value: CacheValue, weight: usize) {
         METRICS.cache_misses_total.inc();
+        let weight = weight.saturating_add(ENTRY);
         if weight > self.capacity_per_shard {
             return;
         }
-        self.settle();
+        // (what is pinned comes first: room that blocks take again would never do for it)
+        if !self.settle() {
+            return;
+        }
         let Ok(mut s) = self.shard(&k).lock() else { return };
         if s.map.contains_key(&k) {
             return;
@@ -184,28 +227,19 @@ impl BlockCache {
             }
         }
         while self.budget.try_reserve(Pool::Cache, weight).is_err() {
-            if !self.evict_one(&mut s) {
-                return; // budget is taken by other shards/pools — do not cache
+            // (taken by other shards and pools: to empty this one would not make room enough)
+            if s.bytes + self.budget.room(Pool::Cache) < weight || !self.evict_one(&mut s) {
+                return;
             }
         }
-        let e = Entry {
+        s.put(Entry {
             key: k,
             value,
             weight,
             referenced: false,
-        };
-        let idx = match s.free.pop() {
-            Some(i) => {
-                s.slots[i] = Some(e);
-                i
-            }
-            None => {
-                s.slots.push(Some(e));
-                s.slots.len() - 1
-            }
-        };
-        s.map.insert(k, idx);
-        s.bytes += weight;
+            before: NONE,
+            after: NONE,
+        });
         self.bytes.fetch_add(weight, Ordering::Relaxed);
         METRICS.cache_bytes.add(weight as i64);
     }
@@ -228,12 +262,19 @@ impl BlockCache {
     pub fn owed(&self) -> usize {
         *self.owed.lock().unwrap_or_else(|p| p.into_inner())
     }
-    /// Charges what is owed if the budget has room for it; whether nothing is owed any more.
+    /// Charges what is owed as far as the budget has room for it; whether nothing is owed any more.
     fn settle(&self) -> bool {
         let mut owed = self.owed.lock().unwrap_or_else(|p| p.into_inner());
-        if *owed > 0 && self.budget.try_reserve(Pool::Cache, *owed).is_ok() {
-            METRICS.cache_owed_bytes.add(-(*owed as i64));
-            *owed = 0;
+        while *owed > 0 {
+            let part = self.budget.room(Pool::Cache).min(*owed);
+            if part == 0 {
+                break;
+            }
+            // (another may have taken the room meanwhile)
+            if self.budget.try_reserve(Pool::Cache, part).is_ok() {
+                METRICS.cache_owed_bytes.add(-(part as i64));
+                *owed -= part;
+            }
         }
         *owed == 0
     }
@@ -250,17 +291,10 @@ impl BlockCache {
         for sh in &self.shards {
             let Ok(mut s) = sh.lock() else { continue };
             let mut freed = 0usize;
-            for idx in 0..s.slots.len() {
-                if s.slots[idx].as_ref().is_some_and(|e| e.key.file == file) {
-                    if let Some(e) = s.slots[idx].take() {
-                        s.map.remove(&e.key);
-                        s.free.push(idx);
-                        freed += e.weight;
-                    }
-                }
+            while let Some(e) = s.files.get(&file).copied().and_then(|at| s.take(at as usize)) {
+                freed += e.weight;
             }
             if freed > 0 {
-                s.bytes -= freed;
                 self.bytes.fetch_sub(freed, Ordering::Relaxed);
                 self.budget.release(Pool::Cache, freed);
                 METRICS.cache_bytes.add(-(freed as i64));
@@ -338,25 +372,95 @@ mod tests {
         let budget = MemoryBudget::new(1 << 20, 100_000, 1 << 20, 1 << 20);
         let cache = BlockCache::new(16 * 100_000, budget.clone());
         for i in 0..200u32 {
-            cache.insert(key(i), Arc::new(i), 500);
+            cache.insert(key(i), Arc::new(i), 500 - ENTRY);
         }
         assert_eq!(budget.pool_used(Pool::Cache), 100_000);
         // (more than 64 blocks have to go for it)
         cache.pin(90_000);
         assert_eq!((cache.owed(), cache.bytes()), (0, 10_000));
-        // more than there is: owed until something goes
+        // more than there is: the rest is owed until something goes, and no block takes the room before
         cache.pin(20_000);
-        assert_eq!((cache.owed(), cache.bytes()), (20_000, 0));
+        assert_eq!((cache.owed(), cache.bytes()), (10_000, 0));
+        assert_eq!(budget.pool_used(Pool::Cache), 100_000);
+        budget.release(Pool::Cache, 4_000);
+        cache.insert(key(900), Arc::new(1u32), 500 - ENTRY);
+        assert_eq!((cache.owed(), cache.bytes()), (6_000, 0));
+        assert!(budget.try_reserve(Pool::Cache, 4_000).is_err());
         cache.unpin(30_000);
-        assert_eq!((cache.owed(), budget.pool_used(Pool::Cache)), (0, 80_000));
+        assert_eq!((cache.owed(), budget.pool_used(Pool::Cache)), (0, 76_000));
+        assert!(budget.try_reserve(Pool::Cache, 4_000).is_ok());
         assert!(budget.try_reserve(Pool::Cache, 20_000).is_ok());
         cache.pin(5_000);
         budget.release(Pool::Cache, 20_000);
-        cache.insert(key(1000), Arc::new(1u32), 500);
+        cache.insert(key(1000), Arc::new(1u32), 500 - ENTRY);
         assert_eq!((cache.owed(), budget.pool_used(Pool::Cache)), (0, 85_500));
         cache.unpin(85_000);
         drop(cache);
         assert_eq!(budget.pool_used(Pool::Cache), 0);
+    }
+
+    /// Keys of one shard.
+    fn of_shard(cache: &BlockCache, n: usize) -> Vec<CacheKey> {
+        let same = |k: &CacheKey| std::ptr::eq(cache.shard(k), cache.shard(&key(0)));
+        (0..).map(key).filter(same).take(n).collect()
+    }
+
+    #[test]
+    fn blocks_stay_where_their_room_would_not_do() {
+        let budget = MemoryBudget::new(1 << 20, 100_000, 1 << 20, 1 << 20);
+        let cache = BlockCache::new(16 * 50_000, budget.clone());
+        let keys = of_shard(&cache, 4);
+        for k in &keys[..3] {
+            cache.insert(*k, Arc::new(1u32), 500 - ENTRY);
+        }
+        budget.try_reserve(Pool::Cache, 98_500).unwrap();
+        cache.insert(keys[3], Arc::new(1u32), 2_000);
+        assert_eq!(cache.bytes(), 1_500);
+        assert!(cache.get(&keys[3]).is_none());
+        // (two of them make room enough for this one)
+        cache.insert(keys[3], Arc::new(1u32), 1_000 - ENTRY);
+        assert_eq!(cache.bytes(), 1_500);
+        assert!(cache.get(&keys[3]).is_some());
+        budget.release(Pool::Cache, 98_500);
+    }
+
+    #[test]
+    fn a_file_goes_with_its_entries_alone() {
+        let cache = BlockCache::unbounded(16 * 4_000);
+        let of = |file: u64, a: u32| CacheKey { file, kind: 0, a, b: 0 };
+        let count = |f: u64| (0..1000).filter(|a| cache.get(&of(f, *a)).is_some()).count();
+        // (some go by eviction, some with their file, and the slots are used again)
+        for round in 0..3 {
+            for a in 0..1000 {
+                cache.insert(of(a as u64 % 7, a), Arc::new(a), 100);
+            }
+            let (one, all) = (count(3), (0..7).map(count).sum::<usize>());
+            assert!(one > 0 && all < 1000, "{one} {all}");
+            cache.purge_file(3);
+            assert_eq!((count(3), (0..7).map(count).sum::<usize>()), (0, all - one));
+            cache.purge_file(77);
+            if round == 1 {
+                cache.shrink(cache.bytes() * 9 / 10);
+            }
+            for s in &cache.shards {
+                let s = s.lock().unwrap();
+                let there: Vec<&Entry> = s.slots.iter().flatten().collect();
+                assert_eq!((there.len(), s.free.len()), (s.map.len(), s.slots.len() - there.len()));
+                assert_eq!(s.bytes, there.iter().map(|e| e.weight).sum::<usize>());
+                let mut linked = 0;
+                for (file, first) in &s.files {
+                    let mut at = *first;
+                    while let Some(Some(e)) = s.slots.get(at as usize) {
+                        assert_eq!((e.key.file, s.map[&e.key]), (*file, at as usize));
+                        linked += 1;
+                        at = e.after;
+                    }
+                }
+                assert_eq!(linked, there.len());
+            }
+        }
+        (0..7).for_each(|f| cache.purge_file(f));
+        assert_eq!(cache.bytes(), 0);
     }
 
     #[test]

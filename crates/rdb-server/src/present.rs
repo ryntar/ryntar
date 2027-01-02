@@ -49,12 +49,10 @@ pub fn paths<'a>(mapping: &'a Mapping, f: &'a FieldDef) -> Vec<&'a str> {
     let mut all = crate::jmap::JavaMap::default();
     all.put(own);
     from.iter().for_each(|p| all.put(p));
-    let find = |p: String| {
-        if p == own {
-            Some(own)
-        } else {
-            from.iter().find(|x| **x == p).map(String::as_str)
-        }
+    let by_name: std::collections::HashMap<&str, &str> = from.iter().map(|x| (x.as_str(), x.as_str())).collect();
+    let find = |p: String| match p == own {
+        true => Some(own),
+        false => by_name.get(p.as_str()).copied(),
     };
     all.keys().filter_map(find).collect()
 }
@@ -205,6 +203,19 @@ fn raw_values<'v>(r: &Reader<'_>, f: &'v FieldDef, src: &'v J, indexed: bool) ->
     raw
 }
 
+/// How many tokens a value of a `token_count` field has.
+pub fn tokens_of(f: &FieldDef, analyzer: &crate::analysis::Analyzer, v: &J) -> Option<i64> {
+    let holes = !crate::ip::disabled(f, "enable_position_increments");
+    match v {
+        v if f.null_value.as_ref().is_some_and(|n| std::ptr::eq(n, v)) => v.as_i64(),
+        J::Null | J::Object(_) | J::Array(_) => None,
+        v => {
+            let t = crate::mapping::json_word(v);
+            Some(analyzer.positions(&t, &analyzer.analyze(&t), holes) as i64)
+        }
+    }
+}
+
 /// [`values`] of what `_source` has.
 pub fn of_raw<'v>(
     r: &Reader<'_>,
@@ -237,16 +248,7 @@ pub fn of_raw<'v>(
         let Ok(analyzer) = r.analyzers.get(analyzer) else {
             return vec![];
         };
-        let holes = !crate::ip::disabled(f, "enable_position_increments");
-        let count = |v: &J| match v {
-            v if f.null_value.as_ref().is_some_and(|n| std::ptr::eq(n, v)) => v.as_i64(),
-            J::Null | J::Object(_) | J::Array(_) => None,
-            v => {
-                let t = crate::mapping::json_word(v);
-                Some(analyzer.positions(&t, &analyzer.analyze(&t), holes) as i64)
-            }
-        };
-        let mut counts: Vec<i64> = raw.into_iter().filter_map(count).collect();
+        let mut counts: Vec<i64> = raw.into_iter().filter_map(|v| tokens_of(f, &analyzer, v)).collect();
         // (they are read from the doc values in both cases)
         counts.sort_unstable();
         return numbers(counts.into_iter().map(J::from).collect(), format);
@@ -308,9 +310,14 @@ pub(crate) fn passed_over(f: &FieldDef, v: &J) -> bool {
             .parse::<f64>()
             .is_ok_and(|x| x.fract() != 0.0),
         J::Number(n) if f.strict && f.ty.is_integer() => n.as_f64().is_some_and(|x| x.fract() != 0.0),
-        v if matches!(f.ty, FType::GeoPoint | FType::GeoShape) && crate::ip::disabled(f, "ignore_z_value") => {
-            crate::geo::altitude(v).is_some()
+        v if matches!(f.ty, FType::GeoPoint | FType::GeoShape)
+            && crate::ip::disabled(f, "ignore_z_value")
+            && crate::geo::altitude(v).is_some() =>
+        {
+            true
         }
+        // (a shape the index took for none)
+        v if matches!(f.ty, FType::GeoShape) && f.ignore_malformed => !crate::index::is_shape(f, v),
         _ => false,
     }
 }
@@ -373,7 +380,7 @@ pub fn value(f: &FieldDef, v: &J, format: Option<&str>, doc_values: bool) -> Opt
             _ if !holds(&f.ty, v) => return None,
             J::Number(n) if n.is_i64() || n.is_u64() => v.clone(),
             // a whole number written as a string keeps all its digits (a double would round past 2^53)
-            J::String(t) if t.trim().parse::<i64>().is_ok() => J::from(t.trim().parse::<i64>().ok()?),
+            J::String(t) => J::from(crate::util_fmt::long_part(t.trim())?),
             other => J::from(number(other)?.trunc() as i64),
         },
         t if t.is_float() && !holds(t, v) => return None,
@@ -433,7 +440,7 @@ fn holds(ty: &FType, v: &J) -> bool {
         // (2^63 itself is the first number that is too much, and what is near it is told by the digits)
         FType::Long => {
             v.is_i64()
-                || crate::mapping::json_word(v).trim().parse::<i64>().is_ok()
+                || crate::util_fmt::long_part(crate::mapping::json_word(v).trim()).is_some()
                 || within(-9.223372036854776e18, 9.223372036854774e18)
         }
         FType::HalfFloat => crate::query::half(x).is_finite(),
@@ -855,9 +862,28 @@ pub(crate) fn flattened_values(root: &FieldDef, f: &FieldDef, raw: Vec<&J>) -> V
     found.into_iter().filter(|v| !v.is_null()).cloned().collect()
 }
 
+/// The declared fields and objects of a requested name. (For each hit: only a pattern looks at all of them.)
+fn named<'m>(mapping: &'m Mapping, pattern: &str) -> Vec<&'m String> {
+    if !pattern.contains('*') {
+        return mapping
+            .declared
+            .get_key_value(pattern)
+            .map(|x| x.0)
+            .into_iter()
+            .collect();
+    }
+    let all = mapping.declared.keys();
+    crate::util::paced(1 + mapping.declared.len() / 16);
+    all.filter(|p| crate::util::named(pattern, p)).collect()
+}
+
 /// The `binary` fields inside nested objects, whose `fields` are grouped with the others there.
-pub(crate) fn nested_binaries(mapping: &Mapping) -> Vec<FieldDef> {
-    let paths = mapping.declared.keys().filter(|p| mapping.is_binary(p));
+pub(crate) fn nested_binaries(mapping: &Mapping, reqs: &[crate::hitfields::FieldReq]) -> Vec<FieldDef> {
+    let named = reqs.iter().flat_map(|r| named(mapping, &r.pattern));
+    let paths = named
+        .filter(|p| mapping.is_binary(p))
+        .collect::<crate::btree::BTreeSet<_>>();
+    let paths = paths.into_iter();
     let made = paths.filter_map(|p| {
         let nested = mapping.nested_chain(p).last()?.to_string();
         let ty = FType::Keyword { ignore_above: None };
@@ -869,7 +895,19 @@ pub(crate) fn nested_binaries(mapping: &Mapping) -> Vec<FieldDef> {
 }
 
 /// The values of the fields that are no fields of the index (`binary`, `flattened`) at a requested name.
-pub fn kept(mapping: &Mapping, src: &J, pattern: &str, doc_values: bool, out: &mut Map<String, J>) -> EsResult<()> {
+/// `format`: one is asked for, which none of them has.
+pub fn kept(
+    mapping: &Mapping,
+    src: &J,
+    pattern: &str,
+    format: bool,
+    doc_values: bool,
+    out: &mut Map<String, J>,
+) -> EsResult<()> {
+    let plain = |path: &str, of: &str| match format && !doc_values {
+        true => Err(EsError::illegal(format!("Field [{path}]{of} doesn't support formats."))),
+        false => Ok(()),
+    };
     fn leaves(v: &J, out: &mut Vec<String>) {
         match v {
             J::Null => {}
@@ -880,13 +918,12 @@ pub fn kept(mapping: &Mapping, src: &J, pattern: &str, doc_values: bool, out: &m
         }
     }
     // (for each hit, and there may be many patterns)
-    crate::util::paced(1 + (mapping.declared.len() + mapping.flattened.len()) / 16);
+    crate::util::paced(1 + mapping.flattened.len() / 16);
     let by_pattern = pattern.contains('*');
     let typ = |path: &String| mapping.declared.get(path)?.get("type")?.as_str();
     let grouped = |p: &str| !doc_values && !mapping.nested_chain(p).is_empty();
-    let binary = mapping
-        .declared
-        .keys()
+    let binary = named(mapping, pattern)
+        .into_iter()
         .filter(|p| typ(p) == Some("binary") && !grouped(p));
     let flattened = mapping.flattened.iter().filter(|p| {
         let known = mapping.get(p).is_some_and(|f| flattened_root(mapping, f).is_some());
@@ -906,6 +943,7 @@ pub fn kept(mapping: &Mapping, src: &J, pattern: &str, doc_values: bool, out: &m
         if grouped(path) {
             continue;
         }
+        plain(key.map_or(path.as_str(), |_| pattern), " of type [flattened]")?;
         if doc_values && crate::ip::disabled(f, "doc_values") {
             if by_pattern {
                 continue;
@@ -953,6 +991,7 @@ pub fn kept(mapping: &Mapping, src: &J, pattern: &str, doc_values: bool, out: &m
         if path != pattern && !(by_pattern && crate::util::named(pattern, path)) {
             continue;
         }
+        plain(path, if typ == "binary" { "" } else { " of type [flattened]" })?;
         if doc_values && typ == "binary" {
             if by_pattern {
                 continue;

@@ -132,6 +132,7 @@ pub(crate) fn alone<T>(f: impl FnOnce() -> T) -> T {
 /// Counts steps of a loop that may be longer than the text and what is made of it.
 #[inline]
 pub(crate) fn work(steps: usize) {
+    crate::util::paced(steps);
     take(&STEPS, steps)
 }
 
@@ -325,8 +326,10 @@ impl DictAttr {
 /// indexed with: synonyms as groups cut by the standard analyzer, character filters and the options of the
 /// built-in analyzer types not looked at, filters that read dictionary attributes applied before all others. Those of
 /// version 1 fold letters and split at spaces by rules of their own, and leave the options of `edge_ngram`,
-/// `lowercase`, `whitespace` and the ICU filters out.
-pub const VERSION: u32 = 2;
+/// `lowercase`, `whitespace` and the ICU filters out. Those before version 3 lose the words a filter makes empty, cut the
+/// words of every tokenizer in `cjk_bigram` and keep the dot after a Turkish `I`; quotes and spaces in the words of a user
+/// dictionary of `kuromoji_tokenizer` are not read as in Lucene.
+pub const VERSION: u32 = 3;
 
 #[derive(Clone, Debug)]
 pub enum Tokenizer {
@@ -493,8 +496,6 @@ pub enum DictionaryStep {
 pub struct WordSet {
     words: Arc<std::collections::HashSet<String>>,
     ignore_case: bool,
-    /// the lengths of the words in UTF-16 units, the shortest first
-    lengths: Arc<Vec<usize>>,
 }
 
 impl WordSet {
@@ -504,18 +505,13 @@ impl WordSet {
             true => words.map(|w| lower(&w)).collect(),
             false => words.collect(),
         };
-        let lengths: crate::btree::BTreeSet<usize> = words.iter().map(|w| w.encode_utf16().count()).collect();
         WordSet {
             words: Arc::new(words),
             ignore_case,
-            lengths: Arc::new(lengths.into_iter().collect()),
         }
     }
-    /// The lengths a word of the set may have, in UTF-16 units. (Those of a set that ignores case are of the lower
-    /// case, which is as long but for a few letters: not to be used for it.)
-    pub fn lengths(&self) -> &[usize] {
-        debug_assert!(!self.ignore_case);
-        &self.lengths
+    pub fn iter(&self) -> impl Iterator<Item = &str> {
+        self.words.iter().map(String::as_str)
     }
     pub fn contains(&self, w: &str) -> bool {
         match self.ignore_case {
@@ -568,10 +564,10 @@ pub struct Analyzer {
     pub search_only: Vec<String>,
     /// About how many times as much as the text it may make at worst (see [`Analyzer::check`]).
     pub growth: usize,
-    /// About how many steps it may take for each unit of the text at worst, see [`steps`].
-    pub steps: usize,
     /// `position_increment_gap`
     pub gap: Option<u32>,
+    /// of an index made before version 3
+    pub old: bool,
 }
 
 /// A `position_increment_gap`.
@@ -580,28 +576,20 @@ pub fn position_gap(v: &J) -> Option<u32> {
     u32::try_from(n).ok().filter(|n| *n <= i32::MAX as u32)
 }
 
-/// The steps a text may take where the analyzer may take many for each unit of it: some seconds, and more only for a text
-/// that is itself long.
-fn most_steps(text: usize) -> usize {
-    (1usize << 32).max(text.saturating_mul(512))
-}
-
-/// What [`Analyzer::analyze_all`] counts with [`work`] for a unit of the text: rules and words of a list that are as long
-/// as the settings are allowed to be, and are compared at every place.
-fn steps(a: &Analyzer) -> usize {
-    let chars = a.char_filters.iter().map(CharFilter::steps);
-    let filters = a.filters.iter().map(|f| match f {
-        Filter::Decompound(o) => o.steps(),
-        _ => 0,
-    });
-    chars.chain(filters).fold(0, usize::saturating_add)
-}
-
 /// What the analysis of one text may make: a quarter of the memory there is, at most 1 GB.
 fn most_made() -> usize {
     match crate::memgov::GOV.ceiling() {
         0 => 1 << 30,
         c => (c / 4).clamp(64 << 20, 1 << 30),
+    }
+}
+
+/// The same when a segment is built from a text that was accepted, perhaps by a copy with more memory: what any copy
+/// accepts, and less only where the whole process has less.
+fn most_built() -> usize {
+    match crate::memgov::GOV.ceiling() {
+        0 => 1 << 30,
+        c => c.clamp(64 << 20, 1 << 30),
     }
 }
 
@@ -1162,6 +1150,31 @@ fn fold_diacritics(s: &str) -> String {
         .collect::<String>()
 }
 
+/// The lowercase of Turkish: an `I` with a dot above among the marks that follow it is an `i`, and the dot goes.
+fn turkish_lower(s: &str) -> String {
+    use unicode_general_category::{get_general_category as category, GeneralCategory};
+    const DOT: char = '\u{307}';
+    let mut out = String::with_capacity(s.len() + 1);
+    let mut rest = s;
+    while let Some(c) = rest.chars().next() {
+        rest = &rest[c.len_utf8()..];
+        match c {
+            'I' => {
+                let marks = rest
+                    .find(|c| category(c) != GeneralCategory::NonspacingMark)
+                    .unwrap_or(rest.len());
+                let (marks, behind) = rest.split_at(marks);
+                out.push(if marks.contains(DOT) { 'i' } else { 'ı' });
+                out.extend(marks.chars().filter(|c| *c != DOT).map(lower_char));
+                rest = behind;
+            }
+            '\u{130}' => out.push('i'),
+            c => out.push(lower_char(c)),
+        }
+    }
+    out
+}
+
 impl Filter {
     /// Whether the filter may give several tokens at one position, or tokens that span positions.
     fn stacks(&self) -> bool {
@@ -1237,7 +1250,8 @@ impl Filter {
     }
 
     /// Apply the filter to the token stream.
-    fn apply(&self, toks: Vec<Token>, text: &str) -> Vec<Token> {
+    /// `old`: as in the indices before version 3, which lose the words that become empty.
+    fn apply(&self, toks: Vec<Token>, text: &str, old: bool) -> Vec<Token> {
         // (in place: the tokens are not moved unless one is dropped)
         let map = |mut toks: Vec<Token>, f: &dyn Fn(&str) -> String| -> Vec<Token> {
             toks.retain_mut(|t| {
@@ -1245,7 +1259,7 @@ impl Filter {
                 // (a letter may become a dozen)
                 charge(new.len().saturating_sub(t.term.len()));
                 t.term = new;
-                !t.term.is_empty()
+                !old || !t.term.is_empty()
             });
             toks
         };
@@ -1255,7 +1269,7 @@ impl Filter {
                 if !t.keyword {
                     t.term = f(&t.term);
                 }
-                !t.term.is_empty()
+                !old || !t.term.is_empty()
             });
             toks
         };
@@ -1269,10 +1283,11 @@ impl Filter {
                     } else {
                         t.term = lower(&t.term);
                     }
-                    !t.term.is_empty()
+                    !old || !t.term.is_empty()
                 });
                 toks
             }
+            Filter::TurkishLowercase if !old => map(toks, &turkish_lower),
             Filter::TurkishLowercase => map(toks, &|s| {
                 s.chars()
                     .map(|c| match c {
@@ -1305,7 +1320,7 @@ impl Filter {
             }),
             Filter::IcuFolding => map(toks, &icu_fold),
             Filter::CjkWidth => map(toks, &crate::kuromoji::cjk_width),
-            Filter::CjkBigram => cjk_bigram(toks, text),
+            Filter::CjkBigram => cjk_bigram(toks, text, old),
             Filter::KatakanaStem(minimum) => stem(toks, &|s| crate::kuromoji::katakana_stem(s, *minimum)),
             Filter::KanaUppercase(katakana) => map(toks, &|s| crate::kuromoji::kana_uppercase(s, *katakana)),
             Filter::Dictionary(step) => step.apply(toks),
@@ -1318,7 +1333,7 @@ impl Filter {
                         charge(new.len().saturating_sub(t.term.len()));
                         t.term = new;
                     }
-                    !t.term.is_empty()
+                    !old || !t.term.is_empty()
                 });
                 toks
             }
@@ -1334,6 +1349,10 @@ impl Filter {
                 .into_iter()
                 .map(|mut t| {
                     if !t.keyword {
+                        // (its rules go over a long word again and again)
+                        if t.term.len() > 64 {
+                            work(8 * t.term.len());
+                        }
                         t.term = crate::snowball::stem(*lang, &t.term);
                     }
                     t
@@ -1598,6 +1617,7 @@ fn shingles(o: &ShingleOpts, toks: Vec<Token>, after: u32, text_end: usize) -> V
 fn apply_synonyms(syn: &Synonyms, toks: Vec<Token>) -> Vec<Token> {
     let mut out = Vec::new();
     let mut i = 0;
+    charge(toks.iter().map(|t| 24 + t.term.len()).sum());
     let terms: Vec<String> = toks.iter().map(|t| t.term.clone()).collect();
     while i < toks.len() {
         match syn.at_start(&terms[i..]) {
@@ -1606,6 +1626,7 @@ fn apply_synonyms(syn: &Synonyms, toks: Vec<Token>) -> Vec<Token> {
                 let (s, e) = (toks[i].start, toks[i + len - 1].end);
                 for variant in &syn.groups[g] {
                     for (k, w) in variant.iter().enumerate() {
+                        charge(std::mem::size_of::<Token>() + w.len());
                         out.push(Token::word(w.clone(), base + k as u32, s as usize, e as usize));
                     }
                 }
@@ -1634,7 +1655,7 @@ impl Analyzer {
                 false => self.analyze_all(text),
             };
         }
-        match self.limited(text) {
+        match self.limited(text, most_made()) {
             Some(toks) => toks,
             None => crate::memgov::raise(too_much()),
         }
@@ -1646,7 +1667,7 @@ impl Analyzer {
     pub fn analyze_stored<R>(&self, text: &str, f: impl FnOnce(Option<Vec<Token>>) -> R) -> R {
         alone(|| {
             f(if self.may_grow(text) {
-                self.limited(text)
+                self.limited(text, most_built())
             } else {
                 Some(self.analyze_all(text))
             })
@@ -1664,8 +1685,8 @@ impl Analyzer {
         self.filtered(self.tokens(text), text)
     }
 
-    /// The tokens, unless a filter holds more than [`most_made`] on the way to them.
-    fn limited(&self, text: &str) -> Option<Vec<Token>> {
+    /// The tokens, unless a filter holds more than about `most` on the way to them.
+    fn limited(&self, text: &str, most: usize) -> Option<Vec<Token>> {
         struct Back(usize);
         impl Drop for Back {
             fn drop(&mut self) {
@@ -1673,21 +1694,22 @@ impl Analyzer {
             }
         }
         let most = match multiplies(self) {
-            true => most_made(),
+            true => most,
             // (as many tokens as a chain that does not grow at all, each a little longer: what fits into the memory of
             // the process may come in, as with that)
-            false => most_made().max(text.len().saturating_mul(160)),
+            false => most.max(text.len().saturating_mul(160)),
         };
         let _back = Back(PASS.replace(most));
-        within_steps(most, most_steps(text.len()), || self.analyze_all(text))
+        // (the steps are some seconds, and more only for a text that is itself long)
+        let steps = (1usize << 32).max(text.len().saturating_mul(512));
+        within_steps(most, steps, || self.analyze_all(text))
     }
 
     /// Whether the text may make so much that a limit is needed ([`within`] of the caller goes first).
     fn may_grow(&self, text: &str) -> bool {
         // (also of a chain that makes no more than the text: a long text of short words takes a multiple of its size as
         // tokens, and once a document is accepted nothing of it can be refused)
-        let much = text.len().saturating_mul(self.growth) > unchecked()
-            || text.len().saturating_mul(self.steps) > most_steps(text.len());
+        let much = text.len().saturating_mul(self.growth) > unchecked();
         much && LEFT.get() == usize::MAX
     }
 
@@ -1701,7 +1723,7 @@ impl Analyzer {
 
     /// An error when the analysis of `text` makes too much.
     pub fn check(&self, text: &str) -> EsResult<()> {
-        if self.may_grow(text) && self.limited(text).is_none() {
+        if self.may_grow(text) && self.limited(text, most_made()).is_none() {
             return Err(too_much());
         }
         Ok(())
@@ -1748,8 +1770,11 @@ impl Analyzer {
                 toks = shingles(o, toks, std::mem::take(&mut after), text.len());
                 continue;
             }
+            if matches!(f, Filter::CjkBigram) && !self.old && !self.tokenizer.tells_scripts() {
+                continue;
+            }
             let was = past(&toks);
-            toks = f.apply(toks, text);
+            toks = f.apply(toks, text, self.old);
             if f.drops() {
                 after += was.saturating_sub(past(&toks));
             }
@@ -1796,6 +1821,35 @@ impl Analyzer {
             None => 0,
         }
     }
+    /// How far a value of a field moves the next one, beside the gap between them: by its positions, also those a filter
+    /// emptied at its end, and by none when it has no token. (Indices made before version 3 count one more than the last
+    /// token, also without any.)
+    pub fn moves_on(&self, text: &str, toks: &[Token]) -> u32 {
+        if self.old {
+            return toks.iter().map(|t| t.pos).max().unwrap_or(0) + 1;
+        }
+        self.positions(text, toks, true) as u32
+    }
+    /// Whether a term of more than `most` bytes may come of the text: the tokenizers cut at spaces and at their longest
+    /// token, and the filters make a term little longer.
+    pub fn may_exceed(&self, text: &str, most: usize) -> bool {
+        // (a unit of UTF-16 is three bytes at the most, and a filter may write a few characters for one)
+        let short = |units: usize| units.saturating_mul(12) <= most;
+        let cut = match &self.tokenizer {
+            Tokenizer::Standard { max_len } | Tokenizer::Whitespace { max_len } | Tokenizer::Letter { max_len } => {
+                short(*max_len)
+            }
+            Tokenizer::StandardZwnj | Tokenizer::Icu { .. } => true,
+            Tokenizer::EdgeNgram { max, .. } => short(*max),
+            _ => false,
+        };
+        if cut || text.len() <= most / 4 {
+            return false;
+        }
+        matches!(self.tokenizer, Tokenizer::Keyword)
+            || !self.char_filters.is_empty()
+            || text.split(char::is_whitespace).any(|w| w.len() > most / 4)
+    }
     /// Terms only (for queries).
     pub fn terms(&self, text: &str) -> Vec<String> {
         self.analyze(text).into_iter().map(|t| t.term).collect()
@@ -1815,16 +1869,28 @@ fn cjk_token(t: &str) -> bool {
         })
 }
 
+impl Tokenizer {
+    /// Whether the types of its tokens say what script they are of, by which Lucene's `CJKBigramFilter` goes.
+    fn tells_scripts(&self) -> bool {
+        matches!(
+            self,
+            Tokenizer::Standard { .. } | Tokenizer::StandardZwnj | Tokenizer::Icu { .. }
+        )
+    }
+}
+
 /// Lucene's `CJKBigramFilter` (no unigrams): the characters of adjacent CJK tokens form overlapping bigrams;
 /// a lone character stays a unigram. Positions follow the increments, as Lucene counts them.
-fn cjk_bigram(toks: Vec<Token>, text: &str) -> Vec<Token> {
+/// A synonym is of no script, unless the index is an `old` one.
+fn cjk_bigram(toks: Vec<Token>, text: &str, old: bool) -> Vec<Token> {
+    let cjk_token = |t: &Token| (old || t.kind != Kind::Synonym) && cjk_token(&t.term);
     // (term, position increment, start, end, type)
     let mut out: Vec<(String, u32, usize, usize, Kind)> = Vec::new();
     let mut prev_pos: i64 = -1;
     let mut i = 0;
     while i < toks.len() {
         let inc = (toks[i].pos as i64 - prev_pos).max(0) as u32;
-        if !cjk_token(&toks[i].term) {
+        if !cjk_token(&toks[i]) {
             prev_pos = toks[i].pos as i64;
             out.push((
                 toks[i].term.clone(),
@@ -1839,7 +1905,7 @@ fn cjk_bigram(toks: Vec<Token>, text: &str) -> Vec<Token> {
         // a run of adjacent CJK tokens, as characters with their offsets
         let mut chars: Vec<(char, usize, usize)> = Vec::new();
         let mut j = i;
-        while j < toks.len() && cjk_token(&toks[j].term) && (j == i || toks[j].start == toks[j - 1].end) {
+        while j < toks.len() && cjk_token(&toks[j]) && (j == i || toks[j].start == toks[j - 1].end) {
             let t = &toks[j];
             let n = t.term.chars().count();
             // (as long as its text, in the units of Java: a char filter may have made it of something else, and the
@@ -1902,8 +1968,8 @@ fn std_analyzer(name: &str, filters: Vec<Filter>) -> Analyzer {
         graph: false,
         search_only: vec![],
         growth: 1,
-        steps: 0,
         gap: None,
+        old: false,
     }
 }
 
@@ -1912,7 +1978,6 @@ pub fn builtin(name: &str) -> Option<Analyzer> {
     let mut a = builtin_chain(name)?;
     a.graph = a.makes_graphs();
     a.growth = growth(&a);
-    a.steps = steps(&a);
     Some(a)
 }
 
@@ -1929,8 +1994,8 @@ fn builtin_chain(name: &str) -> Option<Analyzer> {
             graph: false,
             search_only: vec![],
             growth: 1,
-            steps: 0,
             gap: None,
+            old: false,
         },
         // the `simple` analyzer followed by the English stop words
         "stop" => Analyzer {
@@ -1942,8 +2007,8 @@ fn builtin_chain(name: &str) -> Option<Analyzer> {
             graph: false,
             search_only: vec![],
             growth: 1,
-            steps: 0,
             gap: None,
+            old: false,
         },
         "whitespace" => Analyzer {
             name: name.into(),
@@ -1954,8 +2019,8 @@ fn builtin_chain(name: &str) -> Option<Analyzer> {
             graph: false,
             search_only: vec![],
             growth: 1,
-            steps: 0,
             gap: None,
+            old: false,
         },
         "keyword" => Analyzer {
             name: name.into(),
@@ -1966,8 +2031,8 @@ fn builtin_chain(name: &str) -> Option<Analyzer> {
             graph: false,
             search_only: vec![],
             growth: 1,
-            steps: 0,
             gap: None,
+            old: false,
         },
         "english" => std_analyzer(
             name,
@@ -2216,8 +2281,8 @@ fn builtin_chain(name: &str) -> Option<Analyzer> {
             graph: false,
             search_only: vec![],
             growth: 1,
-            steps: 0,
             gap: None,
+            old: false,
         },
         "bengali" => std_analyzer(
             name,
@@ -2278,8 +2343,8 @@ fn builtin_chain(name: &str) -> Option<Analyzer> {
             graph: false,
             search_only: vec![],
             growth: 1,
-            steps: 0,
             gap: None,
+            old: false,
         },
         "thai" => Analyzer {
             name: name.into(),
@@ -2294,8 +2359,8 @@ fn builtin_chain(name: &str) -> Option<Analyzer> {
             graph: false,
             search_only: vec![],
             growth: 1,
-            steps: 0,
             gap: None,
+            old: false,
         },
         // HMMChineseTokenizer, Porter stemming of the Latin words, then the punctuation stop list
         "smartcn" => Analyzer {
@@ -2310,8 +2375,8 @@ fn builtin_chain(name: &str) -> Option<Analyzer> {
             graph: false,
             search_only: vec![],
             growth: 1,
-            steps: 0,
             gap: None,
+            old: false,
         },
         // JapaneseTokenizer (search mode) → base forms → part-of-speech stop tags → width → stop words →
         // katakana stemming → lowercase
@@ -2336,8 +2401,8 @@ fn builtin_chain(name: &str) -> Option<Analyzer> {
             graph: false,
             search_only: vec![],
             growth: 1,
-            steps: 0,
             gap: None,
+            old: false,
         },
         "nori" => Analyzer {
             name: name.into(),
@@ -2352,8 +2417,8 @@ fn builtin_chain(name: &str) -> Option<Analyzer> {
             graph: false,
             search_only: vec![],
             growth: 1,
-            steps: 0,
             gap: None,
+            old: false,
         },
         "cjk" => std_analyzer(
             name,
@@ -2448,7 +2513,7 @@ impl Cx<'_> {
     fn file(&self, d: &J, setting: &str) -> EsResult<Option<&str>> {
         match d.get(setting).and_then(|p| p.as_str()) {
             None => Ok(None),
-            Some(path) => match self.files.get(path) {
+            Some(path) => match self.files.of(d, path) {
                 Some(text) => Ok(Some(text)),
                 None => Err(EsError::illegal(format!("IOException while reading {setting}: {path}"))),
             },
@@ -2513,7 +2578,7 @@ impl Cx<'_> {
     }
 
     /// The rules of a user dictionary: those of the file, or those of the settings. Words come once.
-    fn user_rules(&self, d: &J, word_of: fn(&str) -> String) -> EsResult<Option<Vec<String>>> {
+    fn user_rules(&self, d: &J, word_of: &dyn Fn(&str) -> String) -> EsResult<Option<Vec<String>>> {
         let present = |name: &str| d.get(name).is_some_and(|v| !v.is_null());
         if present("user_dictionary") && present("user_dictionary_rules") {
             return Err(EsError::illegal(
@@ -2666,7 +2731,18 @@ impl Before<'_> {
 fn synonym_step(graph: bool, name: &str, d: &J, cx: Cx, before: &Before) -> EsResult<Filter> {
     let present = |k: &str| d.get(k).is_some_and(|v| !v.is_null());
     let updateable = flag(d, "updateable", false);
-    let (rules, origin) = if let Some(text) = cx.file(d, "synonyms_path")? {
+    let (rules, origin) = if let Some(names) = crate::analysis_files::set_names(d) {
+        if !updateable {
+            return Err(EsError::illegal(
+                "Can't apply [synonyms_set]! Loading synonyms from index is supported only for search time synonyms!",
+            ));
+        }
+        let texts = names.iter().filter_map(|n| cx.files.set(n)).filter(|t| !t.is_empty());
+        (
+            texts.collect::<Vec<_>>().join("\n"),
+            format!("[{}] synonyms_sets in .synonyms index", names.join(", ")),
+        )
+    } else if let Some(text) = cx.file(d, "synonyms_path")? {
         // (the file, also where the settings have synonyms of their own)
         let path = d.get("synonyms_path").and_then(|x| x.as_str()).unwrap_or("");
         (text.to_string(), path.to_string())
@@ -2675,15 +2751,6 @@ fn synonym_step(graph: bool, name: &str, d: &J, cx: Cx, before: &Before) -> EsRe
             cx.list(d, "synonyms").unwrap_or_default().join("\n"),
             format!("'{name}' analyzer settings"),
         )
-    } else if present("synonyms_set") {
-        if !updateable {
-            return Err(EsError::illegal(
-                "Can't apply [synonyms_set]! Loading synonyms from index is supported only for search time synonyms!",
-            ));
-        }
-        return Err(EsError::unsupported(
-            "[synonyms_set] of a synonym filter (the _synonyms API)",
-        ));
     } else {
         return Err(EsError::illegal(
             "synonym requires either `synonyms`, `synonyms_set` or `synonyms_path` to be configured",
@@ -2829,16 +2896,17 @@ fn read_filter_step(spec: &J, defs: &J, cx: Cx, before: &Before) -> EsResult<Ste
         }
         "dictionary_decompounder" => {
             synonyms = ForSynonyms::Skipped;
-            Filter::Decompound(Decompounder {
-                words: cx.word_set(d, "word_list")?.ok_or_else(|| {
-                    EsError::illegal(format!(
-                        "word_list must be provided for [{name}], either as a path to a file, or directly"
-                    ))
-                })?,
-                min_word: int(d, "min_word_size", 5)?,
-                min_subword: int(d, "min_subword_size", 2)?.max(1),
-                max_subword: int(d, "max_subword_size", 15)?,
-            })
+            let words = cx.word_set(d, "word_list")?.ok_or_else(|| {
+                EsError::illegal(format!(
+                    "word_list must be provided for [{name}], either as a path to a file, or directly"
+                ))
+            })?;
+            Filter::Decompound(Decompounder::new(
+                &words,
+                int(d, "min_word_size", 5)?,
+                int(d, "min_subword_size", 2)?.max(1),
+                int(d, "max_subword_size", 15)?,
+            ))
         }
         "keyword_marker" => {
             let present = |k: &str| d.get(k).is_some_and(|v| !v.is_null());
@@ -2971,6 +3039,16 @@ fn read_filter_step(spec: &J, defs: &J, cx: Cx, before: &Before) -> EsResult<Ste
             cx.words(d, "stoptags")?.map(|t| Arc::new(t.into_iter().collect())),
         )),
         "nori_part_of_speech" => Filter::Dictionary(DictionaryStep::KoreanStopTags(korean_stop_tags(d, cx)?)),
+        // (`name` was not read before)
+        "snowball" if cx.version > 2 => {
+            let given = d.get("language").filter(|v| !v.is_null()).or_else(|| d.get("name"));
+            let given = given.filter(|v| !v.is_null()).map(crate::mapping::json_word);
+            Filter::Snowball(snowball_class(given.as_deref().unwrap_or("English"))?)
+        }
+        "kuromoji_stemmer" if cx.version > 2 => match int(d, "minimum_length", 4)? {
+            0 => return Err(EsError::illegal("minimumKatakanaLength must be >=1")),
+            n => Filter::KatakanaStem(n),
+        },
         "kuromoji_readingform" => Filter::JapaneseReading(flag(d, "use_romaji", false)),
         "kuromoji_number" => Filter::Numbers(&crate::cjkfilters::JAPANESE),
         "nori_number" => Filter::Numbers(&crate::cjkfilters::KOREAN),
@@ -3129,8 +3207,8 @@ fn assemble(name: &str, char_filters: Vec<CharFilter>, mut tokenizer: Tokenizer,
     }
     let mut a = Analyzer {
         growth: 1,
-        steps: 0,
         gap: None,
+        old: false,
         name: name.to_string(),
         char_filters,
         tokenizer,
@@ -3166,6 +3244,7 @@ fn configured(name: &str, t: &str, d: &J, cx: Cx) -> EsResult<Analyzer> {
     if cx.version < 2 {
         a = of_version_1(a);
     }
+    a.old = cx.version < 3;
     if cx.version == 0 {
         return Ok(a);
     }
@@ -3246,6 +3325,10 @@ fn parse_filter(spec: &J, defs: &J) -> EsResult<Vec<Filter>> {
             let std = builtin("standard").ok_or_else(|| EsError::illegal("no standard analyzer"))?;
             // the groups of one word only: they grow with its next line
             let mut own = std::collections::HashMap::<usize, std::collections::HashSet<Vec<String>>>::new();
+            let size = |words: &[Vec<String>]| {
+                let bytes = |w: &Vec<String>| 48 + w.iter().map(|w| 48 + w.len()).sum::<usize>();
+                words.iter().map(bytes).sum::<usize>()
+            };
             for l in lines {
                 if l.contains("=>") {
                     return Err(EsError::unsupported("explicit synonym mappings (=>)"));
@@ -3261,6 +3344,7 @@ fn parse_filter(spec: &J, defs: &J) -> EsResult<Vec<Filter>> {
                     match syn.index.get(&v).copied() {
                         // (a word of several lines stands for the words of all of them)
                         Some(old) if own.contains_key(&old) => {
+                            work(syn.groups[g].len());
                             if let Some(have) = own.get_mut(&old) {
                                 for w in syn.groups[g].clone() {
                                     if have.insert(w.clone()) {
@@ -3270,10 +3354,13 @@ fn parse_filter(spec: &J, defs: &J) -> EsResult<Vec<Filter>> {
                             }
                         }
                         Some(old) if old != g => {
+                            // (the list and the set of it)
+                            charge(2 * (size(&syn.groups[old]) + size(&syn.groups[g])));
+                            work(syn.groups[old].len() + syn.groups[g].len());
                             let mut all = syn.groups[old].clone();
-                            let more = syn.groups[g].iter().filter(|w| !syn.groups[old].contains(w));
-                            all.extend(more.cloned());
-                            own.insert(syn.groups.len(), all.iter().cloned().collect());
+                            let mut have: std::collections::HashSet<_> = all.iter().cloned().collect();
+                            all.extend(syn.groups[g].iter().filter(|w| have.insert((*w).clone())).cloned());
+                            own.insert(syn.groups.len(), have);
                             syn.put(v, syn.groups.len());
                             syn.groups.push(all);
                         }
@@ -3353,16 +3440,7 @@ fn parse_filter(spec: &J, defs: &J) -> EsResult<Vec<Filter>> {
         }
         "snowball" => {
             let language = d.get("language").and_then(|x| x.as_str()).unwrap_or("English");
-            let lang = match language {
-                "Porter" => Some(crate::snowball::Lang::Porter),
-                "English" => Some(crate::snowball::Lang::English),
-                "German2" => Some(crate::snowball::Lang::German),
-                other => match stemmer_filter(&other.to_lowercase()) {
-                    Some(Filter::Snowball(l)) => Some(l),
-                    _ => None,
-                },
-            };
-            vec![Filter::Snowball(lang.ok_or_else(|| invalid_stemmer(language))?)]
+            vec![Filter::Snowball(snowball_class(language)?)]
         }
         "stop" => {
             // a list of words, or the name of a predefined list (the English one by default)
@@ -3539,11 +3617,11 @@ pub(crate) fn check_shingles(d: &J, most: usize) -> EsResult<()> {
     )))
 }
 
-/// What a request must not define, though an index that has it is opened.
-/// `shingles`: the setting `index.max_shingle_diff`, if it is given.
-pub(crate) fn check_new(analysis: &J, shingles: Option<usize>) -> EsResult<()> {
-    const FLAGS: [&str; 23] = [
+/// Refuses a definition with a switch that is neither `true` nor `false`.
+pub(crate) fn check_flags(d: &J) -> EsResult<()> {
+    const FLAGS: [&str; 26] = [
         "adjust_offsets",
+        "articles_case",
         "catenate_all",
         "catenate_numbers",
         "catenate_words",
@@ -3566,7 +3644,28 @@ pub(crate) fn check_new(analysis: &J, shingles: Option<usize>) -> EsResult<()> {
         "split_on_numerics",
         "stem_english_possessive",
         "stopwords_case",
+        "updateable",
+        "use_romaji",
     ];
+    for (k, v) in d.as_object().into_iter().flatten() {
+        let fits = match v {
+            J::Bool(_) | J::Null => true,
+            J::String(s) => s == "true" || s == "false",
+            _ => false,
+        };
+        if !fits && FLAGS.contains(&k.as_str()) {
+            let shown = v.as_str().map_or_else(|| v.to_string(), String::from);
+            return Err(EsError::illegal(format!(
+                "Failed to parse value [{shown}] as only [true] or [false] are allowed."
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// What a request must not define, though an index that has it is opened.
+/// `shingles`: the setting `index.max_shingle_diff`, if it is given.
+pub(crate) fn check_new(analysis: &J, shingles: Option<usize>) -> EsResult<()> {
     for (kind, defs) in analysis.as_object().into_iter().flatten() {
         for (name, d) in defs.as_object().into_iter().flatten() {
             if kind == "analyzer" && d.get("tokenizer").is_none() {
@@ -3603,18 +3702,8 @@ pub(crate) fn check_new(analysis: &J, shingles: Option<usize>) -> EsResult<()> {
                 ("filter", "shingle") => check_shingles(d, shingles.unwrap_or(MAX_SHINGLE_DIFF))?,
                 _ => {}
             }
+            check_flags(d)?;
             for (k, v) in d.as_object().into_iter().flatten() {
-                let fits = match v {
-                    J::Bool(_) | J::Null => true,
-                    J::String(s) => s == "true" || s == "false",
-                    _ => false,
-                };
-                if !fits && FLAGS.contains(&k.as_str()) {
-                    let shown = v.as_str().map_or_else(|| v.to_string(), String::from);
-                    return Err(EsError::illegal(format!(
-                        "Failed to parse value [{shown}] as only [true] or [false] are allowed."
-                    )));
-                }
                 let size = k == "min_shingle_size" || k == "max_shingle_size";
                 if size
                     && v.as_u64()
@@ -3628,6 +3717,80 @@ pub(crate) fn check_new(analysis: &J, shingles: Option<usize>) -> EsResult<()> {
                         format!("Failed to parse int setting [{k}] with value [{shown}]"),
                     ));
                 }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Refuses the definitions that Elasticsearch does not take, also where no analyzer names them.
+pub(crate) fn check_definitions(analysis: &J) -> EsResult<()> {
+    // (these say what is wrong with them only when they are used)
+    const LATE: [&str; 7] = [
+        "edge_ngram",
+        "edgeNGram",
+        "lowercase",
+        "shingle",
+        "snowball",
+        "synonym",
+        "synonym_graph",
+    ];
+    let (files, parts) = (Files::default(), Parts::default());
+    let cx = Cx {
+        version: VERSION,
+        files: &files,
+        parts: &parts,
+    };
+    let before = Before {
+        char_filters: &[],
+        tokenizer: &Tokenizer::Keyword,
+        steps: &[],
+    };
+    let empty = J::Object(Default::default());
+    for kind in ["char_filter", "tokenizer", "filter"] {
+        let defs = analysis.get(kind).unwrap_or(&empty);
+        for (name, d) in defs.as_object().into_iter().flatten() {
+            let Some(t) = d.get("type").filter(|t| !t.is_null()).map(crate::mapping::json_word) else {
+                continue;
+            };
+            let unknown = || EsError::illegal(format!("Unknown {kind} type [{t}] for [{name}]"));
+            if !d["type"].is_string() {
+                return Err(unknown());
+            }
+            let given = |k: &str| d.get(k).is_some_and(|v| !v.is_null());
+            if kind == "filter"
+                && t.starts_with("synonym")
+                && !["synonyms", "synonyms_set", "synonyms_path"].iter().any(|k| given(k))
+            {
+                return Err(EsError::illegal(format!(
+                    "{t} requires either `synonyms`, `synonyms_set` or `synonyms_path` to be configured"
+                )));
+            }
+            // (files are read with the analyzers)
+            if kind == "filter" && LATE.contains(&t.as_str())
+                || d.as_object().is_some_and(|o| o.keys().any(|k| k.ends_with("_path")))
+            {
+                continue;
+            }
+            crate::memgov::check_search("analyzer")?;
+            let spec = J::String(name.clone());
+            let read = || match kind {
+                "char_filter" => parse_char_filter(&spec, defs, cx).map(drop),
+                "tokenizer" => read_tokenizer(&spec, defs, cx).map(drop),
+                _ => read_filter_step(&spec, defs, cx, &before).map(drop),
+            };
+            // (what it makes is not kept)
+            const MADE: usize = 256 << 20;
+            let Some(Err(e)) = within_steps(MADE, 1 << 30, read) else {
+                continue;
+            };
+            if unknown_global(&e).is_some() {
+                return Err(unknown());
+            }
+            // (what only this server does not have harms nobody while nothing uses it)
+            let late = kind == "tokenizer" && e.reason.starts_with("minGram");
+            if !late && !e.reason.starts_with("not supported by this server") {
+                return Err(e);
             }
         }
     }
@@ -3734,11 +3897,11 @@ fn tokenizer_of(t: &str, d: &J, cx: Cx) -> EsResult<Tokenizer> {
         "smartcn_tokenizer" => Tokenizer::SmartCn,
         "kuromoji_tokenizer" => {
             reject_settings(d, "kuromoji_tokenizer", &["nbest_cost", "nbest_examples"])?;
-            let word = |l: &str| l.split(',').next().unwrap_or("").trim().to_string();
-            let user = match cx.user_rules(d, word)? {
+            let version = cx.version;
+            let user = match cx.user_rules(d, &|l| crate::kuromoji::word_of_rule(l, version))? {
                 Some(rules) if rules.is_empty() => None,
                 Some(rules) => Some(rdb_common::sync::Arc::new(
-                    crate::kuromoji::UserDict::parse(&rules, cx.version > 0).map_err(|e| {
+                    crate::kuromoji::UserDict::parse(&rules, version).map_err(|e| {
                         // (ES checks duplicates itself; Lucene's parse errors are runtime ones)
                         if e.starts_with("Found duplicate") {
                             EsError::illegal(e)
@@ -3774,7 +3937,7 @@ fn tokenizer_of(t: &str, d: &J, cx: Cx) -> EsResult<Tokenizer> {
         }
         "nori_tokenizer" => {
             let word = |l: &str| l.split_whitespace().next().unwrap_or("").to_string();
-            let user = match cx.user_rules(d, word)? {
+            let user = match cx.user_rules(d, &word)? {
                 Some(rules) if rules.is_empty() => None,
                 Some(rules) => Some(rdb_common::sync::Arc::new(
                     crate::nori::UserDict::parse(&rules).map_err(EsError::illegal)?,
@@ -3797,6 +3960,7 @@ fn tokenizer_of(t: &str, d: &J, cx: Cx) -> EsResult<Tokenizer> {
                 mode,
                 discard_punctuation: flag(d, "discard_punctuation", true),
                 user,
+                user_punctuation: cx.version < 3,
                 ..crate::nori::Options::TOKENIZER
             })
         }
@@ -3831,6 +3995,43 @@ const ES_STEMMERS: [&str; 21] = [
     "minimal_arabic",
     "english_minimal",
 ];
+
+/// The stemmer of a class of Snowball, whose first letter may be a small one.
+fn snowball_class(language: &str) -> EsResult<crate::snowball::Lang> {
+    use crate::snowball::Lang as A;
+    let mut letters = language.chars();
+    let first = letters.next().map(|c| c.to_uppercase().collect::<String>());
+    let class = first.unwrap_or_default() + letters.as_str();
+    Ok(match class.as_str() {
+        "Armenian" => A::Armenian,
+        "Basque" => A::Basque,
+        "Catalan" => A::Catalan,
+        "Danish" => A::Danish,
+        "Dutch" => A::Dutch,
+        "English" => A::English,
+        "Estonian" => A::Estonian,
+        "Finnish" => A::Finnish,
+        "French" => A::French,
+        "German" | "German2" => A::German,
+        "Hungarian" => A::Hungarian,
+        "Irish" => A::Irish,
+        "Italian" => A::Italian,
+        "Lithuanian" => A::Lithuanian,
+        "Norwegian" => A::Norwegian,
+        "Porter" => A::Porter,
+        "Portuguese" => A::Portuguese,
+        "Romanian" => A::Romanian,
+        "Russian" => A::Russian,
+        "Serbian" => A::Serbian,
+        "Spanish" => A::Spanish,
+        "Swedish" => A::Swedish,
+        "Turkish" => A::Turkish,
+        "Arabic" | "Greek" | "Hindi" | "Indonesian" | "Nepali" | "Tamil" | "Yiddish" => {
+            return Err(EsError::unsupported(format!("snowball language [{language}]")))
+        }
+        _ => return Err(invalid_stemmer(language)),
+    })
+}
 
 /// Elasticsearch's error for a stemmer it has no class for: it looks for the Snowball class of that name.
 fn invalid_stemmer(language: &str) -> EsError {
@@ -4097,13 +4298,22 @@ fn stop_words(language: Language) -> Filter {
 /// A built-in analyzer, built once: building one is not free (stop word sets, filter chains), and queries ask
 /// for the analyzer of a field every time they run.
 pub fn shared(name: &str) -> Option<Arc<Analyzer>> {
-    static BUILT: rdb_common::sync::LazyLock<rdb_common::sync::RwLock<HashMap<String, Arc<Analyzer>>>> =
-        rdb_common::sync::LazyLock::new(Default::default);
-    if let Some(a) = BUILT.read().unwrap_or_else(|e| e.into_inner()).get(name) {
+    shared_of(name, false)
+}
+
+/// [`shared`]; `old`: as the indices before version 3 have it.
+fn shared_of(name: &str, old: bool) -> Option<Arc<Analyzer>> {
+    type Built = rdb_common::sync::RwLock<HashMap<String, Arc<Analyzer>>>;
+    static BUILT: [rdb_common::sync::LazyLock<Built>; 2] = [
+        rdb_common::sync::LazyLock::new(Default::default),
+        rdb_common::sync::LazyLock::new(Default::default),
+    ];
+    let of = &BUILT[old as usize];
+    if let Some(a) = of.read().unwrap_or_else(|e| e.into_inner()).get(name) {
         return Some(a.clone());
     }
-    let built = Arc::new(builtin(name)?);
-    let mut all = BUILT.write().unwrap_or_else(|e| e.into_inner());
+    let built = Arc::new(Analyzer { old, ..builtin(name)? });
+    let mut all = of.write().unwrap_or_else(|e| e.into_inner());
     Some(all.entry(name.to_string()).or_insert(built).clone())
 }
 
@@ -4155,8 +4365,8 @@ fn custom(name: &str, d: &J, analysis: &J, cx: Cx) -> EsResult<Analyzer> {
             graph: false,
             search_only: vec![],
             growth: 1,
-            steps: 0,
             gap: None,
+            old: true,
         });
     }
     let char_filters = listed("char_filter")
@@ -4195,6 +4405,7 @@ fn custom(name: &str, d: &J, analysis: &J, cx: Cx) -> EsResult<Analyzer> {
     Ok(Analyzer {
         search_only,
         gap,
+        old: cx.version < 3,
         ..assemble(name, char_filters, tokenizer, filters)
     })
 }
@@ -4208,6 +4419,15 @@ pub struct Registry {
     /// how many times the analyzers were replaced
     generation: std::sync::atomic::AtomicU64,
     version: u32,
+}
+
+/// The words of a text, as the analyzer `standard` cuts it.
+pub(crate) fn standard_words(text: &str) -> Vec<String> {
+    static ALL: rdb_common::sync::LazyLock<Option<Registry>> =
+        rdb_common::sync::LazyLock::new(|| Registry::new(&J::Null, VERSION, &Files::default()).ok());
+    let analyzer = ALL.as_ref().and_then(|r| r.get("standard").ok());
+    let words = analyzer.map(|a| a.analyze(text)).unwrap_or_default();
+    words.into_iter().map(|t| t.term).collect()
 }
 
 impl Registry {
@@ -4264,16 +4484,16 @@ impl Registry {
             };
             let a = Analyzer {
                 growth: growth(&a),
-                steps: steps(&a),
                 ..a
             };
-            grows |= a.growth > 1 || a.steps > 0;
+            grows |= a.growth > 1;
             analyzers.insert(name.clone(), Arc::new(a));
         }
         if version < 2 {
             for name in ["whitespace", "icu_analyzer"] {
                 if let (Some(a), false) = (builtin(name), analyzers.contains_key(name)) {
-                    analyzers.insert(name.into(), Arc::new(of_version_1(a)));
+                    let a = of_version_1(a);
+                    analyzers.insert(name.into(), Arc::new(Analyzer { old: true, ..a }));
                 }
             }
         }
@@ -4340,7 +4560,7 @@ impl Registry {
         if let Some(a) = self.custom.read().unwrap_or_else(|e| e.into_inner()).get(name) {
             return Ok(a.clone());
         }
-        shared(name).ok_or_else(|| EsError::illegal(format!("failed to find analyzer [{name}]")))
+        shared_of(name, self.version < 3).ok_or_else(|| EsError::illegal(format!("failed to find analyzer [{name}]")))
     }
 }
 
@@ -4418,6 +4638,39 @@ mod tests {
         assert!(parse_tokenizer(&serde_json::json!("t"), &defs, cx).is_err());
     }
 
+    /// The work of `flatten_graph` grows with the variants of a word, not with their square.
+    #[test]
+    fn flattening_many_variants_is_linear() {
+        let steps = |n: usize| {
+            let variants: Vec<String> = (0..n).map(|i| format!("x{i} y")).collect();
+            let reg = Registry::from_settings(&serde_json::json!({
+                "filter": {"s": {"type": "synonym_graph", "synonyms": [format!("a => {}", variants.join(", "))]}},
+                "analyzer": {
+                    "f": {"tokenizer": "standard", "filter": ["s", "flatten_graph"]},
+                    "g": {"tokenizer": "standard", "filter": ["s"]}
+                }
+            }))
+            .unwrap();
+            let of = |name: &str| {
+                let an = reg.get(name).unwrap();
+                let fits = |steps: usize| within_steps(1 << 30, steps, || an.analyze_all("a a a")).is_some();
+                let (mut lo, mut hi) = (0usize, 1 << 32);
+                while lo < hi {
+                    let m = (lo + hi) / 2;
+                    if fits(m) {
+                        hi = m;
+                    } else {
+                        lo = m + 1;
+                    }
+                }
+                lo
+            };
+            of("f") - of("g")
+        };
+        let (few, many) = (steps(100), steps(400));
+        assert!(few > 0 && many < few * 8, "{few} {many}");
+    }
+
     /// Filters that read dictionary attributes become options of the tokenizer that provides them; after
     /// another tokenizer they do nothing.
     #[test]
@@ -4473,7 +4726,7 @@ mod tests {
             back: false,
             original: false,
         };
-        let out = f.apply(vec![Token::word("xy".into(), 0, 0, 2)], "xy");
+        let out = f.apply(vec![Token::word("xy".into(), 0, 0, 2)], "xy", false);
         assert_eq!(out.iter().map(|x| x.term.as_str()).collect::<Vec<_>>(), vec!["x", "xy"]);
     }
 
@@ -4499,7 +4752,11 @@ mod tests {
         if let Some(J::Object(o)) = filters.get(0).filter(|f| f.get("tokenizer").is_some()) {
             d = J::Object(o.clone());
         }
-        let reg = Registry::new(&serde_json::json!({"analyzer": {"a": d}}), VERSION, &Files::of(files))?;
+        let reg = Registry::new(
+            &serde_json::json!({"analyzer": {"a": d}}),
+            VERSION,
+            &Files::made_of(files),
+        )?;
         Ok((*reg.get("a")?).clone())
     }
 
@@ -4785,6 +5042,234 @@ mod tests {
             mixed.windows(2).all(|w| w[0].1 < w[1].1 && w[0].3 < w[1].3),
             "{mixed:?}"
         );
+    }
+
+    /// Tokens of Elasticsearch 9.5.7, and those of an index of version 2 where they differ.
+    #[test]
+    fn filters_keep_what_lucene_keeps() {
+        let word = |f: J| serde_json::json!({"tokenizer": "whitespace", "filter": [f]});
+        let of = |d: J, version: u32, text: &str| {
+            let s = serde_json::json!({"analyzer": {"a": d}});
+            let all = Registry::new(&s, version, &Files::default()).unwrap();
+            shown(&all.get("a").unwrap(), text)
+        };
+        for (d, text, want, old) in [
+            (word("elision".into()), "a l' b l'", "a:0@0-1 :1@2-4 b:2@5-6 :3@7-9", ""),
+            (
+                serde_json::json!({"tokenizer": "keyword", "filter": ["lowercase", "porter_stem", "kstem", "asciifolding"]}),
+                "",
+                ":0@0-0",
+                "",
+            ),
+            (
+                word("cjk_bigram".into()),
+                "日本語 ab",
+                "日本語:0@0-9 ab:1@10-12",
+                "日本:0@0-6",
+            ),
+            (
+                serde_json::json!({"tokenizer": "standard", "filter": ["cjk_bigram"]}),
+                "日本語",
+                "日本:0@0-6 本語:1@3-9",
+                "日本:0@0-6",
+            ),
+            (
+                serde_json::json!({"tokenizer": "standard", "filter": [{"type": "synonym", "synonyms": ["ab, 日本"]}, "cjk_bigram"]}),
+                "ab",
+                "ab:0@0-2 日:0@0-2 本:1@0-2",
+                "ab:0@0-2 日:0@0-2 本",
+            ),
+            (
+                word(serde_json::json!({"type": "snowball", "name": "Russian"})),
+                "домами",
+                "дом:0@0-12",
+                "домами",
+            ),
+            (
+                word(serde_json::json!({"type": "snowball", "language": "german"})),
+                "houses",
+                "hous:0@0-6",
+                "hous",
+            ),
+        ] {
+            assert_eq!(of(d.clone(), VERSION, text), want, "{d} {text}");
+            let was = of(d.clone(), 2, text);
+            match old {
+                "" => assert!(!was.contains(" :") && !was.starts_with(':'), "{d} {text}: {was}"),
+                old => assert!(was.contains(old), "{d} {text}: {was}"),
+            }
+        }
+        let french = |v: u32| {
+            Registry::new(&J::Null, v, &Files::default())
+                .unwrap()
+                .get("french")
+                .unwrap()
+                .old
+        };
+        assert!(french(2) && !french(3));
+        let turkish = word(serde_json::json!({"type": "lowercase", "language": "turkish"}));
+        for (text, want) in [
+            ("I\u{307}stanbul", "istanbul"),
+            ("I\u{301}\u{307}x", "i\u{301}x"),
+            ("I\u{307}\u{307}x", "ix"),
+            ("Ix\u{307}", "ıx\u{307}"),
+            ("I\u{301}x", "ı\u{301}x"),
+            ("i\u{307}", "i\u{307}"),
+            ("I\u{327}\u{301}\u{307}a\u{307}", "i\u{327}\u{301}a\u{307}"),
+        ] {
+            let all = Registry::new(
+                &serde_json::json!({"analyzer": {"a": turkish}}),
+                VERSION,
+                &Files::default(),
+            );
+            assert_eq!(all.unwrap().get("a").unwrap().terms(text), [want], "{text}");
+        }
+    }
+
+    /// Statuses and reasons of Elasticsearch 9.5.7 for definitions no analyzer names.
+    #[test]
+    fn definitions_nobody_uses_are_read_too() {
+        let why = |kind: &str, d: J| {
+            let all = serde_json::json!({kind: {"f": d}});
+            check_new(&all, None)
+                .and_then(|()| check_definitions(&all))
+                .err()
+                .map(|e| e.reason)
+        };
+        for (kind, d, want) in [
+            (
+                "filter",
+                serde_json::json!({"type": "no_such"}),
+                "Unknown filter type [no_such] for [f]",
+            ),
+            (
+                "filter",
+                serde_json::json!({"type": 5}),
+                "Unknown filter type [5] for [f]",
+            ),
+            (
+                "tokenizer",
+                serde_json::json!({"type": "no_such"}),
+                "Unknown tokenizer type [no_such] for [f]",
+            ),
+            (
+                "char_filter",
+                serde_json::json!({"type": "htmlStrip"}),
+                "Unknown char_filter type [htmlStrip] for [f]",
+            ),
+            (
+                "filter",
+                serde_json::json!({"type": "stemmer_override"}),
+                "stemmer override filter requires either `rules` or `rules_path` to be configured",
+            ),
+            (
+                "filter",
+                serde_json::json!({"type": "synonym"}),
+                "synonym requires either `synonyms`, `synonyms_set` or `synonyms_path` to be configured",
+            ),
+            (
+                "filter",
+                serde_json::json!({"type": "stemmer", "language": "nolang"}),
+                "Invalid stemmer class specified: Nolang",
+            ),
+            (
+                "filter",
+                serde_json::json!({"type": "synonym", "synonyms": ["a,b"], "updateable": "yes"}),
+                "Failed to parse value [yes] as only [true] or [false] are allowed.",
+            ),
+            (
+                "filter",
+                serde_json::json!({"type": "kuromoji_readingform", "use_romaji": "yes"}),
+                "Failed to parse value [yes] as only [true] or [false] are allowed.",
+            ),
+            (
+                "filter",
+                serde_json::json!({"type": "kuromoji_stemmer", "minimum_length": "abc"}),
+                "Failed to parse value [abc] for setting [minimum_length]",
+            ),
+            (
+                "filter",
+                serde_json::json!({"type": "elision", "articles": ["l"], "articles_case": "yes"}),
+                "Failed to parse value [yes] as only [true] or [false] are allowed.",
+            ),
+        ] {
+            assert_eq!(why(kind, d.clone()).as_deref(), Some(want), "{d}");
+        }
+        for (kind, d) in [
+            ("filter", serde_json::json!({})),
+            ("filter", serde_json::json!({"type": "snowball", "language": "nolang"})),
+            ("filter", serde_json::json!({"type": "synonym", "synonyms": ["a=>"]})),
+            (
+                "filter",
+                serde_json::json!({"type": "synonym", "synonyms_path": "nofile"}),
+            ),
+            ("filter", serde_json::json!({"type": "shingle", "min_shingle_size": 1})),
+            (
+                "filter",
+                serde_json::json!({"type": "edge_ngram", "min_gram": 5, "max_gram": 2}),
+            ),
+            ("filter", serde_json::json!({"type": "stop", "stopwords": "_no_"})),
+            ("filter", serde_json::json!({"type": "truncate"})),
+            (
+                "tokenizer",
+                serde_json::json!({"type": "edge_ngram", "min_gram": 5, "max_gram": 2}),
+            ),
+            ("tokenizer", serde_json::json!({"type": "classic"})),
+        ] {
+            assert_eq!(why(kind, d.clone()), None, "{d}");
+        }
+    }
+
+    #[test]
+    fn snowball_takes_the_names_of_classes() {
+        for (name, want) in [
+            ("english", ""),
+            ("porter", ""),
+            ("Arabic", "not supported by this server: snowball language [Arabic]"),
+            ("Yiddish", "not supported by this server: snowball language [Yiddish]"),
+            ("light_german", "Invalid stemmer class specified: Light_german"),
+            ("GERMAN", "Invalid stemmer class specified: GERMAN"),
+        ] {
+            let made = snowball_class(name);
+            assert_eq!(made.err().map(|e| e.reason).unwrap_or_default(), want, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_katakana_stemmer_reads_its_length() {
+        let of = |n: J, version: u32| {
+            let f = serde_json::json!([{"type": "kuromoji_stemmer", "minimum_length": n}]);
+            let s = serde_json::json!({"analyzer": {"a": {"tokenizer": "kuromoji_tokenizer", "filter": f}}});
+            let all = Registry::new(&s, version, &Files::default())?;
+            Ok::<_, EsError>(all.get("a")?.terms("コピー"))
+        };
+        assert_eq!(of("3".into(), VERSION).unwrap(), ["コピ"]);
+        assert_eq!(of(3.into(), VERSION).unwrap(), ["コピ"]);
+        for bad in [J::from(-1), 0.into(), 2.5.into(), "abc".into()] {
+            assert!(of(bad.clone(), VERSION).is_err(), "{bad}");
+            assert!(of(bad, 2).is_ok());
+        }
+        assert_eq!(of("3".into(), 2).unwrap(), ["コピー"]);
+    }
+
+    /// Words that are known to a large group, each on the next line too: every one makes a group of its own.
+    #[test]
+    fn synonyms_of_version_0_are_counted() {
+        let words = |from: usize| {
+            (from..from + 4000)
+                .map(|i| format!("w{i}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let s = |lines: J| {
+            serde_json::json!({
+                "filter": {"s": {"type": "synonym", "synonyms": lines}},
+                "analyzer": {"a": {"tokenizer": "standard", "filter": ["s"]}},
+            })
+        };
+        let read = |lines: J| within(64 << 20, || Registry::new(&s(lines), 0, &Files::default()).map(drop));
+        assert!(matches!(read(serde_json::json!([words(0)])), Some(Ok(()))));
+        assert!(read(serde_json::json!([words(0), format!("{},new", words(0))])).is_none());
     }
 
     /// What an index of version 1 has stored is found again with the same terms.

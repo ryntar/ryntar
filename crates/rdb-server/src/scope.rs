@@ -22,7 +22,7 @@ use crate::api::Server;
 use crate::auth::Credential;
 use crate::auth::{required_role, Caller, Role};
 use crate::error::{EsError, EsResult};
-use crate::http::Request;
+use crate::http::{Request, Response};
 use crate::index::{Catalog, Index};
 use crate::util;
 use rdb_common::sync::Arc;
@@ -148,9 +148,11 @@ pub(crate) enum Place {
     Handler,
     /// The actions of `POST /_aliases`.
     AliasActions,
+    /// The actions of `POST /_data_stream/_modify`.
+    StreamActions,
     /// The creation of an index, whose body may name aliases.
     Create,
-    /// A rollover: names in these segments of the path, and aliases of the new index in the body.
+    /// A rollover, or the copy of an index: names in these segments of the path, and aliases of the new index in the body.
     Rollover(&'static [(usize, Names)]),
     /// Aliases are listed: the handler leaves out those the caller may not see.
     AliasList,
@@ -174,9 +176,19 @@ pub(crate) fn place(method: &str, parts: &[&str]) -> Option<Place> {
         // ---- the cluster
         ["_cluster", "health", ..] => Cluster(Role::Monitor),
         ["_cluster", "state", ..] => cluster,
-        ["_cluster", "settings" | "stats" | "pending_tasks" | "allocation", ..] => monitor,
+        ["_cluster", "settings" | "stats" | "pending_tasks" | "allocation" | "reroute" | "voting_config_exclusions", ..] => {
+            monitor
+        }
+        ["_info", _] => monitor,
+        ["_health_report"] | ["_health_report", _] => monitor,
         ["_nodes", ..] | ["_license"] | ["_xpack"] | ["_dashboard", ..] => monitor,
+        ["_tasks", .., "_cancel"] => cluster,
+        ["_reindex" | "_update_by_query" | "_delete_by_query", _, "_rethrottle"] => cluster,
+        ["_reindex", _, "_cancel"] => cluster,
+        ["_reindex"] | ["_reindex", _] if method == "GET" => monitor,
         ["_tasks", ..] | ["_index_template" | "_component_template" | "_template", ..] => monitor,
+        ["_script_context" | "_script_language"] => cluster,
+        ["_ssl", "certificates"] => monitor,
         ["_scripts", ..] | ["_ingest", ..] | ["_snapshot" | "_slm", ..] => cluster,
         ["_ilm", "policy" | "status" | "start" | "stop", ..] => cluster,
         ["_analyze"] => Cluster(Role::Monitor),
@@ -194,6 +206,9 @@ pub(crate) fn place(method: &str, parts: &[&str]) -> Option<Place> {
         ["_alias", _] if matches!(method, "GET" | "HEAD") => AliasList,
         ["_aliases"] => AliasActions,
         ["_data_stream"] => Insert(1, Streams),
+        ["_data_stream", "_modify"] => StreamActions,
+        ["_data_stream", "_migrate" | "_promote", _] => Path(&[(2, One)]),
+        ["_lifecycle", "stats"] => Cluster(Role::Monitor),
         ["_data_stream", _] if method == "PUT" => Path(&[(1, One)]),
         ["_data_stream", "_stats"] => Insert(1, Streams),
         ["_data_stream", _] => Path(&[(1, Streams)]),
@@ -201,11 +216,14 @@ pub(crate) fn place(method: &str, parts: &[&str]) -> Option<Place> {
         [_, "_lifecycle", "explain"] => FIRST,
         ["_ilm", "move", _] => Path(&[(2, One)]),
         // ---- names in the body or in a context
+        ["_msearch", "template"] | ["_mtermvectors"] => Handler,
+        ["_rank_eval"] => Insert(0, Any),
         ["_bulk" | "_msearch" | "_mget" | "_reindex" | "_query" | "_sql" | "_pit"] | ["_sql", _] => Handler,
+        ["_sql", "async", _] | ["_sql", "async", "status" | "delete", _] => Handler,
         ["_search", "scroll"] | ["_search", "scroll", _] => Handler,
         // (the search of an application is a request of its own, on the indices the application names)
         ["_application", "search_application", _, "_search"] => Handler,
-        ["_application", ..] | ["_query_rules", ..] => cluster,
+        ["_application", ..] | ["_query_rules", ..] | ["_synonyms", ..] => cluster,
         ["_security", "_authenticate"] if matches!(method, "GET" | "HEAD") => Open,
         ["_security", "user", "_has_privileges"] if matches!(method, "GET" | "POST") => Open,
         ["_security", "user", "_privileges"] if method == "GET" => Open,
@@ -217,7 +235,9 @@ pub(crate) fn place(method: &str, parts: &[&str]) -> Option<Place> {
         ["_async_search"] => Insert(0, Any),
         [_, "_async_search"] => FIRST,
         ["_async_search", _] | ["_async_search", "status", _] => Handler,
-        ["_query", "async"] | ["_query", "async", _] => Handler,
+        ["_query", "async"] | ["_query", "async", _] | ["_query", "async", _, "stop"] => Handler,
+        ["_eql", "search", _] | ["_eql", "search", "status", _] => Handler,
+        ["_query", "queries"] | ["_query", "queries", _] => cluster,
         ["_query", "view"] | ["_query", "view", _] => cluster,
         // ---- all indices
         ["_search" | "_count" | "_refresh" | "_flush" | "_forcemerge" | "_field_caps" | "_search_shards"] => {
@@ -225,8 +245,9 @@ pub(crate) fn place(method: &str, parts: &[&str]) -> Option<Place> {
         }
         // (they take no request without names)
         ["_close" | "_open"] => cluster,
-        ["_stats" | "_segments" | "_recovery" | "_mapping" | "_settings"] => Insert(0, Any),
-        ["_stats", _] | ["_cache", "clear"] | ["_validate", "query"] | ["_mapping", "field", _] => Insert(0, Any),
+        ["_stats" | "_segments" | "_recovery" | "_mapping" | "_settings" | "_shard_stores"] => Insert(0, Any),
+        ["_stats" | "_settings", _] | ["_cache", "clear"] => Insert(0, Any),
+        ["_validate", "query"] | ["_mapping", "field", _] => Insert(0, Any),
         // ---- one expression in front (a name does not start with `_`)
         [first, ..] if first.starts_with('_') && *first != "_all" => return None,
         [_] => match method {
@@ -236,11 +257,13 @@ pub(crate) fn place(method: &str, parts: &[&str]) -> Option<Place> {
             _ => return None,
         },
         // (the index in the path is the one of lines without their own)
-        [_, "_bulk" | "_msearch" | "_mget"] => Handler,
+        [_, "_bulk" | "_msearch" | "_mget" | "_mtermvectors"] | [_, "_msearch", "template"] => Handler,
+        [_, "_rank_eval"] | [_, "_mvt", _, _, _, _] => FIRST,
         [_, "_search" | "_count" | "_refresh" | "_flush" | "_forcemerge" | "_field_caps" | "_search_shards"] => FIRST,
         [_, "_stats" | "_segments" | "_recovery" | "_mapping" | "_settings" | "_pit" | "_analyze"] => FIRST,
-        [_, "_stats", _] | [_, "_cache", "clear"] | [_, "_validate", "query"] | [_, "_mapping", "field", _] => FIRST,
-        [_, "_reload_search_analyzers"] => FIRST,
+        [_, "_stats" | "_settings", _] | [_, "_cache", "clear"] => FIRST,
+        [_, "_validate", "query"] | [_, "_mapping", "field", _] => FIRST,
+        [_, "_reload_search_analyzers" | "_disk_usage" | "_field_usage_stats" | "_shard_stores"] => FIRST,
         [_, "_search", "template"] => FIRST,
         [_, "_terms_enum"] | [_, "_eql", "search"] | [_, "_ilm", "explain" | "retry" | "remove"] => FIRST,
         [_, "_delete_by_query" | "_update_by_query"] | [_, "_block", _] | [_, "_close" | "_open"] => FIRST,
@@ -249,6 +272,7 @@ pub(crate) fn place(method: &str, parts: &[&str]) -> Option<Place> {
         [_, "_doc", _, "_update"] | [_, "_termvectors"] | [_, "_termvectors", _] => FIRST_ONE,
         [_, "_rollover"] => Rollover(&[(0, One)]),
         [_, "_rollover", _] => Rollover(&[(0, One), (2, One)]),
+        [_, "_clone" | "_shrink" | "_split" | "_downsample", _] => Rollover(&[(0, One), (2, One)]),
         [_, "_alias"] | [_, "_alias", _] if matches!(method, "GET" | "HEAD") => FIRST,
         [_, "_alias" | "_aliases", _] if method == "DELETE" => Path(&[(0, Own), (2, Aliases)]),
         [_, "_alias" | "_aliases", _] => Path(&[(0, Own), (2, One)]),
@@ -261,14 +285,10 @@ fn permitted(cat: &Catalog, cred: &Caller, need: Role, name: &str) -> bool {
     if cred.role_on(name) >= need || OWN.with(|o| o.borrow().iter().any(|n| n == name)) {
         return true;
     }
-    // a backing index follows its data stream
-    name.starts_with(".ds-")
-        && cat.meta.get("data_streams").into_iter().flatten().any(|(stream, ds)| {
-            cred.role_on(stream) >= need
-                && ds["indices"]
-                    .as_array()
-                    .is_some_and(|l| l.iter().any(|i| i.as_str() == Some(name)))
-        })
+    // a backing index follows its data stream (one of the names it goes by: the aliases of it are no reason)
+    let streams = cat.meta.get("data_streams");
+    let of_stream = |n: &String| cred.role_on(n) >= need && streams.is_some_and(|s| s.contains_key(n));
+    streams.is_some() && cat.indices.get(name).is_some_and(|i| i.names().iter().any(of_stream))
 }
 
 /// The request of `cred` is refused: the text of Elasticsearch.
@@ -340,6 +360,7 @@ fn action(method: &str, parts: &[&str]) -> (&'static str, &'static str) {
         },
         Some(e) => match e {
             "_search" | "_async_search" | "_count" | "_msearch" | "_eql" | "_sql" => ("indices:data/read/search", READ),
+            "_query" if parts.get(1) == Some(&"queries") => ("cluster:monitor/xpack/esql/list_queries", "monitor_esql,monitor,manage,all"),
             "_query" => ("indices:data/read/esql/search_shards", READ),
             "_pit" => ("indices:data/read/open_point_in_time", READ),
             "_mget" | "_source" => ("indices:data/read/get", READ),
@@ -347,11 +368,19 @@ fn action(method: &str, parts: &[&str]) -> (&'static str, &'static str) {
             "_doc" if method == "DELETE" => ("indices:data/write/delete", "delete,write,all"),
             "_doc" | "_create" => ("indices:data/write/index", "create_doc,create,index,write,all"),
             "_update" => ("indices:data/write/update", "index,write,all"),
+            "_reindex" | "_update_by_query" | "_delete_by_query" if parts.last() == Some(&"_rethrottle") => {
+                ("cluster:admin/reindex/rethrottle", MANAGE)
+            }
+            "_reindex" if parts.last() == Some(&"_cancel") => ("cluster:admin/reindex/cancel", "cancel_task,manage,all"),
+            "_reindex" if get => ("cluster:monitor/reindex/get", MONITOR),
             "_bulk" | "_reindex" => WRITE,
             "_delete_by_query" => ("indices:data/write/delete/byquery", "delete,write,all"),
             "_update_by_query" => ("indices:data/write/update/byquery", "index,write,all"),
             "_explain" => ("indices:data/read/explain", READ),
             "_termvectors" => ("indices:data/read/tv", READ),
+            "_mtermvectors" => ("indices:data/read/mtv", READ),
+            "_mvt" => ("indices:data/read/xpack/vectortile", READ),
+            "_rank_eval" => ("indices:data/read/rank_eval", READ),
             "_field_caps" => ("indices:data/read/field_caps", "view_index_metadata,manage,read,all"),
             "_terms_enum" => ("indices:data/read/xpack/termsenum/list", READ),
             "_validate" => ("indices:admin/validate/query", VIEW),
@@ -371,13 +400,36 @@ fn action(method: &str, parts: &[&str]) -> (&'static str, &'static str) {
             "_block" => ("indices:admin/block/add", MANAGE),
             "_close" => ("indices:admin/close", MANAGE),
             "_open" => ("indices:admin/open", MANAGE),
+            "_clone" | "_shrink" | "_split" => ("indices:admin/resize", MANAGE),
+            "_downsample" => ("indices:admin/xpack/downsample", MANAGE),
             "_rollover" => ("indices:admin/rollover", "manage_follow_index,manage,all"),
             "_resolve" => ("indices:admin/resolve/index", "view_index_metadata,manage,read,all"),
             "_data_stream" if get => ("indices:admin/data_stream/get", VIEW),
+            "_data_stream" if parts.contains(&"_modify") => ("indices:admin/data_stream/modify", MANAGE),
+            "_data_stream" if parts.contains(&"_migrate") => ("indices:admin/data_stream/migrate", MANAGE),
+            "_data_stream" if parts.contains(&"_promote") => ("indices:admin/data_stream/promote", MANAGE),
+            "_data_stream" if parts.len() == 3 => match (parts[2], method) {
+                ("_settings", _) => ("indices:admin/data_stream/settings/update", MANAGE),
+                ("_mappings", _) => ("indices:admin/data_stream/mappings/update", MANAGE),
+                ("_options", "DELETE") => ("indices:admin/data_stream/options/delete", MANAGE),
+                ("_options", _) => ("indices:admin/data_stream/options/put", MANAGE),
+                (_, "DELETE") => (
+                    "indices:admin/data_stream/lifecycle/delete",
+                    "manage_data_stream_lifecycle,manage,all",
+                ),
+                _ => (
+                    "indices:admin/data_stream/lifecycle/put",
+                    "manage_data_stream_lifecycle,manage,all",
+                ),
+            },
+            "_lifecycle" if parts[0] == "_lifecycle" => ("cluster:monitor/data_stream/lifecycle/stats", MONITOR),
             "_data_stream" if method == "DELETE" => ("indices:admin/data_stream/delete", "delete_index,manage,all"),
             "_data_stream" => ("indices:admin/data_stream/create", "create_index,manage,all"),
             "_segments" => ("indices:monitor/segments", MONITOR),
             "_recovery" => ("indices:monitor/recovery", MONITOR),
+            "_field_usage_stats" => ("indices:monitor/field_usage_stats", MONITOR),
+            "_shard_stores" => ("indices:monitor/shard_stores", MONITOR),
+            "_disk_usage" => ("indices:admin/analyze_disk_usage", MANAGE),
             "_stats" => ("indices:monitor/stats", STATS),
             "_ilm" if get => ("indices:admin/ilm/explain", "manage_ilm,view_index_metadata,manage,all"),
             "_ilm" => ("indices:admin/ilm/manage", MANAGE),
@@ -387,13 +439,31 @@ fn action(method: &str, parts: &[&str]) -> (&'static str, &'static str) {
                 "cluster:monitor/stats",
                 "cross_cluster_search,monitor_stats,monitor,manage,all",
             ),
+            "_cluster" if parts.get(1) == Some(&"reroute") => ("cluster:admin/reroute", MANAGE),
+            "_cluster" if parts.get(1) == Some(&"voting_config_exclusions") => match method {
+                "DELETE" => ("cluster:admin/voting_config/clear_exclusions", MANAGE),
+                _ => ("cluster:admin/voting_config/add_exclusions", MANAGE),
+            },
+            "_info" => ("cluster:monitor/nodes/stats", MONITOR),
             "_cluster" if get => ("cluster:monitor/settings", MONITOR),
+            "_health_report" => ("cluster:monitor/health_api", MONITOR),
             "_nodes" => ("cluster:monitor/nodes/info", MONITOR),
+            "_tasks" if parts.last() == Some(&"_cancel") => ("cluster:admin/tasks/cancel", "cancel_task,manage,all"),
             "_tasks" => ("cluster:monitor/tasks/lists", MONITOR),
             "_snapshot" if parts.len() < 3 && get => ("cluster:admin/repository/get", SNAPSHOTS),
             "_snapshot" if parts.len() < 3 => ("cluster:admin/repository/put", MANAGE),
-            "_snapshot" | "_slm" if get => ("cluster:admin/snapshot/get", SNAPSHOTS),
-            "_snapshot" | "_slm" => ("cluster:admin/snapshot", "create_snapshot,manage,all"),
+            "_snapshot" if get => ("cluster:admin/snapshot/get", SNAPSHOTS),
+            "_snapshot" if parts.get(3) == Some(&"_clone") => ("cluster:admin/snapshot/clone", MANAGE),
+            "_snapshot" if parts.get(2) == Some(&"_analyze") => ("cluster:admin/repository/analyze", MANAGE),
+            "_snapshot" if parts.get(2) == Some(&"_verify_integrity") => {
+                ("cluster:admin/repository/verify_integrity", MANAGE)
+            }
+            "_snapshot" => ("cluster:admin/snapshot", "create_snapshot,manage,all"),
+            "_slm" if get => ("cluster:admin/slm/get", "read_slm,manage_slm,manage,all"),
+            "_slm" if parts.last() == Some(&"_execute") => ("cluster:admin/slm/execute", "manage_slm,manage,all"),
+            "_slm" if method == "DELETE" => ("cluster:admin/slm/delete", "manage_slm,manage,all"),
+            "_slm" => ("cluster:admin/slm/put", "manage_slm,manage,all"),
+            "_ingest" if parts.get(1) == Some(&"processor") => ("cluster:admin/ingest/processor/grok/get", PIPELINES),
             "_ingest" if get => (
                 "cluster:admin/ingest/pipeline/get",
                 "read_pipeline,manage_ingest_pipelines,manage_pipeline,manage,all",
@@ -421,15 +491,31 @@ fn action(method: &str, parts: &[&str]) -> (&'static str, &'static str) {
                 "monitor_inference,manage_inference,monitor,manage,all",
             ),
             "_inference" => ("cluster:admin/xpack/inference/put", "manage_inference,manage,all"),
+            "_script_context" => ("cluster:admin/script_context/get", MANAGE),
+            "_script_language" => ("cluster:admin/script_language/get", MANAGE),
+            "_ssl" => ("cluster:monitor/xpack/ssl/certificates/get", MONITOR),
             "_scripts" if get => ("cluster:admin/script/get", MANAGE),
             "_scripts" if method == "DELETE" => ("cluster:admin/script/delete", MANAGE),
             "_scripts" => ("cluster:admin/script/put", MANAGE),
+            "_synonyms" => {
+                let action = match (method, parts.len() > 2, parts.len() > 1) {
+                    ("PUT", true, _) => "cluster:admin/synonym_rules/put",
+                    ("DELETE", true, _) => "cluster:admin/synonym_rules/delete",
+                    (_, true, _) => "cluster:admin/synonym_rules/get",
+                    ("PUT", ..) => "cluster:admin/synonyms/put",
+                    ("DELETE", ..) => "cluster:admin/synonyms/delete",
+                    (.., true) => "cluster:admin/synonyms/get",
+                    _ => "cluster:admin/synonyms_sets/get",
+                };
+                (action, "manage_search_synonyms,manage,all")
+            }
             "_license" => ("cluster:monitor/xpack/license/get", MONITOR),
             "_index_template" | "_component_template" | "_template" if get => TEMPLATES,
             "_index_template" | "_component_template" | "_template" => {
                 ("indices:admin/index_template/put", "manage_index_templates,manage,all")
             }
-            "_security" => ("cluster:admin/xpack/security", "manage_security,all"),
+            "_security" => crate::service::security_action(method, parts)
+                .unwrap_or(("cluster:admin/xpack/security", "manage_security,all")),
             _ if get => ("cluster:monitor", MONITOR),
             _ => ("cluster:admin", "manage,all"),
         },
@@ -677,6 +763,21 @@ pub(crate) fn check_aggs(srv: &Server, target: &str, body: &J, filtered: bool) -
     behind_a_filter(srv, target, filtered)
 }
 
+/// The answer of a search as the caller may see it: its explanations do not count what the filter of an alias hides.
+/// `target`: what was searched; `None`: a context that was opened before.
+pub(crate) fn explained(srv: &Server, target: Option<&str>, mut r: Response) -> EsResult<Response> {
+    const EXPLAINED: &[u8] = b"\"_explanation\"";
+    if !is_limited() || target.is_some_and(|t| behind_a_filter(srv, t, false).is_ok()) {
+        return Ok(r);
+    }
+    if r.body.windows(EXPLAINED.len()).any(|w| w == EXPLAINED) {
+        let mut v = r.tree()?;
+        crate::hitfields::hide_counts(&mut v);
+        r.body = crate::util_fmt::to_vec(&v);
+    }
+    Ok(r)
+}
+
 /// Refuses a caller who reaches an index of `target` only through a filter.
 fn behind_a_filter(srv: &Server, target: &str, filtered: bool) -> EsResult<()> {
     let Some(cred) = limited() else { return Ok(()) };
@@ -743,7 +844,12 @@ pub(crate) fn check_doc(
             let (_, found) = srv.call("POST", &format!("/{own}/_search"), on, &find);
             let hit = &found["hits"]["hits"][0];
             let now = hit["_seq_no"].is_u64() && hit["_seq_no"] == doc["_seq_no"];
-            let shown = || hit["matched_queries"][0] == SHOWN && through.routes(id, hit["_routing"].as_str());
+            let named = || {
+                hit["matched_queries"]
+                    .as_array()
+                    .is_some_and(|q| q.iter().any(|q| *q == **SHOWN))
+            };
+            let shown = || named() && through.routes(id, hit["_routing"].as_str());
             now.then(shown)
         };
         let shown = with_names([index.clone()], || {
@@ -760,8 +866,9 @@ pub(crate) fn check_doc(
     Ok(())
 }
 
-/// The name of the filter of an alias in the search of [`check_doc`].
-const SHOWN: &str = "shown";
+/// The name of the filter of an alias in the search of [`check_doc`]. Nobody can know it: a part of the filter may have a
+/// name as well, and is not the whole.
+static SHOWN: rdb_common::sync::LazyLock<String> = rdb_common::sync::LazyLock::new(crate::util::uuid);
 
 /// What of an index an alias shows.
 struct Through {
@@ -775,7 +882,7 @@ fn shown_through(srv: &Server, alias: &str, index: &str) -> Through {
     let cat = srv.cat();
     let filters = cat.alias_filters(alias).remove(index).flatten().unwrap_or_default();
     Through {
-        filter: serde_json::json!({"bool": {"should": filters, "minimum_should_match": 1, "_name": SHOWN}}),
+        filter: serde_json::json!({"bool": {"should": filters, "minimum_should_match": 1, "_name": *SHOWN}}),
         index: cat.indices.get(index).cloned(),
         routings: cat.alias_routings(alias).remove(index).flatten(),
     }
@@ -801,7 +908,11 @@ pub(crate) fn visible(cat: &Catalog, name: &str) -> bool {
 
 /// Whether the index `name` is in a list of everything: the backing indices of data streams are not.
 pub(crate) fn listed(cat: &Catalog, name: &str) -> bool {
-    !is_limited() || (!name.starts_with(".ds-") && visible(cat, name))
+    let of_stream = || {
+        let (streams, i) = (cat.meta.get("data_streams"), cat.indices.get(name));
+        streams.is_some_and(|s| i.is_some_and(|i| i.names().iter().any(|n| s.contains_key(n))))
+    };
+    !is_limited() || (!name.starts_with(".ds-") && !of_stream() && visible(cat, name))
 }
 
 /// Checks a request of a limited caller and returns it with the names it may use; `None`: it may run as it is.
@@ -829,6 +940,10 @@ fn gate_of(srv: &Server, cred: &Caller, req: &Request) -> EsResult<Option<Reques
     if cred.role >= need {
         return Ok(None);
     }
+    // (the cluster as a whole, as far as a service account has a privilege for it)
+    if crate::service::opens(srv, cred, req, &parts)? {
+        return Ok(None);
+    }
     let Some(place) = place(method, &parts) else {
         return Err(denied(cred, act, &[]));
     };
@@ -844,7 +959,7 @@ fn gate_of(srv: &Server, cred: &Caller, req: &Request) -> EsResult<Option<Reques
         return Err(denied(cred, ("indices:data/write/bulk", act.1), &[]));
     }
     // (before it reads anything, another cluster above all)
-    if parts.as_slice() == ["_reindex"] && !cred.grants(Role::Write) {
+    if method == "POST" && parts.as_slice() == ["_reindex"] && !cred.grants(Role::Write) {
         return Err(denied(cred, act, &[]));
     }
     // (whatever it names, and also when that is nothing)
@@ -953,6 +1068,17 @@ fn gate_of(srv: &Server, cred: &Caller, req: &Request) -> EsResult<Option<Reques
             expand(&cat, cred, need, act, parts[0], Names::One, false)?;
             for n in aliases.into_iter().flat_map(|a| a.keys()) {
                 expand(&cat, cred, need, action("PUT", &["_alias"]), n, Names::One, false)?;
+            }
+            Ok(None)
+        }
+        Place::StreamActions => {
+            // (an index whose documents the stream shows from then on, and the other way round)
+            let body = crate::api::body_json(req)?;
+            if !cred.grants(need) {
+                return Err(denied(cred, act, &[]));
+            }
+            for name in crate::dschange::named_in(&body) {
+                expand(&srv.cat(), cred, need, act, &name, Names::One, false)?;
             }
             Ok(None)
         }
@@ -1190,6 +1316,153 @@ mod tests {
         n
     }
 
+    /// An index whose documents a stream is to show, and a stream that is to lose one: both have to be of the caller.
+    #[test]
+    fn streams_are_changed_by_who_may_change_their_indices() {
+        let s = seeded();
+        let timed = r#"{"mappings":{"properties":{"@timestamp":{"type":"date"}}}}"#;
+        good(&s, None, "PUT /secrettimes", timed);
+        good(&s, None, "PUT /opentimes", timed);
+        let of = |role: Role| cred(Credential::new("o", "x", Role::None).on(role, ["open*"]));
+        let (admin, writer) = (of(Role::Admin), of(Role::Write));
+        let modify = "POST /_data_stream/_modify";
+        let add = |stream: &str, index: &str| {
+            json!({"actions": [{"add_backing_index": {"data_stream": stream, "index": index}}]}).to_string()
+        };
+        refused(&s, admin, modify, &add("opends", "secrettimes"));
+        refused(&s, admin, modify, &add("secretds", "opentimes"));
+        refused(&s, writer, modify, &add("opends", "opentimes"));
+        // (one action that stands without a list, and names that are given twice)
+        let one = r#"{"actions":{"add_backing_index":{"data_stream":"opends","index":"secrettimes"}}}"#;
+        refused(&s, admin, modify, one);
+        good(&s, admin, modify, &add("opends", "opentimes"));
+        // an index of a stream follows its stream, whatever its name is
+        good(&s, None, modify, &add("secretds", "secrettimes"));
+        let limited = cred(Credential::new("l", "x", Role::None).on(Role::Read, ["secretds"]));
+        good(&s, limited, "GET /secrettimes/_search", "");
+        refused(&s, reader(), "GET /secrettimes/_search", "");
+        let (_, t) = text(&s, limited, "GET /_resolve/index/*?expand_wildcards=all", "");
+        assert!(!t.contains("opentimes"), "{t}");
+        for (line, body) in [
+            (
+                "PUT /_data_stream/opends/_settings",
+                r#"{"index.refresh_interval":"5s"}"#,
+            ),
+            (
+                "PUT /_data_stream/opends/_mappings",
+                r#"{"properties":{"n":{"type":"long"}}}"#,
+            ),
+            (
+                "PUT /_data_stream/opends/_options",
+                r#"{"failure_store":{"enabled":false}}"#,
+            ),
+            ("DELETE /_data_stream/opends/_options", ""),
+            ("POST /_data_stream/_promote/opends", ""),
+        ] {
+            refused(&s, writer, line, body);
+            refused(&s, admin, &line.replace("opends", "secretds"), body);
+            good(&s, admin, line, body);
+        }
+        // (a pattern means what one may change)
+        let r = good(
+            &s,
+            admin,
+            "PUT /_data_stream/*/_settings",
+            r#"{"index.refresh_interval":"6s"}"#,
+        );
+        assert_eq!(r["data_streams"].as_array().map(Vec::len), Some(1), "{r}");
+        good(&s, None, "PUT /secretm", r#"{"aliases":{"secretds2":{}}}"#);
+        refused(&s, admin, "POST /_data_stream/_migrate/secretds2", "");
+        refused(&s, admin, "GET /_lifecycle/stats", "");
+        let monitor = cred(Credential::new("m", "x", Role::Monitor));
+        good(&s, monitor, "GET /_lifecycle/stats", "");
+    }
+
+    /// The explanation of a hit counts documents, also those that the filter of an alias hides.
+    #[test]
+    fn an_explanation_does_not_count_what_is_hidden() {
+        let s = seeded();
+        let body = r#"{"explain": true, "query": {"match": {"t": "words"}}}"#;
+        let counts = |t: &str| ["n, number of", "N, total number", "avgdl, "].map(|w| t.contains(w));
+        let of = |who, line: &str| {
+            let v = good(&s, who, line, body);
+            assert!(v.to_string().contains("idf"), "{line}: {v}");
+            counts(&v.to_string())
+        };
+        assert_eq!(of(None, "POST /openalias/_search"), [true; 3]);
+        assert_eq!(of(reader(), "POST /openalias/_search"), [false; 3]);
+        let whole = cred(Credential::new("w", "x", Role::None).on(Role::Read, ["open*", "secret"]));
+        assert_eq!(of(whole, "POST /openalias/_search"), [true; 3]);
+        let one = r#"{"query": {"match": {"t": "words"}}}"#;
+        let v = good(&s, reader(), "POST /openalias/_explain/2", one).to_string();
+        assert!(v.contains("idf") && counts(&v) == [false; 3], "{v}");
+        // (a page that comes later is as the first)
+        let v = good(&s, reader(), "POST /openalias/_search?scroll=1m&size=1", body);
+        let next = json!({"scroll_id": v["_scroll_id"]}).to_string();
+        let v2 = good(&s, reader(), "POST /_search/scroll", &next).to_string();
+        assert!(counts(&v.to_string()) == [false; 3] && counts(&v2) == [false; 3]);
+    }
+
+    /// Searches that are rated, those of templates, vectors of terms and tiles are of what the caller may read, through
+    /// the filter of an alias as well.
+    #[test]
+    fn what_reads_by_other_ways_hides_the_same() {
+        let (s, r) = (seeded(), reader());
+        let rated = |index: &str| {
+            let rating = |i: &str| json!({"_index": "secret", "_id": i, "rating": 1});
+            let request =
+                json!({"id": "q", "request": {"query": {"match_all": {}}}, "ratings": [rating("1"), rating("2")]});
+            let body = json!({"requests": [request], "metric": {"recall": {}}}).to_string();
+            (format!("POST /{index}/_rank_eval"), body)
+        };
+        let (line, body) = rated("openalias");
+        let v = good(&s, r, &line, &body);
+        assert_eq!((&v["metric_score"], &v["failures"]), (&json!(0.5), &json!({})), "{v}");
+        assert!(!v.to_string().contains("TOPSECRET"));
+        let (line, body) = rated("secret");
+        refused(&s, r, &line, &body);
+        let v = good(&s, r, "POST /_rank_eval", &body).to_string();
+        assert!(!v.contains("\"_index\":\"secret\",\"_id\":\"1\",\"_score\""), "{v}");
+
+        let search = r#"{"source":{"query":{"match":{"t":"{{w}}"}}},"params":{"w":"words"}}"#;
+        let body =
+            format!("{{}}\n{search}\n{{\"index\":\"secret\"}}\n{search}\n{{\"index\":\"openalias\"}}\n{search}\n");
+        let v = good(&s, r, "POST /_msearch/template", &body);
+        assert_eq!(names(&v["responses"][0]), ["open1/1", "open2/1", "secret/2"], "{v}");
+        assert_eq!(v["responses"][1]["status"], 403, "{v}");
+        assert_eq!(names(&v["responses"][2]), ["secret/2"], "{v}");
+
+        let body = r#"{"docs":[{"_index":"secret","_id":"1"},{"_index":"openalias","_id":"1"},{"_index":"openalias","_id":"2"},{"_index":"open1","_id":"1"}]}"#;
+        let v = good(&s, r, "POST /_mtermvectors", body);
+        assert!(!v.to_string().contains("topsecret"), "{v}");
+        let found: Vec<bool> = [1, 2, 3].map(|i| v["docs"][i]["found"] == true).into();
+        assert!(
+            v["docs"][0].get("error").is_some() && found == [false, true, true],
+            "{v}"
+        );
+
+        good(
+            &s,
+            None,
+            "PUT /secret/_mapping",
+            r#"{"properties":{"p":{"type":"geo_point"}}}"#,
+        );
+        for (i, k) in [("1", "TOPSECRET"), ("2", "shared")] {
+            let d = json!({"k": k, "p": "10,10"}).to_string();
+            good(&s, None, &format!("PUT /secret/_doc/{i}?refresh=true"), &d);
+        }
+        let tile = |who, index: &str| text(&s, who, &format!("POST /{index}/_mvt/p/0/0/0"), r#"{"fields":["k"]}"#);
+        assert!(tile(None, "secret").1.contains("TOPSECRET"));
+        let (status, t) = tile(r, "openalias");
+        assert!(
+            status == 200 && t.contains("shared") && !t.contains("TOPSECRET"),
+            "{status} {t}"
+        );
+        refused(&s, r, "POST /secret/_mvt/p/0/0/0", "");
+        refused(&s, r, "GET /_synonyms", "");
+        refused(&s, r, "PUT /_synonyms/a", r#"{"synonyms_set":[]}"#);
+    }
+
     /// A policy of enrichment is for administrators; what it holds goes to who may write through a pipeline, and to
     /// nobody by a search.
     #[test]
@@ -1422,6 +1695,9 @@ mod tests {
             ("GET /_stats", ""),
             ("GET /_segments", ""),
             ("GET /_recovery", ""),
+            ("GET /_shard_stores?status=all", ""),
+            ("POST /secret/_disk_usage?run_expensive_tasks=true", ""),
+            ("GET /secret/_field_usage_stats", ""),
             ("GET /_search_shards", ""),
             ("GET /secret/_settings", ""),
             ("GET /_data_stream", ""),
@@ -1779,6 +2055,36 @@ mod tests {
         assert_ne!(call(&s, o, "HEAD /_alias/openalias", "").0, 200);
     }
 
+    /// Both names are checked, and an alias with a filter is no way to an index.
+    #[test]
+    fn a_copy_of_an_index_needs_the_rights_to_both() {
+        let s = seeded();
+        for i in ["open1", "secret"] {
+            good(
+                &s,
+                None,
+                &format!("PUT /{i}/_settings"),
+                r#"{"index.blocks.write":true}"#,
+            );
+        }
+        let a = cred(Credential::new("a", "x", Role::None).on(Role::Admin, ["open*"]));
+        let w = cred(Credential::new("w", "x", Role::None).on(Role::Write, ["open*"]));
+        for how in ["_clone", "_split", "_shrink", "_downsample"] {
+            refused(&s, a, &format!("POST /secret/{how}/openc"), "");
+            refused(&s, a, &format!("POST /open1/{how}/stolen"), "");
+            refused(&s, w, &format!("POST /open1/{how}/openc"), "");
+            refused(&s, reader(), &format!("POST /open1/{how}/openc"), "");
+            let split = r#"{"settings":{"index.number_of_shards":1}}"#;
+            assert_eq!(
+                call(&s, a, &format!("POST /openalias/{how}/openc"), split).0,
+                if how == "_downsample" { 400 } else { 404 }
+            );
+        }
+        refused(&s, a, "PUT /open1/_clone/openc", r#"{"aliases":{"stolen":{}}}"#);
+        assert_eq!(call(&s, None, "HEAD /openc", "").0, 404);
+        good(&s, a, "PUT /open1/_clone/openc", r#"{"aliases":{"openx":{}}}"#);
+    }
+
     #[test]
     fn a_date_math_name_stays_a_name() {
         let s = seeded();
@@ -1848,14 +2154,14 @@ mod tests {
                 .len(),
             10_000
         );
-        assert_eq!(call(&s, None, "POST /_analyze", &words(10_001)).0, 500);
+        assert_eq!(call(&s, None, "POST /_analyze", &words(10_001)).0, 400);
         good(
             &s,
             None,
             "PUT /open1/_settings",
             r#"{"index.analyze.max_token_count":3}"#,
         );
-        assert_eq!(call(&s, None, "POST /open1/_analyze", &words(4)).0, 500);
+        assert_eq!(call(&s, None, "POST /open1/_analyze", &words(4)).0, 400);
         good(&s, None, "POST /open1/_analyze", &words(3));
     }
 
@@ -1922,27 +2228,86 @@ mod tests {
         good(&s, r, "DELETE /_pit", &close);
     }
 
+    /// The pages of `_sql`, those read with a cursor and those kept for later.
+    #[test]
+    fn pages_of_sql_belong_to_who_asked() {
+        let s = Arc::new(seeded());
+        let _ = s.me.set(Arc::downgrade(&s));
+        let (r, other) = (reader(), cred(Credential::new("o", "x", Role::Read)));
+        // (what is ordered by an aggregate keeps its rows, not a point in time)
+        for q in [
+            "SELECT k FROM \"open*\"",
+            "SELECT k, COUNT(*) c FROM \"open*\" GROUP BY k ORDER BY c",
+        ] {
+            let v = good(&s, r, "POST /_sql", &json!({"query": q, "fetch_size": 1}).to_string());
+            let c = v["cursor"].as_str().unwrap();
+            let next = json!({ "cursor": c }).to_string();
+            for who in [other, None] {
+                assert_eq!(call(&s, who, "POST /_sql", &next).0, 404, "{q}");
+                let (st, v) = call(&s, who, "POST /_sql/close", &next);
+                assert!(st == 404 || v["succeeded"] == false, "{q}: {st} {v}");
+            }
+            good(&s, r, "POST /_sql", &next);
+        }
+        let body = json!({"query": "SELECT k FROM \"open*\"", "fetch_size": 1, "keep_on_completion": true,
+            "wait_for_completion_timeout": "10s"});
+        let v = good(&s, r, "POST /_sql", &body.to_string());
+        let id = v["id"].as_str().unwrap();
+        for who in [other, None] {
+            for line in [
+                format!("GET /_sql/async/{id}?format=json"),
+                format!("GET /_sql/async/status/{id}"),
+                format!("DELETE /_sql/async/delete/{id}"),
+            ] {
+                assert_eq!(call(&s, who, &line, "").0, 404, "{line}");
+            }
+        }
+        good(&s, r, &format!("DELETE /_sql/async/delete/{id}"), "");
+        // (what one may not read is not there)
+        let q = r#"{"query":"SELECT k FROM secret"}"#;
+        for line in ["POST /_sql", "POST /_sql/translate"] {
+            let (st, v) = call(&s, r, line, q);
+            let why = v["error"]["reason"].as_str().unwrap();
+            assert!(st == 400 && why.ends_with("Unknown index [secret]"), "{line}: {v}");
+        }
+    }
+
     /// The routes that need another role than `read` to look (`GET`, `HEAD`) and `admin` for all else.
     const ODD_ROLES: &str = "Read DELETE /_async_search/x
+        Read DELETE /_eql/search/x
+        Write DELETE /_kv/_command
         Write DELETE /_kv/x
         Read DELETE /_pit
         Read DELETE /_query/async/x
         Read DELETE /_search/scroll
         Read DELETE /_search/scroll/x
+        Read DELETE /_sql/async/delete/x
+        Read POST /_sql/close
+        Read POST /_sql/translate
         Write DELETE /x/_doc/x
         Write GET /_flush
         Admin GET /_cache/clear
         Admin GET /x/_cache/clear
         Read POST /_cluster/allocation/explain
+        Read POST /_msearch/template
+        Read POST /_mtermvectors
+        Read POST /_rank_eval
+        Read POST /x/_msearch/template
+        Read POST /x/_mtermvectors
+        Read POST /x/_mvt/x/x/x/x
+        Read POST /x/_rank_eval
         Read POST /x/_lifecycle/explain
         Admin GET /_ingest/pipeline/_simulate
         Admin GET /_ingest/pipeline/x/_simulate
+        Admin GET /_scripts/painless/_execute
         Admin GET /_transform/_preview
         Admin GET /_transform/x/_preview
         Write GET /_refresh
         Admin GET /_security
         Admin GET /_security/_query/role
         Admin GET /_security/_query/user
+        None GET /_security/api_key
+        Admin GET /_security/cross_cluster/api_key
         Admin GET /_security/privilege
         Admin GET /_security/privilege/_builtin
         Admin GET /_security/profile/_has_privileges
@@ -1951,6 +2316,10 @@ mod tests {
         Admin GET /_security/role
         Admin GET /_security/role_mapping
         Admin GET /_security/role_mapping/x
+        Admin GET /_security/service
+        Admin GET /_security/service/x
+        Admin GET /_security/service/x/x
+        Admin GET /_security/service/x/x/credential
         Admin GET /_security/user
         None GET /_security/user/_has_privileges
         None GET /_security/user/_privileges
@@ -1958,6 +2327,8 @@ mod tests {
         Write GET /x/_refresh
         Admin GET /x/_reload_search_analyzers
         Admin HEAD /_security
+        Admin HEAD /_security/cross_cluster/api_key
+        None DELETE /_security/api_key
         Read POST /_async_search
         Read POST /_analyze
         Read POST /_application/search_application/x/_render_query
@@ -1972,6 +2343,7 @@ mod tests {
         Read POST /_msearch
         Read POST /_query
         Read POST /_query/async
+        Read POST /_query/async/x/stop
         Write POST /_queue/x
         Write POST /_queue/x/_pop
         Write POST /_refresh
@@ -1983,6 +2355,12 @@ mod tests {
         Read POST /_search/scroll/x
         Read POST /_search/template
         Read POST /_search_shards
+        Read POST /_security/_query/api_key
+        None POST /_security/api_key
+        None POST /_security/api_key/_bulk_update
+        None POST /_security/api_key/clone
+        None POST /_security/api_key/grant
+        None POST /_security/api_key/x/_clear_cache
         None POST /_security/user/_has_privileges
         None POST /_security/user/_password
         Read POST /_sql
@@ -2016,9 +2394,13 @@ mod tests {
         Read POST /x/_validate/query
         Write PUT /_bulk
         Read PUT /_field_caps
+        Write PUT /_kv/_command
         Write PUT /_kv/x
         Read PUT /_mget
         Write PUT /_queue/x
+        None PUT /_security/api_key
+        None PUT /_security/api_key/grant
+        None PUT /_security/api_key/x
         None PUT /_security/user/_password
         Read PUT /_sql/x
         Read PUT /_validate/query
@@ -2042,21 +2424,43 @@ mod tests {
         let word = regex::Regex::new(r#""([^"]+)""#).unwrap();
         let mut all = crate::btree::BTreeSet::new();
         // (the arms of a part of the API begin after what leads to it)
-        for (front, source) in [
-            (&[][..], include_str!("api.rs")),
-            (&[], include_str!("cluster.rs")),
-            (&[], include_str!("snapshot.rs")),
-            (&[], include_str!("kvglue.rs")),
-            (&["_ingest", "pipeline"], include_str!("ingest.rs")),
-            (&["_enrich"], include_str!("enrich.rs")),
-            (&["_transform"], include_str!("transform.rs")),
-            (&["_query_rules"], include_str!("qrules.rs")),
-            (&["_application", "search_application"], include_str!("searchapp.rs")),
-            (&["_security"], include_str!("rights.rs")),
-        ] {
+        let routers = [
+            (&[][..], "api.rs"),
+            (&[], "cluster.rs"),
+            (&[], "snapshot.rs"),
+            (&[], "kvglue.rs"),
+            (&[], "absent.rs"),
+            (&["_ingest", "pipeline"], "ingest.rs"),
+            (&["_enrich"], "enrich.rs"),
+            (&["_inference"], "inference.rs"),
+            (&["_transform"], "transform.rs"),
+            (&["_slm"], "slm.rs"),
+            (&["_query_rules"], "qrules.rs"),
+            (&["_synonyms"], "synsets.rs"),
+            (&["_application", "search_application"], "searchapp.rs"),
+            (&["_security"], "rights.rs"),
+            (&["_security"], "apikeys.rs"),
+        ];
+        // (these look at the path of a request, and do not answer it)
+        let others = ["auth.rs", "ixopts.rs", "service.rs"];
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let text = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+        for file in std::fs::read_dir(&dir).unwrap() {
+            let name = file.unwrap().file_name().into_string().unwrap();
+            if !name.ends_with(".rs") || others.contains(&name.as_str()) || routers.iter().any(|(_, f)| *f == name) {
+                continue;
+            }
+            let source = text(&name);
             let source = source.split("\nmod tests {").next().unwrap();
-            let before = all.len();
+            let routes = arm.captures_iter(source).any(|c| c[2].contains('"'));
+            assert!(!routes, "{name} answers requests: say here under which path");
+        }
+        for (front, file) in routers {
+            let source = text(file);
+            let source = source.split("\nmod tests {").next().unwrap();
+            let mut found = 0;
             for c in arm.captures_iter(source) {
+                found += 1;
                 let methods: Vec<&str> = match &c[1] {
                     "_" => vec!["GET", "HEAD", "POST", "PUT", "DELETE"],
                     some => word.captures_iter(some).map(|m| m.get(1).unwrap().as_str()).collect(),
@@ -2087,10 +2491,7 @@ mod tests {
                     }
                 }
             }
-            assert!(
-                all.len() > before + 5,
-                "the pattern does not find the routes of {front:?}"
-            );
+            assert!(found > 5, "the pattern does not find the routes of {file}");
         }
         all
     }

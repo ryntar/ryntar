@@ -9,7 +9,6 @@
 use crate::api::{body_json, ok, Server};
 use crate::error::{EsError, EsResult};
 use crate::http::{Request, Response};
-use crate::util::parse_duration;
 use rdb_common::sync::Arc;
 use serde_json::{json, Map, Value as J};
 use std::time::{Duration, Instant};
@@ -89,12 +88,16 @@ pub fn route(srv: &Server, req: &Request, parts: &[&str]) -> EsResult<Response> 
         }
         ("POST", ["set_upgrade_mode"]) => {
             let on = req.flag("enabled");
+            let time = crate::params::timeout(req, WAIT, MOST_WAIT)?;
             crate::memgov::apart(|| srv.meta_put(MODE, UPGRADE, J::Bool(on)))?;
-            if on {
-                // (what is written at this moment is written before the answer)
-                until(Duration::from_secs(30), || {
-                    srv.with_meta(STATE, |m| m.is_none_or(|m| !m.values().any(|s| s["busy"] == true)))
-                });
+            // (what is written at this moment is written before the answer)
+            let quiet = || srv.with_meta(STATE, |m| m.is_none_or(|m| !m.values().any(|s| s["busy"] == true)));
+            if on && !until(time, quiet) {
+                return Err(EsError::new(
+                    408,
+                    "status_exception",
+                    "the upgrade mode is on, but some transforms are still writing: ask again until this is acknowledged",
+                ));
             }
             done()
         }
@@ -125,6 +128,7 @@ pub fn route(srv: &Server, req: &Request, parts: &[&str]) -> EsResult<Response> 
             if srv.meta_doc(SECTION, id).is_none() {
                 return Err(not_found(id));
             }
+            not_upgrading(srv, "schedule any")?;
             if srv.meta_doc(STATE, id).is_some_and(|s| s["started"] == true) {
                 change(srv, id, |s| {
                     s.insert("asked".into(), crate::util::uuid().into());
@@ -133,29 +137,7 @@ pub fn route(srv: &Server, req: &Request, parts: &[&str]) -> EsResult<Response> 
             }
             done()
         }
-        (m, _) => {
-            let allowed = match parts {
-                [] | [_, "_stats"] => Some("GET"),
-                [_] => Some("GET, PUT, DELETE"),
-                [_, "_start" | "_stop" | "_update" | "_reset" | "_schedule_now"] => Some("POST"),
-                [_, "_preview"] => Some("GET, POST"),
-                _ => None,
-            };
-            let (status, body) = match allowed {
-                Some(a) => {
-                    let why = format!(
-                        "Incorrect HTTP method for uri [{}] and method [{m}], allowed: [{a}]",
-                        req.path
-                    );
-                    (405, json!({"error": why, "status": 405}))
-                }
-                None => {
-                    let why = format!("no handler found for uri [{}] and method [{m}]", req.path);
-                    (400, json!({ "error": why }))
-                }
-            };
-            Ok(Response::json(status, crate::util_fmt::to_vec(&body)))
-        }
+        _ => Ok(crate::methods::no_handler(req)),
     }
 }
 
@@ -174,7 +156,8 @@ fn until(time: Duration, so: impl Fn() -> bool) -> bool {
         if so() {
             return true;
         }
-        if Instant::now() >= end {
+        // (nor for a client that has gone)
+        if Instant::now() >= end || rdb_common::holders::is_over() {
             return false;
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -187,6 +170,20 @@ fn until(time: Duration, so: impl Fn() -> bool) -> bool {
 fn paused(srv: &Server) -> bool {
     srv.meta_doc(MODE, UPGRADE).is_some_and(|m| *m == true)
 }
+
+/// Refuses to do `what` while all are paused: nothing of them is to change then.
+fn not_upgrading(srv: &Server, what: &str) -> EsResult<()> {
+    match paused(srv) {
+        true => Err(conflict(format!(
+            "Cannot {what} Transform while the Transform feature is upgrading."
+        ))),
+        false => Ok(()),
+    }
+}
+
+/// How long a request waits for what runs, if it does not say, and at most.
+const WAIT: Duration = Duration::from_secs(30);
+const MOST_WAIT: Duration = Duration::from_secs(86_400);
 
 /// The names `expr` stands for, sorted; one that is not there is an error, a pattern only if the request says so.
 fn named(srv: &Server, req: &Request, expr: &str) -> EsResult<Vec<String>> {
@@ -291,25 +288,31 @@ fn check_id(id: &str) -> Option<String> {
 }
 
 fn put(srv: &Server, req: &Request, id: &str) -> EsResult<()> {
+    not_upgrading(srv, "create new")?;
     let body = body_json(req)?;
     let mut doc = shape::read(id, &body, false)?;
     let exists = || {
         let why = format!("Transform with id [{id}] already exists");
         EsError::new(400, "resource_already_exists_exception", why)
     };
+    // (of one of this name that was deleted while it could not be written)
+    let left = srv.meta_doc(STATE, id);
     if srv.meta_doc(SECTION, id).is_some() {
         return Err(exists());
     }
     doc.insert("as".into(), crate::apikeys::keep_caller(srv));
     let doc = J::Object(doc);
     shape::check(srv, &doc, !req.flag("defer_validation"))?;
+    meanwhile("put", srv);
     crate::memgov::apart(|| {
-        // (of one of this name that was deleted while it could not be written)
-        srv.meta_delete(STATE, id)?;
-        match srv.meta_replace(SECTION, id, None, Some(doc))? {
-            true => Ok(()),
-            false => Err(exists()),
+        if !srv.meta_replace(SECTION, id, None, Some(doc))? {
+            return Err(exists());
         }
+        // (only what was seen: another request may have started the new one already)
+        if let Some(left) = left {
+            srv.meta_replace(STATE, id, Some(&left), None)?;
+        }
+        Ok(())
     })
 }
 
@@ -326,6 +329,7 @@ const UPDATED: [&str; 8] = [
 ];
 
 fn update(srv: &Server, req: &Request, id: &str) -> EsResult<J> {
+    not_upgrading(srv, "update any")?;
     let body = body_json(req)?;
     let asked = shape::object(&body)?;
     if let Some(k) = asked.keys().find(|k| !UPDATED.contains(&k.as_str())) {
@@ -401,7 +405,7 @@ fn still(srv: &Server, req: &Request, id: &str, what: &str) -> EsResult<()> {
     }
     halt(srv, id, false)?;
     // (one whose node has gone is not waited for: it finds that its state is not there any more)
-    until(Duration::from_secs(30), || !is_busy(srv, id));
+    until(WAIT, || !is_busy(srv, id));
     Ok(())
 }
 
@@ -411,6 +415,7 @@ fn is_busy(srv: &Server, id: &str) -> bool {
 
 fn delete(srv: &Server, req: &Request, id: &str) -> EsResult<()> {
     let doc = srv.meta_doc(SECTION, id).ok_or_else(|| not_found(id))?;
+    not_upgrading(srv, "delete any")?;
     still(srv, req, id, "delete")?;
     if req.flag("delete_dest_index") {
         delete_dest(srv, &doc, false)?;
@@ -422,16 +427,25 @@ fn delete(srv: &Server, req: &Request, id: &str) -> EsResult<()> {
     })
 }
 
-/// Deletes the index the transform writes; `own`: only one it has made.
+/// Deletes the index the transform writes, also behind an alias; `own`: only one it has made.
 fn delete_dest(srv: &Server, doc: &J, own: bool) -> EsResult<()> {
     let dest = doc["dest"]["index"].as_str().unwrap_or_default();
-    let Some(index) = srv.cat().indices.get(dest).cloned() else {
+    let index = match own {
+        true => srv.cat().indices.get(dest).cloned(),
+        false => srv.cat().write_index(dest)?,
+    };
+    let Some(index) = index else {
+        if !own && srv.meta_doc("data_streams", dest).is_some() {
+            return Err(EsError::illegal(format!(
+                "the destination [{dest}] is a data stream, and [delete_dest_index] deletes an index only"
+            )));
+        }
         return Ok(());
     };
     if own && !shape::is_own(&index, doc["id"].as_str().unwrap_or_default()) {
         return Ok(());
     }
-    let path = format!("/{}", crate::util::url_encode(dest));
+    let path = format!("/{}", crate::util::url_encode(&index.name));
     match crate::memgov::apart(|| srv.dispatch("DELETE", &path, vec![], &J::Null)) {
         Err(e) if e.status != 404 => Err(e),
         _ => Ok(()),
@@ -440,6 +454,7 @@ fn delete_dest(srv: &Server, doc: &J, own: bool) -> EsResult<()> {
 
 fn reset(srv: &Server, req: &Request, id: &str) -> EsResult<()> {
     let doc = srv.meta_doc(SECTION, id).ok_or_else(|| not_found(id))?;
+    not_upgrading(srv, "reset any")?;
     still(srv, req, id, "reset")?;
     delete_dest(srv, &doc, true)?;
     crate::memgov::apart(|| srv.meta_delete(STATE, id))?;
@@ -449,16 +464,53 @@ fn reset(srv: &Server, req: &Request, id: &str) -> EsResult<()> {
 // ---------------------------------------------------------------------------------------------------------
 // starting and stopping
 
-/// Changes the state of a transform.
+/// Changes the state of a transform, if it has one: it may have been deleted at this moment.
 fn change(srv: &Server, id: &str, how: impl Fn(&mut Map<String, J>) -> EsResult<()>) -> EsResult<()> {
-    crate::memgov::apart(|| {
+    change_or_make(srv, id, false, how)
+}
+
+fn change_or_make(
+    srv: &Server,
+    id: &str,
+    make: bool,
+    how: impl Fn(&mut Map<String, J>) -> EsResult<()>,
+) -> EsResult<()> {
+    let gone = std::cell::Cell::new(false);
+    let r = crate::memgov::apart(|| {
         srv.meta_change(STATE, id, |s| {
+            gone.set(s.is_none() && !make);
+            if gone.get() {
+                return Err(not_found(id));
+            }
             let mut s = s.and_then(J::as_object).cloned().unwrap_or_default();
             how(&mut s)?;
             Ok(J::Object(s))
         })
-    })
+    });
+    match r {
+        Err(_) if gone.get() => Ok(()),
+        r => r,
+    }
 }
+
+/// What a test does in the middle of something: others at the same time, or a failure.
+#[cfg(test)]
+type Meanwhile = std::cell::RefCell<Option<(&'static str, Box<dyn FnOnce(&Server)>)>>;
+#[cfg(test)]
+thread_local! {
+    static MEANWHILE: Meanwhile = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn meanwhile(at: &str, srv: &Server) {
+    let does = MEANWHILE.with(|m| m.borrow_mut().take_if(|(of, _)| *of == at));
+    if let Some((_, does)) = does {
+        does(srv);
+    }
+}
+
+#[cfg(not(test))]
+fn meanwhile(_: &str, _: &Server) {}
 
 fn now() -> i64 {
     crate::util::now_ms() as i64
@@ -479,11 +531,7 @@ fn start(srv: &Server, req: &Request, id: &str) -> EsResult<()> {
         }
     };
     let doc = srv.meta_doc(SECTION, id).ok_or_else(|| not_found(id))?;
-    if paused(srv) {
-        return Err(conflict(
-            "Cannot start any Transform while the Transform feature is upgrading.".into(),
-        ));
-    }
+    not_upgrading(srv, "start any")?;
     let refused = |s: &Map<String, J>| -> EsResult<()> {
         if let Some(why) = s.get("reason").and_then(J::as_str) {
             return Err(conflict(format!(
@@ -515,7 +563,8 @@ fn start(srv: &Server, req: &Request, id: &str) -> EsResult<()> {
         let _as = crate::scope::enter(caller);
         shape::make_dest(srv, &doc)?;
     }
-    change(srv, id, |s| {
+    meanwhile("start", srv);
+    change_or_make(srv, id, true, |s| {
         refused(s)?;
         s.insert("started".into(), true.into());
         s.insert("run".into(), crate::util::uuid().into());
@@ -532,7 +581,13 @@ fn start(srv: &Server, req: &Request, id: &str) -> EsResult<()> {
             s.remove("next");
         }
         Ok(())
-    })
+    })?;
+    // (it was deleted meanwhile: nobody would ever remove a state without a definition)
+    if srv.meta_doc(SECTION, id).is_none() {
+        crate::memgov::apart(|| srv.meta_delete(STATE, id))?;
+        return Err(not_found(id));
+    }
+    Ok(())
 }
 
 /// The transform is to stop: now, or at the next checkpoint.
@@ -554,6 +609,9 @@ fn halt(srv: &Server, id: &str, at_checkpoint: bool) -> EsResult<()> {
 }
 
 fn stop(srv: &Server, req: &Request, ids: &str) -> EsResult<()> {
+    // (before any of them is stopped)
+    let time = crate::params::timeout(req, WAIT, MOST_WAIT)?;
+    not_upgrading(srv, "stop any")?;
     let names = named(srv, req, ids)?;
     let force = req.flag("force");
     let at_checkpoint = req.flag("wait_for_checkpoint");
@@ -577,12 +635,7 @@ fn stop(srv: &Server, req: &Request, ids: &str) -> EsResult<()> {
     if !req.flag("wait_for_completion") {
         return Ok(());
     }
-    let text = req.param("timeout").unwrap_or("30s");
-    let time = parse_duration(text).ok_or_else(|| {
-        EsError::illegal(format!(
-            "failed to parse setting [timeout] with value [{text}] as a time value: unit is missing or unrecognized"
-        ))
-    })?;
+
     let runs = |s: Arc<J>| s["busy"] == true || s["started"] == true;
     match until(time, || !names.iter().any(|n| srv.meta_doc(STATE, n).is_some_and(runs))) {
         true => Ok(()),
@@ -590,8 +643,9 @@ fn stop(srv: &Server, req: &Request, ids: &str) -> EsResult<()> {
             408,
             "status_exception",
             format!(
-                "Could not stop the transforms [{}] as they timed out [{text}].",
-                names.join(",")
+                "Could not stop the transforms [{}] as they timed out [{}].",
+                names.join(","),
+                req.param("timeout").unwrap_or("30s")
             ),
         )),
     }
@@ -635,19 +689,24 @@ fn state_name(srv: &Server, s: &J) -> &'static str {
     }
 }
 
+/// The operations of each source that one request has asked for: many transforms may read the same.
+type Sources = std::collections::HashMap<String, Option<crate::btree::BTreeMap<String, u64>>>;
+
 /// How many operations the source had that the last checkpoint has not seen.
-fn behind(srv: &Server, doc: &J, s: &J) -> Option<u64> {
+fn behind(srv: &Server, doc: &J, s: &J, sources: &mut Sources) -> Option<u64> {
     let none = Map::new();
     let seen = s["source"].as_object().unwrap_or(&none);
-    let now = shape::operations(srv, doc)?;
+    let of = sources.entry(doc["source"]["index"].to_string());
+    let now = of.or_insert_with(|| shape::operations(srv, doc)).as_ref()?;
     let mut n = 0;
-    for (shard, all) in &now {
+    for (shard, all) in now {
         n += all.saturating_sub(seen.get(shard).and_then(J::as_u64).unwrap_or(0));
     }
     (n > 0).then_some(n)
 }
 
-fn one_stats(srv: &Server, id: &str, doc: &J, node: &mut Option<J>) -> J {
+/// `sources`: `None`, if it is not asked how far the transform is behind.
+fn one_stats(srv: &Server, id: &str, doc: &J, node: &mut Option<J>, sources: Option<&mut Sources>) -> J {
     let state = srv.meta_doc(STATE, id);
     let null = J::Null;
     let s = state.as_deref().unwrap_or(&null);
@@ -711,8 +770,8 @@ fn one_stats(srv: &Server, id: &str, doc: &J, node: &mut Option<J>) -> J {
         }
         checkpointing["next"] = shown;
     }
-    if checkpoint > 0 || s.get("next").is_some() {
-        if let Some(n) = behind(srv, doc, s) {
+    if let Some(sources) = sources.filter(|_| checkpoint > 0 || s.get("next").is_some()) {
+        if let Some(n) = behind(srv, doc, s, sources) {
             checkpointing["operations_behind"] = n.into();
         }
     }
@@ -768,11 +827,11 @@ fn stats(srv: &Server, req: &Request, ids: &str) -> EsResult<J> {
         r => r?,
     };
     let count = names.len();
-    let mut node = None;
+    let (mut node, mut sources) = (None, Sources::new());
     let mut out = Vec::new();
     for n in names.into_iter().skip(from).take(size) {
         if let Some(doc) = srv.meta_doc(SECTION, &n) {
-            out.push(one_stats(srv, &n, &doc, &mut node));
+            out.push(one_stats(srv, &n, &doc, &mut node, Some(&mut sources)));
         }
     }
     Ok(json!({"count": count, "transforms": out}))
@@ -865,16 +924,15 @@ pub(crate) fn cat(srv: &Server, req: &Request, ids: Option<&str>) -> EsResult<Re
     let mut rows = Vec::new();
     for n in names.into_iter().skip(from).take(size) {
         let Some(doc) = srv.meta_doc(SECTION, &n) else { continue };
-        let s = one_stats(srv, &n, &doc, &mut node);
+        let s = one_stats(srv, &n, &doc, &mut node, None);
         let (c, k) = (&s["checkpointing"], &s["stats"]);
-        let time = |key: &str| k[key].as_u64().map(time_text);
+        let time = |key: &str| k[key].as_u64().map(|ms| crate::cat::took(ms, time_text(ms)));
         let part = c["next"]["checkpoint_progress"]["percent_complete"].as_f64();
         let source: Vec<&str> = shape::texts(&doc["source"]["index"]);
         let average = |key: &str| k[key].as_f64().map(|f| format!("{f:.2}"));
-        let row: Vec<Option<String>> = cols
-            .iter()
-            .map(|col| match *col {
-                "id" | "state" | "reason" => text(&s[*col]),
+        let plain = |col: &str| -> Option<String> {
+            match col {
+                "id" | "state" | "reason" => text(&s[col]),
                 "checkpoint" => text(&c["last"]["checkpoint"]),
                 "documents_processed"
                 | "search_total"
@@ -882,12 +940,12 @@ pub(crate) fn cat(srv: &Server, req: &Request, ids: Option<&str>) -> EsResult<Re
                 | "documents_indexed"
                 | "documents_deleted"
                 | "trigger_count"
-                | "pages_processed" => text(&k[*col]),
+                | "pages_processed" => text(&k[col]),
                 "checkpoint_progress" => part.map(|p| format!("{p:.2}")),
                 "last_search_time" => day(&c["last_search_time"]),
                 "changes_last_detection_time" => day(&c["changes_last_detected_at"]),
                 "create_time" => doc["create_time"].as_i64().map(crate::util_fmt::date_string),
-                "version" | "description" => text(&doc[*col]),
+                "version" | "description" => text(&doc[col]),
                 "source_index" => Some(source.join(",")),
                 "dest_index" => text(&doc["dest"]["index"]),
                 "pipeline" => text(&doc["dest"]["pipeline"]),
@@ -900,31 +958,29 @@ pub(crate) fn cat(srv: &Server, req: &Request, ids: Option<&str>) -> EsResult<Re
                     .into(),
                 ),
                 "frequency" => text(&doc["frequency"]).or(Some("1m".into())),
-                "max_page_search_size" => text(&doc["settings"][*col]).or(Some(PAGE.to_string())),
-                "docs_per_second" => text(&doc["settings"][*col]).or(Some("-".into())),
+                "max_page_search_size" => text(&doc["settings"][col]).or(Some(PAGE.to_string())),
+                "docs_per_second" => text(&doc["settings"][col]).or(Some("-".into())),
                 "search_failure" => text(&k["search_failures"]),
                 "index_failure" => text(&k["index_failures"]),
-                "search_time" => time("search_time_in_ms"),
-                "index_time" => time("index_time_in_ms"),
-                "delete_time" => time("delete_time_in_ms"),
-                "processing_time" => time("processing_time_in_ms"),
                 "checkpoint_duration_time_exp_avg" => average("exponential_avg_checkpoint_duration_ms"),
                 "indexed_documents_exp_avg" => average("exponential_avg_documents_indexed"),
                 "processed_documents_exp_avg" => average("exponential_avg_documents_processed"),
                 _ => None,
+            }
+        };
+        let row: Vec<Option<crate::cat::Cell>> = cols
+            .iter()
+            .map(|col| match *col {
+                "search_time" => time("search_time_in_ms"),
+                "index_time" => time("index_time_in_ms"),
+                "delete_time" => time("delete_time_in_ms"),
+                "processing_time" => time("processing_time_in_ms"),
+                col => plain(col).map(Into::into),
             })
             .collect();
         rows.push(row);
     }
-    // (those that are not shown unless they are asked for)
-    let all = req.param("h").is_some() || req.flag("help");
-    let n = if all { cols.len() } else { SHOWN };
-    let cells = |r: Vec<Option<String>>| {
-        r.into_iter()
-            .take(n)
-            .map(|c| c.map(crate::cat::Cell::from).into())
-            .collect()
-    };
+    let cells = |r: Vec<Option<crate::cat::Cell>>| r.into_iter().map(Into::into).collect();
     let rows: Vec<Vec<crate::cat::Cell>> = rows.into_iter().map(cells).collect();
-    crate::admin::table(req, &cols[..n], rows)
+    crate::cat::table_of(req, &cols, SHOWN, cols.len(), rows)
 }

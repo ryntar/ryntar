@@ -21,6 +21,8 @@ use crate::scriptdoc::{Bound, Names};
 
 const TYPES: &[&str] = &["keyword", "long", "double", "boolean", "date"];
 const LEAVES: &[&str] = &["term", "terms", "range", "exists", "prefix", "wildcard", "match"];
+/// Queries that fields of most types refuse.
+const OF_TEXTS: &[&str] = &["regexp", "fuzzy", "match_phrase_prefix"];
 
 /// The most values a runtime field may have in a document, as in Elasticsearch.
 const MAX_VALUES: usize = 100;
@@ -104,13 +106,7 @@ fn parse_double(s: &str) -> Option<f64> {
 
 /// The number [`double`] made this of.
 fn real(v: &J) -> Option<f64> {
-    match v.as_str() {
-        None => v.as_f64(),
-        Some("NaN") => Some(f64::NAN),
-        Some("Infinity") => Some(f64::INFINITY),
-        Some("-Infinity") => Some(f64::NEG_INFINITY),
-        Some(_) => None,
-    }
+    crate::util_fmt::json_double(v)
 }
 
 /// The field over the rows of a segment.
@@ -135,7 +131,23 @@ impl RuntimeField {
             .get("type")
             .and_then(|x| x.as_str())
             .ok_or_else(|| EsError::parsing(format!("No type specified for runtime field [{name}]")))?;
-        let format = o.get("format").and_then(|f| f.as_str()).map(str::to_string);
+        // (of a list the first counts)
+        let format = match o.get("format") {
+            Some(J::Array(l)) => l.first(),
+            f => f,
+        };
+        let format = match format {
+            None | Some(J::Null) => None,
+            Some(J::String(s)) => Some(s.clone()),
+            Some(J::Object(o)) => {
+                let text: Vec<String> = o.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                return Err(EsError::illegal(format!(
+                    "Invalid format: [{{{}}}]: Pattern includes reserved character: '{{'",
+                    text.join(", ")
+                )));
+            }
+            Some(other) => Some(other.to_string()),
+        };
         if let (Some(f), "date") = (&format, typ) {
             crate::datemath::check_format(f).map_err(EsError::illegal)?;
         }
@@ -158,7 +170,7 @@ impl RuntimeField {
         }
         let script = o.get("script").cloned();
         if let Some(s) = &script {
-            crate::painless::shape_in_map(s)?;
+            crate::painless::shape_in_map(s, true)?;
             crate::painless::parsed_for(s, emits(typ))?;
         }
         Ok(RuntimeField {
@@ -196,9 +208,25 @@ impl RuntimeField {
     }
 
     /// The values as the hits show them.
-    fn shown(&self, vals: Vec<J>, format: Option<&str>) -> Vec<J> {
+    fn shown(&self, vals: Vec<J>, format: Option<&str>) -> EsResult<Vec<J>> {
         if self.typ != "date" {
-            return vals;
+            let Some(format) = format else { return Ok(vals) };
+            if !matches!(self.typ.as_str(), "long" | "double") {
+                let why = format!(
+                    "Field [{}] of type [{}] does not support custom formats",
+                    self.name, self.typ
+                );
+                let mut e = EsError::illegal(format!("error fetching [{}]: {why}", self.name));
+                e.extra
+                    .push(("caused_by".into(), J::Object(EsError::illegal(why).cause())));
+                return Err(e);
+            }
+            let f = crate::decfmt::DecFmt::parse(format).map_err(EsError::illegal)?;
+            let one = |v: J| match v.as_i64() {
+                Some(n) => J::String(f.i64(n)),
+                None => J::String(f.f64(real(&v).unwrap_or(f64::NAN))),
+            };
+            return Ok(vals.into_iter().map(one).collect());
         }
         let format = format.or(self.format.as_deref());
         let one = |v: J| match v.as_i64() {
@@ -210,7 +238,7 @@ impl RuntimeField {
                 &crate::tz::Zone::UTC,
             )),
         };
-        vals.into_iter().map(one).collect()
+        Ok(vals.into_iter().map(one).collect())
     }
 
     /// A value of a document as a mapped field of the type takes it.
@@ -367,6 +395,11 @@ impl RuntimeField {
             }
             let n: Option<f64> = v.as_f64().or_else(|| text.and_then(|t| t.parse().ok()));
             let n = n.filter(|n| !n.is_nan()).ok_or_else(bad)?;
+            if !(i64::MIN as f64..i64::MAX as f64).contains(&n) {
+                let n = crate::util_fmt::java_double_string(n);
+                let why = format!("Value [{n}] is out of range for a long");
+                return Err(crate::query::unmade(why));
+            }
             return Ok(json!(if up { n.ceil() } else { n.floor() } as i64));
         }
         self.convert(v).map_err(|_| bad())
@@ -518,7 +551,7 @@ impl Rows<'_> {
     /// The values of a row as `fields` of a hit shows them.
     pub fn shown(&mut self, row: u32, format: Option<&str>) -> EsResult<Vec<J>> {
         let vals = self.of(row)?;
-        Ok(self.field.shown(vals, format))
+        self.field.shown(vals, format)
     }
 }
 
@@ -634,6 +667,18 @@ impl Pred {
     /// Reads a leaf query (`{"term": {"f": ...}}`) on the field.
     pub fn parse(kind: &str, body: &J, rf: &RuntimeField) -> EsResult<(Pred, f32)> {
         let field = rf.name.as_str();
+        let texts = match kind {
+            "prefix" | "wildcard" => Some((kind, "keyword, text and wildcard")),
+            "regexp" | "fuzzy" => Some((kind, "keyword and text")),
+            "match_phrase_prefix" => Some(("phrase prefix", "text")),
+            _ => None,
+        };
+        if let Some((name, of)) = texts.filter(|(_, of)| *of == "text" || rf.typ != "keyword") {
+            return Err(crate::query::unmade(format!(
+                "Can only use {name} queries on {of} fields - not on [{field}] which is a runtime field of type [{}]",
+                rf.typ
+            )));
+        }
         let p = body.get(field).cloned().unwrap_or(J::Null);
         if let Some(b) = body.as_object() {
             crate::query::only(kind, b, &[field, "field", "boost", "_name"])?;
@@ -756,7 +801,7 @@ pub fn rewrite(body: &mut J) -> EsResult<bool> {
     let known: HashSet<&str> = parsed.iter().map(String::as_str).collect();
     let mut query = |q: &mut J| {
         replace(q, &defs)?;
-        match unsupported_in(q, "query", &known) {
+        match unsupported_in(q, &known) {
             Some(n) => Err(EsError::unsupported(format!(
                 "this query on the runtime field [{n}] (supported: {})",
                 LEAVES.join(", ")
@@ -790,7 +835,8 @@ pub fn rewrite(body: &mut J) -> EsResult<bool> {
     for key in ["aggs", "aggregations", "sort"] {
         if let Some(v) = o.get(key) {
             let mut found: HashSet<&str> = HashSet::new();
-            named(v, &known, key == "sort", false, &mut |n| {
+            let at = if key == "sort" { At::Keys } else { At::Other };
+            named(v, &known, at, false, &mut |n| {
                 found.insert(n);
             });
             for n in parsed.iter().filter(|n| found.contains(n.as_str())) {
@@ -798,8 +844,9 @@ pub fn rewrite(body: &mut J) -> EsResult<bool> {
             }
         }
     }
-    for key in ["highlight", "collapse", "script_fields", "rescore"] {
-        if let Some(n) = o.get(key).and_then(|v| unsupported_in(v, key, &known)) {
+    // (the keys of `script_fields` are names of its own)
+    for key in ["highlight", "collapse", "rescore"] {
+        if let Some(n) = o.get(key).and_then(|v| unsupported_in(v, &known)) {
             return Err(EsError::unsupported(format!("[{key}] on the runtime field [{n}]")));
         }
     }
@@ -807,6 +854,9 @@ pub fn rewrite(body: &mut J) -> EsResult<bool> {
     let mut wanted = Map::new();
     for key in ["fields", "docvalue_fields"] {
         let Some(J::Array(list)) = o.get_mut(key) else { continue };
+        for f in list.iter() {
+            crate::hitfields::format_of(f.get("format"))?;
+        }
         list.retain(|f| {
             let pat = f
                 .as_str()
@@ -944,23 +994,29 @@ fn of_retriever(r: &mut J, query: &mut dyn FnMut(&mut J) -> EsResult<()>) -> EsR
 
 /// Replaces the leaf queries on runtime fields by `__runtime` queries.
 fn replace(q: &mut J, defs: &Map<String, J>) -> EsResult<()> {
+    crate::util::paced(1);
     match q {
         J::Object(o) => {
-            if o.len() == 1 {
-                let (kind, body) = o.iter().next().map(|(k, v)| (k.clone(), v.clone())).unwrap_or_default();
-                if LEAVES.contains(&kind.as_str()) {
-                    let field = if kind == "exists" {
-                        body.get("field").and_then(|x| x.as_str()).map(String::from)
-                    } else {
-                        body.as_object()
-                            .and_then(|b| b.keys().find(|k| !matches!(k.as_str(), "boost" | "_name")).cloned())
-                    };
-                    if let Some(f) = field.filter(|f| defs.contains_key(f)) {
-                        // (each clause has the definition, and the parameters of its script)
-                        crate::memgov::take(crate::util::json_heap(&defs[&f]), "runtime_mappings");
-                        *q = json!({"__runtime": {"field": f, "def": defs[&f], "kind": kind, "query": body}});
-                        return Ok(());
-                    }
+            if let (1, Some((kind, body))) = (o.len(), o.iter_mut().next()) {
+                let field = match kind.as_str() {
+                    "exists" => body.get("field").and_then(|x| x.as_str()),
+                    k if LEAVES.contains(&k) || OF_TEXTS.contains(&k) => body
+                        .as_object()
+                        .and_then(|b| b.keys().find(|k| !matches!(k.as_str(), "boost" | "_name")))
+                        .map(String::as_str),
+                    _ => None,
+                };
+                let def = field.and_then(|f| defs.get_key_value(f));
+                // (a keyword could have the others, but for the words of a phrase)
+                let answered = |d: &J| {
+                    !OF_TEXTS.contains(&kind.as_str()) || kind == "match_phrase_prefix" || d["type"] != "keyword"
+                };
+                if let Some((f, def)) = def.filter(|(_, d)| answered(d)) {
+                    // (each clause has the definition, and the parameters of its script)
+                    crate::memgov::take(crate::util::json_heap(def), "runtime_mappings");
+                    let body = body.take();
+                    *q = json!({"__runtime": {"field": f, "def": def, "kind": kind, "query": body}});
+                    return Ok(());
                 }
             }
             for v in o.values_mut() {
@@ -1009,17 +1065,26 @@ fn unquoted(text: &str) -> String {
     out
 }
 
-/// Gives `found` the runtime fields used in `v` outside the `__runtime` queries: the names stand as keys, and as texts
-/// where the name of a field is asked for (`place`). A text anywhere else is what somebody looks for.
+/// What the names of fields are in a part of a request.
+#[derive(Clone, Copy, PartialEq)]
+enum At {
+    /// its texts
+    Texts,
+    /// its texts and its keys
+    Keys,
+    /// none of them: a text is what somebody looks for, and a key an option
+    Other,
+}
+
+/// Gives `found` the runtime fields used in `v` outside the `__runtime` queries.
 ///
 /// `queries`: `v` holds queries, whose leaves have the name of a field as their key and a value under it.
-fn named<'n>(v: &J, names: &HashSet<&'n str>, place: bool, queries: bool, found: &mut dyn FnMut(&'n str)) {
+fn named<'n>(v: &J, names: &HashSet<&'n str>, at: At, queries: bool, found: &mut dyn FnMut(&'n str)) {
     const PLACES: &[&str] = &[
         "field",
         "fields",
         "default_field",
         "path",
-        "sort",
         "source_fields",
         "docvalue_fields",
         "minimum_should_match_field",
@@ -1040,16 +1105,50 @@ fn named<'n>(v: &J, names: &HashSet<&'n str>, place: bool, queries: bool, found:
         "match_bool_prefix",
         "span_term",
         "intervals",
+        "gauss",
+        "exp",
+        "linear",
     ];
+    /// (these have their options beside the name of the field)
+    const OF_A_PLACE: &[&str] = &[
+        "geo_distance",
+        "geo_bounding_box",
+        "geo_polygon",
+        "geo_shape",
+        "geo_grid",
+        "shape",
+        "_geo_distance",
+    ];
+    const OPTIONS: &[&str] = &[
+        "boost",
+        "_name",
+        "distance",
+        "distance_type",
+        "ignore_unmapped",
+        "mode",
+        "multi_value_mode",
+        "nested",
+        "order",
+        "type",
+        "unit",
+        "validation_method",
+    ];
+    crate::util::paced(1);
     match v {
         J::Object(o) if !o.contains_key("__runtime") => {
             for (k, x) in o {
-                if let Some(n) = names.get(k.split(':').next().unwrap_or(k)) {
-                    found(n);
+                if at == At::Keys {
+                    if let Some(n) = names.get(k.split(':').next().unwrap_or(k)) {
+                        found(n);
+                    }
                 }
                 match x {
-                    // (what a script is given)
-                    _ if k == "params" => {}
+                    // (what a script is given, and the buckets a sort of them goes by)
+                    _ if matches!(k.as_str(), "params" | "bucket_sort") => {}
+                    J::Object(o) if OF_A_PLACE.contains(&k.as_str()) && (queries || at == At::Keys) => {
+                        let fields = o.keys().filter(|k| !OPTIONS.contains(&k.as_str()));
+                        fields.filter_map(|f| names.get(f.as_str())).for_each(|n| found(n));
+                    }
                     // (the names of fields inside its text)
                     J::Object(q) if queries && matches!(k.as_str(), "query_string" | "simple_query_string") => {
                         let text = unquoted(q.get("query").and_then(|t| t.as_str()).unwrap_or(""));
@@ -1068,25 +1167,35 @@ fn named<'n>(v: &J, names: &HashSet<&'n str>, place: bool, queries: bool, found:
                         };
                         for f in of.iter().filter_map(|f| f.as_str()) {
                             let f = f.split('^').next().unwrap_or(f);
-                            for n in names.iter().filter(|n| f != "*" && crate::util::wildcard(f, n)) {
+                            for n in names.iter().filter(|n| f != "*" && crate::util::stars(f, n)) {
                                 found(n);
                             }
                         }
                     }
                     J::Object(by_field) if queries && OF_ONE_FIELD.contains(&k.as_str()) => {
-                        for (f, options) in by_field {
+                        for (f, options) in by_field.iter().filter(|(f, _)| !OPTIONS.contains(&f.as_str())) {
                             if let Some(n) = names.get(f.as_str()) {
                                 found(n);
                             }
-                            named(options, names, false, false, found);
+                            // (the others may name a field of other documents)
+                            if matches!(k.as_str(), "intervals" | "terms_set") {
+                                named(options, names, At::Other, false, found);
+                            }
                         }
                     }
-                    _ => named(x, names, PLACES.contains(&k.as_str()), queries, found),
+                    // (each with its options, where it is not a list of names and formats)
+                    J::Object(_) if k == "fields" => named(x, names, At::Keys, queries, found),
+                    J::Array(l) if k == "fields" && l.iter().any(|f| f.is_object() && f.get("field").is_none()) => {
+                        named(x, names, At::Keys, queries, found)
+                    }
+                    _ if k == "sort" => named(x, names, At::Keys, queries, found),
+                    _ if PLACES.contains(&k.as_str()) => named(x, names, At::Texts, queries, found),
+                    _ => named(x, names, At::Other, queries, found),
                 }
             }
         }
-        J::Array(a) => a.iter().for_each(|x| named(x, names, place, queries, found)),
-        J::String(s) if place => {
+        J::Array(a) => a.iter().for_each(|x| named(x, names, at, queries, found)),
+        J::String(s) if at != At::Other => {
             if let Some(n) = names.get(s.split('^').next().unwrap_or(s)) {
                 found(n);
             }
@@ -1095,10 +1204,10 @@ fn named<'n>(v: &J, names: &HashSet<&'n str>, place: bool, queries: bool, found:
     }
 }
 
-/// A runtime field that queries, or the part of a request called `part`, use without being able to.
-fn unsupported_in(v: &J, part: &str, names: &HashSet<&str>) -> Option<String> {
+/// A runtime field that queries, or a part of a request that holds some, use without being able to.
+fn unsupported_in(v: &J, names: &HashSet<&str>) -> Option<String> {
     let mut first = None;
-    named(v, names, part == "docvalue_fields", true, &mut |n| {
+    named(v, names, At::Other, true, &mut |n| {
         first.get_or_insert_with(|| n.to_string());
     });
     first

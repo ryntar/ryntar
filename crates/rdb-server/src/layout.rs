@@ -11,6 +11,7 @@ use crate::cat::{size, Cell};
 use crate::error::{EsError, EsResult};
 use crate::http::{Request, Response};
 
+#[derive(Clone)]
 pub(crate) struct Member {
     pub(crate) id: String,
     pub(crate) name: String,
@@ -41,6 +42,30 @@ impl Member {
     /// The letters of the roles, by the alphabet.
     fn letters(&self) -> String {
         self.roles().iter().filter_map(|r| r.chars().next()).collect()
+    }
+
+    /// As `_search_shards` and `_shard_stores` tell of a node.
+    pub(crate) fn described(&self, srv: &Server) -> J {
+        json!({
+            "name": self.name, "ephemeral_id": self.id, "transport_address": self.addr, "external_id": self.name,
+            "attributes": self.attributes(), "roles": self.roles(), "version": srv.conf.version
+        })
+    }
+
+    /// As the messages of Elasticsearch name a node: name, identifiers, address, roles, version, attributes.
+    pub(crate) fn sentence(&self, version: &str) -> String {
+        let (id, name, host) = (&self.id, &self.name, self.host());
+        let mut roles: Vec<&str> = self.roles().iter().filter_map(|r| r.get(..1)).collect();
+        roles.sort_unstable();
+        let mut out = format!(
+            "{{{name}}}{{{id}}}{{{id}}}{{{name}}}{{{host}}}{{{}}}{{{}}}{{{version}}}",
+            self.addr,
+            roles.concat()
+        );
+        if !self.zone.is_empty() {
+            out.push_str(&format!("{{zone={}}}", self.zone));
+        }
+        out
     }
 
     fn attributes(&self) -> J {
@@ -281,6 +306,51 @@ pub(crate) fn cat_nodes(srv: &Server, req: &Request) -> EsResult<Response> {
     table(req, &cols, rows)
 }
 
+/// The limits on memory of every node that answers: there is one for all requests together.
+pub(crate) fn cat_breakers(srv: &Server, req: &Request, names: Option<&str>) -> EsResult<Response> {
+    let all = members(srv);
+    let stats = ask(srv, &all, Ask::Stats);
+    let asked = |name: &str| names.is_none_or(|n| n.split(',').any(|p| crate::util::named(p, name)));
+    let mut rows: Vec<Vec<Cell>> = Vec::new();
+    for (n, s) in all.iter().zip(stats) {
+        let Ok(s) = s else { continue };
+        for (name, b) in s["breakers"].as_object().into_iter().flatten().filter(|b| asked(b.0)) {
+            let bytes = |k: &str| b[k].as_u64().unwrap_or(0);
+            let (limit, used) = (bytes("limit_size_in_bytes"), bytes("estimated_size_in_bytes"));
+            rows.push(vec![
+                n.id.clone().into(),
+                n.name.clone().into(),
+                name.clone().into(),
+                size(limit),
+                limit.to_string().into(),
+                size(used),
+                used.to_string().into(),
+                b["tripped"].to_string().into(),
+                b["overhead"].to_string().into(),
+            ]);
+        }
+    }
+    let mut cols = vec![
+        "node_id",
+        "node_name",
+        "breaker",
+        "limit",
+        "limit_bytes",
+        "estimated",
+        "estimated_bytes",
+        "tripped",
+        "overhead",
+    ];
+    // (these are shown when they are asked for)
+    if req.param("h").is_none() && !req.flag("help") {
+        for c in [8, 6, 4, 1] {
+            cols.remove(c);
+            rows.iter_mut().for_each(|r| drop(r.remove(c)));
+        }
+    }
+    table(req, &cols, rows)
+}
+
 pub(crate) fn cat_allocation(srv: &Server, req: &Request, nodes: Option<&str>) -> EsResult<Response> {
     let l = Layout::of(srv, None, true)?;
     let picked = pick(srv, &l.nodes, nodes);
@@ -457,7 +527,7 @@ pub(crate) fn recovery(srv: &Server, req: &Request, expr: Option<&str>) -> EsRes
 /// `GET|POST /{index}/_search_shards`.
 pub(crate) fn search_shards(srv: &Server, req: &Request, expr: Option<&str>) -> EsResult<Response> {
     let l = Layout::of(srv, expr, false)?;
-    let routes = srv.search_routes(expr.unwrap_or("_all"), req)?;
+    let routes = Server::search_routes(&srv.catalog(), expr.unwrap_or("_all"), req)?;
     let mut chosen: std::collections::HashMap<&str, Vec<u32>> = Default::default();
     for i in &l.indices {
         let index = srv.cat().indices.get(&i.name).cloned();
@@ -474,11 +544,7 @@ pub(crate) fn search_shards(srv: &Server, req: &Request, expr: Option<&str>) -> 
         crate::memgov::made((1 + s.copies.len()) << 10, "_search_shards");
         let copies = s.copies.iter().map(|c| {
             if let Some(n) = l.node(&c.node).filter(|_| !nodes.contains_key(&c.node)) {
-                let about = json!({
-                    "name": n.name, "ephemeral_id": n.id, "transport_address": n.addr, "external_id": n.name,
-                    "attributes": n.attributes(), "roles": n.roles(), "version": srv.conf.version
-                });
-                nodes.insert(n.id.clone(), about);
+                nodes.insert(n.id.clone(), n.described(srv));
             }
             json!({
                 "state": if c.started { "STARTED" } else { "INITIALIZING" }, "primary": c.primary, "node": c.node,
@@ -610,6 +676,19 @@ pub(crate) fn allocation_explain(srv: &Server, req: &Request) -> EsResult<Respon
         d
     });
     let decisions: Vec<J> = decisions.collect();
+    // (a copy that is gone went while this node ran at the latest; one that never was is missing since the index is there)
+    let at = match primary {
+        true => crate::admin::started_ms(),
+        false => {
+            let cat = srv.cat();
+            let made = cat
+                .indices
+                .get(&i.name)
+                .and_then(|i| i.settings.read().ok()?.creation.parse().ok());
+            made.unwrap_or_else(crate::admin::started_ms)
+        }
+    };
+    let at = crate::util_fmt::date_string(at);
     let (can, why) = match (primary, free) {
         (true, _) => ("no_valid_shard_copy", "Elasticsearch can't allocate this shard because all the copies of its data in the cluster are stale or corrupt. Elasticsearch will allocate this shard when a node containing a good copy of its data joins the cluster. If no such node is available, restore this index from a recent snapshot."),
         (_, true) => ("yes", "Elasticsearch can allocate the shard."),
@@ -617,7 +696,7 @@ pub(crate) fn allocation_explain(srv: &Server, req: &Request) -> EsResult<Respon
     };
     ok(json!({
         "index": i.name, "shard": sh, "primary": primary, "current_state": "unassigned",
-        "unassigned_info": {"reason": if primary { "NODE_LEFT" } else { "INDEX_CREATED" }, "last_allocation_status": "no_attempt"},
+        "unassigned_info": {"reason": if primary { "NODE_LEFT" } else { "INDEX_CREATED" }, "at": at, "last_allocation_status": "no_attempt"},
         "can_allocate": can, "allocate_explanation": why,
         "node_allocation_decisions": decisions
     }))
@@ -631,6 +710,7 @@ pub(crate) fn allocation_explain(srv: &Server, req: &Request) -> EsResult<Respon
 pub(crate) enum Ask {
     Info,
     Stats,
+    Health,
 }
 
 /// (between the nodes only: the bytes of the data directory, for `_cat/allocation`)
@@ -640,6 +720,7 @@ const DISK: &str = "_disk";
 pub(crate) fn tell(srv: &Server, what: Ask) -> J {
     match what {
         Ask::Info => crate::admin::node_info(srv),
+        Ask::Health => crate::health::tell(srv),
         Ask::Stats => {
             let mut s = crate::admin::node_stats(srv);
             s[DISK] = json!(crate::obs::disk_used());
@@ -648,60 +729,84 @@ pub(crate) fn tell(srv: &Server, what: Ask) -> J {
     }
 }
 
+/// What all nodes tell of themselves; one that does not answer is left out.
+pub(crate) fn stats_of_all(srv: &Server) -> Vec<J> {
+    let all = members(srv);
+    ask(srv, &all, Ask::Stats).into_iter().flatten().collect()
+}
+
 /// Asks these nodes, all at once.
-fn ask<'a>(srv: &Server, nodes: impl IntoIterator<Item = &'a Member>, what: Ask) -> Vec<EsResult<J>> {
+pub(crate) fn ask<'a>(srv: &Server, nodes: impl IntoIterator<Item = &'a Member>, what: Ask) -> Vec<EsResult<J>> {
     let Some(n) = srv.node.get() else {
         return nodes.into_iter().map(|_| Ok(tell(srv, what))).collect();
     };
     let path = match what {
         Ask::Info => "/_internal/node/info",
         Ask::Stats => "/_internal/node/stats",
+        Ask::Health => "/_internal/node/health",
     };
     rdb_common::thread::scope(|sc| {
         let hs: Vec<_> = nodes
             .into_iter()
             .map(|m| {
-                sc.spawn(move || match m.id == n.conf.id {
+                sc.spawn(crate::memgov::along(move || match m.id == n.conf.id {
                     true => Ok(tell(srv, what)),
                     false => crate::cluster::ask_node(n, &m.addr, path),
-                })
+                }))
             })
             .collect();
         let lost = || EsError::new(503, "failed_node_exception", "the node was not asked");
         hs.into_iter()
-            .map(|h| h.join().unwrap_or_else(|_| Err(lost())))
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|p| Err(crate::memgov::raised(p).unwrap_or_else(|_| lost())))
+            })
             .collect()
     })
 }
 
 /// The nodes a list of names stands for: `_all`, `_local`, `_master`, `role:true`, `role:false`, identifiers, and patterns
 /// of names, addresses and `attribute:value`.
-fn pick<'a>(srv: &Server, all: &'a [Member], expr: Option<&str>) -> Vec<&'a Member> {
+pub(crate) fn pick<'a>(srv: &Server, all: &'a [Member], expr: Option<&str>) -> Vec<&'a Member> {
     let Some(expr) = expr else { return all.iter().collect() };
     let mut master = None;
+    // (`None`: no role of that name)
+    let role = |n: &Member, role: &str| match role {
+        "coordinating_only" => Some(n.roles().is_empty()),
+        "master" | "data" | "ingest" | "transform" | "remote_cluster_client" | "ml" | "voting_only" => {
+            Some(n.roles().contains(&role))
+        }
+        _ => None,
+    };
     let mut is = |n: &Member, x: &str| match x {
         "_all" => true,
         "_local" => n.id == crate::obs::node_id(),
         "_master" => *master.get_or_insert_with(|| elected(srv)) == Some(n.id.clone()),
         _ => match x.split_once(':') {
-            Some((role @ ("master" | "data" | "ingest" | "transform"), v)) => {
-                n.roles().contains(&role).to_string() == v
-            }
             Some(("zone", v)) => crate::util::named(v, &n.zone),
             _ => n.id == x || [&n.name, n.host(), &n.addr].iter().any(|v| crate::util::named(x, v)),
         },
     };
-    let mut out = Vec::new();
-    for n in all {
-        if expr.split(',').any(|x| is(n, x)) {
-            out.push(n);
+    // (one part after another: a role that is `false` takes away from those before it)
+    let mut picked = vec![false; all.len()];
+    for x in expr.split(',') {
+        for (n, picked) in all.iter().zip(&mut picked) {
+            let of_role = x
+                .split_once(':')
+                .and_then(|(r, v)| Some((role(n, r)?, v.parse::<bool>().ok()?)));
+            match of_role {
+                Some((has, wanted)) if has => *picked = wanted,
+                Some(_) => {}
+                None => *picked |= is(n, x),
+            }
         }
     }
-    out
+    all.iter().zip(picked).filter(|(_, p)| *p).map(|(n, _)| n).collect()
 }
 
 /// The parts of an answer by the names of metrics; the others are told always.
-const INFO: [&str; 11] = [
+const INFO: [&str; 12] = [
+    "remote_cluster_server",
     "settings",
     "os",
     "process",
@@ -714,7 +819,9 @@ const INFO: [&str; 11] = [
     "aggregations",
     "indices",
 ];
-const STATS: [&str; 15] = [
+const STATS: [&str; 17] = [
+    "repositories",
+    "allocations",
     "indices",
     "os",
     "process",
@@ -734,6 +841,9 @@ const STATS: [&str; 15] = [
 
 /// `GET /_nodes[/{nodes}][/{metrics}]`, `/_nodes[/{nodes}]/stats[/{metrics}[/...]]`.
 pub(crate) fn nodes(srv: &Server, req: &Request, parts: &[&str]) -> EsResult<Response> {
+    if let [x @ ("hot_threads" | "usage")] | [_, x @ ("hot_threads" | "usage"), ..] = parts {
+        return Err(EsError::unsupported(format!("[_nodes/{x}]")));
+    }
     let metrics_only = |x: &str| x.split(',').all(|m| m == "_all" || INFO.contains(&m));
     let (what, nodes, metrics) = match parts {
         ["stats", rest @ ..] => (Ask::Stats, None, rest.first().copied()),

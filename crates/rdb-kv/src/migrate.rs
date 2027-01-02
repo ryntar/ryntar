@@ -256,6 +256,10 @@ pub fn migrate(kv: &Arc<Kv>, a: &[Bytes]) -> Reply {
     ) else {
         return Reply::err("ERR RYNTAR.MIGRATE <host:port> <from> <to> [token]");
     };
+    // (nobody makes this node talk to others than those)
+    if !kv.cluster().is_some_and(|v| v.knows(&addr)) {
+        return Reply::err(format!("ERR {addr} is not a node of the cluster"));
+    }
     let token = token(a, 4);
     if !kv.block(from, to, token) {
         return Reply::err("ERR some of the slots are being moved already");

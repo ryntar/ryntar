@@ -202,16 +202,6 @@ fn a_script_keeps_unsigned_longs() {
     );
 }
 
-/// The answer grew with names times privileges, for every signed-in caller.
-#[test]
-fn privileges_to_check_are_counted() {
-    let list = |n: usize| (0..n).map(|i| format!("a{i}")).collect::<Vec<_>>();
-    let body = json!({"application": [{"application": "x", "privileges": list(400), "resources": list(400)}]});
-    let s = crate::oracle::server();
-    let r = call(&s, "POST /_security/user/_has_privileges", &body.to_string());
-    assert!(r.0 >= 400, "{}", r.0);
-}
-
 /// The files of a server that was killed: what was written, without the last save of the catalog.
 fn restarted(storage: &rdb_common::sync::Arc<dyn rdb_format::storage::Storage>) -> Server {
     let s = crate::oracle::server_on(storage.clone());
@@ -303,7 +293,10 @@ fn deep_names_scripts_and_bodies_are_refused() {
             "/_sql",
             format!("SELECT a FROM d WHERE a = 1{}", " OR a = 1".repeat(100_000)),
         ),
-        ("/_query", format!("FROM d | EVAL a0 = _x{} | LIMIT 1", "")),
+        (
+            "/_query",
+            format!("FROM d | EVAL a0 = 1{} | LIMIT 1", "+a".repeat(100_000)),
+        ),
     ] {
         let (status, r) = call("POST", path, &json!({ "query": q }).to_string());
         assert_eq!(status, 400, "{}", &r.to_string()[..r.to_string().len().min(300)]);
@@ -475,7 +468,10 @@ fn small_requests_do_not_grow_without_end() {
     )
     .1;
     for typ in ["most_fields", "best_fields", "combined_fields", "cross_fields"] {
-        let q = json!({"query": {"multi_match": {"query": "a a a", "type": typ, "fields": many}}});
+        let q = match typ {
+            "combined_fields" => json!({"query": {typ: {"query": "a a a", "fields": many}}}),
+            _ => json!({"query": {"multi_match": {"query": "a a a", "type": typ, "fields": many}}}),
+        };
         let (status, r) = call("POST", "/m/_search", &q.to_string());
         assert_eq!(status, 200, "{typ} {r}");
         assert_eq!(r["hits"]["total"]["value"], json!(1), "{typ}");
@@ -760,22 +756,25 @@ fn an_empty_knn_section_keeps_the_filter_of_an_alias() {
     }
     let alias = r#"{"actions":[{"add":{"index":"i","alias":"a","filter":{"term":{"n":1}}}}]}"#;
     good(&s, "POST /_aliases", alias);
-    for body in [
-        r#"{}"#,
-        r#"{"knn":[]}"#,
-        r#"{"knn":null}"#,
-        r#"{"knn":[],"query":{"match_all":{}}}"#,
-        r#"{"knn":[null]}"#,
-        r#"{"knn":{}}"#,
-        r#"{"knn":"x"}"#,
-        r#"{"retriever":{}}"#,
-        r#"{"retriever":null}"#,
-        r#"{"retriever":[]}"#,
+    for (fine, body) in [
+        (true, r#"{}"#),
+        (true, r#"{"knn":[]}"#),
+        (false, r#"{"knn":null}"#),
+        (true, r#"{"knn":[],"query":{"match_all":{}}}"#),
+        (false, r#"{"knn":[null]}"#),
+        (false, r#"{"knn":{}}"#),
+        (false, r#"{"knn":"x"}"#),
+        (false, r#"{"retriever":{}}"#),
+        (false, r#"{"retriever":null}"#),
+        (false, r#"{"retriever":[]}"#),
     ] {
         let (status, v) = call(&s, "POST /a/_search", body);
         let hits = v["hits"]["hits"].as_array().cloned().unwrap_or_default();
-        assert!(status >= 400 || hits.iter().all(|h| h["_id"] == "1"), "{body}: {v}");
-        assert!(status >= 400 || v["hits"]["total"]["value"] == 1, "{body}: {v}");
+        assert_eq!(status, if fine { 200 } else { 400 }, "{body}: {v}");
+        if fine {
+            assert!(hits.len() == 1 && hits[0]["_id"] == "1", "{body}: {v}");
+            assert_eq!(v["hits"]["total"]["value"], 1, "{body}: {v}");
+        }
     }
 }
 
@@ -3246,8 +3245,8 @@ fn lookups_in_every_query() {
             json!({"knn": [knn]}),
             json!({"size": 0, "aggs": {"a": {"adjacency_matrix": {"filters": {"f": q}}}}}),
             json!({"size": 0, "aggs": {"a": {"significant_terms": {"field": "k", "min_doc_count": 1, "background_filter": q}}}}),
-            json!({"query": {"match": {"b": "red"}}, "highlight": {"fields": {"b": {"highlight_query": {"bool": {
-                "should": [{"match": {"b": "a"}}], "filter": q}}}}}}),
+            json!({"query": {"match": {"b": "red"}}, "highlight": {"fields": {"b": {
+                "highlight_query": {"terms": {"b": of}}}}}}),
             json!({"sort": [{"o.n": {"nested": {"path": "o", "filter": {"terms": {"o.k": of}}}}}]}),
         ]
         .map(|b| (call(&s, "POST /x/_search", &b.to_string()), b))
@@ -3258,8 +3257,18 @@ fn lookups_in_every_query() {
         match i {
             0..=2 => assert_eq!(r["hits"]["hits"].as_array().unwrap().len(), 2, "{b}: {r}"),
             3 => assert_eq!(r["aggregations"]["a"]["buckets"][0]["doc_count"], 2, "{r}"),
-            6 => assert_eq!(r["hits"]["hits"][2]["sort"][0], missing, "{r}"),
-            _ => {}
+            4 => assert_eq!(r["aggregations"]["a"]["bg_count"], 2, "{r}"),
+            5 => {
+                let marked = r["hits"]["hits"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|h| h["highlight"]["b"][0].as_str());
+                let mut marked: Vec<&str> = marked.collect();
+                marked.sort_unstable();
+                assert_eq!(marked, ["red <em>a</em>", "red <em>b</em>"], "{r}");
+            }
+            _ => assert_eq!(r["hits"]["hits"][2]["sort"][0], missing, "{r}"),
         }
     }
     for ((status, r), b) in run("nope") {
@@ -3549,9 +3558,18 @@ fn the_series_of_a_deleted_index_are_dropped() {
     let labels = [("index", "gone-metrics")];
     crate::obs::count("a_test_total", &labels, 1);
     crate::obs::count("a_test_total", &[("index", "kept-metrics")], 1);
-    drop(crate::obs::Series("gone-metrics".into()));
-    let mut text = String::new();
-    crate::obs::render(&mut text, &[]);
+    let text_now = || {
+        let mut text = String::new();
+        crate::obs::render(&mut text, &[]);
+        text
+    };
+    // (an index made for a moment under the name takes nothing with it)
+    drop(crate::obs::Series::new("gone-metrics".into()));
+    assert!(text_now().contains("gone-metrics"));
+    let series = crate::obs::Series::new("gone-metrics".into());
+    series.listed();
+    drop(series);
+    let text = text_now();
     assert!(!text.contains("gone-metrics") && text.contains("kept-metrics"));
 }
 

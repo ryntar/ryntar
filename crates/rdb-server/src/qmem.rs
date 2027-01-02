@@ -42,7 +42,15 @@ impl QueryMem {
         let more = asked - held;
         if self.budget.try_reserve(Pool::Query, more).is_err() {
             let used = self.budget.pool_used(Pool::Query);
-            return Err(breaker_error(what, used.saturating_add(more), self.limit()));
+            if used.saturating_add(more) > self.limit() {
+                return Err(breaker_error(what, used.saturating_add(more), self.limit()));
+            }
+            // (there is room among the requests, and none at all: what is kept for later ones goes first)
+            crate::index::STRUCTS.shrink(more);
+            if self.budget.try_reserve(Pool::Query, more).is_err() {
+                let all = self.budget.used().saturating_add(more);
+                return Err(breaker_error(what, all, self.budget.limit()));
+            }
         }
         *g = (asked, asked);
         Ok(())
@@ -155,6 +163,20 @@ mod tests {
         assert_eq!(b.pool_used(Pool::Query), 500_000);
         drop(other);
         assert_eq!((b.pool_used(Pool::Query), b.used()), (0, 0));
+    }
+
+    /// The requests have room among themselves, and the whole server has none: the error has the numbers of that.
+    #[test]
+    fn an_error_for_want_of_any_memory_names_that_limit() {
+        let b = MemoryBudget::new(2 << 20, 1 << 20, 1 << 20, 1 << 20);
+        b.try_reserve(Pool::Cache, 1 << 20).unwrap();
+        b.try_reserve(Pool::Ingest, 1 << 20).unwrap();
+        let e = QueryMem::new(b).reserve(1 << 19, "x").unwrap_err();
+        let (wanted, limit) = (
+            e.to_json()["error"]["bytes_wanted"].clone(),
+            e.to_json()["error"]["bytes_limit"].clone(),
+        );
+        assert!(wanted.as_u64() > limit.as_u64(), "{wanted} {limit}");
     }
 
     #[test]

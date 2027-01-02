@@ -110,7 +110,8 @@ The rules, for whoever changes the code. The module `memgov` has the details.
 * **Shared pools** do not mix pieces of work: a thread that waits for a part takes up whatever its pool has. Each
   merge and each request of another node has a pool of its own (`pools`).
 * **kv commands** are requests too (`rdb_kv::refuse`): one is refused before its first change of a key, or not at
-  all. Commands that take less than 128 KB never are, so those that free memory work when it is short. A command
+  all. Commands that take little never are, so those that free memory work when it is short: up to 128 KB, and
+  with more than 128 threads (each connection has one) up to 16 MB divided by their number. A command
   first plans: it reads, makes its records and its reply, reserves the room; then it changes. Long replies go to the
   socket in pieces.
 * **What stays when a request is over** (subscriptions, watched keys, queued commands of a transaction, tracking tables

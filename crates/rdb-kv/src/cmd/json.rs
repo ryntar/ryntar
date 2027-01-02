@@ -156,10 +156,13 @@ fn read_any(c: &mut Ctx, a: &[Bytes], nil_if_absent: bool, bad: Bad, f: impl Fn(
                 Some(_) => Reply::Nil,
                 None => missing(&p),
             },
-            Some(v) => f(v).unwrap_or_else(|e| match bad {
-                Some(b) if e.is_empty() => Reply::Err(bad_path(&p, b)),
-                _ => Reply::Err(e),
-            }),
+            Some(v) => match f(v) {
+                Ok(r) => super::Room::new().fit(r).unwrap_or_else(|e| e),
+                Err(e) => match bad {
+                    Some(b) if e.is_empty() => Reply::Err(bad_path(&p, b)),
+                    _ => Reply::Err(e),
+                },
+            },
         };
     }
     // (one value may be selected many times)

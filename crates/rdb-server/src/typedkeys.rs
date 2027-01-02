@@ -43,52 +43,145 @@ impl Typed {
 
     /// Changes the names in the answer `out` of a search of these indices.
     pub(crate) fn put<'a>(&self, indices: impl Iterator<Item = &'a Arc<Index>>, out: &mut J) {
-        if let Some(a) = out.get_mut("aggregations").and_then(J::as_object_mut) {
-            let mut seen = std::collections::HashSet::new();
-            let mappings: Vec<_> = indices.filter(|i| seen.insert(&i.uuid)).map(|i| i.mapping()).collect();
-            let keys = |f: &str| {
-                let written = self.runtime[f]["type"].as_str().map(|t| match t {
-                    "long" | "date" | "boolean" => Keys::Whole,
-                    "double" => Keys::Decimal,
+        if out["aggregations"].is_object() {
+            return self.with_keys(indices, |keys| self.rename_all(Some(keys), out));
+        }
+        self.rename_all(Some(&|_: &str| None), out)
+    }
+
+    /// Runs `f` with what tells of a field of these indices how its keys are read.
+    fn with_keys<'a>(&self, indices: impl Iterator<Item = &'a Arc<Index>>, f: impl FnOnce(&FieldKeys<'_>)) {
+        let mut seen = std::collections::HashSet::new();
+        let mappings: Vec<_> = indices.filter(|i| seen.insert(&i.uuid)).map(|i| i.mapping()).collect();
+        // (asked for in each bucket, of all indices)
+        let known = std::cell::RefCell::new(std::collections::HashMap::<String, Option<Keys>>::new());
+        let find = |f: &str| {
+            let written = self.runtime[f]["type"].as_str().map(|t| match t {
+                "long" | "date" | "boolean" => Keys::Whole,
+                "double" => Keys::Decimal,
+                _ => Keys::Text,
+            });
+            written.or_else(|| {
+                // (whole numbers of one index and decimals of another are decimals together)
+                let of = |t: &FType| match t {
+                    t if t.is_float() => Keys::Decimal,
+                    FType::Date { .. } | FType::Boolean => Keys::Whole,
+                    t if crate::aggs::is_number_type(t) => Keys::Whole,
                     _ => Keys::Text,
-                });
-                written.or_else(|| {
-                    // (whole numbers of one index and decimals of another are decimals together)
-                    let of = |t: &FType| match t {
-                        t if t.is_float() => Keys::Decimal,
-                        FType::Date { .. } | FType::Boolean => Keys::Whole,
-                        t if crate::aggs::is_number_type(t) => Keys::Whole,
-                        _ => Keys::Text,
-                    };
-                    let found = mappings.iter().filter_map(|m| m.get(f)).map(|d| of(&d.ty));
-                    found.reduce(|a, b| if b == Keys::Decimal { b } else { a })
-                })
-            };
-            rename(a, &self.aggs, &keys, 0);
+                };
+                let found = mappings.iter().filter_map(|m| m.get(f)).map(|d| of(&d.ty));
+                found.reduce(|a, b| if b == Keys::Decimal { b } else { a })
+            })
+        };
+        let keys = |f: &str| {
+            let had = known.borrow().get(f).copied();
+            had.unwrap_or_else(|| *known.borrow_mut().entry(f.to_string()).or_insert_with(|| find(f)))
+        };
+        f(&keys)
+    }
+
+    /// Gives the names in `out` their types, by what `keys` says of a field; `None`: takes the types away from them.
+    fn rename_all(&self, keys: Option<&FieldKeys<'_>>, out: &mut J) {
+        if let Some(a) = out.get_mut("aggregations").and_then(J::as_object_mut) {
+            rename(a, &self.aggs, keys, 0);
         }
         if let Some(s) = out.get_mut("suggest").and_then(J::as_object_mut) {
             let kind = |name: &str| {
                 let kinds = ["term", "phrase", "completion"].into_iter();
                 kinds.into_iter().find(|k| self.suggest[name].get(k).is_some())
             };
-            let named = std::mem::take(s).into_iter().map(|(k, v)| match kind(&k) {
-                Some(t) => (format!("{t}#{k}"), v),
-                None => (k, v),
+            let named = std::mem::take(s).into_iter().map(|(k, v)| match (keys, kind(&k)) {
+                (Some(_), Some(t)) => (format!("{t}#{k}"), v),
+                (None, _) => (plain(&k, &self.suggest).to_string(), v),
+                _ => (k, v),
             });
             *s = named.collect();
         }
     }
 }
 
+/// The name without its type, where it is one of `spec` with a type.
+fn plain<'n>(name: &'n str, spec: &J) -> &'n str {
+    let bare = name.split_once('#').map(|x| x.1);
+    bare.filter(|n| spec.get(*n).is_some()).unwrap_or(name)
+}
+
+/// For an answer that is kept: whoever asks for it says anew whether the names in it are typed. The types of the fields are
+/// those at the end of the search.
+pub(crate) struct Kept {
+    typed: Typed,
+    fields: std::collections::HashMap<String, Option<Keys>>,
+    /// the names in the text that is kept are typed
+    are: bool,
+}
+
+impl Kept {
+    /// `None`: the answer has no such names, or its indices are not known.
+    pub(crate) fn of(srv: &crate::api::Server, req: &crate::http::Request, target: Option<&str>) -> Option<Kept> {
+        let body = crate::api::body_json(req).ok()?;
+        let typed = Typed::of(&[("typed_keys".into(), String::new())], &body)?;
+        if typed.aggs.is_null() && typed.suggest.is_null() {
+            return None;
+        }
+        let indices = srv.cat().resolve(&crate::join::target_of(target, &body), true).ok()?;
+        let mut fields = std::collections::HashMap::new();
+        typed.with_keys(indices.iter(), |keys| {
+            each_field(&typed.aggs, &mut |f| {
+                if !fields.contains_key(f) {
+                    fields.insert(f.to_string(), keys(f));
+                }
+            });
+        });
+        let are = wanted(&req.query);
+        Some(Kept { typed, fields, are })
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        let of = [&self.typed.aggs, &self.typed.suggest, &self.typed.runtime];
+        of.iter().map(|v| crate::util::json_heap(v)).sum::<usize>() + self.fields.len() * 64
+    }
+
+    /// The answer `text` with typed names or without; `None`: as it is.
+    pub(crate) fn shown(&self, text: &str, typed: bool) -> Option<String> {
+        if typed == self.are {
+            return None;
+        }
+        let mut out: J = crate::jsonin::from_str(text).ok()?;
+        let keys = |f: &str| self.fields.get(f).copied().flatten();
+        self.typed.rename_all(typed.then_some(&keys), &mut out);
+        String::from_utf8(crate::util_fmt::to_vec(&out)).ok()
+    }
+}
+
+/// The fields of aggregations.
+fn each_field(aggs: &J, f: &mut dyn FnMut(&str)) {
+    match aggs {
+        J::Object(o) => {
+            if let Some(J::String(name)) = o.get("field") {
+                f(name);
+            }
+            o.values().for_each(|v| each_field(v, f));
+        }
+        J::Array(a) => a.iter().for_each(|v| each_field(v, f)),
+        _ => {}
+    }
+}
+
 type FieldKeys<'a> = dyn Fn(&str) -> Option<Keys> + 'a;
 
 /// Renames the aggregations `spec` in the object that holds them: the section of the answer, a bucket.
-fn rename(at: &mut Map<String, J>, spec: &J, keys: &FieldKeys<'_>, deep: usize) {
+fn rename(at: &mut Map<String, J>, spec: &J, keys: Option<&FieldKeys<'_>>, deep: usize) {
     // (the parser of aggregations has its own, lower limit)
+    let whole = spec;
     let Some(spec) = spec.as_object().filter(|s| !s.is_empty() && deep < 200) else {
         return;
     };
+    crate::util::in_time();
     let named = std::mem::take(at).into_iter().map(|(name, mut v)| {
+        let name = match keys {
+            None => plain(&name, whole).to_string(),
+            Some(_) => name,
+        };
         let Some((kind, body)) = spec.get(&name).and_then(kind_of) else {
             return (name, v);
         };
@@ -108,7 +201,10 @@ fn rename(at: &mut Map<String, J>, spec: &J, keys: &FieldKeys<'_>, deep: usize) 
                 },
             }
         }
-        (format!("{}#{name}", shown(kind, body, keys)), v)
+        match keys {
+            Some(keys) => (format!("{}#{name}", shown(kind, body, keys)), v),
+            None => (name, v),
+        }
     });
     *at = named.collect();
 }
@@ -139,6 +235,9 @@ fn one_bucket(kind: &str) -> bool {
 
 /// What Elasticsearch calls the result of an aggregation. (Percentiles are those of t-digests: there are no others here.)
 fn shown<'a>(kind: &'a str, body: &J, keys: &FieldKeys<'_>) -> &'a str {
+    if !matches!(kind, "terms" | "rare_terms" | "significant_terms") {
+        return of_no_keys(kind);
+    }
     let field = body["field"].as_str();
     let of = field.and_then(keys).or(match body["value_type"].as_str() {
         // (of a field there is not, the values are those of no document: texts)
@@ -161,6 +260,12 @@ fn shown<'a>(kind: &'a str, body: &J, keys: &FieldKeys<'_>) -> &'a str {
             Some(Keys::Whole | Keys::Decimal) => "siglterms",
             _ => "sigsterms",
         },
+        other => other,
+    }
+}
+
+fn of_no_keys(kind: &str) -> &str {
+    match kind {
         "significant_text" => "sigsterms",
         "diversified_sampler" => "sampler",
         "percentiles" | "moving_percentiles" => "tdigest_percentiles",
@@ -177,7 +282,7 @@ fn shown<'a>(kind: &'a str, body: &J, keys: &FieldKeys<'_>) -> &'a str {
 pub(crate) fn put_as(aggs: &J, whole: &dyn Fn(&str) -> bool, out: &mut J) {
     let keys = |f: &str| Some(if whole(f) { Keys::Whole } else { Keys::Text });
     if let Some(a) = out.as_object_mut() {
-        rename(a, aggs, &keys, 0);
+        rename(a, aggs, Some(&keys), 0);
     }
 }
 

@@ -83,10 +83,25 @@ fn parse_dir(path: &str, b: &[u8]) -> Result<Dir> {
 /// The most bytes of a member read at once.
 const PIECE: u64 = 4 << 20;
 
+/// A file written through it is summed on its way: its length and its CRC-32.
+struct Summed {
+    w: Box<dyn StorageWrite>,
+    len: u64,
+    crc: crc32fast::Hasher,
+}
+
+impl Summed {
+    fn write_all(&mut self, b: &[u8]) -> Result<()> {
+        self.crc.update(b);
+        self.len += b.len() as u64;
+        self.w.write_all(b)
+    }
+}
+
 /// Writes `{base}.pack` from the files `{base}.{suffix}` of `suffixes` that exist, then deletes them; the
-/// number of files packed. Through a temporary file and a rename: a pack is whole or absent. The files may be written
+/// length and the CRC-32 of the pack, if there is one (one file alone stays as it is). Through a temporary file and a rename: a pack is whole or absent. The files may be written
 /// without making them durable ([`Storage::create_scratch`]): a file that stays alone is written anew.
-pub fn write_pack(st: &dyn Storage, base: &str, suffixes: &[String]) -> Result<usize> {
+pub fn write_pack(st: &dyn Storage, base: &str, suffixes: &[String]) -> Result<Option<(u64, u32)>> {
     let mut members: Vec<(&String, u64)> = Vec::new();
     for s in suffixes {
         let p = format!("{base}.{s}");
@@ -94,9 +109,16 @@ pub fn write_pack(st: &dyn Storage, base: &str, suffixes: &[String]) -> Result<u
             members.push((s, st.size(&p)?));
         }
     }
+    let summed = |p: &str| -> Result<Summed> {
+        Ok(Summed {
+            w: st.create(p)?,
+            len: 0,
+            crc: crc32fast::Hasher::new(),
+        })
+    };
     // (piece by piece: a member may be larger than the memory there is)
     // (opened for this alone: a storage keeps the files open it is asked to read from, and there may be thousands)
-    let copy = |p: &str, len: u64, w: &mut dyn StorageWrite| -> Result<()> {
+    let copy = |p: &str, len: u64, w: &mut Summed| -> Result<()> {
         let own = st.open_read(p)?;
         let mut off = 0;
         while off < len {
@@ -113,17 +135,17 @@ pub fn write_pack(st: &dyn Storage, base: &str, suffixes: &[String]) -> Result<u
     if let [(s, len)] = members[..] {
         let path = format!("{base}.{s}");
         let tmp = format!("{path}.tmp");
-        let mut w = st.create(&tmp)?;
-        copy(&path, len, &mut *w)?;
-        w.finish()?;
+        let mut w = summed(&tmp)?;
+        copy(&path, len, &mut w)?;
+        w.w.finish()?;
         st.rename_unsynced(&tmp, &path)?;
     }
     if members.len() < 2 {
-        return Ok(0);
+        return Ok(None);
     }
     let path = format!("{base}.{EXT}");
     let tmp = format!("{path}.tmp");
-    let mut w = st.create(&tmp)?;
+    let mut w = summed(&tmp)?;
     let mut at = 0u64;
     let mut dir = Vec::new();
     dir.extend_from_slice(&(members.len() as u32).to_le_bytes());
@@ -132,7 +154,7 @@ pub fn write_pack(st: &dyn Storage, base: &str, suffixes: &[String]) -> Result<u
         let pad = (ALIGN - at % ALIGN) % ALIGN;
         w.write_all(&zeros[..pad as usize])?;
         at += pad;
-        copy(&format!("{base}.{s}"), *len, &mut *w)?;
+        copy(&format!("{base}.{s}"), *len, &mut w)?;
         dir.extend_from_slice(&(s.len() as u16).to_le_bytes());
         dir.extend_from_slice(s.as_bytes());
         dir.extend_from_slice(&at.to_le_bytes());
@@ -145,12 +167,12 @@ pub fn write_pack(st: &dyn Storage, base: &str, suffixes: &[String]) -> Result<u
     w.write_all(&dir)?;
     w.write_all(&at.to_le_bytes())?;
     w.write_all(MAGIC)?;
-    w.finish()?;
+    w.w.finish()?;
     st.rename_unsynced(&tmp, &path)?;
     for (s, _) in &members {
         st.delete(&format!("{base}.{s}"))?;
     }
-    Ok(members.len())
+    Ok(Some((w.len, w.crc.finalize())))
 }
 
 /// A member of a mapped pack.
@@ -224,6 +246,7 @@ impl<S: Storage> PackFs<S> {
         if let Some((base, ext)) = split(path) {
             // (a segment goes with its meta file: what is known of its base goes too)
             if ext == EXT || ext == "pack.tmp" || ext == "meta" {
+                crate::faults::forget(std::path::Path::new(&format!("{base}.{EXT}")));
                 let mut packs = self.packs.write().unwrap_or_else(|p| p.into_inner());
                 packs.of.remove(base);
                 packs.forgotten += 1;
@@ -262,7 +285,8 @@ impl<S: Storage> PackFs<S> {
                 let pp = format!("{base}.{EXT}");
                 let p = if self.inner.exists(&pp)? {
                     let m = self.inner.map(&pp)?;
-                    let dir = parse_dir(&pp, m.bytes())?;
+                    let dir =
+                        parse_dir(&pp, m.bytes()).inspect_err(|_| crate::faults::note(std::path::Path::new(&pp)))?;
                     Some(Arc::new((m, dir)))
                 } else {
                     None
@@ -287,6 +311,9 @@ impl<S: Storage> PackFs<S> {
 }
 
 impl<S: Storage> Storage for PackFs<S> {
+    fn sync(&self, path: &str) -> Result<()> {
+        self.inner.sync(path)
+    }
     fn append(&self, path: &str) -> Result<Box<dyn Append>> {
         self.inner.append(path)
     }
@@ -316,6 +343,15 @@ impl<S: Storage> Storage for PackFs<S> {
             }
         }
         self.inner.read_at(path, offset, len)
+    }
+    /// A file of its own as the storage reads one: in one go, as another may take its place meanwhile.
+    fn read_all(&self, path: &str) -> Result<Vec<u8>> {
+        if !self.own(path)? {
+            if let Some((_, _, len)) = self.member(path)? {
+                return self.read_at(path, 0, len as usize);
+            }
+        }
+        self.inner.read_all(path)
     }
     fn map(&self, path: &str) -> Result<Arc<dyn Mapped>> {
         if !self.own(path)? {
@@ -391,13 +427,51 @@ mod tests {
     use crate::storage::MemStorage;
 
     #[test]
+    fn a_file_that_is_replaced_is_read_whole() {
+        /// Another file takes its place whenever its size is asked for.
+        struct Changing(MemStorage);
+        impl Storage for Changing {
+            fn read_at(&self, path: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
+                self.0.read_at(path, offset, len)
+            }
+            fn read_all(&self, path: &str) -> Result<Vec<u8>> {
+                self.0.read_all(path)
+            }
+            fn size(&self, path: &str) -> Result<u64> {
+                let n = self.0.size(path)?;
+                self.0.put(path, &vec![1; n as usize + 10])?;
+                Ok(n)
+            }
+            fn exists(&self, path: &str) -> Result<bool> {
+                self.0.exists(path)
+            }
+            fn create(&self, path: &str) -> Result<Box<dyn StorageWrite>> {
+                self.0.create(path)
+            }
+            fn rename(&self, from: &str, to: &str) -> Result<()> {
+                self.0.rename(from, to)
+            }
+            fn delete(&self, path: &str) -> Result<()> {
+                self.0.delete(path)
+            }
+            fn list(&self, dir: &str) -> Result<Vec<String>> {
+                self.0.list(dir)
+            }
+        }
+        let st = PackFs::new(Changing(MemStorage::default()));
+        st.put("server.id", b"old").unwrap();
+        assert_eq!(st.read_all("server.id").unwrap(), b"old");
+    }
+
+    #[test]
     fn members_read_as_files_and_go_with_their_pack() {
         let st = PackFs::new(MemStorage::default());
         st.put("d/seg-1.vx3", &[1u8; 5000]).unwrap();
         st.put("d/seg-1.tx2c", b"text").unwrap();
         st.put("d/seg-1.seg", b"core").unwrap();
-        let n = write_pack(&st, "d/seg-1", &["vx3".into(), "tx2c".into(), "gx1".into()]).unwrap();
-        assert_eq!(n, 2);
+        let sum = write_pack(&st, "d/seg-1", &["vx3".into(), "tx2c".into(), "gx1".into()]).unwrap();
+        let pack = st.inner().read_all("d/seg-1.pack").unwrap();
+        assert_eq!(sum, Some((pack.len() as u64, crc32fast::hash(&pack))));
         assert!(st.inner().exists("d/seg-1.pack").unwrap());
         assert!(!st.inner().exists("d/seg-1.vx3").unwrap());
         assert_eq!(st.map("d/seg-1.vx3").unwrap().bytes(), &[1u8; 5000][..]);

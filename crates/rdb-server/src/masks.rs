@@ -10,6 +10,8 @@ use crate::error::{EsError, EsResult};
 use rdb_common::sync::Mutex;
 use regex_automata::hybrid::dfa::{Cache, DFA};
 use regex_automata::{Anchored, Input};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 /// So many patterns are compared one after another.
@@ -23,6 +25,11 @@ const MOST_BYTES: usize = 256 << 10;
 /// full: a few times.
 const STATES: usize = 8 << 20;
 const ANEW: usize = 3;
+/// Where the states do not fit, what was said of so many paths is kept: documents have the same ones.
+const SEEN: usize = 4_096;
+const SEEN_BYTES: usize = 256;
+/// How often all threads together may begin anew for paths that were not seen.
+const MOST_ANEW: usize = 200;
 
 /// The two ways of Elasticsearch to filter a source.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -62,9 +69,19 @@ enum Pattern {
 
 struct Automaton {
     dfa: DFA,
-    caches: Mutex<Vec<Cache>>,
+    kept: Mutex<Vec<Kept>>,
+    /// how often a cache was full
+    full: AtomicUsize,
     /// (for paths that need too many states)
     slow: Vec<Pattern>,
+}
+
+/// What a thread takes for a path and gives back.
+#[derive(Default)]
+struct Kept {
+    cache: Option<Cache>,
+    /// only since a cache was full
+    seen: Option<HashMap<Box<str>, Look>>,
 }
 
 impl std::fmt::Debug for Masks {
@@ -191,22 +208,52 @@ impl Automaton {
             .map_err(|_| too_complex())?;
         Ok(Automaton {
             dfa,
-            caches: Mutex::default(),
+            kept: Mutex::default(),
+            full: AtomicUsize::new(0),
             slow: masks.iter().map(|m| Pattern::new(m, reading)).collect(),
         })
     }
 
     fn look(&self, path: &str) -> Look {
-        let kept = self.caches.lock().unwrap_or_else(|p| p.into_inner()).pop();
-        let mut cache = kept.unwrap_or_else(|| self.dfa.create_cache());
-        if let Some(look) = self.walk(&mut cache, path) {
-            self.caches.lock().unwrap_or_else(|p| p.into_inner()).push(cache);
+        let list = || self.kept.lock().unwrap_or_else(|p| p.into_inner());
+        let mut kept = list().pop().unwrap_or_default();
+        let look = self.look_with(&mut kept, path);
+        list().push(kept);
+        if let Some(look) = look {
             return look;
         }
         if crate::memgov::may_raise() {
             crate::memgov::raise(too_complex());
         }
+        crate::util::paced(self.slow.len());
         best(self.slow.iter().map(|p| p.look(path)))
+    }
+
+    /// None: that takes too many states, for this path or for all there were.
+    fn look_with(&self, kept: &mut Kept, path: &str) -> Option<Look> {
+        if let Some(look) = kept.seen.as_ref().and_then(|s| s.get(path)) {
+            return Some(*look);
+        }
+        if self.full.load(Ordering::Relaxed) >= MOST_ANEW {
+            return None;
+        }
+        let mut cache = kept.cache.take().unwrap_or_else(|| self.dfa.create_cache());
+        let look = self.walk(&mut cache, path);
+        // (how often a cache was emptied is counted over its whole life, and is to be counted for a path)
+        if cache.clear_count() == 0 {
+            kept.cache = Some(cache);
+        } else {
+            self.full.fetch_add(1, Ordering::Relaxed);
+            crate::util::in_time();
+            kept.seen.get_or_insert_default();
+        }
+        if let (Some(seen), Some(look)) = (&mut kept.seen, look) {
+            if seen.len() < SEEN && path.len() <= SEEN_BYTES {
+                crate::memgov::made(path.len() + 64, "_source");
+                seen.insert(path.into(), look);
+            }
+        }
+        look
     }
 
     /// None: that takes too many states.
@@ -387,5 +434,21 @@ mod tests {
             assert!(exc.names("customer_field_raw99"));
         }
         assert!(pair(of(|n| format!("*{n}"), 5_000), vec![], false).is_err());
+    }
+
+    /// Patterns whose states do not fit, over documents that all have the same members.
+    #[test]
+    fn states_that_do_not_fit_are_not_made_for_every_document() {
+        let all: Vec<String> = (0..3_750).map(|n| format!("*d{n}")).collect();
+        let (inc, _, _) = pair(all, vec![], false).unwrap();
+        for _ in 0..100 {
+            for f in 0..900 {
+                assert!(inc.names(&format!("field{f}")));
+                assert!(!inc.names(&format!("other{f}")));
+            }
+        }
+        let automaton = inc.many.as_ref().unwrap();
+        let full = automaton.full.load(Ordering::Relaxed);
+        assert!((1..MOST_ANEW / 2).contains(&full), "{full}");
     }
 }

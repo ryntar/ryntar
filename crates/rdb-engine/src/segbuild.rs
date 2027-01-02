@@ -136,6 +136,7 @@ pub fn write_segment(
         if schema.col(*id).is_none() {
             return Err(Error::invalid(format!("batch column {id} is not in the schema")));
         }
+        a.used_entries()?;
     }
     if batch.columns.is_empty() && batch.rows > 0 {
         return Err(Error::invalid("batch has rows but no columns"));
@@ -148,12 +149,13 @@ pub fn write_segment(
         perm.as_deref(),
         opts,
         &mut |def| Ok(batch.column(def.id).map(std::borrow::Cow::Borrowed)),
-        &mut |_| {},
+        &mut |_| Ok(()),
     )
 }
 
 /// Streaming segment write: columns are requested one at a time (one column in memory at once),
-/// `perm` — row order, `progress(bytes written)` is called after each column (for rate limiting).
+/// `perm` — row order, `progress(bytes written)` is called after each column (for rate limiting); an error ends the
+/// write.
 pub fn write_segment_with<'a>(
     storage: &dyn Storage,
     path: &str,
@@ -161,7 +163,7 @@ pub fn write_segment_with<'a>(
     perm: Option<&[u32]>,
     opts: WriteOpts,
     get: &mut dyn FnMut(&crate::schema::ColumnDef) -> Result<Option<std::borrow::Cow<'a, Array>>>,
-    progress: &mut dyn FnMut(u64),
+    progress: &mut dyn FnMut(u64) -> Result<()>,
 ) -> Result<SegmentSummary> {
     let mut w = SegmentWriter::create(storage, path, opts)?;
     for def in &schema.columns {
@@ -215,7 +217,9 @@ pub fn write_segment_with<'a>(
                 let mut s = StrVec::with_capacity(n, 0);
                 for i in 0..n {
                     let src = perm.map_or(i, |p| p[i] as usize);
-                    s.push(dict.get(codes[src] as usize));
+                    // (the code of a null may be any)
+                    let set = a.is_valid(src);
+                    s.try_push(if set { dict.get(codes[src] as usize) } else { b"" })?;
                 }
                 w.write_keyword(def.id, &s, validity, kopts)?
             }
@@ -226,7 +230,7 @@ pub fn write_segment_with<'a>(
                 )))
             }
         }
-        progress(w.position());
+        progress(w.position())?;
     }
     w.finish()
 }

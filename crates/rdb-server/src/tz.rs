@@ -94,6 +94,49 @@ fn beyond(ms: i64) -> i64 {
     }
 }
 
+/// Why `ZoneId.of` of Java takes no such id, in its words.
+pub(crate) fn why_unknown(z: &str) -> String {
+    let offset = |z: &str| {
+        let number = |at: usize| z.get(at..at + 2).and_then(|n| n.parse::<u32>().ok());
+        let parts: &[usize] = match (z.len(), z.as_bytes().get(3) == Some(&b':')) {
+            (3, _) => &[1],
+            (5, _) => &[1, 3],
+            (6, true) => &[1, 4],
+            (7, _) => &[1, 3, 5],
+            (9, true) => &[1, 4, 7],
+            _ => &[],
+        };
+        for (at, (what, most)) in parts.iter().zip([("hours", 18), ("minutes", 59), ("seconds", 59)]) {
+            let least = if most == 18 { -18 } else { 0 };
+            match number(*at) {
+                None => return format!("Invalid ID for ZoneOffset, non numeric characters found: {z}"),
+                Some(n) if n > most => {
+                    let sign = if z.starts_with('-') && most == 18 { "-" } else { "" };
+                    return format!(
+                        "Zone offset {what} not in valid range: value {sign}{n} is not in the range {least} to {most}"
+                    );
+                }
+                Some(_) => {}
+            }
+        }
+        match parts {
+            [] => format!("Invalid ID for ZoneOffset, invalid format: {z}"),
+            _ => "Zone offset not in valid range: -18:00 to +18:00".into(),
+        }
+    };
+    let after = ["UTC", "GMT", "UT"].iter().find_map(|p| z.strip_prefix(p));
+    let region = |c: char| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '~' | '+' | '-');
+    let why = match z {
+        _ if z.chars().count() <= 1 || z.starts_with(['+', '-']) => offset(z),
+        _ if after.is_some_and(|r| r.starts_with(['+', '-'])) => format!("Invalid ID for offset-based ZoneId: {z}"),
+        _ if !z.chars().all(region) || !z.starts_with(|c: char| c.is_ascii_alphabetic()) => {
+            format!("Invalid ID for region-based ZoneId, invalid format: {z}")
+        }
+        _ => return format!("java.time.zone.ZoneRulesException: Unknown time-zone ID: {z}"),
+    };
+    format!("java.time.DateTimeException: {why}")
+}
+
 impl Zone {
     pub const UTC: Zone = Zone::Fixed(0);
 
@@ -154,10 +197,7 @@ impl Zone {
             let ms = h * HOUR + m * MINUTE + s * 1000;
             return (m < 60 && s < 60 && ms <= 18 * HOUR).then_some(Zone::Fixed(sign * ms));
         }
-        // (the short names of old are none for Java; every other has a region)
-        if !z.contains('/') {
-            return None;
-        }
+        // (`CET` and `Japan` are regions too; the short names of old, as `EST`, are none)
         region(z)
     }
 
@@ -206,8 +246,8 @@ impl Zone {
         utc.saturating_add(self.offset_at(utc))
     }
 
-    /// The instant of a wall-clock time. A time skipped by a transition (spring forward) maps to the instant
-    /// of the transition's end; a repeated one (fall back) to its first occurrence — the rule Elasticsearch
+    /// The instant of a wall-clock time. A time skipped by a transition (spring forward) is as much later as the clock
+    /// was moved ([`Zone::start_of`]: when it was moved); a repeated one (fall back) to its first occurrence — the rule Elasticsearch
     /// and java.time use.
     pub fn to_utc(&self, local: i64) -> i64 {
         match self {
@@ -236,6 +276,19 @@ impl Zone {
         }
     }
 
+    /// The instant of a wall-clock time that is the beginning of something: of a time that the zone skipped, the moment it
+    /// did so.
+    pub fn start_of(&self, local: i64) -> i64 {
+        let at = self.to_utc(local);
+        let gap = self.to_local(at).saturating_sub(local);
+        if gap > 0 {
+            if let Some(t) = self.next_transition(at.saturating_sub(gap + 1)) {
+                return t.min(at);
+            }
+        }
+        at
+    }
+
     /// Whether the offset of the zone may change.
     pub fn changes(&self) -> bool {
         matches!(self, Zone::Named(..))
@@ -243,7 +296,7 @@ impl Zone {
 
     /// When a unit begins that begins at `local` on the clock and that `utc` lies in: the last such time that is not after
     /// `utc`; where the clock leaves `local` out, the change of the clock.
-    pub fn begin(&self, local: i64, utc: i64) -> i64 {
+    fn begin(&self, local: i64, utc: i64) -> i64 {
         let of = |offset: i64| {
             let t = local.saturating_sub(offset);
             (t, self.offset_at(t))
@@ -258,6 +311,27 @@ impl Zone {
             return before;
         }
         self.next_transition(t.min(before)).unwrap_or(t).min(utc)
+    }
+
+    /// When the unit begins that `utc` lies in; `round` makes the beginning of a unit of a time on the clock. What lies in an
+    /// hour that comes a second time, and began before the first, belongs to the last unit that began before the clock
+    /// was set back.
+    #[inline]
+    pub fn begin_of(&self, utc: i64, round: impl Fn(i64) -> i64) -> i64 {
+        let now = self.offset_at(utc);
+        let local = round(utc.saturating_add(now));
+        let t = local.saturating_sub(now);
+        if self.offset_at(t) == now {
+            return t;
+        }
+        let at = self.begin(local, utc);
+        if self.offset_at(at) > now {
+            if let Some(change) = self.next_transition(at).filter(|c| *c <= utc) {
+                let last = change - 1;
+                return self.begin(round(self.to_local(last)), last);
+            }
+        }
+        at
     }
 
     /// The abbreviation in effect at an instant (`EST`); `None` for an offset, or where a zone has only numbers.
@@ -288,6 +362,39 @@ impl Zone {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The reasons of Elasticsearch 9.5.7.
+    #[test]
+    fn why_a_zone_is_none() {
+        for (z, why) in [
+            ("3", "DateTimeException: Invalid ID for ZoneOffset, invalid format: 3"),
+            ("", "DateTimeException: Invalid ID for ZoneOffset, invalid format: "),
+            (
+                "+3:0",
+                "DateTimeException: Invalid ID for ZoneOffset, invalid format: +3:0",
+            ),
+            (
+                "+25:00",
+                "DateTimeException: Zone offset hours not in valid range: value 25 is not in the range -18 to 18",
+            ),
+            (
+                "UTC+99",
+                "DateTimeException: Invalid ID for offset-based ZoneId: UTC+99",
+            ),
+            (
+                "a b",
+                "DateTimeException: Invalid ID for region-based ZoneId, invalid format: a b",
+            ),
+            ("Z3", "zone.ZoneRulesException: Unknown time-zone ID: Z3"),
+            (
+                "Europe/Foo",
+                "zone.ZoneRulesException: Unknown time-zone ID: Europe/Foo",
+            ),
+        ] {
+            assert!(Zone::parse(z).is_none(), "{z}");
+            assert_eq!(why_unknown(z), format!("java.time.{why}"));
+        }
+    }
 
     /// Milliseconds of a UTC date-time.
     fn ms(y: i64, mo: i64, d: i64, h: i64, mi: i64) -> i64 {

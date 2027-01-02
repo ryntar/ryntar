@@ -456,7 +456,7 @@ fn a_stream_takes_the_index_that_was_left_without_it() {
     let ds = crate::datastream::get(&s, "st-a").unwrap();
     let first = ds["indices"][0].as_str().unwrap().to_string();
     let next = first.replace("-000001", "-000002");
-    s.create_index_shared(&next, &J::Null).unwrap();
+    s.create_index_inner(&next, &J::Null).unwrap();
     let r = good(&s, "POST /st-a/_rollover", J::Null);
     assert_eq!(r["new_index"], json!(next), "{r}");
     assert_eq!(good(&s, "POST /st-a/_doc?op_type=create", doc)["_index"], json!(next));
@@ -667,6 +667,91 @@ fn the_subdomain_is_found_in_letters_of_any_script() {
     assert_eq!((sub(0), sub(1), sub(2)), (json!("WWW"), json!("a"), J::Null), "{r}");
 }
 
+/// The answers are Elasticsearch's: the rules of the public suffix list, private ones, wildcards and exceptions.
+#[test]
+fn the_registered_domain_of_every_kind_of_rule() {
+    let s = server();
+    // (the text, its registered domain, its suffix, what stands before)
+    let cases = [
+        ("a.b.github.io", "github.io", "io", "a.b"),
+        ("github.io", "github.io", "io", ""),
+        (
+            "x.y.compute.amazonaws.com",
+            "y.compute.amazonaws.com",
+            "compute.amazonaws.com",
+            "x",
+        ),
+        ("www.ck", "www.ck", "ck", ""),
+        ("a.www.ck", "www.ck", "ck", "a"),
+        ("a.b.ck", "a.b.ck", "b.ck", ""),
+        ("b.ck", "", "b.ck", ""),
+        ("xn--85x722f.com.cn", "xn--85x722f.com.cn", "com.cn", ""),
+        (
+            "a.xn--85x722f.xn--55qx5d.cn",
+            "xn--85x722f.xn--55qx5d.cn",
+            "xn--55qx5d.cn",
+            "a",
+        ),
+        ("食狮.公司.cn", "食狮.公司.cn", "公司.cn", ""),
+        ("a.b.c.kobe.jp", "b.c.kobe.jp", "c.kobe.jp", "a"),
+        ("city.kobe.jp", "city.kobe.jp", "kobe.jp", ""),
+        ("x.city.kobe.jp", "city.kobe.jp", "kobe.jp", "x"),
+        ("c.kobe.jp", "", "c.kobe.jp", ""),
+        ("a.blogspot.com", "blogspot.com", "com", "a"),
+        ("ck", "", "", ""),
+        ("example.unknowntld", "", "", ""),
+        ("localhost", "", "", ""),
+        ("1.2.3.4", "", "", ""),
+        ("example.com.", "", "", ""),
+        (".example.com", "", "", ""),
+    ];
+    let docs: Vec<J> = cases.iter().map(|c| json!({"_source": {"f": c.0}})).collect();
+    let of = json!([{"registered_domain": {"field": "f", "target_field": "u"}}]);
+    let r = good(
+        &s,
+        "POST /_ingest/pipeline/_simulate",
+        json!({"pipeline": {"processors": of}, "docs": docs}),
+    );
+    for (i, (text, registered, top, sub)) in cases.into_iter().enumerate() {
+        let u = &r["docs"][i]["doc"]["_source"]["u"];
+        let got = |k: &str| u[k].as_str().unwrap_or("");
+        let all = (got("registered_domain"), got("top_level_domain"), got("subdomain"));
+        assert_eq!(all, (registered, top, sub), "{text}: {u}");
+        assert_eq!(u.is_null(), top.is_empty(), "{text}: {u}");
+    }
+}
+
+/// Two points a few millimeters from the edge of a circle that are in it by Elasticsearch's distance and out of it by an
+/// exact one, and two that are clearly on one side.
+#[test]
+fn the_edge_of_a_circle_is_where_elasticsearch_has_it() {
+    let s = server();
+    good(
+        &s,
+        "PUT /circle",
+        json!({"mappings": {"properties": {"p": {"type": "geo_point"}}}}),
+    );
+    let points = [
+        (50.8767212, 16.9208977),
+        (50.6719341, 14.7370107),
+        (50.0, 16.4),
+        (51.2, 16.4),
+    ];
+    for (i, (lat, lon)) in points.into_iter().enumerate() {
+        good(
+            &s,
+            &format!("PUT /circle/_doc/{i}?refresh=true"),
+            json!({"p": {"lat": lat, "lon": lon}}),
+        );
+    }
+    let q = json!({"geo_distance": {"distance": "300km", "p": {"lat": 48.2, "lon": 16.4}}});
+    for legacy in [false, true] {
+        let mut found = crate::exec::with_legacy(legacy, || ids(&s, "circle", q.clone()));
+        found.sort();
+        assert_eq!(found, ["0", "1", "2"], "legacy {legacy}");
+    }
+}
+
 #[test]
 fn rules_changed_at_once_all_stay() {
     let s = server();
@@ -798,6 +883,38 @@ fn a_number_in_a_string_is_no_date() {
         assert_eq!(f["type"], json!(want), "{k}");
     }
     good(&s, "PUT /n/_doc/2", json!({"a": "AB12"}));
+}
+
+/// The field an alias of a dynamic template is for is looked at with the field that the template makes.
+#[test]
+fn a_dynamic_template_may_make_an_alias() {
+    let s = server();
+    let of = |mapping: J| json!({"mappings": {"dynamic_templates": [{"x": {"match": "*", "mapping": mapping}}]}});
+    for m in [
+        json!({"type": "alias", "path": "nope"}),
+        json!({"type": "object", "properties": {"a": {"type": "alias", "path": "nope"}}}),
+    ] {
+        good(&s, "PUT /al", of(m));
+        good(&s, "DELETE /al", J::Null);
+    }
+    for m in [
+        json!({"type": "alias"}),
+        json!({"type": "alias", "path": "nope", "x": 1}),
+        json!({"type": "keyword", "fields": {"a": {"type": "alias", "path": "nope"}}}),
+    ] {
+        let (st, why) = bad(&s, "PUT /al", of(m.clone()));
+        assert!(
+            st == 400 && why.contains("dynamic template [x] has invalid content"),
+            "{m}: {st} {why}"
+        );
+    }
+    good(&s, "PUT /al", of(json!({"type": "alias", "path": "big"})));
+    good(
+        &s,
+        "PUT /al/_mapping",
+        json!({"properties": {"big": {"type": "keyword"}}}),
+    );
+    assert_eq!(bad(&s, "PUT /al/_doc/1", json!({"zz": "a"})).0, 400);
 }
 
 #[test]
@@ -1661,7 +1778,7 @@ fn a_json_of_a_script_counts() {
     );
     assert_eq!(
         run("Json.dump(['a': [1, 2]], true)").1["result"],
-        json!("{\n  \"a\": [\n    1,\n    2\n  ]\n}")
+        json!("{\n  \"a\" : [\n    1,\n    2\n  ]\n}")
     );
     let deep = "def l = []; for (int i = 0; i < 90000; ++i) l.add(1); for (int i = 0; i < 900; ++i) l = [l]; Json.dump(l, true).length()";
     let (st, r) = run(deep);
@@ -2364,8 +2481,9 @@ fn addresses_choices_and_names_are_read_as_elasticsearch_does() {
         "POST /_aliases",
         json!({"actions": [{"add": {"index": "i-*", "alias": "both"}}]}),
     );
-    let v = good(&s, "GET /both/_termvectors/2", J::Null);
-    assert_eq!(v["_index"], "i-2", "{v}");
+    // (one document is of one index, as for a GET of it)
+    let (st, why) = bad(&s, "GET /both/_termvectors/2", J::Null);
+    assert!(st == 400 && why.contains("more than one index"), "{st} {why}");
     let count = |q: J| good(&s, "POST /both/_count", json!({"query": {"query_string": q}}))["count"].clone();
     assert_eq!(count(json!({"query": "w:roam~AUTO"})), 2);
     assert_eq!(count(json!({"query": "w:roam~1"})), 2);
@@ -2982,8 +3100,8 @@ fn expressions_read_numbers_only() {
         let q = json!({"script_score": {"query": {"match_all": {}}, "script": script}});
         s.call("POST", "/xe/_search", vec![], &json!({"query": q})).0
     };
-    assert_eq!(ask("doc['n'].value * params.x"), 200);
-    assert_eq!(ask("doc['n'].value * params.t"), 400);
+    assert_eq!(ask("doc['n'].value * x"), 200);
+    assert_eq!(ask("doc['n'].value * t"), 400);
 }
 
 /// A phrase that begins where its first word stands twice counts twice: the best document is not passed over for the
@@ -3078,4 +3196,110 @@ fn a_shape_of_many_parts_has_its_cells() {
         let r = good(&s, "POST /mp/_search", json!({"size": 0, "aggs": a}));
         assert_eq!(r["aggregations"]["a"]["buckets"].as_array().unwrap().len(), 1, "{r}");
     }
+}
+
+/// What a query of several asks for of a field that is not there makes it find nothing, before the rest of it is looked at
+/// (the answers of Elasticsearch 9.5.7).
+#[test]
+fn a_query_that_finds_nothing_has_no_wrong_parts() {
+    let s = server();
+    let m =
+        json!({"mappings": {"properties": {"n": {"type": "long"}, "k": {"type": "keyword"}, "t": {"type": "text"}}}});
+    good(&s, "PUT /fn", m);
+    good(&s, "PUT /fn/_doc/1?refresh=true", json!({"n": 1, "k": "a", "t": "x y"}));
+    let none = [
+        json!({"term": {"mis": 3}}),
+        json!({"terms": {"mis": [3]}}),
+        json!({"range": {"mis": {"gte": 3}}}),
+        json!({"exists": {"field": "mis"}}),
+        json!({"prefix": {"mis": "a"}}),
+        json!({"wildcard": {"mis": "a*"}}),
+        json!({"fuzzy": {"mis": "a"}}),
+        json!({"ids": {"values": []}}),
+        json!({"terms": {"n": []}}),
+        json!({"bool": {"must": [{"term": {"mis": 3}}]}}),
+        json!({"bool": {"should": [{"term": {"mis": 3}}]}}),
+        json!({"bool": {"must_not": [{"match_all": {}}]}}),
+        json!({"constant_score": {"filter": {"term": {"mis": 3}}}}),
+        json!({"boosting": {"positive": {"term": {"mis": 3}}, "negative": {"match_all": {}}, "negative_boost": 0.5}}),
+        json!({"function_score": {"query": {"term": {"mis": 3}}}}),
+        json!({"term": {"mis": {"value": 3, "_name": "x"}}}),
+    ];
+    let some = [
+        json!({"regexp": {"mis": "a.*"}}),
+        json!({"match": {"mis": "a"}}),
+        json!({"match_phrase": {"mis": "a"}}),
+        json!({"query_string": {"query": "mis:a"}}),
+        json!({"ids": {"values": ["q"]}}),
+        json!({"term": {"k": "zz"}}),
+        json!({"exists": {"field": "t"}}),
+        json!({"dis_max": {"queries": [{"term": {"mis": 3}}]}}),
+    ];
+    let bad = json!({"term": {"n": "zz"}});
+    for (list, want) in [(&none[..], 200), (&some[..], 400)] {
+        for q in list {
+            let both = json!({"bool": {"must": [q], "filter": [bad]}});
+            let but = json!({"bool": {"filter": [q], "must_not": [bad]}});
+            let either = json!({"bool": {"should": [q, bad]}});
+            for (q, want) in [(&both, want), (&but, want), (&either, 400)] {
+                let within = json!({"terms": {"field": "n"}, "aggs": {"a": {"filter": q}}});
+                for body in [
+                    json!({ "query": q }),
+                    json!({"size": 0, "aggs": {"a": {"filter": q}}}),
+                    json!({"size": 0, "aggs": {"t": within}}),
+                ] {
+                    for legacy in [false, true] {
+                        let ask = || crate::oracle::http(&s, "POST", "/fn/_search", body.to_string().as_bytes());
+                        let (st, r) = crate::exec::with_legacy(legacy, ask);
+                        assert_eq!(st, want, "{legacy} {body}: {r}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The filter of an alias may find nothing in an index: what is asked through it is looked at all the same (the answers of
+/// Elasticsearch 9.5.7).
+#[test]
+fn what_is_asked_through_an_alias_is_looked_at() {
+    let s = server();
+    let m = json!({"settings": {"number_of_shards": 2}, "mappings": {"properties": {"n": {"type": "long"}}}});
+    for i in ["aa1", "aa2"] {
+        good(&s, &format!("PUT /{i}"), m.clone());
+        good(&s, &format!("PUT /{i}/_doc/1?refresh=true"), json!({"n": 1}));
+    }
+    let (bad, fine) = (
+        json!({"range": {"n": {"gte": "x"}}}),
+        json!({"range": {"n": {"gte": 1}}}),
+    );
+    for f in [
+        json!({"term": {"mis": 1}}),
+        json!({"match_none": {}}),
+        json!({"bool": {"filter": [{"exists": {"field": "mis"}}]}}),
+    ] {
+        let add = json!({"actions": [{"add": {"index": "aa*", "alias": "af", "filter": f}}]});
+        good(&s, "POST /_aliases", add);
+        let pit = good(&s, "POST /af/_pit?keep_alive=1m", J::Null)["id"].clone();
+        for (q, want) in [(&bad, 400), (&fine, 200)] {
+            let sized = json!({"query": q, "size": 0, "aggs": {"m": {"max": {"field": "n"}}}});
+            for (path, body) in [
+                ("/af/_search", json!({ "query": q })),
+                ("/af/_search", sized),
+                ("/af/_search?scroll=1m", json!({ "query": q })),
+                ("/af/_count", json!({ "query": q })),
+                ("/af/_delete_by_query", json!({ "query": q })),
+                ("/_search", json!({"query": q, "pit": {"id": pit}})),
+            ] {
+                for legacy in [false, true] {
+                    let ask = || crate::oracle::http(&s, "POST", path, body.to_string().as_bytes());
+                    let (st, r) = crate::exec::with_legacy(legacy, ask);
+                    assert_eq!(st, want, "{f} {path} {body}: {r}");
+                }
+            }
+            let v = good(&s, "POST /af/_validate/query", json!({ "query": q }));
+            assert_eq!(v["valid"], want == 200, "{v}");
+        }
+    }
+    assert_eq!(good(&s, "GET /aa*/_count", J::Null)["count"], 2);
 }

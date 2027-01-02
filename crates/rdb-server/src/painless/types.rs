@@ -74,6 +74,8 @@ pub struct Class {
     imported: bool,
     ctx: u64,
     pub supers: Vec<u16>,
+    /// allowed, and nothing here knows it
+    absent: bool,
     /// the name of its only method, if it is a functional interface
     pub fun: Option<&'static str>,
     pub made: Vec<Member>,
@@ -124,7 +126,7 @@ pub struct Known {
 
 pub fn table() -> &'static Table {
     static TABLE: OnceLock<Table> = OnceLock::new();
-    TABLE.get_or_init(|| Table::read(include_str!("allow.txt")))
+    TABLE.get_or_init(|| Table::read(include_str!("allow.txt"), include_str!("absent.txt")))
 }
 
 pub fn known() -> &'static Known {
@@ -146,7 +148,7 @@ fn ty(s: &str) -> Ty {
 }
 
 impl Table {
-    fn read(text: &'static str) -> Table {
+    fn read(text: &'static str, absent: &str) -> Table {
         let mut classes: Vec<Class> = Vec::new();
         let mut contexts = Vec::new();
         for line in text.lines() {
@@ -162,6 +164,7 @@ impl Table {
                         imported: imported == "i",
                         ctx: u64::from_str_radix(ctx, 16).unwrap_or(u64::MAX),
                         supers: supers.split(',').filter_map(|s| s.parse().ok()).collect(),
+                        absent: false,
                         fun: Some(fun).filter(|f| *f != "-"),
                         made: Vec::new(),
                         statics: Vec::new(),
@@ -211,6 +214,11 @@ impl Table {
             }
             named.insert(full, i as u16);
         }
+        for name in absent.lines().filter(|l| !l.starts_with('#')) {
+            if let Some(c) = classes.iter_mut().find(|c| c.name == name) {
+                c.absent = true;
+            }
+        }
         let at = |name: &str| Ty(named.get(name).copied().unwrap_or(Ty::OTHER.0), 0);
         let boxes = [
             "Void",
@@ -257,6 +265,11 @@ impl Table {
             })
             .collect();
         all
+    }
+
+    /// Whether `m` is of a class that is allowed and is not here.
+    pub fn absent(&self, m: &Member) -> bool {
+        self.classes.get(m.of as usize).is_some_and(|c| c.absent)
     }
 
     /// The bit of a context.
@@ -391,6 +404,33 @@ fn capital(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What is allowed and is not here is refused before a script runs.
+    #[test]
+    fn a_class_that_is_not_here_does_not_compile() {
+        let t = table();
+        let listed = include_str!("absent.txt").lines().filter(|l| !l.starts_with('#'));
+        for name in listed {
+            let c = t.classes.iter().find(|c| c.name == name).expect(name);
+            let name = name.replace('$', ".");
+            let some = |m: &Member| vec!["0"; m.params.len()].join(", ");
+            let made = c.made.iter().map(|m| format!("new {name}({})", some(m)));
+            let statics = c.statics.iter().map(|m| format!("{name}.{}({})", m.name, some(m)));
+            let consts = c.consts.iter().map(|m| format!("{name}.{}", m.name));
+            let all: Vec<String> = made.chain(statics).chain(consts).collect();
+            assert!(!all.is_empty(), "{name}");
+            for src in all {
+                // (in a branch that is never run)
+                let e = crate::painless::tried(&format!("if (1 > 2) {{ def x = {src}; }} return 1")).unwrap_err();
+                let e = crate::painless::said(&e);
+                assert!(
+                    e.starts_with("compile error") && e.contains("not supported by this server"),
+                    "{src}: {e}"
+                );
+            }
+        }
+        assert!(crate::painless::tried("return Collections.EMPTY_LIST").is_ok());
+    }
 
     #[test]
     fn the_table_is_read() {

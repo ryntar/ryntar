@@ -40,6 +40,15 @@ pub fn rpushx(c: &mut Ctx, a: &[Bytes]) -> Reply {
     push(c, a, false, true)
 }
 
+/// The lengths of the first `k` elements, or the last, added up.
+pub(super) fn bytes_of(l: &crate::types::List, k: usize, left: bool) -> usize {
+    let from = if left { 0 } else { l.len() - k };
+    match k == l.len() {
+        true => l.bytes(),
+        false => l.range(from..from + k).map(Vec::len).sum(),
+    }
+}
+
 fn pop(c: &mut Ctx, a: &[Bytes], left: bool) -> Reply {
     let n = match a.len() {
         2 => None,
@@ -49,12 +58,19 @@ fn pop(c: &mut Ctx, a: &[Bytes], left: bool) -> Reply {
         },
         _ => return super::wrong_args(if left { "lpop" } else { "rpop" }),
     };
-    let len = match c.list_of(&a[1]) {
+    let mut room = super::Room::of_write(c);
+    let k = match c.list_of(&a[1]) {
         Ok(None) => return if n.is_some() { Reply::NilArray } else { Reply::Nil },
         Err(e) => return e,
-        Ok(Some(l)) => l.len(),
+        Ok(Some(l)) => {
+            let k = n.unwrap_or(1).min(l.len());
+            // (before anything goes)
+            if let Err(e) = room.many(k, bytes_of(l, k, left)) {
+                return e;
+            }
+            k
+        }
     };
-    let k = n.unwrap_or(1).min(len);
     if k == 0 {
         return Reply::Array(Vec::new());
     }
@@ -96,7 +112,10 @@ pub fn lrange(c: &mut Ctx, a: &[Bytes]) -> Reply {
     };
     match c.list_of(&a[1]) {
         Ok(Some(l)) => match super::range(s, e, l.len()) {
-            Some((s, e)) => Reply::bulks(l.range(s..=e).cloned().collect::<Vec<_>>()),
+            Some((s, e)) => {
+                let mut room = super::Room::new();
+                super::array(l.range(s..=e).map(|x| room.copy(x)))
+            }
             None => Reply::Array(vec![]),
         },
         Ok(None) => Reply::Array(vec![]),
@@ -156,7 +175,9 @@ pub fn lrem(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Err(e) => return e,
     };
     match c.list_of(&a[1]) {
-        Ok(Some(l)) if l.contains(&a[3]) => {}
+        // (looked for from the end it is removed at)
+        Ok(Some(l)) if n >= 0 && l.contains(&a[3]) => {}
+        Ok(Some(l)) if n < 0 && l.iter().rev().any(|x| *x == a[3]) => {}
         Ok(_) => return Reply::Int(0),
         Err(e) => return e,
     }

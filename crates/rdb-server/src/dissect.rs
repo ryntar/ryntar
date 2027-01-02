@@ -14,24 +14,24 @@ enum Kind {
     Value,
 }
 
-struct Key<'p> {
-    name: &'p str,
+struct Key {
+    name: String,
     kind: Kind,
     padded: bool,
     /// the text after it
-    until: &'p str,
+    until: String,
 }
 
-pub struct Dissect<'p> {
-    pattern: &'p str,
-    lead: &'p str,
-    keys: Vec<Key<'p>>,
+pub struct Dissect {
+    pattern: String,
+    lead: String,
+    keys: Vec<Key>,
 }
 
 /// No pattern anyone writes has more keys.
 const MAX_KEYS: usize = 1000;
 
-fn key<'p>(text: &'p str, until: &'p str) -> Result<Key<'p>, String> {
+fn key(text: &str, until: &str) -> Result<Key, String> {
     let (name, padded) = match text.strip_suffix("->") {
         Some(n) => (n, true),
         None => (text, false),
@@ -61,15 +61,15 @@ fn key<'p>(text: &'p str, until: &'p str) -> Result<Key<'p>, String> {
         ));
     }
     Ok(Key {
-        name,
+        name: name.into(),
         kind,
         padded,
-        until,
+        until: until.into(),
     })
 }
 
-impl<'p> Dissect<'p> {
-    pub fn parse(pattern: &'p str) -> Result<Dissect<'p>, String> {
+impl Dissect {
+    pub fn parse(pattern: &str) -> Result<Dissect, String> {
         let wrong = |why: &str| format!("Unable to parse pattern: {pattern} Reason: {why}");
         let none = || wrong("Unable to find any keys or delimiters.");
         let (lead, mut rest) = pattern.split_at(pattern.find("%{").ok_or_else(none)?);
@@ -85,20 +85,20 @@ impl<'p> Dissect<'p> {
             rest = next;
         }
         // (`%{a} %{+a}`: the first part is appended to like the others)
-        let appended: Vec<&str> = keys
+        let appended: Vec<String> = keys
             .iter()
-            .filter(|k| matches!(k.kind, Kind::Append(_)))
-            .map(|k| k.name)
+            .filter(|k: &&Key| matches!(k.kind, Kind::Append(_)))
+            .map(|k| k.name.clone())
             .collect();
         for k in &mut keys {
             if k.kind == Kind::Plain && appended.contains(&k.name) {
                 k.kind = Kind::Append(None);
             }
         }
-        let count = |name: &str, kind: Kind| keys.iter().filter(|k| k.kind == kind && k.name == name).count();
+        let count = |name: &str, kind: Kind| (keys.iter()).filter(|k| k.kind == kind && k.name == name).count();
         for k in &keys {
             if matches!(k.kind, Kind::Name | Kind::Value)
-                && (count(k.name, Kind::Name), count(k.name, Kind::Value)) != (1, 1)
+                && (count(&k.name, Kind::Name), count(&k.name, Kind::Value)) != (1, 1)
             {
                 return Err(wrong(&format!(
                     "Found invalid key/reference associations: '{}' Please ensure each '*<key>' is matched with a matching '&<key>",
@@ -106,14 +106,18 @@ impl<'p> Dissect<'p> {
                 )));
             }
         }
-        Ok(Dissect { pattern, lead, keys })
+        Ok(Dissect {
+            pattern: pattern.into(),
+            lead: lead.into(),
+            keys,
+        })
     }
 
     /// The parts of `text` between the delimiters, one for each key; `None` when it does not have them all.
     fn parts<'t>(&self, text: &'t str) -> Option<Vec<&'t str>> {
         let mut out = Vec::with_capacity(self.keys.len());
         // (a text of nothing but what comes first is no match, but for an empty one)
-        let rest = text.strip_prefix(self.lead).filter(|r| !r.is_empty())?;
+        let rest = text.strip_prefix(&*self.lead).filter(|r| !r.is_empty())?;
         let mut at = text.len() - rest.len();
         let mut n = 0;
         while let Some(k) = self.keys.get(n) {
@@ -123,14 +127,14 @@ impl<'p> Dissect<'p> {
                 break;
             }
             // (the last delimiter may be missing: then the key before it is, too)
-            let Some(end) = text[at..].find(k.until).map(|i| at + i) else {
+            let Some(end) = text[at..].find(&*k.until).map(|i| at + i) else {
                 break;
             };
             out.push(&text[at..end]);
             at = end + k.until.len();
             // the same delimiter again: an empty part each, or padding
             let mut last = n;
-            while text[at..].starts_with(k.until) {
+            while text[at..].starts_with(&*k.until) {
                 if self.keys[last].padded {
                     at += k.until.len();
                     continue;
@@ -149,8 +153,8 @@ impl<'p> Dissect<'p> {
     pub fn names(&self) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         for k in self.keys.iter().filter(|k| k.kind != Kind::Skip) {
-            if !out.iter().any(|n| n == k.name) {
-                out.push(k.name.to_string());
+            if !out.contains(&k.name) {
+                out.push(k.name.clone());
             }
         }
         out
@@ -173,7 +177,7 @@ impl<'p> Dissect<'p> {
         for (k, part) in self.keys.iter().zip(&parts) {
             match k.kind {
                 Kind::Skip | Kind::Value => {}
-                Kind::Plain => match out.iter_mut().find(|(n, _)| n == k.name) {
+                Kind::Plain => match out.iter_mut().find(|(n, _)| *n == k.name) {
                     Some(o) => o.1 = part.to_string(),
                     None => out.push((k.name.to_string(), part.to_string())),
                 },
@@ -186,7 +190,7 @@ impl<'p> Dissect<'p> {
                     let part = (place, *part);
                     match appended.iter_mut().find(|(n, _)| *n == k.name) {
                         Some((_, l)) => l.push(part),
-                        None => appended.push((k.name, vec![part])),
+                        None => appended.push((&k.name, vec![part])),
                     }
                 }
             }

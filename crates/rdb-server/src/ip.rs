@@ -191,6 +191,68 @@ pub fn format(a: &Addr) -> String {
     out
 }
 
+/// An address as `InetAddress.getByName` of Java reads it: one to four numbers, of which the last is all that is left
+/// (`10` is `0.0.0.10`), or what [`parse`] reads.
+pub fn of_host(s: &str) -> Option<Addr> {
+    let parts: Vec<&str> = s.split('.').collect();
+    let number = |p: &&str| p.bytes().all(|b| b.is_ascii_digit()).then(|| p.parse::<u32>().ok())?;
+    let Some(numbers) = parts.iter().map(number).collect::<Option<Vec<u32>>>() else {
+        return parse(s);
+    };
+    let (last, first) = numbers.split_last()?;
+    if first.len() > 3 || first.iter().any(|n| *n > 255) || u64::from(*last) >> (8 * (4 - first.len())) > 0 {
+        return None;
+    }
+    let high = first.iter().zip([24, 16, 8]).map(|(n, by)| n << by).sum::<u32>();
+    Some(v4_mapped((high | last).to_be_bytes()))
+}
+
+/// Whether an address (a text [`format`] made) is one of those whose long form begins with `prefix`: every group may have
+/// all its zeros, `::` is a run of groups that are zero, and the last two may be written as an IPv4 address.
+pub fn begins(text: &str, prefix: &str) -> bool {
+    let (Some(addr), true) = (parse(text), prefix.contains(':') || text.contains(':')) else {
+        return false;
+    };
+    let groups: [u16; 8] = std::array::from_fn(|i| u16::from_be_bytes([addr[2 * i], addr[2 * i + 1]]));
+    if prefix
+        .bytes()
+        .any(|b| !matches!(b, b'0'..=b'9' | b'a'..=b'f' | b':' | b'.'))
+    {
+        return false;
+    }
+    let parts: Vec<&str> = prefix.split(':').collect();
+    // the places that what was read may end at
+    let mut at = 1u16;
+    for (i, part) in parts.iter().enumerate() {
+        let last = i + 1 == parts.len();
+        let fits = |g: usize| match (part.is_empty(), last) {
+            (true, true) => true,
+            (true, false) => g < 8 && groups[g] == 0,
+            (false, true) if part.contains('.') => {
+                g == 6 && addr[..10].iter().all(|b| *b == 0) && {
+                    let quad = [addr[12], addr[13], addr[14], addr[15]];
+                    std::net::Ipv4Addr::from(quad).to_string().starts_with(part)
+                }
+            }
+            (false, _) if g >= 8 => false,
+            (false, true) => {
+                format!("{:x}", groups[g]).starts_with(part) || format!("{:04x}", groups[g]).starts_with(part)
+            }
+            (false, false) => part.len() <= 4 && u16::from_str_radix(part, 16) == Ok(groups[g]),
+        };
+        let mut next = 0;
+        for g in (0..9).filter(|g| at & 1 << g != 0) {
+            match part.is_empty() && !last {
+                true => (g..8).take_while(|g| fits(*g)).for_each(|g| next |= 1 << (g + 1)),
+                false if fits(g) => next |= 1 << (g + 1),
+                false => {}
+            }
+        }
+        at = next;
+    }
+    at != 0
+}
+
 /// The key an address is stored and compared by.
 pub fn key(a: &Addr) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";

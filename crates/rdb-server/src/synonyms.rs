@@ -35,7 +35,7 @@ fn words(text: &str, cut: Cut) -> Result<Vec<String>, String> {
 }
 
 /// `SolrSynonymParser.split`: the pieces between separators, backslash escapes left in, empty pieces dropped.
-fn split(s: &str, separator: &str) -> Vec<String> {
+pub(crate) fn split(s: &str, separator: &str) -> Vec<String> {
     crate::analysis::charge(48 * s.matches(separator).count());
     let mut out = Vec::new();
     let mut piece = String::new();
@@ -79,7 +79,7 @@ fn unescape(s: &str) -> String {
 }
 
 /// `String.trim`: control characters and spaces.
-fn trim(s: &str) -> &str {
+pub(crate) fn trim(s: &str) -> &str {
     s.trim_matches(|c| c <= ' ')
 }
 

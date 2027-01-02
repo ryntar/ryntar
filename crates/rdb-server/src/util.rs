@@ -12,14 +12,17 @@ pub fn stars(pattern: &str, s: &str) -> bool {
     compare::<false>(pattern.as_bytes(), s.as_bytes()).0
 }
 
-/// Whether the pattern `p` matches `t`, and the steps it took; `ONE`: a `?` stands for any byte.
+/// Whether the pattern `p` matches `t`, and the steps it took; `ONE`: a `?` stands for any character.
 #[inline]
 fn compare<const ONE: bool>(p: &[u8], t: &[u8]) -> (bool, usize) {
     let mut steps = 0;
     let (mut pi, mut ti, mut star, mut mark) = (0usize, 0usize, usize::MAX, 0usize);
     while ti < t.len() {
         steps += 1;
-        if pi < p.len() && p[pi] != b'*' && (ONE && p[pi] == b'?' || p[pi] == t[ti]) {
+        if ONE && pi < p.len() && p[pi] == b'?' {
+            pi += 1;
+            ti = after_char(t, ti);
+        } else if pi < p.len() && p[pi] != b'*' && p[pi] == t[ti] {
             pi += 1;
             ti += 1;
         } else if pi < p.len() && p[pi] == b'*' {
@@ -28,7 +31,7 @@ fn compare<const ONE: bool>(p: &[u8], t: &[u8]) -> (bool, usize) {
             pi += 1;
         } else if star != usize::MAX {
             pi = star + 1;
-            mark += 1;
+            mark = if ONE { after_char(t, mark) } else { mark + 1 };
             ti = mark;
         } else {
             return (false, steps);
@@ -38,6 +41,13 @@ fn compare<const ONE: bool>(p: &[u8], t: &[u8]) -> (bool, usize) {
         pi += 1;
     }
     (pi == p.len(), steps)
+}
+
+/// Where the character of the text `t` ends that begins at `i`.
+#[inline]
+pub(crate) fn after_char(t: &[u8], i: usize) -> usize {
+    let rest = t[i + 1..].iter();
+    i + 1 + rest.take_while(|b| **b & 0xC0 == 0x80).count()
 }
 
 /// The steps that the patterns of one request may take together, each compared with many names: less than a second.
@@ -296,40 +306,34 @@ pub fn now_ms() -> u128 {
         .unwrap_or(0)
 }
 
-/// ES-style identifier (20 base64url characters): five bytes drawn once per process, the time in milliseconds
+/// An identifier of 20 characters, as those of Elasticsearch: a number drawn once per process, the time in milliseconds
 /// and a counter. Identifiers generated one after another differ in their last characters only, so the id file
 /// of a segment (front-coded in row order) stores a few bytes for each; a hash of every identifier in its place
 /// cost five incompressible bytes per document.
 pub fn new_id() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
-    static NODE: rdb_common::sync::OnceLock<[u8; 5]> = rdb_common::sync::OnceLock::new();
-    let node = NODE.get_or_init(|| {
+    static NODE: rdb_common::sync::OnceLock<u128> = rdb_common::sync::OnceLock::new();
+    let node = *NODE.get_or_init(|| {
         let ns = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0);
         let here = &SEQ as *const AtomicU64 as u64;
         let h = rdb_common::hash::hash_u64(ns ^ ((std::process::id() as u64) << 32) ^ here.rotate_left(17));
-        let mut b = [0u8; 5];
-        b.copy_from_slice(&h.to_be_bytes()[..5]);
-        b
+        u128::from(h >> 38)
     });
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let t = now_ms() as u64;
-    let mut bytes = Vec::with_capacity(15);
-    bytes.extend_from_slice(node);
-    bytes.extend_from_slice(&t.to_be_bytes()[2..]);
-    bytes.extend_from_slice(&(seq as u32).to_be_bytes());
-    const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut out = String::with_capacity(20);
-    for c in bytes.chunks(3) {
-        let v = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
-        for k in 0..4 {
-            out.push(A[((v >> (18 - 6 * k)) & 63) as usize] as char);
-        }
-    }
-    out
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed) as u32;
+    let t = now_ms() as u64 & ((1 << 42) - 1);
+    // 26 bits of the process, 42 of the time in milliseconds, 32 of the number; five in a character. Small letters only:
+    // indices, snapshots and temporary files are called so, and two names that differ in the case of a letter are one file
+    // on a disk of macOS or Windows.
+    const A: &[u8; 32] = b"0123456789abcdefghijklmnopqrstuv";
+    let all = node << 74 | u128::from(t) << 32 | u128::from(seq);
+    (0..20)
+        .rev()
+        .map(|k| A[(all >> (5 * k)) as usize & 31] as char)
+        .collect()
 }
 
 pub fn uuid() -> String {
@@ -507,6 +511,13 @@ pub fn cut_short<T>(f: impl FnOnce() -> T) -> Option<T> {
 /// Runs `f`, which has no end of its own, whatever the thread was doing. (Without its client it ends all the same.)
 pub fn without_end<T>(f: impl FnOnce() -> T) -> T {
     Clock::current().until(None).run(f)
+}
+
+/// Runs `f`, the last part of some work, which has `least` of time also when that of the work is over.
+pub fn with_time<T>(least: std::time::Duration, f: impl FnOnce() -> T) -> T {
+    let clock = Clock::current();
+    let least = std::time::Instant::now() + least;
+    clock.until(clock.0.map(|by| by.max(least))).run(f)
 }
 
 /// Ends the work of [`finished_by`] on this thread when its time is over, and that of [`for_client`] when nobody waits for
@@ -755,7 +766,7 @@ pub struct Borrowed<'a> {
 /// The library takes the tables of a search from a pool and gives them back when it is over, or when it is unwound: with
 /// half a state in them, for the next one that searches. So nothing ends a search; the memory is looked at before each,
 /// and it takes no more than the tables, which have a limit.
-fn search<T>(f: impl FnOnce() -> T) -> T {
+pub(crate) fn search<T>(f: impl FnOnce() -> T) -> T {
     crate::memgov::tick("regex");
     rdb_common::sync::firm(f)
 }
@@ -811,12 +822,6 @@ impl Borrowed<'_> {
     pub fn captures_at<'t>(&self, text: &'t str, from: usize) -> Option<regex::Captures<'t>> {
         self.of.check_work(text.len().saturating_sub(from));
         search(|| self.re().captures_at(text, from))
-    }
-
-    /// The first match that begins at byte `from` or later.
-    pub fn find_at<'t>(&self, text: &'t str, from: usize) -> Option<regex::Match<'t>> {
-        self.of.check_work(text.len().saturating_sub(from));
-        search(|| self.re().find_at(text, from))
     }
 
     pub fn find_iter<'s, 't: 's>(&'s self, text: &'t str) -> impl Iterator<Item = regex::Match<'t>> + 's {
@@ -927,9 +932,9 @@ impl Groups {
         }
     }
 
-    /// The name of the first group that has one.
-    pub fn first_name(&self) -> Option<&str> {
-        self.re.capture_names().flatten().next()
+    /// The names of the groups that have one, in order.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.re.capture_names().flatten()
     }
 
     /// Whether the replacement may name the group.
@@ -943,23 +948,63 @@ impl Groups {
     }
 }
 
-/// Parse an ES duration ("1s", "500ms", "1m"); "-1" and garbage → None.
+/// The time a parameter of a request gives (`-1` gives none).
+pub fn time_param(req: &crate::http::Request, name: &str) -> crate::error::EsResult<Option<std::time::Duration>> {
+    Ok(req.param(name).map(|t| time_value(name, t)).transpose()?.flatten())
+}
+
+/// A time as Elasticsearch reads one (`1s`, `500ms`, `1 D`, `0`); "-1" and garbage → None.
 pub fn parse_duration(s: &str) -> Option<std::time::Duration> {
-    let s = s.trim();
-    let pos = s.find(|c: char| !c.is_ascii_digit())?;
-    let (n, u) = s.split_at(pos);
-    let n: u64 = n.parse().ok()?;
-    let ms = match u {
-        "nanos" => return Some(std::time::Duration::from_nanos(n)),
-        "micros" => return Some(std::time::Duration::from_micros(n)),
-        "ms" => n,
-        "s" => n.checked_mul(1000)?,
-        "m" => n.checked_mul(60_000)?,
-        "h" => n.checked_mul(3_600_000)?,
-        "d" => n.checked_mul(86_400_000)?,
-        _ => return None,
+    time_value("", s).ok().flatten()
+}
+
+/// The time that `setting` is given; `None` for -1, which stands for no limit.
+pub fn time_value(setting: &str, text: &str) -> crate::error::EsResult<Option<std::time::Duration>> {
+    use std::time::Duration;
+    let wrong = |why: &str| {
+        Err(crate::error::EsError::illegal(format!(
+            "failed to parse setting [{setting}] with value [{text}] as a time value: {why}"
+        )))
     };
-    Some(std::time::Duration::from_millis(ms))
+    let trimmed = text.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let units = [
+        ("nanos", 1),
+        ("micros", 1_000),
+        ("ms", 1_000_000),
+        ("s", 1_000_000_000),
+        ("m", 60 * 1_000_000_000),
+        ("h", 3600 * 1_000_000_000),
+        ("d", 86_400 * 1_000_000_000u128),
+    ];
+    // (`M` is none: it is told apart from a month)
+    let unit = units
+        .iter()
+        .find(|(u, _)| lower.ends_with(u) && (*u != "m" || trimmed.ends_with('m')));
+    let Some((unit, nanos)) = unit else {
+        let digits = lower.trim_start_matches('-');
+        return match digits.trim_start_matches('0') {
+            "" if !digits.is_empty() && digits.len() == lower.len() => Ok(Some(Duration::ZERO)),
+            "1" if lower.starts_with('-') => Ok(None),
+            _ => wrong("unit is missing or unrecognized"),
+        };
+    };
+    match lower[..lower.len() - unit.len()].trim().parse::<i64>() {
+        Ok(-1) => Ok(None),
+        Ok(n) if n < 0 => wrong("negative durations are not supported"),
+        Ok(n) => {
+            let all = n as u128 * nanos;
+            let secs = u64::try_from(all / 1_000_000_000).unwrap_or(u64::MAX);
+            // (what does not fit in the numbers of Java is as good as for ever)
+            let secs = secs.min(i64::MAX as u64 / 1_000_000_000);
+            Ok(Some(Duration::new(secs, (all % 1_000_000_000) as u32)))
+        }
+        Err(_) => {
+            let number = lower[..lower.len() - unit.len()].trim().parse::<f64>();
+            let why = number.map_or("", |_| ", fractional time values are not supported");
+            Err(crate::error::EsError::illegal(format!("failed to parse [{text}]{why}")))
+        }
+    }
 }
 
 /// `retry_on_conflict` of an update.
@@ -1202,7 +1247,59 @@ pub fn to_json_bytes(v: &serde_json::Value) -> Vec<u8> {
 /// Memory limit for concurrent indexing (analogous to ES indexing pressure): bytes of `_bulk` requests
 /// in flight. A request over the budget waits up to 30 s for room, then — 429 es_rejected_execution_exception.
 /// A single request larger than the budget is admitted if there are no others in flight.
+/// Who waits for room and is the next to have it: others, who would fit beside it again and again, wait for it.
+pub(crate) struct Line(std::sync::atomic::AtomicU64);
+
+/// A place in a [`Line`], left when this goes.
+pub(crate) struct Place<'a> {
+    line: &'a Line,
+    me: u64,
+    since: std::time::Instant,
+}
+
+impl Line {
+    pub(crate) const fn new() -> Line {
+        Line(std::sync::atomic::AtomicU64::new(0))
+    }
+
+    pub(crate) fn place(&self) -> Place<'_> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Place {
+            line: self,
+            me: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            since: std::time::Instant::now(),
+        }
+    }
+}
+
+impl Place<'_> {
+    /// Whether nobody else is the next.
+    pub(crate) fn may_pass(&self) -> bool {
+        [0, self.me].contains(&self.line.0.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// Who has waited long enough is the next, unless another is.
+    pub(crate) fn waits(&self) {
+        const LONG: std::time::Duration = std::time::Duration::from_millis(500);
+        if self.since.elapsed() >= LONG {
+            self.swap(0, self.me);
+        }
+    }
+
+    fn swap(&self, from: u64, to: u64) {
+        let order = std::sync::atomic::Ordering::SeqCst;
+        let _ = self.line.0.compare_exchange(from, to, order, order);
+    }
+}
+
+impl Drop for Place<'_> {
+    fn drop(&mut self) {
+        self.swap(self.me, 0);
+    }
+}
+
 pub struct Pressure {
+    line: Line,
     used: rdb_common::sync::Mutex<usize>,
     cv: rdb_common::sync::Condvar,
     pub limit: std::sync::atomic::AtomicUsize,
@@ -1210,6 +1307,7 @@ pub struct Pressure {
 }
 
 pub static PRESSURE: rdb_common::sync::LazyLock<Pressure> = rdb_common::sync::LazyLock::new(|| Pressure {
+    line: Line::new(),
     used: rdb_common::sync::Mutex::new(0),
     cv: rdb_common::sync::Condvar::new(),
     limit: std::sync::atomic::AtomicUsize::new(512 << 20),
@@ -1252,8 +1350,10 @@ impl Pressure {
     pub fn acquire(&self, bytes: usize) -> Result<PressureGuard, crate::error::EsError> {
         let limit = self.limit.load(std::sync::atomic::Ordering::Relaxed);
         let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let place = self.line.place();
         let mut u = self.used.lock().unwrap_or_else(|p| p.into_inner());
-        while *u > 0 && *u + bytes > limit {
+        while !place.may_pass() || (*u > 0 && *u + bytes > limit) {
+            place.waits();
             let now = std::time::Instant::now();
             if now >= end {
                 let all = *u + bytes;
@@ -1262,7 +1362,7 @@ impl Pressure {
             }
             u = self
                 .cv
-                .wait_timeout(u, end - now)
+                .wait_timeout(u, (end - now).min(std::time::Duration::from_millis(50)))
                 .map(|r| r.0)
                 .unwrap_or_else(|p| p.into_inner().0);
         }
@@ -1581,11 +1681,36 @@ pub(crate) fn java_matches<'s>(
 mod tests {
     use super::*;
 
+    /// Names made of them are of files: they differ on a disk that does not tell small letters from capital ones.
+    #[test]
+    fn ids_differ_whatever_their_case() {
+        let ids: Vec<String> = (0..20_000).map(|_| new_id()).collect();
+        let all: std::collections::HashSet<String> = ids.iter().map(|i| i.to_lowercase()).collect();
+        assert_eq!(all.len(), ids.len());
+        assert!(ids.iter().all(|i| i.len() == 20), "{}", ids[0]);
+    }
+
     #[test]
     fn the_text_of_json_is_measured() {
         let v = serde_json::json!({"a\u{1}\"\\\n": ["я\u{1f}", 1, null, true, {}, []], "b": -1.5});
         assert_eq!(escaped("a\u{1}\"\\я"), 1 + 6 + 2 + 2 + 2);
         assert!(json_text(&v) >= v.to_string().len(), "{v}");
+    }
+
+    #[test]
+    fn a_question_mark_is_a_character() {
+        for (p, t, is) in [
+            ("x-?", "x-ж", true),
+            ("x-?", "x-", false),
+            ("x-??", "x-ж", false),
+            ("?*ж", "日本ж", true),
+            ("*?б", "аб", true),
+            ("*?б", "б", false),
+            ("?", "😀", true),
+        ] {
+            assert_eq!(wildcard(p, t), is, "{p} {t}");
+        }
+        assert!(stars("a?*", "a?b") && !stars("a?*", "axb"));
     }
 
     #[test]
@@ -1637,6 +1762,10 @@ mod tests {
         let fields: serde_json::Map<String, serde_json::Value> = (0..200)
             .map(|i| (format!("f{i}_en"), serde_json::json!({"type": "text"})))
             .chain([("other".to_string(), serde_json::json!({"type": "text"}))])
+            .chain([(
+                "short".to_string(),
+                serde_json::json!({"type": "alias", "path": "other"}),
+            )])
             .collect();
         let body = serde_json::json!({"mappings": {"properties": fields}});
         assert_eq!(s.dispatch("PUT", "/i", vec![], &body).unwrap()["acknowledged"], true);
@@ -1656,6 +1785,14 @@ mod tests {
         assert!(ctx.multi_match_names(&fields, "x_en") && !ctx.multi_match_names(&fields, "f1"));
         let one = std::sync::Arc::new(vec![("other".to_string(), 1.0)]);
         assert!(ctx.multi_match_names(&one, "other") && !ctx.multi_match_names(&one, "f1_en"));
+        // (by another name of a field, too)
+        let names = (0..20_000).map(|n| (format!("x{n}"), 1.0));
+        let many = std::sync::Arc::new(names.chain([("short".to_string(), 1.0)]).collect::<Vec<_>>());
+        for hit in 0..10_000 {
+            let ctx = ShardCtx::new(&index, &snap, &mapping, false).with_names(&named);
+            assert!(!ctx.multi_match_means(&many, &format!("f{}_en", hit % 200)));
+            assert!(ctx.multi_match_means(&many, "other") && ctx.multi_match_means(&many, "short"));
+        }
         let left = NAME_STEPS - 200 * 200;
         assert!(try_name_steps(left).is_ok(), "counted for each hit");
         count_names(false);

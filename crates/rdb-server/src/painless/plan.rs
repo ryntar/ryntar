@@ -270,16 +270,19 @@ fn put_in(s: &mut Table<()>, v: Plain) -> Option<()> {
     // (a sorted one compares it with those there)
     s.takes(&key, true).ok()?;
     grown(s.len(), "set").ok()?;
+    looked()?;
     s.insert(key, ());
-    looked()
+    Some(())
 }
 
 /// (what a script makes is looked at now and then, as in a step of it)
 #[inline]
 fn looked() -> Option<()> {
-    let (_, all) = MADE.get();
-    if all > LOOK {
-        check_made().ok()?;
+    let was = MADE.get();
+    if was.1 > LOOK && check_made().is_err() {
+        // (a step of the script, which comes instead, has to find the same)
+        MADE.set(was);
+        return None;
     }
     Some(())
 }
@@ -294,8 +297,8 @@ fn into<'a>(to: &V, v: Plain) -> Option<Plain<'a>> {
         V::List(l) if l.kind() == Kind::Usual => {
             grown(l.borrow().len(), "list").ok()?;
             let v = v.value();
-            l.putting(false, [&v]).ok()?.push(v);
             looked()?;
+            l.putting(false, [&v]).ok()?.push(v);
         }
         _ => return None,
     }

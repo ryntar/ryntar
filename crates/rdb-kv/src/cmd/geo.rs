@@ -712,7 +712,8 @@ fn generic(c: &mut Ctx, a: &[Bytes], kind: Kind, nostore: bool) -> Reply {
         return super::zmulti::store(c, &dst, items, ev);
     }
     let opts = withdist as usize + withcoord as usize + withhash as usize;
-    Reply::Array(
+    let mut room = super::Room::new();
+    super::array(
         found
             .into_iter()
             .map(|f| {
@@ -734,7 +735,7 @@ fn generic(c: &mut Ctx, a: &[Bytes], kind: Kind, nostore: bool) -> Reply {
                 }
                 Reply::Array(v)
             })
-            .collect(),
+            .map(|r| room.fit(r)),
     )
 }
 

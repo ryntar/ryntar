@@ -187,7 +187,10 @@ pub fn parse(kind: &str, v: &J) -> EsResult<Option<Pipe>> {
                 None => None,
                 Some(J::String(u)) => Some(
                     crate::aggs::calendar_unit(u)
-                        .or_else(|| crate::util::parse_duration(u).map(|d| d.as_millis() as f64))
+                        .or_else(|| {
+                            let d = crate::util::parse_duration(u).filter(|d| !d.is_zero());
+                            d.map(|d| d.as_millis() as f64)
+                        })
                         .ok_or_else(|| {
                             EsError::illegal(format!(
                                 "failed to parse setting [DerivativePipelineAggregationBuilder.unit] with value [{u}] as a time value: unit is missing or unrecognized"
@@ -198,21 +201,26 @@ pub fn parse(kind: &str, v: &J) -> EsResult<Option<Pipe>> {
             },
         },
         "serial_diff" => {
-            let lag = v.get("lag").and_then(|x| x.as_i64()).unwrap_or(1);
-            if lag <= 0 {
-                return Err(EsError::illegal(
-                    "Lag must be a positive, non-zero integer.  Value supplied was",
-                ));
+            // (a fraction is cut off)
+            let lag = v
+                .get("lag")
+                .and_then(|x| x.as_i64().or_else(|| x.as_f64().map(|x| x as i64)))
+                .unwrap_or(1);
+            // (one of none was refused before)
+            Op::SerialDiff {
+                lag: lag.max(1) as usize,
             }
-            Op::SerialDiff { lag: lag as usize }
         }
         "moving_fn" => {
             let window = v
                 .get("window")
                 .and_then(|x| x.as_i64())
-                .ok_or_else(|| EsError::parsing("[moving_fn] requires [window]"))?;
+                .ok_or_else(|| EsError::request("Required [window]"))?;
             if window <= 0 {
-                return Err(EsError::illegal("[window] must be a positive, non-zero integer."));
+                let mut built = EsError::x_content("Failed to build [moving_fn] after last required field arrived");
+                let why = EsError::illegal("[window] must be a positive, non-zero integer.");
+                built.extra.push(("caused_by".into(), J::Object(why.cause())));
+                return Err(EsError::wrapped(built, "[moving_fn] failed to parse field [script]").at_value("script"));
             }
             let script = v
                 .get("script")
@@ -228,18 +236,7 @@ pub fn parse(kind: &str, v: &J) -> EsResult<Option<Pipe>> {
             let script = v
                 .get("script")
                 .ok_or_else(|| EsError::parsing("[bucket_selector] requires [script]"))?;
-            let paths = match v.get("buckets_path") {
-                Some(J::Object(m)) => m
-                    .iter()
-                    .map(|(k, p)| {
-                        p.as_str()
-                            .map(|p| (k.clone(), p.to_string()))
-                            .ok_or_else(|| EsError::parsing("[buckets_path] values must be strings"))
-                    })
-                    .collect::<EsResult<Vec<_>>>()?,
-                Some(J::String(p)) => vec![("_value".to_string(), p.clone())],
-                _ => return Err(EsError::parsing("[bucket_selector] requires [buckets_path]")),
-            };
+            let paths = paths_of(kind, v)?;
             let script = BucketScript::parse(script, &context::BUCKET_SELECTOR)
                 .map_err(|e| EsError::wrapped(e, "[bucket_selector] failed to parse field [script]"))?;
             return Ok(Some(Pipe {
@@ -280,9 +277,17 @@ pub fn parse(kind: &str, v: &J) -> EsResult<Option<Pipe>> {
                 Some(J::Array(a)) => a
                     .iter()
                     .map(|x| {
-                        x.as_f64()
-                            .filter(|p| (0.0..=100.0).contains(p))
-                            .ok_or_else(|| EsError::illegal("[percents] must be numbers in [0, 100]"))
+                        let p = match x {
+                            J::String(s) => crate::util_fmt::parse_java_double(s).ok_or_else(|| {
+                                EsError::new(400, "number_format_exception", format!("For input string: \"{s}\""))
+                            })?,
+                            x => x.as_f64().unwrap_or(f64::NAN),
+                        };
+                        let why = "percents must only contain non-null doubles from 0.0-100.0 inclusive";
+                        (0.0..=100.0)
+                            .contains(&p)
+                            .then_some(p)
+                            .ok_or_else(|| EsError::illegal(why))
                     })
                     .collect::<EsResult<_>>()?,
                 Some(_) => return Err(EsError::parsing("[percents] must be an array")),
@@ -458,6 +463,41 @@ pub fn apply_parent(p: &Pipe, name: &str, buckets: &mut Vec<Map<String, J>>) -> 
     Ok(())
 }
 
+/// The `buckets_path` of a script over buckets: paths by the names of their variables. One without a name is `_value`,
+/// several are `_value0`, `_value1` and so on.
+pub(crate) fn paths_of(kind: &str, v: &J) -> EsResult<Vec<(String, String)>> {
+    let wrong = |x: &J| {
+        let token = match x {
+            J::Array(_) => "START_ARRAY",
+            other => crate::vectors::token_name(other),
+        };
+        EsError::x_content(format!(
+            "[{{pos}}] [{kind}] buckets_path doesn't support values of type: {token}"
+        ))
+        .at_value("buckets_path")
+    };
+    let path = |x: &J| match x {
+        J::String(s) => Ok(s.clone()),
+        J::Number(n) => Err(EsError::new(
+            400,
+            "action_request_validation_exception",
+            format!("Validation Failed: 1: No aggregation found for path [{n}];"),
+        )),
+        other => Err(wrong(other)),
+    };
+    match v.get("buckets_path") {
+        Some(J::Object(m)) => m.iter().map(|(k, p)| Ok((k.clone(), path(p)?))).collect(),
+        Some(J::String(p)) => Ok(vec![("_value".to_string(), p.clone())]),
+        Some(J::Array(a)) => a
+            .iter()
+            .enumerate()
+            .map(|(i, p)| Ok((format!("_value{i}"), path(p)?)))
+            .collect(),
+        None | Some(J::Null) => Err(EsError::illegal("Required [buckets_path]")),
+        Some(other) => Err(wrong(other)),
+    }
+}
+
 /// The aggregation of one bucket in `b` that an element of a path names, or the bucket that `agg['key']` does.
 fn below<'a>(b: &'a Map<String, J>, element: &str) -> Option<&'a Map<String, J>> {
     let key = element.strip_suffix("']").and_then(|e| e.rsplit_once("['"));
@@ -504,7 +544,10 @@ pub(crate) fn bucket_value(b: &Map<String, J>, path: &str) -> Option<f64> {
         (_, Some(i)) => (&path[..i], Some(path[i + 1..].trim_end_matches(']'))),
         (_, None) => (path, None),
     };
-    let number = |x: &J| if x.is_null() { Some(f64::NAN) } else { x.as_f64() };
+    let number = |x: &J| match x.is_null() {
+        true => Some(f64::NAN),
+        false => crate::util_fmt::json_double(x),
+    };
     let v = b.get(name)?;
     let Some(s) = sub else {
         return v.get("value").and_then(number);
@@ -513,6 +556,8 @@ pub(crate) fn bucket_value(b: &Map<String, J>, path: &str) -> Option<f64> {
         .get(s)
         .or_else(|| v.get("values").and_then(|x| x.get(s)))
         .or_else(|| v.get("doc_count").filter(|_| s == "_count"))
+        // (of an `extended_stats`: `std_upper_sampling`)
+        .or_else(|| v.get("std_deviation_bounds")?.get(s.strip_prefix("std_")?))
         // a `top_metrics`: the metric of its first row
         .or_else(|| v.get("top")?.get(0)?.get("metrics")?.get(s));
     match x {
@@ -793,7 +838,8 @@ mod tests {
             &json!({"buckets_path": "m", "window": 2, "script": "values.size()"})
         )
         .is_err());
-        assert!(parse("serial_diff", &json!({"buckets_path": "m", "lag": 0})).is_err());
+        let of_none = json!({"d": {"serial_diff": {"buckets_path": "m", "lag": 0}}});
+        assert!(crate::aggs::parse(&json!({"h": {"terms": {"field": "f"}, "aggs": of_none}})).is_err());
         assert!(parse("cumulative_sum", &json!({})).is_err());
         assert!(parse("terms", &json!({})).unwrap().is_none());
     }

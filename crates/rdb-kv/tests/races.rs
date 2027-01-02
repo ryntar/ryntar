@@ -49,6 +49,12 @@ fn pairs(v: V) -> V {
     sorted(V::A(a.chunks(2).map(|c| V::A(c.to_vec())).collect()))
 }
 type State = BTreeMap<String, (String, i64)>;
+/// What `XINFO STREAM` tells of a stream, without how it is kept.
+fn kept(v: V) -> V {
+    let V::A(a) = v else { return v };
+    let of = |c: &&[V]| !matches!(&c[0], V::B(n) if n.starts_with(b"radix-tree"));
+    V::A(a.chunks(2).filter(of).flatten().cloned().collect())
+}
 fn state(addr: SocketAddr) -> State {
     let mut c = Cli::new(addr);
     let mut out = State::new();
@@ -72,6 +78,8 @@ fn state(addr: SocketAddr) -> State {
                     c.cmd(&["XRANGE", &k, "-", "+"]),
                     c.cmd(&["XLEN", &k]),
                     c.cmd(&["XPENDING", &k, "g"]),
+                    kept(c.cmd(&["XINFO", "STREAM", &k])),
+                    c.cmd(&["XINFO", "GROUPS", &k]),
                 ]),
                 "none" => continue,
                 _ => c.cmd(&["JSON.GET", &k]),
@@ -843,17 +851,15 @@ fn commands_in_transactions(secs: u64) {
                     enc(&y);
                     enc(&["EXEC"]);
                     enc(&["DISCARD"]);
-                    enc(&["ECHO", "end-mark"]);
+                    // (who subscribed may send this too)
+                    enc(&["PING", "end-mark"]);
                     std::thread::sleep(Duration::from_millis(15)); // (ports)
                     let mut c = TcpStream::connect(s.addr).unwrap();
                     c.set_read_timeout(Some(common::secs(15))).unwrap();
                     c.write_all(&b).unwrap();
                     let mut got = vec![];
                     let mut buf = [0; 65536];
-                    let skip = [&x, &y]
-                        .iter()
-                        .any(|c| ["SUBSCRIBE", "PSUBSCRIBE", "MONITOR"].contains(&c[0]));
-                    while !skip && !got.windows(8).any(|w| w == b"end-mark") {
+                    while !got.windows(8).any(|w| w == b"end-mark") {
                         match c.read(&mut buf) {
                             Ok(0) => {
                                 stop.store(true, Relaxed);
@@ -897,6 +903,19 @@ fn hostile_values() {
 #[ignore = "long, see the top"]
 fn hostile_values_for_long() {
     broken_values(60_000);
+}
+
+/// Whether this is an answer of cjson, and not that of a failure inside of it.
+fn of_cjson(said: &V) -> bool {
+    let V::B(t) = said else { return false };
+    let t = String::from_utf8_lossy(t);
+    let errors = [
+        "Expected ",
+        "Found too many nested ",
+        "Cannot serialise ",
+        "JSON parser ",
+    ];
+    t == "fine" || errors.iter().any(|e| t.contains(e))
 }
 
 fn broken_values(rounds: u64) {
@@ -953,16 +972,16 @@ fn broken_values(rounds: u64) {
         for _ in 0..r.n(14) {
             v.extend_from_slice(bits[r.n(24) as usize]);
         }
-        c.cmdb(&[b"EVAL", b"local ok, v = pcall(cjson.decode, ARGV[1]) if ok and type(v)=='table' then pcall(cjson.encode, v) end return 1", b"0", &v]);
+        let code = b"local ok, v = pcall(cjson.decode, ARGV[1]) if ok and type(v)=='table' then ok, v = pcall(cjson.encode, v) end return ok and 'fine' or tostring(v)";
+        let said = c.cmdb(&[b"EVAL", code, b"0", &v]);
+        // (a panic is an error for `pcall` too: it has to be one that cjson makes)
+        assert!(of_cjson(&said), "{said:?} for {:?}", String::from_utf8_lossy(&v));
     }
     let deep = |n: usize| "[".repeat(n).into_bytes();
     for n in [999, 1000, 1001, 100_000, 5_000_000] {
-        c.cmdb(&[
-            b"EVAL",
-            b"cjson.decode_max_depth(2147483647) return tostring(pcall(cjson.decode, ARGV[1]))",
-            b"0",
-            &deep(n),
-        ]);
+        let code = b"cjson.decode_max_depth(2147483647) local ok, v = pcall(cjson.decode, ARGV[1]) return ok and 'fine' or tostring(v)";
+        let said = c.cmdb(&[b"EVAL", code, b"0", &deep(n)]);
+        assert!(said != b("fine") && of_cjson(&said), "{n}: {said:?}");
     }
     let ok = [&b"[".repeat(1000)[..], &b"]".repeat(1000)[..]].concat();
     assert_eq!(
@@ -979,6 +998,9 @@ fn broken_values(rounds: u64) {
 #[ignore = "needs a second version"]
 fn mixed_primary() {
     let f = std::env::var("RV_PORT").unwrap();
+    // (what an earlier run left would end this one at once)
+    let _ = std::fs::remove_file(&f);
+    let _ = std::fs::remove_file(format!("{f}.dir"));
     let d = tmpdir("rv-mixp");
     let s = go(Some(d.clone()), Fsync::EverySec, 6000);
     write(s.addr, 900, 300, true);
@@ -996,6 +1018,7 @@ fn mixed_primary() {
         std::thread::sleep(Duration::from_millis(50));
     }
     s.stop();
+    let _ = std::fs::remove_dir_all(d);
 }
 
 /// See [`mixed_primary`].
@@ -1026,6 +1049,7 @@ fn mixed_replica() {
         end(link);
         n += 1;
     }
+    assert!(n > 0, "the other version had ended before this one began");
     let a = addr();
     let link = follow(&r, a);
     std::thread::sleep(Duration::from_millis(2500));
@@ -1037,10 +1061,12 @@ fn mixed_replica() {
     // the files of the other version
     let cp = tmpdir("rv-mixc");
     copy(Path::new(&std::fs::read_to_string(&done).unwrap()), &cp);
-    let x = go(Some(cp), Fsync::EverySec, 6000);
+    let x = go(Some(cp.clone()), Fsync::EverySec, 6000);
     same("files of the other version", &live, &state(x.addr));
     x.stop();
     eprintln!("{n} links, {} keys agree", live.len());
+    let _ = std::fs::remove_dir_all(d);
+    let _ = std::fs::remove_dir_all(cp);
     let _ = std::fs::remove_file(&f);
     let _ = std::fs::remove_file(&done);
 }

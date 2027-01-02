@@ -28,22 +28,27 @@ const API_ROOTS: &[&str] = &[
     "_dashboard",
     "_data_stream",
     "_enrich",
+    "_eql",
     "_field_caps",
     "_flush",
     "_forcemerge",
     "_health",
+    "_health_report",
     "_ilm",
     "_index_template",
     "_inference",
+    "_info",
     "_ingest",
     "_internal",
     "_kv",
     "_license",
+    "_lifecycle",
     "_mapping",
     "_mcp",
     "_mget",
     "_monitoring",
     "_msearch",
+    "_mtermvectors",
     "_nodes",
     "_open",
     "_pit",
@@ -51,6 +56,7 @@ const API_ROOTS: &[&str] = &[
     "_query",
     "_query_rules",
     "_queue",
+    "_rank_eval",
     "_recovery",
     "_refresh",
     "_reindex",
@@ -58,17 +64,22 @@ const API_ROOTS: &[&str] = &[
     "_render",
     "_resolve",
     "_ryntar",
+    "_script_context",
+    "_script_language",
     "_scripts",
     "_search",
     "_search_shards",
     "_security",
     "_segments",
     "_settings",
+    "_shard_stores",
     "_slm",
     "_snapshot",
     "_sql",
+    "_ssl",
     "_stats",
     "_streams",
+    "_synonyms",
     "_tasks",
     "_template",
     "_transform",
@@ -370,6 +381,9 @@ impl Response {
     }
     pub fn into_body(self) -> Vec<u8> {
         self.body
+    }
+    pub(crate) fn content_type(&self) -> &str {
+        self.content_type
     }
 
     fn from_http(r: http::Response) -> Response {

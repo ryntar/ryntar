@@ -3,6 +3,7 @@ name = "rdb-client"
 description = "Small typed client for Ryntar search: responses are read straight into your structs"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
@@ -19,8 +20,9 @@ tls = ["reqwest/rustls-tls"]
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt", "macros", "net"] }
-# only for examples/site.rs
+# for examples/site.rs, and the server of tests/client.rs
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+http-body = "1"
 
 [lints]
 workspace = true

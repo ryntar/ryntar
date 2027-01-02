@@ -4,6 +4,7 @@ use std::rc::Rc;
 
 use super::fault::{thrown, thrown_in, NO_REASON};
 use super::misc::Obj;
+use super::numerals::NUMERALS;
 use super::regex::Matcher;
 use super::run::Run;
 use super::table::text_hash;
@@ -30,12 +31,26 @@ pub fn digit_of(c: u32) -> Option<u32> {
     if category(c) != G::DecimalNumber {
         return None;
     }
+    // (the digits of mathematics stand five times ten in a row)
+    if let 0x1D7CE..=0x1D7FF = c as u32 {
+        return Some((c as u32 - 0x1D7CE) % 10);
+    }
     // (ten digits stand one after the other)
     let mut first = c as u32;
     while c as u32 - first < 9 && char::from_u32(first - 1).is_some_and(|b| category(b) == G::DecimalNumber) {
         first -= 1;
     }
     Some((c as u32 - first) % 10)
+}
+
+/// The digit a character is, by `Character.digit` for the radix 36.
+fn digit_or_letter(c: char) -> Option<u32> {
+    match c {
+        // (letters of full width count too)
+        '\u{FF21}'..='\u{FF3A}' => Some(c as u32 - 0xFF21 + 10),
+        '\u{FF41}'..='\u{FF5A}' => Some(c as u32 - 0xFF41 + 10),
+        c => c.to_digit(36).or_else(|| digit_of(c as u32)),
+    }
 }
 
 pub fn units(s: &str) -> Vec<u16> {
@@ -54,6 +69,8 @@ pub fn len(s: &str) -> usize {
 /// of it (`length()`, `charAt(i)`) must not go over the whole each time.
 pub struct Long {
     of: std::rc::Weak<str>,
+    /// how many bytes the text has
+    len: usize,
     /// `None`: all of it is ASCII
     units: Option<Vec<u16>>,
 }
@@ -65,6 +82,11 @@ const LONG: usize = 256;
 const LONGS: usize = 4;
 
 impl Long {
+    /// What it takes: the room of the text is not let go as long as it is known of.
+    fn takes(&self) -> usize {
+        self.len + self.units.as_ref().map_or(0, |u| 2 * u.len())
+    }
+
     fn of<'r>(run: &'r mut Run, s: &Rc<str>) -> EsResult<&'r Long> {
         // (one that is only known of keeps its place: no other text is there)
         let there = run.long.iter().position(|l| std::ptr::eq(l.of.as_ptr(), Rc::as_ptr(s)));
@@ -77,15 +99,19 @@ impl Long {
                     false => {
                         made(2 * s.len());
                         check_made()?;
-                        Some(units(s))
+                        let u = units(s);
+                        dropped_bytes(2 * (s.len() - u.len()));
+                        Some(u)
                     }
                 };
                 if run.long.len() == LONGS {
                     let old = run.long.remove(0);
-                    dropped_bytes(old.units.map_or(0, |u| 2 * u.len()));
+                    dropped_bytes(old.takes());
                 }
+                made(s.len());
                 run.long.push(Long {
                     of: Rc::downgrade(s),
+                    len: s.len(),
                     units,
                 });
                 run.long.len() - 1
@@ -519,31 +545,62 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The units as Java compares them where case does not matter: each made upper case, then lower.
+/// The units as Java compares them where case does not matter: each character made upper case, then lower.
 fn folded(s: &str) -> impl Iterator<Item = u16> + '_ {
-    s.encode_utf16().map(|u| lower(upper(u)))
+    s.chars().flat_map(|c| {
+        let c = match c.is_ascii() {
+            true => c.to_ascii_lowercase(),
+            false => small(capital(c)),
+        };
+        let mut two = [0; 2];
+        let n = c.encode_utf16(&mut two).len();
+        two.into_iter().take(n)
+    })
 }
 
 pub fn upper(u: u16) -> u16 {
-    simple(u, |c| {
-        let mut l = c.to_uppercase();
-        (l.next(), l.next())
-    })
+    unit(u, capital)
 }
 
 pub fn lower(u: u16) -> u16 {
-    simple(u, |c| {
-        let mut l = c.to_lowercase();
-        (l.next(), l.next())
-    })
+    unit(u, small)
 }
 
-fn simple(u: u16, f: impl Fn(char) -> (Option<char>, Option<char>)) -> u16 {
-    let Some(c) = char::from_u32(u as u32) else { return u };
-    match f(c) {
-        (Some(c), None) if (c as u32) < 0x10000 => c as u16,
-        _ => u,
+fn unit(u: u16, f: fn(char) -> char) -> u16 {
+    let c = char::from_u32(u as u32).map(f);
+    c.and_then(|c| u16::try_from(c as u32).ok()).unwrap_or(u)
+}
+
+/// The one capital letter of a small one: where a text gets two letters, a character has one of its own or stays.
+fn capital(c: char) -> char {
+    let n = c as u32;
+    let other = match n {
+        0x1F80..=0x1F87 | 0x1F90..=0x1F97 | 0x1FA0..=0x1FA7 => n + 8,
+        0x1FB3 | 0x1FC3 | 0x1FF3 => n + 9,
+        _ => return only(c.to_uppercase()).unwrap_or(c),
+    };
+    char::from_u32(other).unwrap_or(c)
+}
+
+fn small(c: char) -> char {
+    match c {
+        'İ' => 'i',
+        c => only(c.to_lowercase()).unwrap_or(c),
     }
+}
+
+/// The letter that begins a word: that of two letters in one is not their capital.
+fn title(u: u16) -> u16 {
+    match u {
+        0x1C4..=0x1CC => 0x1C5 + (u - 0x1C4) / 3 * 3,
+        0x1F1..=0x1F3 => 0x1F2,
+        0x10D0..=0x10FA | 0x10FD..=0x10FF => u,
+        u => upper(u),
+    }
+}
+
+fn only(mut l: impl Iterator<Item = char>) -> Option<char> {
+    l.next().filter(|_| l.next().is_none())
 }
 
 /// `replaceAll(pattern, function)`: the function makes the text that comes for each match.
@@ -802,7 +859,7 @@ fn unread(s: &str, radix: u32) -> EsError {
 /// `Integer.parseInt` and the like: a whole number from `lo` to `hi`.
 pub fn whole(s: &V, radix: i64, lo: i64, hi: i64) -> EsResult<i64> {
     let s = match s {
-        V::Null => return Err(thrown("number_format_exception", "Cannot parse null string: null")),
+        V::Null => return Err(thrown("number_format_exception", "Cannot parse null string")),
         s => s.text()?,
     };
     if !(2..=36).contains(&radix) {
@@ -827,7 +884,9 @@ pub fn whole(s: &V, radix: i64, lo: i64, hi: i64) -> EsResult<i64> {
         return Err(unread(&s, radix));
     }
     for c in digits.chars() {
-        let d = c.to_digit(radix).or_else(|| digit_of(c as u32).filter(|d| *d < radix));
+        // (it goes by units: a character of two is none)
+        let d = Some(c).filter(|c| c.len_utf16() == 1).and_then(digit_or_letter);
+        let d = d.filter(|d| *d < radix);
         n = n * radix as i128 + d.ok_or_else(|| unread(&s, radix))? as i128;
         if n > 1 << 64 {
             return Err(unread(&s, radix));
@@ -849,7 +908,21 @@ pub fn whole(s: &V, radix: i64, lo: i64, hi: i64) -> EsResult<i64> {
 
 /// `Integer.decode`: with `0x`, `#` or `0` before it.
 pub fn decoded(v: &V, lo: i64, hi: i64) -> EsResult<i64> {
+    if matches!(v, V::Null) {
+        return Err(null("Cannot invoke \"String.isEmpty()\" because \"nm\" is null"));
+    }
     let s = v.text()?;
+    if matches!(hi, 127 | 32767) {
+        // (read as an `int` first)
+        let n = decoded(v, i32::MIN as i64, i32::MAX as i64)?;
+        return match (lo..=hi).contains(&n) {
+            true => Ok(n),
+            false => Err(thrown(
+                "number_format_exception",
+                format!("Value {n} out of range from input {s}"),
+            )),
+        };
+    }
     if s.is_empty() {
         return Err(thrown("number_format_exception", "Zero length string"));
     }
@@ -874,7 +947,7 @@ pub fn decoded(v: &V, lo: i64, hi: i64) -> EsResult<i64> {
 /// `Double.parseDouble`
 pub fn double(v: &V) -> EsResult<f64> {
     let s = match v {
-        V::Null => return Err(null(NO_REASON)),
+        V::Null => return Err(null("Cannot invoke \"String.length()\" because \"in\" is null")),
         v => v.text()?,
     };
     let t = s.trim_matches(|c| c <= ' ');
@@ -892,7 +965,14 @@ pub fn double(v: &V) -> EsResult<f64> {
         "Infinity" => return Ok(sign(f64::INFINITY)),
         _ => {}
     }
-    let bad = || unread(&s, 10);
+    // (said as soon as the second one is there, whatever comes after it)
+    let mut points = body.splitn(3, '.');
+    let whole = |p: Option<&str>| p.is_some_and(|p| p.bytes().all(|b| b.is_ascii_digit()));
+    let two = whole(points.next()) && whole(points.next()) && points.next().is_some();
+    let bad = || match two {
+        true => thrown("number_format_exception", "multiple points"),
+        false => unread(&s, 10),
+    };
     if body.starts_with("0x") || body.starts_with("0X") {
         return hex_double(&body[2..]).map(sign).ok_or_else(bad);
     }
@@ -911,11 +991,45 @@ fn hex_double(s: &str) -> Option<f64> {
     if whole.is_empty() && part.is_empty() {
         return None;
     }
-    let mut x = 0.0f64;
-    for c in whole.chars().chain(part.chars()) {
-        x = x * 16.0 + c.to_digit(16)? as f64;
+    let size = exp.strip_prefix(['+', '-']).unwrap_or(exp);
+    if size.is_empty() || !size.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
     }
-    Some(x * 2f64.powi(exp.parse::<i32>().ok()?.saturating_sub(4 * part.len() as i32)))
+    // (beyond this all is nothing or without end, whatever the digits)
+    let size = size.parse().unwrap_or(i64::MAX).min(1 << 40);
+    let mut e = if exp.starts_with('-') { -size } else { size } - 4 * part.len() as i64;
+    // the first digits, and in the last bit whether anything is after them
+    let (mut m, mut more) = (0u64, false);
+    for c in whole.chars().chain(part.chars()) {
+        let d = c.to_digit(16)? as u64;
+        if m >> 60 == 0 {
+            m = m << 4 | d;
+        } else {
+            more |= d > 0;
+            e += 4;
+        }
+    }
+    if m == 0 {
+        return Some(0.0);
+    }
+    m |= more as u64;
+    let bits = 64 - m.leading_zeros() as i64;
+    let top = e + bits - 1;
+    // (so many bits a number of that size has)
+    let kept = (top + 1075).min(53);
+    if top > 1023 || kept < 0 {
+        return Some(if top > 0 { f64::INFINITY } else { 0.0 });
+    }
+    let off = bits - kept;
+    if off > 0 {
+        let (rest, half) = (m as u128 & ((1u128 << off) - 1), 1u128 << (off - 1));
+        m = (m as u128 >> off) as u64;
+        m += (rest > half || rest == half && m & 1 == 1) as u64;
+        e += off;
+    }
+    // (in two steps: the power itself may be too small for a number)
+    let two = |n: i64| f64::from_bits(((1023 + n) as u64) << 52);
+    Some(m as f64 * two(e / 2) * two(e - e / 2))
 }
 
 /// `Integer.toString(n, radix)`
@@ -1012,12 +1126,7 @@ pub fn letter(name: &str, a: &[V]) -> EsResult<Option<V>> {
     let is_letter = matches!(kind(), 1..=5);
     let ignorable = matches!(n, 0..=8 | 0xE..=0x1B | 0x7F..=0x9F) || of == G::Format;
     let digit = |c: i64, radix: i64| -> i64 {
-        let d = char::from_u32(c as u32).and_then(|c| match c {
-            // (letters of full width count too)
-            '\u{FF21}'..='\u{FF3A}' => Some(c as u32 - 0xFF21 + 10),
-            '\u{FF41}'..='\u{FF5A}' => Some(c as u32 - 0xFF41 + 10),
-            c => c.to_digit(36).or_else(|| digit_of(c as u32)),
-        });
+        let d = char::from_u32(c as u32).and_then(digit_or_letter);
         d.map(i64::from)
             .filter(|d| *d < radix && (2..=36).contains(&radix))
             .unwrap_or(-1)
@@ -1057,7 +1166,14 @@ pub fn letter(name: &str, a: &[V]) -> EsResult<Option<V>> {
             )
         }
         "getType" => V::I32(kind()),
-        "getNumericValue" => V::I32(digit(n, 36) as i32),
+        "getNumericValue" => {
+            let row = NUMERALS.partition_point(|r| r.0 as i64 <= n);
+            let row = row.checked_sub(1).map(|i| NUMERALS[i]);
+            V::I32(match row.filter(|r| n < (r.0 + r.1) as i64) {
+                Some((from, _, v, step)) => v + (n - from as i64) as i32 * step,
+                None => digit(n, 36) as i32,
+            })
+        }
         "digit" => V::I32(digit(n, int(a, 1)) as i32),
         "forDigit" => V::Char(match (n, int(a, 1)) {
             (d, r) if (2..=36).contains(&r) && (0..r).contains(&d) => {
@@ -1069,11 +1185,12 @@ pub fn letter(name: &str, a: &[V]) -> EsResult<Option<V>> {
         "compare" => V::I32((n - int(a, 1)) as i32),
         "hashCode" => V::I32(n as i32),
         "toLowerCase" => V::Char(lower(n as u16)),
-        "toUpperCase" | "toTitleCase" => V::Char(upper(n as u16)),
+        "toUpperCase" => V::Char(upper(n as u16)),
+        "toTitleCase" => V::Char(title(n as u16)),
         "toString" => V::str(a[0].text()?),
         "valueOf" => a[0].clone(),
         "reverseBytes" => V::Char((n as u16).swap_bytes()),
-        "highSurrogate" => V::Char(((n - 0x10000) >> 10) as u16 + 0xD800),
+        "highSurrogate" => V::Char((((n - 0x10000) >> 10) as u16).wrapping_add(0xD800)),
         "lowSurrogate" => V::Char((n & 0x3ff) as u16 + 0xDC00),
         "toCodePoint" => V::I32((((n - 0xD800) << 10) + (int(a, 1) - 0xDC00) + 0x10000) as i32),
         "toChars" if a.len() == 1 => match c {

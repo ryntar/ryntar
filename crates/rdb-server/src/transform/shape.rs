@@ -1365,8 +1365,16 @@ fn make_aliases(srv: &Server, doc: &J, dest: &str) -> EsResult<()> {
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// how often [`operations`] asked for them on this thread
+    pub(super) static ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The operations each shard of the source has had, by index and shard; `None`: they are not to be had now.
 pub(super) fn operations(srv: &Server, doc: &J) -> Option<BTreeMap<String, u64>> {
+    #[cfg(test)]
+    ASKED.with(|n| n.set(n.get() + 1));
     let mut out = BTreeMap::new();
     let all = vec![("level".to_string(), "shards".to_string())];
     let path = format!("/{}/_stats/docs", source_path(doc));

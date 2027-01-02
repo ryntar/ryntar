@@ -36,11 +36,14 @@ fn good(s: &Server, line: &str, body: &str) -> J {
     r
 }
 
-/// The values of a query, or why it failed.
+/// The values of a query, or why it failed, which is a fault of the query.
 fn ask(s: &Server, body: J) -> Result<J, String> {
     match send(s, "POST /_query", &body.to_string()) {
         (200, mut r, _) => Ok(r["values"].take()),
-        (_, r, _) => Err(r["error"]["reason"].as_str().unwrap_or("").to_string()),
+        (status, r, _) => {
+            assert_eq!(status, 400, "{body}: {r}");
+            Err(r["error"]["reason"].as_str().unwrap_or("").to_string())
+        }
     }
 }
 
@@ -48,12 +51,13 @@ fn esql(s: &Server, query: &str) -> Result<J, String> {
     ask(s, json!({"query": query}))
 }
 
+/// Whether two values are the same: numbers with a fraction but for what the last digits of a double may differ in.
 fn alike(a: &J, b: &J) -> bool {
     match (a, b) {
         (J::Array(a), J::Array(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| alike(a, b)),
-        (J::Number(x), J::Number(y)) => {
+        (J::Number(x), J::Number(y)) if x.is_f64() && y.is_f64() => {
             let (x, y) = (x.as_f64().unwrap(), y.as_f64().unwrap());
-            a == b || (x - y).abs() <= 1e-12 * x.abs().max(y.abs())
+            x.is_sign_negative() == y.is_sign_negative() && (x - y).abs() <= 1e-12 * x.abs().max(y.abs())
         }
         (a, b) => a == b,
     }
@@ -64,8 +68,20 @@ fn alike(a: &J, b: &J) -> bool {
 #[test]
 fn answers_as_elasticsearch_does() {
     let s = crate::oracle::server();
-    let mut lines = include_str!("testdata/es_recorded_esql.jsonl").lines();
-    good(&s, "PUT /grid", lines.next().unwrap());
+    let all = include_str!("testdata/es_recorded_esql.jsonl");
+    let mut lines = all.lines();
+    let mapping = lines.next().unwrap();
+    good(&s, "PUT /grid", mapping);
+    // (no field is there for nothing)
+    let mapping: J = crate::jsonin::from_str(mapping).unwrap();
+    for f in mapping["mappings"]["properties"].as_object().unwrap().keys() {
+        let word = |w: &str| w == f;
+        let asked = (all.lines().skip(2))
+            .filter(|l| l.starts_with("[\"FROM grid"))
+            .filter(|l| l.split(|c: char| !c.is_alphanumeric() && c != '@').any(word))
+            .count();
+        assert!(asked > 5 || f == "@timestamp", "{f} is in {asked} queries");
+    }
     good(&s, "PUT /grid/_doc/1?refresh=true", lines.next().unwrap());
     let mut wrong = Vec::new();
     let mut count = 0;
@@ -173,9 +189,22 @@ fn a_view_stands_where_an_index_does() {
 #[test]
 fn views_stand_beside_indices() {
     let s = crate::oracle::server();
-    // the rows by the names of their columns, in no order; the columns
-    let rows = |cols: &J, rows: &J| -> (Vec<String>, Vec<String>) {
+    // the rows by the names of their columns, in no order; the columns, in their order if the query gives one; the values
+    // of the keys of the last `SORT`, row by row
+    let rows = |q: &str, cols: &J, rows: &J| -> (Vec<String>, Vec<String>, Vec<String>) {
         let cols: Vec<&J> = cols.as_array().unwrap().iter().collect();
+        let keys: Vec<&str> = match q.rsplit_once("| SORT ") {
+            Some((_, keys)) => (keys.split('|').next().unwrap().split(','))
+                .map(|k| k.split_whitespace().next().unwrap())
+                .collect(),
+            None => Vec::new(),
+        };
+        let keys: Vec<usize> = (keys.iter())
+            .filter_map(|k| cols.iter().position(|c| c[0] == **k))
+            .collect();
+        let sorted = (rows.as_array().unwrap().iter())
+            .map(|r| keys.iter().map(|k| r[*k].to_string()).collect::<Vec<_>>().join(" "))
+            .collect();
         let mut all: Vec<String> = rows
             .as_array()
             .unwrap()
@@ -192,10 +221,12 @@ fn views_stand_beside_indices() {
             .collect();
         all.sort();
         let mut cols: Vec<String> = cols.iter().map(|c| c.to_string()).collect();
-        cols.sort();
-        (cols, all)
+        if !q.contains("| KEEP ") || q.contains('*') {
+            cols.sort();
+        }
+        (cols, all, sorted)
     };
-    let mut wrong = Vec::new();
+    let (mut wrong, mut ordered) = (Vec::new(), 0);
     for line in include_str!("testdata/es_recorded_esql_views.jsonl").lines() {
         let l: J = crate::jsonin::from_str(line).unwrap();
         let q = l[0].as_str().unwrap();
@@ -233,12 +264,14 @@ fn views_stand_beside_indices() {
                 Some(t) => json!([c["name"], c["type"], t]),
                 None => json!([c["name"], c["type"]]),
             });
-        let (want, got) = (rows(&l[1], &l[2]), rows(&cols.collect(), &r["values"]));
+        let (want, got) = (rows(q, &l[1], &l[2]), rows(q, &cols.collect(), &r["values"]));
+        ordered += usize::from(want.2.iter().any(|k| !k.is_empty()));
         if want != got {
             wrong.push(format!("{q}\n  want {want:?}\n  got  {got:?}"));
         }
     }
     assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+    assert!(ordered > 15, "{ordered}");
     // (as many rows as the query wants, and no more are read)
     assert_eq!(esql(&s, "FROM u1, va | LIMIT 3 | STATS c = COUNT(*)"), Ok(json!([[3]])));
     // (null is of every type)
@@ -316,12 +349,13 @@ fn full_text_as_recorded() {
             let of = l[3].as_str().unwrap_or("");
             let same = plain(of) == why || of.contains("no viable alternative") && why.starts_with("line ");
             // (what Elasticsearch fails at itself is refused)
+            let same = same && l[2] == r["error"]["type"];
             if want >= 500 && status == 400 || want == u64::from(status) && same {
                 continue;
             }
             wrong.push(format!(
-                "{q}\n  want {want} {}\n  got  {status} {why} {}",
-                l[3], r["values"]
+                "{q}\n  want {want} {} {}\n  got  {status} {} {why} {}",
+                l[2], l[3], r["error"]["type"], r["values"]
             ));
             continue;
         }
@@ -678,10 +712,22 @@ fn a_zone_is_that_of_texts_and_of_answers() {
             "SET time_zone=\"UTC\"",
             "line 1:21: mismatched input 'ROW' expecting ';'",
         ),
-        ("SET time_zone;", "line 1:14: mismatched input '<EOF>' expecting '='"),
+        ("SET time_zone;", "line 1:14: mismatched input ';' expecting '='"),
     ] {
-        let e = esql(&s, &format!("{set} ROW a=1")).unwrap_err();
-        assert!(e == why || set.ends_with("zone;"), "{set}: {e}");
+        assert_eq!(esql(&s, &format!("{set} ROW a=1")).unwrap_err(), why, "{set}");
+    }
+    // (the places are those in all of the text)
+    for (q, why) in [
+        (
+            "SET time_zone=\"UTC\"; ROW a = #",
+            "line 1:30: token recognition error at: '#'",
+        ),
+        (
+            "\n\nSET time_zone=\"UTC\"; ROW a = # ",
+            "line 3:30: token recognition error at: '#'",
+        ),
+    ] {
+        assert_eq!(esql(&s, q).unwrap_err(), why, "{q}");
     }
     let q = r#"SET /* ; */ time_zone = "UTC" ; ROW a = "x;y""#;
     assert_eq!(esql(&s, q), Ok(json!([["x;y"]])));
@@ -914,6 +960,10 @@ fn columns_and_source_tell_the_same() {
                     let parts = ["columns", "values", "documents_found", "values_loaded", "error"];
                     (status, parts.map(|p| r[p].take()), w)
                 });
+                // (an object is no column, and one field is in the other index alone)
+                let none = q.starts_with("KEEP o ") || q.starts_with("KEEP z ") && !from.contains(",p2");
+                let want = if none { 400 } else { 200 };
+                assert_eq!(told[0].0, want, "{body}: {}", told[0].1[4]);
                 let columns = told[1].clone();
                 let rows = |t: &J| t.as_array().cloned().unwrap_or_default();
                 let other = rows(&told[0].1[1])
@@ -946,7 +996,8 @@ fn a_flattened_is_an_object_of_keywords() {
         let (status, r, _) = send(&s, "POST /_query", &json!({"query": want[0]}).to_string());
         let had = match status {
             200 => json!([want[0], r["columns"], r["values"]]),
-            _ => json!([want[0], r["error"]["reason"]]),
+            400 => json!([want[0], r["error"]["reason"]]),
+            _ => json!([want[0], status, r]),
         };
         if had != want {
             wrong.push(format!("{line}\n   {had}"));
@@ -1042,7 +1093,8 @@ fn compared_index() -> (Server, std::str::Lines<'static>) {
 /// condition with what Elasticsearch 9.5.7 finds, and what it finds row by row if that is something else; 400 for what
 /// it refuses). It answers some of them wrongly, which are not in there: a date compared with constants of both units
 /// (500, or some of the rows), contradictions under `NOT` (also the rows without a value), and a null that a function
-/// gave among constants under `NOT`.
+/// gave among constants under `NOT`. Where it refuses the condition of its index only (a constant that the field cannot
+/// have), the rows are those it finds row by row.
 #[test]
 fn conditions_as_recorded() {
     let (s, lines) = compared_index();
@@ -1053,9 +1105,11 @@ fn conditions_as_recorded() {
         let (there, here) = found(&s, condition);
         let by_row = l.get(2).unwrap_or(&l[1]);
         for (want, got) in [(&l[1], there), (by_row, here)] {
+            // (`ask` takes no other status than 400)
             let same = match &got {
-                Ok(ids) => ids == want || want.is_u64() && by_row == ids,
-                Err(_) => want.is_u64(),
+                Ok(ids) if want.is_u64() => by_row == ids,
+                Ok(ids) => ids == want,
+                Err(_) => by_row.as_u64() == Some(400),
             };
             if !same {
                 wrong.push(format!("{condition}: {got:?}, not {want}"));
@@ -1243,4 +1297,256 @@ fn many_conditions_become_one() {
     let r = esql(&s, &format!("FROM cmp | WHERE {} | SORT id | KEEP n", all.join(" OR ")));
     assert_eq!(r.unwrap(), json!([[0], [2], [128]]));
     assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+}
+
+/// What a body may say beside the query is of its type, or refused.
+#[test]
+fn options_are_of_their_types() {
+    let s = crate::oracle::server();
+    let q = "ROW a=1, b=2";
+    assert_eq!(ask(&s, json!({"query": q, "columnar": "true"})), Ok(json!([[1], [2]])));
+    assert_eq!(ask(&s, json!({"query": q, "columnar": "false"})), Ok(json!([[1, 2]])));
+    for (body, why) in [
+        (
+            json!({"query": q, "columnar": 5}),
+            "columnar doesn't support values of type: VALUE_NUMBER",
+        ),
+        (
+            json!({"query": q, "columnar": null}),
+            "columnar doesn't support values of type: VALUE_NULL",
+        ),
+        (
+            json!({"query": q, "profile": {}}),
+            "profile doesn't support values of type: START_OBJECT",
+        ),
+        (
+            json!({"query": q, "settings": 1}),
+            "settings doesn't support values of type: VALUE_NUMBER",
+        ),
+        (
+            json!({"query": q, "include_ccs_metadata": 1}),
+            "include_ccs_metadata doesn't support values of type: VALUE_NUMBER",
+        ),
+        (
+            json!({"query": q, "filter": "a"}),
+            "filter doesn't support values of type: VALUE_STRING",
+        ),
+        (
+            json!({"query": q, "columnar": "yes"}),
+            "failed to parse field [columnar]",
+        ),
+        (json!({"query": q, "time_zone": 5}), "failed to parse field [time_zone]"),
+    ] {
+        let e = ask(&s, body.clone()).unwrap_err();
+        assert!(e.ends_with(&format!("[esql/query] {why}")), "{body}: {e}");
+    }
+    let (status, r, _) = send(&s, "POST /_query", "[]");
+    assert_eq!(status, 400, "{r}");
+}
+
+/// A column that has no values says why when it is renamed, and only it does: another one may take its name.
+#[test]
+fn a_new_name_keeps_why_there_are_no_values() {
+    let s = crate::oracle::server();
+    let m = r#"{"mappings":{"properties":{"bin":{"type":"binary"},"n":{"type":"long"},
+        "v":{"type":"dense_vector","dims":2}}}}"#;
+    good(&s, "PUT /i", m);
+    good(&s, "PUT /i/_doc/1?refresh=true", r#"{"n":5}"#);
+    let e = esql(&s, "FROM i | RENAME bin AS x | EVAL y = x").unwrap_err();
+    assert!(e.contains("unsupported type [binary]"), "{e}");
+    for q in [
+        "FROM i | DROP n | RENAME v AS n | KEEP n",
+        "FROM i | RENAME v AS n | KEEP n",
+    ] {
+        assert_eq!(esql(&s, q), Ok(json!([[null]])), "{q}");
+    }
+}
+
+/// `_index_mode` is that of the index.
+#[test]
+fn the_mode_of_an_index() {
+    let s = crate::oracle::server();
+    let m = r#"{"settings":{"index.mode":"time_series","index.routing_path":["h"]},"mappings":{"properties":{
+        "@timestamp":{"type":"date"},"h":{"type":"keyword","time_series_dimension":true}}}}"#;
+    good(&s, "PUT /ts", m);
+    let now = crate::util::now_ms() as u64;
+    let doc = json!({"@timestamp": now, "h": "a"}).to_string();
+    good(&s, "POST /ts/_doc?refresh=true", &doc);
+    good(&s, "PUT /pl/_doc/1?refresh=true", &doc);
+    let q = "FROM ts, pl METADATA _index_mode | SORT _index_mode | KEEP _index_mode";
+    assert_eq!(esql(&s, q), Ok(json!([["standard"], ["time_series"]])));
+    let q = "FROM ts METADATA _index_mode | EVAL x = @timestamp::string, y = _index_mode | KEEP y";
+    assert_eq!(esql(&s, q), Ok(json!([["time_series"]])));
+}
+
+/// A condition that would be more clauses of a search than it may have is worked out row by row.
+#[test]
+fn conditions_past_the_limit_of_clauses() {
+    let (s, _) = compared_index();
+    let likes: Vec<String> = (0..4_097).map(|i| format!("\"a{i}*\"")).collect();
+    let all = format!("k LIKE ({}, \"b*\")", likes.join(", "));
+    assert_eq!(esql(&s, &format!("FROM cmp | WHERE {all} | KEEP id")), Ok(json!([[4]])));
+    // (two that fit, each alone)
+    let half = |from: usize| format!("k LIKE ({}, \"b*\")", likes[from..from + 2_040].join(", "));
+    let both = format!("FROM cmp | WHERE {} AND {} | KEEP id", half(0), half(2_050));
+    assert_eq!(esql(&s, &both), Ok(json!([[4]])));
+    let both = format!("FROM cmp | WHERE {} | WHERE {} | KEEP id", half(0), half(2_050));
+    assert_eq!(esql(&s, &both), Ok(json!([[4]])));
+}
+
+/// What the index cannot answer of a `geo_point` is asked of the rows.
+#[test]
+fn a_point_that_is_not_searched() {
+    let s = crate::oracle::server();
+    let m = r#"{"mappings":{"properties":{"p":{"type":"geo_point","index":false,"doc_values":false}}}}"#;
+    good(&s, "PUT /g", m);
+    good(&s, "PUT /g/_doc/1?refresh=true", r#"{"p":"POINT(0.001 0)"}"#);
+    for c in [
+        "ST_DISTANCE(p, TO_GEOPOINT(\"POINT(0 0)\")) < 1000",
+        "ST_INTERSECTS(p, TO_GEOSHAPE(\"BBOX(-1, 1, 1, -1)\"))",
+    ] {
+        let q = format!("FROM g | WHERE {c} | STATS c = COUNT(*)");
+        assert_eq!(esql(&s, &q), Ok(json!([[1]])), "{c}");
+    }
+}
+
+/// A shape of a document may leave its rings open where the field closes them; one of a query always may.
+#[test]
+fn open_rings_are_closed() {
+    let s = crate::oracle::server();
+    good(
+        &s,
+        "PUT /o",
+        r#"{"mappings":{"properties":{"c":{"type":"geo_shape","coerce":true},"s":{"type":"geo_shape"}}}}"#,
+    );
+    let open = "POLYGON ((0 0, 1 0, 1 1, 0 1))";
+    good(&s, "PUT /o/_doc/1?refresh=true", &json!({"c": open}).to_string());
+    assert_eq!(send(&s, "PUT /o/_doc/2", &json!({"s": open}).to_string()).0, 400);
+    let point = "POLYGON ((-1 -1, 2 -1, 2 2, -1 2))";
+    let q = json!({"query": {"geo_shape": {"c": {"shape": point, "relation": "within"}}}});
+    assert_eq!(good(&s, "POST /o/_search", &q.to_string())["hits"]["total"]["value"], 1);
+}
+
+/// A view in a view is planned once, however deep they are; what its text has of old words is told.
+#[test]
+fn views_in_views() {
+    let s = crate::oracle::server();
+    good(&s, "PUT /vi/_doc/1?refresh=true", r#"{"t":"a b"}"#);
+    let view = |name: &str, q: &str| {
+        good(
+            &s,
+            &format!("PUT /_query/view/{name}"),
+            &json!({ "query": q }).to_string(),
+        )
+    };
+    view("w0", "FROM vi | WHERE t:\"a\"");
+    for i in 1..10 {
+        view(&format!("w{i}"), &format!("FROM w{}, vi | WHERE t:\"a\"", i - 1));
+    }
+    let plans = |deep: usize| {
+        let before = crate::esql::PLANNED.get();
+        let r = esql(&s, &format!("FROM w{deep}, vi | WHERE t:\"b\" | STATS COUNT(*)"));
+        assert_eq!(r, Ok(json!([[deep + 2]])));
+        crate::esql::PLANNED.get() - before
+    };
+    // (it was twice as many with each of them)
+    let (few, many) = (plans(4), plans(8));
+    assert!(many < 3 * few, "{few} {many}");
+    view("old", "FROM vi | INLINESTATS c = COUNT(*) | KEEP c");
+    let (status, r, w) = send(&s, "POST /_query", r#"{"query":"FROM old | LIMIT 1"}"#);
+    assert_eq!((status, &r["values"]), (200, &json!([[1]])), "{r}");
+    let told = "Line 1:11: INLINESTATS is deprecated, use INLINE STATS instead";
+    assert_eq!(w, [told], "{w:?}");
+}
+
+/// No more views than there may be, however many come at once.
+#[test]
+fn views_have_a_limit() {
+    let s = crate::oracle::server();
+    let put = |n: usize| send(&s, &format!("PUT /_query/view/m{n}"), r#"{"query":"ROW a = 1"}"#).0;
+    for n in 0..499 {
+        assert_eq!(put(n), 200);
+    }
+    let made = std::sync::atomic::AtomicUsize::new(0);
+    rdb_common::thread::scope(|t| {
+        for n in 0..8 {
+            let (put, made) = (&put, &made);
+            t.spawn(move || {
+                if put(1_000 + n) == 200 {
+                    made.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            });
+        }
+    });
+    assert_eq!(made.into_inner(), 1);
+    assert_eq!((put(0), put(2_000)), (200, 400));
+}
+
+/// A limit on operators one after another is one on the height of the tree they make.
+#[test]
+fn many_operators_side_by_side() {
+    let s = crate::oracle::server();
+    let ips: Vec<String> = (0..1_100)
+        .map(|i| format!("\"10.0.{}.{}\"::ip", i / 250, i % 250))
+        .collect();
+    let q = format!(
+        "ROW i = \"10.0.4.9\"::ip | WHERE i IN ({}) | STATS COUNT(*)",
+        ips.join(", ")
+    );
+    assert_eq!(esql(&s, &q), Ok(json!([[1]])));
+    let sums = vec!["(1 + 1)"; 600].join(", ");
+    assert_eq!(esql(&s, &format!("ROW a = COALESCE({sums})")), Ok(json!([[2]])));
+    let deep = vec!["1"; 1_200].join(" + ");
+    assert!(esql(&s, &format!("ROW a = {deep}")).is_err());
+    assert!(esql(&s, "ROW x = [-1, 18446744073709551615]").is_err());
+}
+
+/// The nearest points, when there are more of one distance than are wanted.
+#[test]
+fn the_nearest_of_equal_points() {
+    let s = crate::oracle::server();
+    good(
+        &s,
+        "PUT /np",
+        r#"{"settings":{"number_of_shards":3},"mappings":{"properties":{"p":{"type":"geo_point"},"n":{"type":"long"}}}}"#,
+    );
+    let docs: String = (0..3_000)
+        .map(|n| {
+            let lon = if n % 1_000 == 7 { 1 } else { 2 };
+            format!("{{\"index\":{{}}}}\n{}\n", json!({"p": [lon, 0], "n": n}))
+        })
+        .collect();
+    good(&s, "POST /np/_bulk?refresh=true", &docs);
+    let by = "FROM np | EVAL d = ST_DISTANCE(p, TO_GEOPOINT(\"POINT(0 0)\"))";
+    let r = esql(&s, &format!("{by} | SORT d, n DESC | LIMIT 5 | KEEP n")).unwrap();
+    assert_eq!(r, json!([[2007], [1007], [7], [2999], [2998]]));
+    let r = esql(&s, &format!("{by} | SORT d | LIMIT 5 | KEEP n, p")).unwrap();
+    let near: Vec<i64> = r.as_array().unwrap().iter().map(|r| r[0].as_i64().unwrap()).collect();
+    assert_eq!(near.len(), 5);
+    assert_eq!(near.iter().filter(|n| **n % 1_000 == 7).count(), 3, "{near:?}");
+}
+
+/// Texts that grow with every match or value are given up before they are made.
+#[test]
+fn texts_that_grow_too_long() {
+    let s = crate::oracle::server();
+    let q = "ROW a = REPEAT(\"a\", 1000000) | EVAL b = REPLACE(a, \"a\", \"$0$0$0$0$0$0$0$0$0$0\") | KEEP b";
+    let (status, r, w) = send(&s, "POST /_query", &json!({ "query": q }).to_string());
+    assert_eq!((status, &r["values"]), (200, &json!([[null]])), "{r}");
+    assert!(w.iter().any(|w| w.contains("1048576")), "{w:?}");
+}
+
+/// Hundreds of conditions beside a list of many thousands of numbers do not each walk through it.
+#[test]
+fn a_long_list_among_many_conditions() {
+    let (s, _) = compared_index();
+    let list: Vec<String> = (0..60_000).map(|i| (i * 2).to_string()).collect();
+    let more: String = (0..900).map(|i| format!(" AND n != {}", 1_000_001 + i)).collect();
+    let q = format!(
+        "FROM cmp | WHERE t:\"a\" AND n IN ({}){more} | STATS COUNT(*)",
+        list.join(",")
+    );
+    let started = std::time::Instant::now();
+    esql(&s, &q).unwrap();
+    assert!(started.elapsed().as_secs() < 8, "{:?}", started.elapsed());
 }

@@ -77,7 +77,11 @@ class Server:
         self.o, self.mb = o, mb
         self.name = f"{o.prefix}-{o.port}"
         self.vol = f"{self.name}-data"
+        self.samples, self.phases, self.probe = [], [], None
         self.remove()
+
+    def start(self):
+        o, mb = self.o, self.mb
         data = ["-v", f"{self.vol}:/data"] if o.data == "volume" else []
         sh("docker", "run", "-d", "--name", self.name, "--init", "--cpus", str(o.cpus), "--memory", f"{mb}m",
            "--memory-swap", f"{mb}m", "-p", f"127.0.0.1:{o.port}:9200", *data,
@@ -92,8 +96,6 @@ class Server:
             if pid:
                 break
             time.sleep(0.05)
-        self.samples = []
-        self.phases = []
         self.probe = subprocess.Popen(
             ["docker", "run", "--rm", "--name", self.name + "-probe", "--pid", "host", "--cgroupns", "host",
              "--memory", "128m", "--memory-swap", "128m", "-v", "/sys/fs/cgroup:/cg:ro", o.image,
@@ -105,8 +107,8 @@ class Server:
                 self.rq("GET", "/_cluster/health")
                 break
             except Exception:
-                if time.time() > end:
-                    raise
+                if time.time() > end or self.state()[:1] == ["false"]:
+                    raise Dead("the server does not start")
                 time.sleep(0.1)
 
     def _read(self):
@@ -191,8 +193,12 @@ class Load:
     def _run(self):
         c = self.srv.conn()
         while not self.errors:
-            with self.lock:
-                job = next(self.stream, None)
+            try:
+                with self.lock:
+                    job = next(self.stream, None)
+            except Exception as e:
+                self.errors.append(f"the documents: {e!r}")
+                return
             if job is None:
                 return
             n, body = job
@@ -336,7 +342,7 @@ def scenario(o, srv, name, out):
     t = time.time()
     load = Load(srv, stream, clients)
     if name == "aggs":
-        while not load.acked and not load.errors:
+        while not load.acked and any(t.is_alive() for t in load.threads):
             time.sleep(0.05)
         assert srv.rq("POST", "/g/_refresh")[0] == 200, "the refresh is refused"
         bg = Searches(srv, HEAVY, 2)
@@ -346,6 +352,8 @@ def scenario(o, srv, name, out):
         out.update(acked=load.acked, bulk_429=load.refused, given_up=load.given_up, load_s=round(time.time() - t, 1))
         if bg:
             bg.stop = True
+    if not load.acked:
+        raise RuntimeError("no document was taken")
     if bg:
         bg.join()
         out.update(bg_searches=bg.done, search_429=bg.refused)
@@ -377,16 +385,17 @@ def run(o, mb, name):
     out = {"scenario": name, "memory": mb, "cpus": o.cpus}
     srv = Server(o, mb, name)
     try:
-        time.sleep(0.2)
-        out["idle_rss"] = srv.samples[-1]["rss"] if srv.samples else None
         try:
+            srv.start()
+            time.sleep(0.2)
+            out["idle_rss"] = srv.samples[-1]["rss"] if srv.samples else None
             scenario(o, srv, name, out)
             lost = out["acked"] - out["count"]
             out["outcome"] = "lost" if lost > 0 else (
                 "refused" if out["given_up"] or out["search_429"] or out.get("merge_refused") else "ok")
         except Exception as e:
             time.sleep(0.5)
-            run_, oom, code = srv.state()
+            run_, oom, code = (srv.state() + ["?"] * 3)[:3]
             killed = oom == "true" or (srv.samples and srv.samples[-1]["oom"] > 0)
             out["outcome"] = "killed" if killed else "failed"
             out["error"] = f"{str(e)[:300]}; running={run_} exit={code}"

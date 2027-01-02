@@ -3,6 +3,7 @@ license.workspace = true
 name = "rdb-format"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 rdb-common.workspace = true
@@ -16,7 +17,6 @@ rustc-hash = "2"
 
 [dev-dependencies]
 proptest.workspace = true
-crc32fast.workspace = true
 criterion.workspace = true
 
 [[bench]]

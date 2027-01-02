@@ -3,6 +3,21 @@ image:
   # empty: the version this chart was made for
   tag: ""
   pullPolicy: IfNotPresent
+# for a registry that asks who pulls: [{name: my-registry}]
+imagePullSecrets: []
+
+# More variables for all ryntar pods, in the form of Kubernetes: every option of the server is one (`ryntar-server --help`).
+# One that the chart sets too takes its place. Examples:
+#   - {name: RYNTAR_PATH_REPO, value: /backup}
+#   - {name: RYNTAR_INFERENCE_HOSTS, value: "ollama.models.svc:11434"}
+# The copies of a shard go to different zones, and a zone is a Kubernetes node here. Where the pods have the label of their
+# zone (Kubernetes 1.35 and later gives it to them) it may be a real one:
+#   - name: RYNTAR_ZONE
+#     valueFrom: {fieldRef: {fieldPath: "metadata.labels['topology.kubernetes.io/zone']"}}
+extraEnv: []
+# and volumes for them, in the form of Kubernetes too
+extraVolumes: []
+extraVolumeMounts: []
 
 clusterName: ryntar
 
@@ -29,7 +44,12 @@ master:
   resources:
     requests: {cpu: 100m, memory: 256Mi}
     limits: {cpu: "1", memory: 512Mi}
-  persistence: {size: 1Gi}
+  # storageClassName: empty is the default class of the cluster. It cannot be changed later
+  persistence: {size: 1Gi, storageClassName: ""}
+  # where the pods may run, in the form of Kubernetes (also for data and coordinator)
+  nodeSelector: {}
+  tolerations: []
+  priorityClassName: ""
 
 data:
   replicas: 3
@@ -38,7 +58,14 @@ data:
   resources:
     requests: {cpu: 500m, memory: 1Gi}
     limits: {cpu: "2", memory: 2Gi}
-  persistence: {size: 5Gi}
+  persistence: {size: 5Gi, storageClassName: ""}
+  nodeSelector: {}
+  tolerations: []
+  priorityClassName: ""
+  # Data pods with a lower number than this keep the version they run. For an update with the masters first: `helm upgrade`
+  # with `--set data.updatePartition=<data.replicas>`, wait until the masters are ready
+  # (`kubectl rollout status sts/<release>-master`), then `helm upgrade` with 0
+  updatePartition: 0
   # fraction of the container limit for the server (the rest is for stacks and the file cache)
   memoryFraction: "70%"
   terminationGracePeriodSeconds: 180
@@ -68,6 +95,9 @@ coordinator:
   resources:
     requests: {cpu: 250m, memory: 256Mi}
     limits: {cpu: "1", memory: 512Mi}
+  nodeSelector: {}
+  tolerations: []
+  priorityClassName: ""
 
 service:
   # ClusterIP by default: the client API is reachable only from inside the cluster. NodePort / LoadBalancer
@@ -93,7 +123,7 @@ auth:
 
 # TLS for clients and between the nodes (optional). A Secret with `tls.crt`, `tls.key` and `ca.crt` (the form
 # cert-manager writes). The certificate must name `*.<release>-master.<namespace>.svc`, `*.<release>-data.<namespace>.svc`
-# and the client service; a renewed certificate is taken without a restart. Not together with dedicated coordinators.
+# and the client service as `<release>.<namespace>.svc` (Prometheus checks that name too); a renewed certificate is taken without a restart. Not together with dedicated coordinators.
 # Turning it on or off in a running cluster needs a restart of all nodes together.
 tls:
   existingSecret: ""
@@ -142,7 +172,7 @@ logFormat: json
 gcsEmulator:
   enabled: false
   image: fsouza/fake-gcs-server:1.52
-  persistence: {size: 6Gi}
+  persistence: {size: 6Gi, storageClassName: ""}
 
 otel:
   # OTLP/HTTP (JSON) — e.g. jaeger: http://jaeger:4318
@@ -152,6 +182,7 @@ otel:
 metrics:
   # a PodMonitor for the Prometheus Operator (its CRDs must be installed)
   serviceMonitor: false
+  interval: 30s
   # A Secret in this namespace with the keys `username` and `password` of a user with the role `monitor`; required for
   # the PodMonitor when auth.existingSecret is set. Prometheus without the operator, which finds the pods by their
   # annotations, needs a scrape job with `basic_auth` instead (docs/security.md).

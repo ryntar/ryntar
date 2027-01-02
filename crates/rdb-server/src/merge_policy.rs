@@ -208,9 +208,11 @@ pub fn pick_forced(segs: &[SegSize], max: usize, max_rows: u64, clean: bool) -> 
         order.sort_by_key(|i| (segs[*i].live, *i));
         let mut total = 0u64;
         let mut picked: Vec<usize> = Vec::new();
+        // (no more than make one of those that are too many)
+        let most = (segs.len() - max.max(1) + 1).min(FORCED_SOURCES_MAX);
         for i in order {
             total += segs[i].live;
-            if total > max_rows || picked.len() == FORCED_SOURCES_MAX {
+            if total > max_rows || picked.len() == most {
                 break;
             }
             picked.push(i);
@@ -236,6 +238,14 @@ pub fn pick_expunged(segs: &[SegSize], max_rows: u64) -> Option<Vec<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_forced_merge_leaves_as_many_segments_as_asked_for() {
+        let segs: Vec<SegSize> = (0..40).map(|_| full(10)).collect();
+        let n = |segs: &[SegSize], max| pick_forced(segs, max, 1 << 30, false).map_or(0, |p| p.len());
+        assert_eq!((n(&segs, 30), n(&segs, 1)), (11, FORCED_SOURCES_MAX));
+        assert_eq!((n(&segs[..10], 5), n(&segs[..10], 10)), (6, 0));
+    }
 
     #[test]
     fn a_forced_merge_of_many_segments_goes_in_rounds() {
@@ -433,12 +443,31 @@ mod tests {
         // a shard within its budget: nothing
         assert!(pick_many(&segs[..5], 3, MAX_MERGED_ROWS, true).is_empty());
         // a next merge that would take the result of a picked one is not run beside it
-        let tier: Vec<SegSize> = (0..11)
-            .map(|_| full(100_000))
-            .chain((0..9).map(|_| full(1_000_000)))
-            .collect();
-        for p in pick_many(&tier, 3, MAX_MERGED_ROWS, true) {
-            assert!(p.iter().all(|i| *i < tier.len()));
+        // (ten of the small ones make the tenth of the next size, which are then too many themselves)
+        let mut left_out = 0;
+        for (small, large) in (10..60).flat_map(|s| (0..30).map(move |l| (s, l))) {
+            let small = (0..small).map(|_| full(100_000));
+            let tier: Vec<SegSize> = small.chain((0..large).map(|_| full(1_000_000))).collect();
+            let all = pick_many(&tier, 1000, MAX_MERGED_ROWS, true);
+            assert!(all.iter().flatten().all(|i| *i < tier.len()), "{all:?}");
+            let mut alone = tier.clone();
+            let mut one_by_one = 0;
+            while let Some(p) = pick(&alone) {
+                let live = p.iter().map(|i| alone[*i].live).sum();
+                let mut i = 0;
+                alone.retain(|_| {
+                    i += 1;
+                    !p.contains(&(i - 1))
+                });
+                alone.push(full(live));
+                one_by_one += 1;
+            }
+            assert!(
+                all.len() <= one_by_one && all.is_empty() == (one_by_one == 0),
+                "{all:?} of {one_by_one}"
+            );
+            left_out += one_by_one - all.len();
         }
+        assert!(left_out > 0);
     }
 }

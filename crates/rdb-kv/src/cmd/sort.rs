@@ -25,6 +25,17 @@ const MAX_PATTERN: usize = 64 << 10;
 /// The longest text of a number to sort by.
 const MAX_NUMBER: usize = 1024;
 
+/// What `strtod` reads, whole: spaces before it are passed, and no text at all is 0.
+fn number(v: &[u8]) -> Option<f64> {
+    if v.is_empty() {
+        return Some(0.0);
+    }
+    let v = Some(v).filter(|v| v.len() <= MAX_NUMBER)?;
+    // (a record of a version that passed the spaces after it instead)
+    let end = if crate::num::of_record() { v.trim_ascii_end() } else { v };
+    parse_f64(crate::num::after_spaces(end))
+}
+
 /// [`lookup`], where it is.
 fn lookup_ref<'x>(c: &'x mut Ctx, pat: &[u8], elem: &'x [u8]) -> Option<&'x [u8]> {
     if pat == b"#" {
@@ -146,11 +157,7 @@ fn run(c: &mut Ctx, a: &[Bytes], read_only: bool) -> Reply {
                 };
                 let score = match v {
                     None => 0.0,
-                    Some(v) => match Some(v)
-                        .filter(|v| v.len() <= MAX_NUMBER)
-                        .and_then(|v| std::str::from_utf8(v).ok())
-                        .and_then(|s| parse_f64(s.trim_end().as_bytes()))
-                    {
+                    Some(v) => match number(v) {
                         Some(x) if !x.is_nan() => x,
                         _ => return Reply::err("ERR One or more scores can't be converted into double"),
                     },
@@ -179,6 +186,10 @@ fn run(c: &mut Ctx, a: &[Bytes], read_only: bool) -> Reply {
         elems = elems[start..end].to_vec();
     }
     let out: Vec<Option<Bytes>> = if gets.is_empty() {
+        let bytes = elems.iter().map(Vec::len).sum();
+        if let Err(e) = super::Room::of_write(c).many(elems.len(), if store.is_none() { bytes } else { 0 }) {
+            return e;
+        }
         elems.into_iter().map(Some).collect()
     } else {
         let mut out = Vec::new();

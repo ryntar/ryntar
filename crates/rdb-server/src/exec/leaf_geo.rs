@@ -59,7 +59,7 @@ pub(crate) enum Pred {
 }
 
 impl Pred {
-    /// The legacy band of a circle of `meters`: points farther in latitude are rejected without trigonometry.
+    /// The band of a circle of `meters`: points farther in latitude are rejected without trigonometry.
     pub(crate) fn circle(lat: f64, lon: f64, meters: f64) -> Pred {
         // the widest longitude of a cap of angular radius r around latitude φ: asin(sin r / cos φ), widened
         let r = meters / geo::EARTH_MEAN_RADIUS_M;
@@ -72,7 +72,7 @@ impl Pred {
             lat,
             lon,
             meters,
-            band: meters / 111_194.9 + 1e-9,
+            band: geo::circle_band(meters),
             lon_band,
         }
     }
@@ -102,7 +102,7 @@ impl Pred {
                         let d = (x - lon).abs() % 360.0;
                         d.min(360.0 - d) <= *lon_band
                     })
-                    && geo::haversine_m(*lat, *lon, y, x) <= *meters
+                    && geo::in_circle(*lat, *lon, *meters, y, x)
             }
             Pred::Shape(o) => o.holds_moved(y, x),
             Pred::Rect(r) => geo::GridCell::holds(r, y, x),
@@ -442,6 +442,7 @@ impl GeoLeaf {
         if let Some(b) = self.any.get() {
             return Ok(b);
         }
+        crate::memgov::check_room(self.rows as usize / 8, "<bitmap>")?;
         let b = self.any_rows(vx)?;
         Ok(self.any.get_or_init(|| b))
     }
@@ -454,6 +455,7 @@ impl GeoLeaf {
             return Ok(Some(d));
         }
         let f = self.found(vx);
+        crate::memgov::check_room(self.rows as usize / 8, "<bitmap>")?;
         let mut d = vx.rows_bytes(&f.ranges, &f.hits, self.rows);
         if !f.maybe.is_empty() {
             let mut v = self.verifier_of(Mode::Any);
@@ -471,6 +473,8 @@ impl GeoLeaf {
         if let Some(b) = self.full.get() {
             return Ok(b);
         }
+        // (every clause of a query keeps its own)
+        crate::memgov::check_room(self.rows as usize / 8, "<bitmap>")?;
         let b = self.compute_full()?;
         Ok(self.full.get_or_init(|| b))
     }
@@ -492,6 +496,7 @@ impl GeoLeaf {
             let (s, e) = (rows.start.max(first), end.min(first + n));
             let wanted = only.is_none_or(|o| o.range(s..e).next().is_some());
             if wanted && la.block_meta(b as usize).null_count < n {
+                crate::util::paced((e - s) as usize);
                 la.decode_f64(b as usize, &mut lav, &mut va)?;
                 lo.decode_f64(b as usize, &mut lov, &mut vo)?;
                 let mut one = |r: u32| {
@@ -519,7 +524,9 @@ impl GeoLeaf {
             return Ok(t);
         };
         let (mut a, mut o) = (lat.cursor(), lon.cursor());
+        let mut pace = crate::util::Pace::default();
         for r in rows {
+            pace.step(1);
             if let (Some(y), Some(x)) = (a.f64(r)?, o.f64(r)?) {
                 if self.pred.test(y, x) != (mode == Mode::NotAny) {
                     t.point(y, x);
@@ -553,9 +560,9 @@ impl Clause for GeoLeaf {
         if self.mode == Mode::NotAny && self.found.get().is_none() {
             // the rows outside a region, usually most: the estimate from the index's upper levels serves (the
             // windows of a search reach their count soon, and an exact count would cost the whole index search)
-            let rows = vx.row_count().saturating_sub(self.rough_any(vx));
-            if rows >= self.rows as u64 / 4 {
-                return Est::bound(rows);
+            // (only a bound: which of the points at the edge are inside is not known, nor how many rows several are of)
+            if vx.row_count().saturating_sub(self.rough_any(vx)) >= self.rows as u64 / 4 {
+                return Est::bound(vx.row_count());
             }
         }
         let f = self.found(vx);
@@ -616,7 +623,9 @@ impl Clause for GeoLeaf {
                     bump!(SET_TESTS);
                     let mut v = self.verifier_of(self.mode);
                     let mut out = Vec::new();
+                    let mut pace = crate::util::Pace::default();
                     for r in s.iter() {
+                        pace.step(1);
                         if r < self.rows && v.matches(r)? {
                             out.push(r);
                         }

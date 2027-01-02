@@ -16,15 +16,17 @@ use std::collections::HashMap;
 
 pub const DEFAULT_SIZE: usize = 10_000;
 
-/// The dimension fields of an index, in the order of their names; none unless its mode is `time_series`.
-pub fn dimensions(settings: &Settings, mapping: &Mapping) -> Vec<FieldDef> {
+/// The mode of an index, in small letters, if its settings name one.
+pub fn mode(settings: &Settings) -> Option<String> {
     let mut flat = Default::default();
     crate::mapping::flatten_settings("", &settings.raw, &mut flat);
-    let mode = flat.get("index.mode").or_else(|| flat.get("mode"));
-    if !mode
-        .and_then(|m| m.as_str())
-        .is_some_and(|m| m.eq_ignore_ascii_case("time_series"))
-    {
+    let mode = flat.get("index.mode").or_else(|| flat.get("mode"))?;
+    Some(mode.as_str()?.to_ascii_lowercase())
+}
+
+/// The dimension fields of an index, in the order of their names; none unless its mode is `time_series`.
+pub fn dimensions(settings: &Settings, mapping: &Mapping) -> Vec<FieldDef> {
+    if mode(settings).as_deref() != Some("time_series") {
         return vec![];
     }
     let mut dims: Vec<FieldDef> = mapping

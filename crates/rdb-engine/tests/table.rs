@@ -17,6 +17,7 @@ use rdb_format::{BlockCache, ColType, StrVec};
 use std::collections::HashMap;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 fn opts(shards: u32) -> TableOptions {
     TableOptions {
@@ -313,6 +314,9 @@ fn deletes_and_compaction() {
     check(&table, &model, "load after deleting everything");
 }
 
+/// How long a test waits for another thread before it fails.
+const WAIT: Duration = Duration::from_secs(60);
+
 /// A storage where the next file to be created waits, once the gate is shut: it says that it is there, and goes on when
 /// it is told to.
 struct Gate {
@@ -325,7 +329,7 @@ impl Storage for Gate {
         let shut = self.shut.lock().unwrap().take();
         if let Some((there, go)) = shut {
             there.send(()).unwrap();
-            go.recv().unwrap();
+            let _ = go.recv_timeout(WAIT);
         }
         self.inner.create(path)
     }
@@ -374,10 +378,12 @@ fn merge_concurrent_with_deletes_and_writes() {
     let (go, gate) = channel();
     *st.shut.lock().unwrap() = Some((there, gate));
     rdb_common::thread::scope(|s| {
+        // (an assertion that fails here opens the gate: the scope waits for the merge)
+        let go = go;
         let t = &table;
         let h = s.spawn(move || t.compact(0, &ids).unwrap());
         // (it has read what it merges, and writes nothing yet)
-        begun.recv().unwrap();
+        begun.recv_timeout(WAIT).expect("the merge writes a file");
         // while the merge runs: delete by predicate and update of existing keys
         t.delete(&Pred::Eq(1, Value::str("alpha"))).unwrap();
         let mut upd = gen_rows(300, 555, "m1-");
@@ -670,6 +676,45 @@ fn text_policies_and_ingest_errors() {
         }],
     };
     assert_eq!(lenient.agg(&q).unwrap().total, 1);
+    // ... and so does the form that was loaded
+    let q = AggQuery {
+        filter: Pred::Not(Box::new(Pred::In(1, vec![Value::str("cafe\u{301}")]))),
+        ..q
+    };
+    assert_eq!(lenient.agg(&q).unwrap().total, 2);
+    let mut by_name = schema.clone();
+    by_name.columns[0].nfc = true;
+    let cache = BlockCache::unbounded(1 << 20);
+    let st: Arc<dyn Storage> = Arc::new(MemStorage::new());
+    let named = Table::create(st, "t", by_name, opts(7), cache, ExecCtx::for_tests(2)).unwrap();
+    let decomposed = "cafe\u{301}".as_bytes();
+    let key = Array::from_values(&[Value::Str(decomposed.to_vec())]).unwrap();
+    named.write(&Batch::new(1).with(0, key)).unwrap();
+    assert!(named.get(decomposed).unwrap().is_some() && named.get("café".as_bytes()).unwrap().is_some());
+    assert!(named.get(b"\xff").unwrap().is_none());
+    assert_eq!(named.delete(&Pred::Eq(0, Value::Str(decomposed.to_vec()))).unwrap(), 1);
+
+    // a dictionary column: what no row uses is not looked at, and a code outside it is an error
+    let coded = |codes: Vec<u32>| {
+        let dict = Arc::new(StrVec::from_iter([b"good".as_slice(), b"\xff"]));
+        let keys: Vec<Value> = (0..codes.len()).map(|i| Value::str(&format!("d{i}"))).collect();
+        let keys = Array::from_values(&keys).unwrap();
+        let names = Array::Dict {
+            codes,
+            validity: None,
+            dict,
+        };
+        Batch::new(keys.len()).with(0, keys).with(1, names)
+    };
+    let t = mk(Utf8Policy::Reject);
+    t.write(&coded(vec![0, 0, 0])).unwrap();
+    let err = t.write(&coded(vec![0, 1])).unwrap_err().to_string();
+    assert!(
+        err.contains("column 'name', dictionary entry 1: invalid UTF-8"),
+        "{err}"
+    );
+    let err = t.write(&coded(vec![0, 7])).unwrap_err().to_string();
+    assert!(err.contains("code 7 is outside the dictionary"), "{err}");
 
     // load errors: no key, null in key, unknown column, wrong type
     let t = mk(Utf8Policy::Reject);
@@ -681,19 +726,19 @@ fn text_policies_and_ingest_errors() {
         },
     );
     assert!(t.write(&no_key).unwrap_err().to_string().contains("document key"));
-    let null_key = Batch::new(2).with(0, Array::from_values(&[Value::str("a"), Value::Null]));
+    let null_key = Batch::new(2).with(0, Array::from_values(&[Value::str("a"), Value::Null]).unwrap());
     assert!(t
         .write(&null_key)
         .unwrap_err()
         .to_string()
         .contains("document key is null"));
     let unknown = Batch::new(1)
-        .with(0, Array::from_values(&[Value::str("a")]))
-        .with(9, Array::from_values(&[Value::F64(1.0)]));
+        .with(0, Array::from_values(&[Value::str("a")]).unwrap())
+        .with(9, Array::from_values(&[Value::F64(1.0)]).unwrap());
     assert!(t.write(&unknown).is_err());
     let wrong = Batch::new(1)
-        .with(0, Array::from_values(&[Value::str("a")]))
-        .with(2, Array::from_values(&[Value::str("x")]));
+        .with(0, Array::from_values(&[Value::str("a")]).unwrap())
+        .with(2, Array::from_values(&[Value::str("x")]).unwrap());
     assert!(t.write(&wrong).is_err());
     assert_eq!(t.version(), 1);
     assert_eq!(t.snapshot().live_rows(), 0);
@@ -845,6 +890,7 @@ fn result_cache_never_serves_stale_versions() {
         // (in two of the rounds not all answers have room, and some are dropped for others)
         let fits = round % 2 == 1;
         table.set_result_cache(if fits { 64 } else { 8 });
+        check(&table, &model, &format!("result cache, round {round}: before the load"));
         let rows = gen_rows(600, 900 + round, &format!("rc{round}-"));
         table.write(&batch(&rows)).unwrap();
         model.upsert(&rows);
@@ -869,6 +915,14 @@ fn result_cache_never_serves_stale_versions() {
         }
         if round == 2 {
             table.compact_all().unwrap();
+            // (the data is the same, so only the count tells an old answer)
+            let before = table.result_cache_hits();
+            table.topn(&topn[0]).unwrap();
+            assert_eq!(
+                table.result_cache_hits(),
+                before,
+                "an answer of the version before the merge"
+            );
             check(&table, &model, "result cache: after merge");
         }
     }
@@ -882,6 +936,19 @@ struct TrickyStorage {
     inner: Arc<MemStorage>,
     lie_about_current: std::sync::atomic::AtomicBool,
     unreadable: std::sync::Mutex<Option<String>>,
+    /// Part of the names of files that cannot be created.
+    unwritable: std::sync::Mutex<Option<String>>,
+    /// How many times each file was created or put in its place.
+    written: std::sync::Mutex<HashMap<String, usize>>,
+}
+fn tricky() -> Arc<TrickyStorage> {
+    Arc::new(TrickyStorage {
+        inner: Arc::new(MemStorage::new()),
+        lie_about_current: Default::default(),
+        unreadable: Default::default(),
+        unwritable: Default::default(),
+        written: Default::default(),
+    })
 }
 impl TrickyStorage {
     fn check(&self, path: &str) -> rdb_common::Result<()> {
@@ -915,10 +982,18 @@ impl Storage for TrickyStorage {
         self.inner.exists(path)
     }
     fn create(&self, path: &str) -> rdb_common::Result<Box<dyn rdb_format::storage::StorageWrite>> {
+        if (self.unwritable.lock().unwrap().as_ref()).is_some_and(|p| path.contains(p.as_str())) {
+            return Err(rdb_common::Error::io(
+                path,
+                std::io::Error::other("injected write error"),
+            ));
+        }
+        *self.written.lock().unwrap().entry(path.to_string()).or_default() += 1;
         self.inner.create(path)
     }
     fn rename(&self, from: &str, to: &str) -> rdb_common::Result<()> {
         self.inner.rename(from, to)?;
+        *self.written.lock().unwrap().entry(to.to_string()).or_default() += 1;
         if to.ends_with("/CURRENT") && self.lie_about_current.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(rdb_common::Error::io(
                 to,
@@ -941,11 +1016,7 @@ impl Storage for TrickyStorage {
 fn publish_failures_never_desync_memory_from_current() {
     use rdb_format::manifest;
     use std::sync::atomic::Ordering;
-    let st = Arc::new(TrickyStorage {
-        inner: Arc::new(MemStorage::new()),
-        lie_about_current: Default::default(),
-        unreadable: Default::default(),
-    });
+    let st = tricky();
     let rows = gen_rows(900, 21, "k-");
     let t = new_table(st.clone(), 2);
     let mut model = Model::default();
@@ -985,16 +1056,334 @@ fn publish_failures_never_desync_memory_from_current() {
         "memory must follow the durable CURRENT"
     );
     check(&t, &model, "after an ambiguous CURRENT write");
-    let published = st.inner.read_all(&manifest::table_manifest_path("t", v + 2)).unwrap();
+    // nothing says that the switch outlives a loss of power: the files of the version before it stay
+    let has = |v: u64| st.inner.exists(&manifest::table_manifest_path("t", v)).unwrap();
+    assert!(has(v + 1) && has(v + 2));
+    let written = |v: u64| -> usize {
+        let of_v = format!("manifest-{v:08}.json");
+        let all = st.written.lock().unwrap();
+        all.iter().filter(|(p, _)| p.ends_with(&of_v)).map(|(_, n)| n).sum()
+    };
+    let before = written(v + 2);
+    assert!(before > 0);
     t.write(&batch(&rows[750..])).unwrap();
     model.upsert(&rows[750..]);
     assert_eq!((t.version(), current(&st)), (v + 3, v + 3));
     check(&t, &model, "after the next commit");
-    // the previous table manifest is cleaned up after the next commit, never rewritten in place
-    if let Ok(now) = st.inner.read_all(&manifest::table_manifest_path("t", v + 2)) {
-        assert_eq!(now, published, "a published manifest version was rewritten");
-    }
+    assert_eq!(written(v + 2), before, "a published manifest version was rewritten");
+    assert!(
+        !has(v + 1) && !has(v + 2),
+        "a switch that holds deletes what came before"
+    );
+
+    // 3) the switch fails and CURRENT cannot be read: which version is the durable one is unknown, and nothing more is
+    //    written through this table
+    st.lie_about_current.store(true, Ordering::SeqCst);
+    *st.unreadable.lock().unwrap() = Some("/CURRENT".into());
+    let more = gen_rows(100, 22, "u-");
+    assert!(t.write(&batch(&more)).is_err());
+    st.lie_about_current.store(false, Ordering::SeqCst);
+    *st.unreadable.lock().unwrap() = None;
+    check(&t, &model, "the version in memory is still read");
+    let err = t.write(&batch(&more)).unwrap_err();
+    assert!(
+        matches!(&err, Error::Unavailable(m) if m.contains("out of sync")),
+        "{err}"
+    );
+    assert!(t.compact_all().is_err());
     drop(t);
     let t = reopen(st.clone());
+    model.upsert(&more);
     check(&t, &model, "after reopen");
+}
+
+/// A merge that is not published leaves nothing on the disk, and does not keep the other shards from theirs.
+#[test]
+fn a_failed_merge_leaves_no_files_and_hurts_one_shard() {
+    use rdb_format::manifest;
+    let st = tricky();
+    let t = new_table(st.clone(), 2);
+    let mut model = Model::default();
+    for i in 0..6 {
+        let rows = gen_rows(200, 60 + i, &format!("f{i}-"));
+        t.write(&batch(&rows)).unwrap();
+        model.upsert(&rows);
+    }
+    let files = st.inner.list("t").unwrap();
+    *st.unreadable.lock().unwrap() = Some(format!("manifest-{:08}.json", t.version() + 1));
+    for _ in 0..3 {
+        assert!(t.compact_all().is_err());
+    }
+    *st.unreadable.lock().unwrap() = None;
+    assert_eq!(st.inner.list("t").unwrap(), files);
+    assert_eq!(manifest::read_current(&*st, "t").unwrap(), Some(t.version()));
+
+    *st.unwritable.lock().unwrap() = Some("shard-0000/seg-".into());
+    assert!(t.maybe_compact().is_err());
+    let segments = |s: usize| t.snapshot().shards[s].as_ref().unwrap().segments.len();
+    assert_eq!((segments(0), segments(1)), (6, 4));
+    check(&t, &model, "after half of the merges");
+}
+
+/// The thread of the merges ends soon, also in the middle of a merge that is held to a low speed.
+#[test]
+fn a_slow_merge_is_stopped() {
+    let st: Arc<dyn Storage> = Arc::new(MemStorage::new());
+    let slow = TableOptions {
+        merge_max_bytes_per_sec: 1,
+        max_segments_per_shard: 1,
+        ..opts(1)
+    };
+    let cache = BlockCache::unbounded(1 << 20);
+    let t = Table::create(st.clone(), "t", schema(), slow, cache, ExecCtx::for_tests(2)).unwrap();
+    for i in 0..2 {
+        t.write(&batch(&gen_rows(50, i, &format!("s{i}-")))).unwrap();
+    }
+    let files = st.list("t").unwrap();
+    let merger = t.spawn_merger(Duration::from_millis(1));
+    std::thread::sleep(Duration::from_millis(100));
+    let started = std::time::Instant::now();
+    drop(merger);
+    assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+    assert_eq!(t.snapshot().segment_count(), 2);
+    assert_eq!(st.list("t").unwrap(), files);
+}
+
+/// A reader that opens the table while the writer publishes the next version gets that one.
+#[test]
+fn a_reader_opens_beside_a_writer() {
+    /// At the first read of a manifest, the writer goes on.
+    struct Beside {
+        inner: Arc<MemStorage>,
+        writer: Arc<Table>,
+        left: std::sync::atomic::AtomicUsize,
+    }
+    impl Beside {
+        fn meet(&self, path: &str) {
+            use std::sync::atomic::Ordering::SeqCst;
+            if path.contains("/manifest-") && self.left.load(SeqCst) > 0 {
+                self.left.fetch_sub(1, SeqCst);
+                self.writer.write(&batch(&gen_rows(20, 3, "w-"))).unwrap();
+            }
+        }
+    }
+    impl Storage for Beside {
+        fn read_at(&self, path: &str, offset: u64, len: usize) -> rdb_common::Result<Vec<u8>> {
+            self.inner.read_at(path, offset, len)
+        }
+        fn size(&self, path: &str) -> rdb_common::Result<u64> {
+            self.meet(path);
+            self.inner.size(path)
+        }
+        fn exists(&self, path: &str) -> rdb_common::Result<bool> {
+            self.inner.exists(path)
+        }
+        fn create(&self, path: &str) -> rdb_common::Result<Box<dyn StorageWrite>> {
+            self.inner.create(path)
+        }
+        fn rename(&self, from: &str, to: &str) -> rdb_common::Result<()> {
+            self.inner.rename(from, to)
+        }
+        fn delete(&self, path: &str) -> rdb_common::Result<()> {
+            self.inner.delete(path)
+        }
+        fn list(&self, dir: &str) -> rdb_common::Result<Vec<String>> {
+            self.inner.list(dir)
+        }
+    }
+    let inner = Arc::new(MemStorage::new());
+    let writer = new_table(inner.clone(), 2);
+    let st = Arc::new(Beside {
+        inner,
+        writer: writer.clone(),
+        left: 3.into(),
+    });
+    let t = Table::open_read_only(st, "t", BlockCache::unbounded(1 << 20), ExecCtx::for_tests(2)).unwrap();
+    assert_eq!((t.version(), writer.version()), (4, 4));
+}
+
+/// A table is not created where the data of one lies, nor by two at once.
+#[test]
+fn create_takes_over_nothing_of_value() {
+    use rdb_format::manifest;
+    let st = Arc::new(MemStorage::new());
+    let t = new_table(st.clone(), 1);
+    t.write(&batch(&gen_rows(50, 1, "c-"))).unwrap();
+    drop(t);
+    st.delete("t/CURRENT").unwrap();
+    let files = st.list("t").unwrap();
+    let create = |st: Arc<dyn Storage>| {
+        let cache = BlockCache::unbounded(1 << 20);
+        Table::create(st, "t", schema(), opts(1), cache, ExecCtx::for_tests(1)).map(|t| t.version())
+    };
+    let err = create(st.clone()).unwrap_err().to_string();
+    assert!(err.contains("CURRENT is missing"), "{err}");
+    assert_eq!(st.list("t").unwrap(), files);
+
+    let dir = std::env::temp_dir().join(format!("rdb-create-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let fs: Arc<dyn Storage> = Arc::new(LocalFs::with_options(&dir, false, false).unwrap());
+    let other = fs.lock_exclusive("t/LOCK").unwrap();
+    assert!(create(fs.clone()).is_err());
+    assert_eq!(
+        manifest::read_current(&*fs, "t").unwrap(),
+        None,
+        "nothing is written beside the lock"
+    );
+    drop(other);
+    assert_eq!(create(fs.clone()).unwrap(), 1);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A commit looks for each key of its batches once in each older segment, however many batches there are; of the same
+/// key in several batches the last one stays.
+#[test]
+fn a_commit_of_many_batches_looks_for_its_keys_once() {
+    let st: Arc<dyn Storage> = Arc::new(MemStorage::new());
+    let t = new_table(st, 1);
+    let mut model = Model::default();
+    let base = gen_rows(300, 1, "base-");
+    t.write(&batch(&base)).unwrap();
+    model.upsert(&base);
+    let mut per_key = Vec::new();
+    for batches in [10u64, 40] {
+        let before = t.keys_sought();
+        let txn = t.begin();
+        let mut first = Vec::new();
+        for i in 0..batches {
+            let mut rows = gen_rows(30, 100 * batches + i, &format!("{batches}x{i:02}-"));
+            // one key of each batch is of the base, and one comes in all of them
+            rows[0][0] = base[(batches + i) as usize][0].clone();
+            first.push(rows[1][0].clone());
+            rows[1][0] = first[0].clone();
+            txn.stage(&batch(&rows)).unwrap();
+            model.upsert(&rows);
+        }
+        let old = t.snapshot().segment_count() as u64;
+        txn.commit().unwrap();
+        check(&t, &model, &format!("{batches} batches"));
+        per_key.push((t.keys_sought() - before, old * (batches * 29 + 1) + batches - 1));
+    }
+    for (sought, expected) in per_key {
+        assert_eq!(sought, expected);
+    }
+}
+
+/// Everything that was not synced is lost: the files that were not finished, and the entries of a directory since its
+/// last rename.
+struct PowerLoss {
+    now: Arc<MemStorage>,
+    /// What is on the disk: the files there, with the directory entries that are durable.
+    durable: Arc<MemStorage>,
+    left: std::sync::atomic::AtomicI64,
+}
+impl PowerLoss {
+    fn step(&self) -> rdb_common::Result<()> {
+        if self.left.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) <= 0 {
+            return Err(Error::Injected("no power".into()));
+        }
+        Ok(())
+    }
+}
+impl Storage for PowerLoss {
+    fn read_at(&self, path: &str, offset: u64, len: usize) -> rdb_common::Result<Vec<u8>> {
+        self.now.read_at(path, offset, len)
+    }
+    fn size(&self, path: &str) -> rdb_common::Result<u64> {
+        self.now.size(path)
+    }
+    fn exists(&self, path: &str) -> rdb_common::Result<bool> {
+        self.now.exists(path)
+    }
+    fn create(&self, path: &str) -> rdb_common::Result<Box<dyn StorageWrite>> {
+        self.step()?;
+        self.now.create(path)
+    }
+    fn rename(&self, from: &str, to: &str) -> rdb_common::Result<()> {
+        self.step()?;
+        self.now.rename(from, to)?;
+        // the directory is synced: all its entries are as they are now
+        let dir = &to[..to.rfind('/').unwrap() + 1];
+        let of_dir = |st: &MemStorage| -> Vec<String> {
+            let all = st.list("t").unwrap();
+            all.into_iter()
+                .filter(|f| f.starts_with(dir) && !f[dir.len()..].contains('/'))
+                .collect()
+        };
+        for f in of_dir(&self.durable) {
+            self.durable.delete(&f)?;
+        }
+        for f in of_dir(&self.now) {
+            self.durable.put(&f, &self.now.read_all(&f)?)?;
+        }
+        Ok(())
+    }
+    fn rename_unsynced(&self, from: &str, to: &str) -> rdb_common::Result<()> {
+        self.step()?;
+        self.now.rename(from, to)
+    }
+    fn delete(&self, path: &str) -> rdb_common::Result<()> {
+        self.step()?;
+        self.now.delete(path)?;
+        // (a file system may well write this one before all that is not synced)
+        let _ = self.durable.delete(path);
+        Ok(())
+    }
+    fn list(&self, dir: &str) -> rdb_common::Result<Vec<String>> {
+        self.now.list(dir)
+    }
+}
+
+/// Whatever step the power goes at, the table is there again with all that was acknowledged.
+#[test]
+fn a_loss_of_power_loses_nothing_acknowledged() {
+    let mut steps = 0;
+    for left in 0.. {
+        let st = Arc::new(PowerLoss {
+            now: Arc::new(MemStorage::new()),
+            durable: Arc::new(MemStorage::new()),
+            left: i64::MAX.into(),
+        });
+        let t = new_table(st.clone(), 2);
+        let mut model = Model::default();
+        let rows = gen_rows(60, 1, "p-");
+        t.write(&batch(&rows[..30])).unwrap();
+        model.upsert(&rows[..30]);
+        st.left.store(left, std::sync::atomic::Ordering::SeqCst);
+        // (a change that fails may be there or not)
+        let mut maybe = model.clone();
+        let mut done = 0;
+        type Change<'a> = &'a dyn Fn(&mut Model) -> rdb_common::Result<()>;
+        let changes: [Change; 3] = [
+            &|m| {
+                m.upsert(&rows[20..]);
+                t.write(&batch(&rows[20..])).map(|_| ())
+            },
+            &|m| {
+                m.rows.retain(|_, r| r[1] != Value::str("alpha"));
+                t.delete(&Pred::Eq(1, Value::str("alpha"))).map(|_| ())
+            },
+            &|_| t.compact_all().map(|_| ()),
+        ];
+        for change in changes {
+            if change(&mut maybe).is_err() {
+                break;
+            }
+            model = maybe.clone();
+            done += 1;
+        }
+        let back = reopen(st.durable.clone());
+        let live = back.snapshot().live_rows() as usize;
+        let is =
+            |m: &Model| live == m.rows.len() && m.rows.iter().all(|(k, r)| back.get(k).unwrap().as_ref() == Some(r));
+        assert!(
+            is(&model) || is(&maybe),
+            "the power went at step {left}, after {done} changes"
+        );
+        steps = left;
+        if st.left.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            break;
+        }
+    }
+    assert!(steps > 20, "{steps} steps");
 }

@@ -1031,13 +1031,13 @@ impl ValueIndex {
         (self.l.nb > 0).then(|| self.ix().kmax(self.l.nb - 1))
     }
 
-    /// Entries with lo <= key <= hi (`None`: unbounded). O(log blocks) + two in-leaf binary searches.
     /// Entries with a key below `x`.
     pub fn rank(&self, x: i64) -> u64 {
         let ix = self.ix();
         ix.global(ix.pos_lt(x))
     }
 
+    /// Entries with lo <= key <= hi (`None`: unbounded). O(log blocks) + two in-leaf binary searches.
     pub fn count(&self, lo: Option<i64>, hi: Option<i64>) -> u64 {
         let ix = self.ix();
         // bounds outside the keys of the index: no search
@@ -1330,7 +1330,6 @@ impl ValueIndex {
         }
     }
 
-    /// (key, entries) per distinct key, ascending.
     /// [`keys`](Self::keys) from the first key `>= lo` on.
     pub fn keys_from(&self, lo: i64) -> KeyCounts<'_> {
         let ix = self.ix();
@@ -1344,6 +1343,7 @@ impl ValueIndex {
             buf: LeafBuf::new(),
         }
     }
+    /// (key, entries) per distinct key, ascending.
     pub fn keys(&self) -> KeyCounts<'_> {
         KeyCounts {
             ix: self.ix(),
@@ -2236,6 +2236,7 @@ mod tests {
         assert!(vx.run(probe(m, r)).is_none_or(|x| x.len() >= HEAVY));
 
         // counts and rows over ranges
+        let all_groups = all;
         for q in 0..queries {
             let (lo, hi) = (bound(m, r), bound(m, r));
             assert_eq!(vx.count(lo, hi), model_count(m, lo, hi), "count {lo:?} {hi:?}");
@@ -2247,6 +2248,47 @@ mod tests {
                 let extra = got.clone();
                 vx.rows(lo, hi, &mut got).unwrap();
                 assert_eq!(got, &model_rows(m, lo, hi) | &extra, "rows {lo:?} {hi:?}");
+                // the other ways to walk over a range
+                let (a, b) = (lo.unwrap_or(i64::MIN), hi.unwrap_or(i64::MAX));
+                let want: Vec<(i64, u32)> = m.iter().copied().filter(|e| a <= e.0 && e.0 <= b).collect();
+                let mut all = Vec::new();
+                vx.for_each(a, b, |k, r| all.push((k, r)));
+                assert_eq!(all, want, "for_each {a} {b}");
+                let mut dense = RoaringBitmap::new();
+                vx.rows_dense(&[(a, b)], &[7], &mut dense).unwrap();
+                let mut rows = model_rows(m, Some(a), Some(b));
+                rows.insert(7);
+                assert_eq!(dense, rows, "rows_dense {a} {b}");
+                let bits = vx.rows_bytes(&[(a, b)], &[], 100);
+                let set = |r: u32| bits[r as usize / 8] >> (r % 8) & 1 == 1;
+                assert!(bits.len() >= 13 && want.iter().all(|e| set(e.1)));
+                let ones: u32 = bits.iter().map(|b| b.count_ones()).sum();
+                assert_eq!(ones as u64, model_rows(m, Some(a), Some(b)).len());
+                let mut counts: Vec<(i64, u64)> = Vec::new();
+                let parts = std::cell::RefCell::new(Vec::new());
+                let whole = |bs: std::ops::Range<usize>| {
+                    for b in bs {
+                        vx.block_keys(b, |k, n| parts.borrow_mut().push((k, n)));
+                    }
+                };
+                vx.split_range(a, b, whole, |k, n| parts.borrow_mut().push((k, n)));
+                for (k, n) in parts.into_inner() {
+                    match counts.last_mut().filter(|c| c.0 == k) {
+                        Some(c) => c.1 += n,
+                        None => counts.push((k, n)),
+                    }
+                }
+                let groups = |f: &dyn Fn(i64) -> bool| -> Vec<(i64, u64)> {
+                    let of = all_groups.iter().filter(|g| f(g.0));
+                    of.map(|(k, v)| (*k, v.len() as u64)).collect()
+                };
+                assert_eq!(counts, groups(&|k| a <= k && k <= b), "split_range {a} {b}");
+                assert!(vx.keys_from(a).eq(groups(&|k| a <= k)), "keys_from {a}");
+                assert_eq!(
+                    vx.rank(a),
+                    model_count(m, None, a.checked_sub(1)) * (a > i64::MIN) as u64,
+                    "rank {a}"
+                );
             }
         }
         assert_eq!(vx.count(None, None), m.len() as u64);

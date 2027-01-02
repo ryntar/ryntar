@@ -2,7 +2,6 @@
 //! framed as Redis frames its own: the body, the 2-byte format version and a CRC64 (Jones) of both. Payloads
 //! of this server go between its instances; those of Redis are refused as a bad format.
 use super::{eq, syntax};
-use crate::aof::records_of;
 use crate::ctx::{note, Ctx};
 use crate::num::parse_i64;
 use crate::resp::Reply;
@@ -104,7 +103,19 @@ pub fn dump(c: &mut Ctx, a: &[Bytes]) -> Reply {
     };
     let mut e = e.clone();
     e.exp = 0;
-    Reply::Bulk(payload(&records_of(&e)))
+    // (looked at as the records are made: each holds a part of the value)
+    let (mut recs, mut room, mut large) = (Vec::new(), super::Room::new(), None);
+    let _ = crate::aof::each_record_of(&e, &mut |r| {
+        let mut args = Vec::with_capacity(r.len());
+        r.iter().for_each(|p| p.to_args(&mut args));
+        if let Err(e) = room.take(args.iter().map(|x| x.len() + 4).sum()) {
+            large = Some(e);
+            return Err(std::io::ErrorKind::Other.into());
+        }
+        recs.push(args);
+        Ok(())
+    });
+    large.unwrap_or_else(|| Reply::Bulk(payload(&recs)))
 }
 
 /// Gives the payloads that make the value of `e` again, each of about `most` bytes, to `f`: RESTORE of the first, and

@@ -9,6 +9,8 @@
 //! scores it. At most `MAX_MATCHES` inner matches are taken; more is refused. Documents of different indices are never
 //! joined: an id is looked for in the index it was found in.
 
+use std::borrow::Cow;
+
 use serde_json::{json, Map, Value as J};
 
 use crate::api::Server;
@@ -31,23 +33,48 @@ pub(crate) fn pairs(v: &J) -> Vec<(String, String)> {
 fn linked(of: Option<&J>) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for (parent, children) in of.and_then(|r| r.as_object()).into_iter().flatten() {
-        match children {
-            J::String(c) => out.push((parent.clone(), c.clone())),
-            J::Array(a) => {
-                for c in a.iter().filter_map(|c| c.as_str()) {
-                    out.push((parent.clone(), c.to_string()));
-                }
-            }
-            _ => {}
+        out.extend(children_of(children).into_iter().flatten().map(|c| (parent.clone(), c)));
+    }
+    out
+}
+
+/// The names of the children of one parent, each once; `None` is a null among them.
+fn children_of(v: &J) -> Vec<Option<String>> {
+    let all = match v {
+        J::Null => &[],
+        J::Array(a) => &a[..],
+        c => std::slice::from_ref(c),
+    };
+    let mut out: Vec<Option<String>> = Vec::new();
+    // (a name that is no text is its text, as in Elasticsearch)
+    for c in all.iter().map(|c| (!c.is_null()).then(|| crate::mapcheck::java(c))) {
+        match (out.contains(&c), &c) {
+            (true, _) => {}
+            (false, None) => out.insert(0, c),
+            (false, Some(_)) => out.push(c),
         }
     }
     out
 }
 
+/// The relations as they are printed: names as texts, a single child without a list.
+pub(crate) fn printed(v: &J) -> J {
+    let Some(r) = v.as_object() else { return v.clone() };
+    let list = |v: &J| match &children_of(v)[..] {
+        [Some(one)] => json!(one),
+        all => json!(all),
+    };
+    r.iter()
+        .map(|(p, v)| (p.clone(), list(v)))
+        .collect::<Map<_, _>>()
+        .into()
+}
+
 /// Checks the mapping of a join field.
 pub fn check_mapping(path: &str, v: &J) -> EsResult<()> {
+    let failed = |why| crate::mapcheck::failed(EsError::illegal(why));
     if path.contains('.') {
-        return Err(EsError::mapper_parsing(format!(
+        return Err(failed(format!(
             "join field [{path}] cannot be added inside an object or in a multi-field"
         )));
     }
@@ -55,24 +82,33 @@ pub fn check_mapping(path: &str, v: &J) -> EsResult<()> {
         return Ok(());
     };
     let mut seen = crate::btree::BTreeSet::new();
-    for (p, c) in r {
-        let list: Vec<&str> = match c {
-            J::String(s) => vec![s.as_str()],
-            J::Array(a) => a.iter().filter_map(|x| x.as_str()).collect(),
-            _ => {
-                return Err(EsError::mapper_parsing(format!(
-                    "[relations] of join field [{path}] must map names to names"
-                )))
-            }
-        };
-        for c in list {
-            if !seen.insert(c.to_string()) {
-                return Err(EsError::mapper_parsing(format!("[{c}] cannot have multiple parents")));
-            }
+    if r.values().any(J::is_null) {
+        return Err(failed(format!(
+            "[relations] of join field [{path}] must map names to names"
+        )));
+    }
+    for (_, c) in linked(Some(&J::Object(r.clone()))) {
+        if !seen.insert(c.clone()) {
+            return Err(failed(format!("[{c}] cannot have multiple parents")));
         }
-        let _ = p;
     }
     Ok(())
+}
+
+/// An index has one join field at most. (`now`: the mapping before the change; those it has stay.)
+pub fn check_one(new: &crate::mapping::Mapping, now: Option<&crate::mapping::Mapping>) -> EsResult<()> {
+    let is = |f: &&FieldDef| f.declared.as_deref() == Some("join") && f.alias_of.is_none();
+    let was = |f: &FieldDef| now.is_some_and(|m| m.fields.get(&f.path).is_some_and(|f| is(&f)));
+    let (old, mut names): (Vec<&FieldDef>, Vec<&FieldDef>) = new.fields.values().filter(is).partition(|f| was(f));
+    if names.is_empty() || names.len() + old.len() < 2 {
+        return Ok(());
+    }
+    names.extend(old);
+    let names: Vec<&str> = names.iter().map(|f| f.path.as_str()).collect();
+    Err(EsError::illegal(format!(
+        "Only one [parent-join] field can be defined per index, got [{}]",
+        names.join(", ")
+    )))
 }
 
 /// A document parsing error about the join value `v` of field `path` (placed in the document's text later).
@@ -84,39 +120,75 @@ fn doc_error(why: String, path: &str, v: &J) -> EsError {
     e
 }
 
-/// What a document's join value indexes: the relation name, and (for a child) the parent field and id.
-pub fn values(def: &FieldDef, v: &J) -> EsResult<(String, Option<(String, String)>)> {
-    let field = &def.path;
-    let (name, parent) = match v {
-        J::String(s) => (s.clone(), None),
-        J::Object(o) => {
-            let name = o
-                .get("name")
-                .and_then(|n| n.as_str())
-                .map(String::from)
-                .unwrap_or_default();
-            let parent = match o.get("parent") {
-                Some(J::String(s)) => Some(s.clone()),
-                Some(J::Number(n)) => Some(n.to_string()),
-                Some(p @ (J::Object(_) | J::Array(_))) => {
-                    return Err(doc_error(
-                        format!("[parent] of join field [{field}] must be a string or a number"),
-                        field,
-                        p,
-                    ))
-                }
-                // (as if it was not there)
-                Some(J::Null | J::Bool(_)) | None => None,
-            };
-            (name, parent)
+/// Reads the name and the parent of a join value from what is in it under `key`.
+fn read(to: &mut (&mut Option<String>, &mut Option<String>), field: &str, key: &str, v: &J) -> EsResult<()> {
+    let unknown = || {
+        let why = format!("unknown field name [{key}] in join field [{field}]");
+        Err(doc_error(why, field, v))
+    };
+    match (key, v) {
+        (_, J::Object(o)) => return o.iter().try_for_each(|(k, v)| read(to, field, k, v)),
+        (_, J::Array(a)) => return a.iter().try_for_each(|v| read(to, field, key, v)),
+        (_, J::Null | J::Bool(_)) => {}
+        ("name", J::String(s)) => *to.0 = Some(s.clone()),
+        ("parent", J::String(s)) => *to.1 = Some(s.clone()),
+        ("parent", J::Number(n)) => *to.1 = Some(n.to_string()),
+        _ => return unknown(),
+    }
+    Ok(())
+}
+
+/// What one value of a join field indexes: the relation name, and (for a child) the parent field and id.
+type Link = (String, Option<(String, String)>);
+
+/// What a document's join value indexes, a list of one like the one in it; `None`: an empty list.
+pub fn values(def: &FieldDef, v: &J) -> EsResult<Option<Link>> {
+    let mut all: Vec<Link> = Vec::new();
+    for v in each(v) {
+        let link = value(def, v)?;
+        if let Some(twice) = all.first() {
+            // (the relation of a child is that of its parent, whose id is stored)
+            let rel = twice
+                .1
+                .as_ref()
+                .map_or(format!("{}#{}", def.path, twice.0), |(f, _)| f.clone());
+            return Err(EsError::illegal(format!(
+                "DocValuesField \"{rel}\" appears more than once in this document (only one value is allowed per field)"
+            )));
         }
+        all.push(link);
+    }
+    Ok(all.pop())
+}
+
+/// The values in lists of lists.
+fn each(v: &J) -> Vec<&J> {
+    match v {
+        J::Array(a) => a.iter().flat_map(each).collect(),
+        v => vec![v],
+    }
+}
+
+fn value(def: &FieldDef, v: &J) -> EsResult<Link> {
+    let field = &def.path;
+    let (mut name, mut parent) = (None, None);
+    match v {
+        J::String(s) => name = Some(s.clone()),
+        // (as Elasticsearch reads it: the texts and numbers in it, by the names nearest to them)
+        J::Object(_) => read(&mut (&mut name, &mut parent), field, "", v)?,
         _ => {
             return Err(doc_error(
-                format!("join field [{field}] must be a string or an object"),
+                format!(
+                    "[{field}] expected START_OBJECT or VALUE_STRING but was: {}",
+                    crate::query::token_name(v)
+                ),
                 field,
                 v,
             ))
         }
+    }
+    let Some(name) = name else {
+        return Err(doc_error(format!("null join name in field [{field}]"), field, v));
     };
     let rels = relations(def);
     let parent_of = rels.iter().find(|(_, c)| *c == name).map(|(p, _)| p.clone());
@@ -135,12 +207,8 @@ pub fn values(def: &FieldDef, v: &J) -> EsResult<(String, Option<(String, String
             field,
             v,
         )),
-        (None, Some(_)) => Err(doc_error(
-            format!("[parent] is not allowed for join field [{field}] of relation [{name}]: it has no parent"),
-            field,
-            v,
-        )),
-        (None, None) => Ok((name, None)),
+        // (a parent given to one that has none is not looked at)
+        (None, _) => Ok((name, None)),
     }
 }
 
@@ -150,7 +218,7 @@ pub fn link_of(mapping: &crate::mapping::Mapping, link: &FieldDef, src: &J) -> O
     if join.declared.as_deref() != Some("join") {
         return None;
     }
-    let (field, id) = values(join, src.get(&join.path)?).ok()?.1?;
+    let (field, id) = values(join, src.get(&join.path)?).ok()??.1?;
     (field == link.path).then_some(id)
 }
 
@@ -162,11 +230,11 @@ pub fn routing_check(index: &Index, doc: &J, routed: bool) -> EsResult<()> {
     let m = index.mapping();
     for f in m.fields.values().filter(|f| f.declared.as_deref() == Some("join")) {
         let v = doc.get(&f.path);
-        let child = v
-            .and_then(|v| v.get("name"))
-            .and_then(|n| n.as_str())
-            .is_some_and(|n| relations(f).iter().any(|(_, c)| c == n));
-        if child {
+        let is_child = |v: &&J| {
+            let name = v.get("name").and_then(|n| n.as_str());
+            name.is_some_and(|n| relations(f).iter().any(|(_, c)| c == n))
+        };
+        if v.map(each).into_iter().flatten().any(|v| is_child(&v)) {
             return Err(doc_error(
                 format!("[routing] is missing for join field [{}]", f.path),
                 &f.path,
@@ -182,6 +250,8 @@ pub struct Joined {
     pub indices: Vec<String>,
     pub field: String,
     pub relations: Vec<(String, String)>,
+    /// `index.max_inner_result_window`, the least of them
+    window: u64,
 }
 
 /// The indices of a target that the caller may search.
@@ -207,12 +277,17 @@ pub fn join_fields(srv: &Server, target: &str) -> EsResult<(Vec<Joined>, usize)>
             continue;
         };
         let relations = relations(f);
+        let window = crate::nested::inner_window(&i.settings);
         match out.iter_mut().find(|j| j.field == f.path && j.relations == relations) {
-            Some(j) => j.indices.push(i.name.clone()),
+            Some(j) => {
+                j.indices.push(i.name.clone());
+                j.window = j.window.min(window);
+            }
             None => out.push(Joined {
                 indices: vec![i.name.clone()],
                 field: f.path.clone(),
                 relations,
+                window,
             }),
         }
     }
@@ -241,6 +316,11 @@ thread_local! {
 /// The window a search of the server itself may have, whatever `index.max_result_window` says.
 pub(crate) fn own_window() -> usize {
     WINDOW.with(|w| *w.borrow())
+}
+
+/// Until the value is dropped, the searches of this thread are the server's own: `index.max_result_window` does not hold.
+pub(crate) fn wide() -> crate::util::Lent<usize> {
+    crate::util::lend(&WINDOW, MAX_MATCHES)
 }
 
 /// [`search_in`] with a window of the server's own: `index.max_result_window` is a limit for clients.
@@ -430,23 +510,74 @@ fn scored(ids: Vec<(String, f64)>, field: Option<&str>, boost: f64, constant: bo
     json!({"bool": {"should": should, "minimum_should_match": 1, "filter": filters}})
 }
 
-fn opts<'a>(name: &str, body: &'a J, allowed: &[&str]) -> EsResult<&'a Map<String, J>> {
+/// The options of a join query. A null is none, and a list is read as the last value in it, as Elasticsearch reads them;
+/// `parent_id` takes neither.
+fn opts<'a>(name: &str, body: &'a J, allowed: &[&str]) -> EsResult<Cow<'a, J>> {
     let o = body
         .as_object()
         .ok_or_else(|| EsError::parsing(format!("[{name}] query malformed, no start_object after query name")))?;
-    for k in o.keys() {
+    let unknown = |k: &str| EsError::parsing(format!("[{name}] query does not support [{k}]"));
+    let objects = |k: &str| matches!(k, "query" | "inner_hits");
+    let mut plain = Cow::Borrowed(body);
+    for (k, v) in o {
         if k == "inner_hits" && name == "parent_id" {
             return Err(EsError::unsupported(format!("[{name}] inner_hits")));
         }
+        let odd = match v {
+            J::Null => true,
+            J::Object(_) | J::Array(_) => !objects(k),
+            _ => false,
+        };
+        if odd {
+            let last = match name {
+                "parent_id" => return Err(unknown(k)),
+                _ => last_of(v).ok_or_else(|| unknown(k))?,
+            };
+            if let Some(o) = plain.to_mut().as_object_mut() {
+                match last {
+                    J::Null => o.shift_remove(k),
+                    v => o.insert(k.clone(), v.clone()),
+                };
+            }
+            if last.is_null() {
+                continue;
+            }
+        }
         if k != "inner_hits" && !allowed.contains(&k.as_str()) {
-            return Err(EsError::parsing(format!("[{name}] query does not support [{k}]")));
+            return Err(unknown(k));
         }
     }
-    Ok(o)
+    Ok(plain)
 }
 
-fn named(mut q: J, o: &Map<String, J>) -> J {
-    if let Some(n) = o.get("_name") {
+/// The last value of a list that is not null; `None` when there are objects in it.
+fn last_of(v: &J) -> Option<&J> {
+    match v {
+        J::Object(_) => None,
+        J::Array(a) => a.iter().try_fold(&J::Null, |was, v| {
+            let v = last_of(v)?;
+            Some(if v.is_null() { was } else { v })
+        }),
+        v => Some(v),
+    }
+}
+
+/// An option that is a text, a number or a flag read as one.
+fn text(o: &J, key: &str) -> Option<String> {
+    o.get(key).map(crate::mapping::json_word)
+}
+
+/// The query of a join query.
+fn inner_query(name: &str, o: &J) -> EsResult<J> {
+    match o.get("query") {
+        None => Err(EsError::illegal(format!("[{name}] requires 'query' field"))),
+        Some(J::Object(q)) if q.is_empty() => Err(EsError::empty_clause(&format!("{name}\0query"))),
+        Some(q) => Ok(q.clone()),
+    }
+}
+
+fn named(mut q: J, o: &J) -> J {
+    if let Some(n) = text(o, "_name") {
         q = json!({"bool": {"must": [q], "_name": n}});
     }
     q
@@ -483,39 +614,43 @@ pub fn with_inner<T>(f: impl FnOnce() -> T) -> (T, Vec<InnerSpec>) {
 
 /// `query` without the inner hits of the joins in it, once they are looked at. A search that only finds documents shows
 /// none, and one that makes them for its own hits runs the joins below it again: twice as many searches at each level.
-fn without_inner(query: &J) -> EsResult<J> {
-    fn drop_them(v: &mut J) -> EsResult<()> {
+fn without_inner(query: &J, most: u64) -> EsResult<J> {
+    fn drop_them(v: &mut J, most: u64) -> EsResult<()> {
         match v {
-            J::Array(a) => a.iter_mut().try_for_each(drop_them),
+            J::Array(a) => a.iter_mut().try_for_each(|v| drop_them(v, most)),
             J::Object(o) => o.iter_mut().try_for_each(|(k, v)| {
                 if matches!(k.as_str(), "has_child" | "has_parent") && v.get("query").is_some_and(J::is_object) {
-                    if let Some(o) = v.as_object_mut() {
-                        let typ = ["type", "parent_type"].iter().find_map(|k| o.get(*k)?.as_str());
-                        inner_options(o, typ.unwrap_or_default())?;
-                        o.shift_remove("inner_hits");
-                    }
+                    let typ = text(v, "type").or_else(|| text(v, "parent_type"));
+                    inner_options(v, &typ.unwrap_or_default(), most)?;
+                    v.as_object_mut().map(|o| o.shift_remove("inner_hits"));
                 }
                 // (still looked at, but none are read)
                 if let ("nested", Some(J::Object(inner))) = (k.as_str(), v.get_mut("inner_hits")) {
                     inner.insert("size".into(), 0.into());
                     inner.shift_remove("from");
                 }
-                drop_them(v)
+                drop_them(v, most)
             }),
             _ => Ok(()),
         }
     }
     let mut query = query.clone();
-    drop_them(&mut query)?;
+    drop_them(&mut query, most)?;
     Ok(query)
 }
 
-fn want_inner(o: &Map<String, J>, children: bool, of: &Joined, typ: &str, parent: &str, query: &J) -> EsResult<()> {
-    let Some((name, opts)) = inner_options(o, typ)? else {
+fn want_inner(o: &J, children: bool, of: &Joined, typ: &str, parent: &str, query: &J) -> EsResult<()> {
+    let Some((name, opts)) = inner_options(o, typ, of.window)? else {
         return Ok(());
     };
     INNER.with(|v| {
-        v.borrow_mut().push(InnerSpec {
+        let mut v = v.borrow_mut();
+        // (the query for another index may have one of this name)
+        let same = |s: &InnerSpec| s.name == name && s.indices.iter().any(|i| of.indices.contains(i));
+        if v.iter().any(same) {
+            return Err(twice(&name));
+        }
+        v.push(InnerSpec {
             name,
             indices: of.indices.clone(),
             children,
@@ -524,13 +659,24 @@ fn want_inner(o: &Map<String, J>, children: bool, of: &Joined, typ: &str, parent
             parent: parent.to_string(),
             query: query.clone(),
             opts,
-        })
-    });
-    Ok(())
+        });
+        Ok(())
+    })
+}
+
+fn twice(name: &str) -> EsError {
+    EsError::illegal(format!("[inner_hits] already contains an entry for key [{name}]"))
+}
+
+/// Whether the `inner_hits` of nested queries have the names of those of join queries.
+pub fn check_names(specs: &[InnerSpec], nested: &[std::sync::Arc<crate::nested::NestedQ>]) -> EsResult<()> {
+    let names = nested.iter().filter_map(|n| n.inner_name());
+    let same = |n: &&str| specs.iter().any(|s| s.name == *n);
+    names.into_iter().find(same).map_or(Ok(()), |n| Err(twice(n)))
 }
 
 /// The name and the options of the `inner_hits` of a join.
-fn inner_options(o: &Map<String, J>, typ: &str) -> EsResult<Option<(String, Map<String, J>)>> {
+fn inner_options(o: &J, typ: &str, most: u64) -> EsResult<Option<(String, Map<String, J>)>> {
     let Some(ih) = o.get("inner_hits") else { return Ok(None) };
     let opts = ih
         .as_object()
@@ -547,16 +693,16 @@ fn inner_options(o: &Map<String, J>, typ: &str) -> EsResult<Option<(String, Map<
         }
     }
     let name = opts.get("name").and_then(|n| n.as_str()).unwrap_or(typ).to_string();
-    let most = crate::query::limits::MAX_INNER_RESULT_WINDOW;
     let whole = |k: &str, default: u64| match opts.get(k) {
         None => Ok(default),
         Some(v) => crate::mapping::num(Some(v))
             .ok_or_else(|| EsError::parsing(format!("[inner_hits] failed to parse field [{k}]"))),
     };
     let window = whole("from", 0)?.saturating_add(whole("size", 3)?);
-    if window > most as u64 {
-        return Err(shard_error(format!(
-            "Inner result window is too large, the inner hit definition's [{name}]'s from + size must be less than or equal to: [{most}] but was [{window}]. This limit can be set by changing the [index.max_inner_result_window] index level setting."
+    if window > most {
+        return Err(EsError::illegal(format!(
+            "Inner result window is too large, the inner hit definition's [{}]'s from + size must be less than or equal to: [{most}] but was [{window}]. This limit can be set by changing the [index.max_inner_result_window] index level setting.",
+            opts.get("name").and_then(J::as_str).unwrap_or("null")
         )));
     }
     Ok(Some((name, opts)))
@@ -738,7 +884,7 @@ impl InnerSpec {
             true => {
                 let mut count = req.clone();
                 count["size"] = 0.into();
-                count["query"] = without_inner(&count["query"])?;
+                count["query"] = without_inner(&count["query"], u64::MAX)?;
                 count
                     .as_object_mut()
                     .map(|o| (o.remove("sort"), o.remove("docvalue_fields")));
@@ -753,7 +899,7 @@ impl InnerSpec {
         one_more()?;
         // (the joins in this one have their hits looked up for what is shown of it, see below)
         let whole = req["query"].clone();
-        req["query"] = without_inner(&whole)?;
+        req["query"] = without_inner(&whole, u64::MAX)?;
         let nested = req["query"] != whole;
         let mut res = search_of(srv, target, index, req)?;
         let all = res["hits"]["hits"]
@@ -885,6 +1031,7 @@ fn fitting(
     if all.is_empty() && !ignore {
         return Err(shard_error(match field {
             None => format!("[{name}] no join field has been configured"),
+            Some(_) if name == "parent_id" => format!("[{name}] no relation found for {what} [{typ}]"),
             Some(field) => format!("[{name}] join field [{field}] doesn't hold [{typ}] as a {what}"),
         }));
     }
@@ -907,6 +1054,14 @@ impl Joined {
     }
 }
 
+/// An option that is true or false; an empty text is false, as in Elasticsearch.
+fn flag(name: &str, body: &J, key: &str) -> EsResult<bool> {
+    if body.get(key).and_then(J::as_str) == Some("") {
+        return Ok(false);
+    }
+    Ok(crate::query::bool_option(name, body, key)?.unwrap_or(false))
+}
+
 /// `has_child` → the parents of the children the inner query matches.
 pub fn has_child(srv: &Server, target: &str, body: &J) -> EsResult<J> {
     let o = opts(
@@ -923,44 +1078,33 @@ pub fn has_child(srv: &Server, target: &str, body: &J) -> EsResult<J> {
             "_name",
         ],
     )?;
-    let typ = o
-        .get("type")
-        .and_then(|t| t.as_str())
-        .ok_or_else(|| EsError::parsing("[has_child] requires 'type' field"))?;
-    let inner = o
-        .get("query")
-        .cloned()
-        .ok_or_else(|| EsError::parsing("[has_child] requires 'query' field"))?;
-    let boost = o.get("boost").and_then(|b| b.as_f64()).unwrap_or(1.0);
-    let mode = o.get("score_mode").and_then(|m| m.as_str()).unwrap_or("none");
+    let o = &*o;
+    let typ = text(o, "type").ok_or_else(|| EsError::illegal("[has_child] requires 'type' field"))?;
+    let typ = typ.as_str();
+    let inner = inner_query("has_child", o)?;
+    let boost = f64::from(crate::query::boost_in("has_child", o)?);
+    let mode = match o.get("score_mode") {
+        None | Some(J::Null) => "none".to_string(),
+        Some(m) => crate::mapping::json_word(m),
+    };
+    let mode = mode.as_str();
     if !matches!(mode, "none" | "avg" | "max" | "min" | "sum") {
         return Err(EsError::illegal(format!(
             "No score mode for child query [{mode}] found"
         )));
     }
-    let count = |key: &str| -> EsResult<Option<i64>> {
-        let n = match o.get(key) {
-            None | Some(J::Null) => return Ok(None),
-            Some(J::Number(n)) => n.as_i64().or(n.as_f64().map(|x| x as i64)),
-            Some(J::String(s)) => Some(
-                s.parse()
-                    .map_err(|_| EsError::new(400, "number_format_exception", format!("For input string: \"{s}\"")))?,
-            ),
-            Some(_) => None,
-        };
-        match n {
-            Some(n) if n > 0 => Ok(Some(n)),
-            _ => Err(EsError::illegal(format!("[has_child] requires positive '{key}' field"))),
-        }
+    let count = |key: &str, or: i32| match crate::query::int_option("has_child", o, key, or)? {
+        n if n > 0 => Ok(n as u64),
+        _ => Err(EsError::illegal(format!("[has_child] requires positive '{key}' field"))),
     };
-    let min = count("min_children")?.unwrap_or(1) as u64;
-    let max = count("max_children")?.map_or(u64::MAX, |n| n as u64);
+    let min = count("min_children", 1)?;
+    let max = count("max_children", i32::MAX)?;
     if max < min {
         return Err(EsError::illegal(
             "[has_child] 'max_children' is less than 'min_children'",
         ));
     }
-    let ignore = o.get("ignore_unmapped").and_then(|b| b.as_bool()).unwrap_or(false);
+    let ignore = flag("has_child", o, "ignore_unmapped")?;
     let (fields, n) = fitting(srv, target, "has_child", ignore, (typ, "child"), |j| {
         j.parent_of(typ).is_some()
     })?;
@@ -968,7 +1112,7 @@ pub fn has_child(srv: &Server, target: &str, body: &J) -> EsResult<J> {
     for j in &fields {
         let parent = j.parent_of(typ).unwrap_or_default();
         want_inner(o, true, j, typ, parent, &inner)?;
-        let bare = without_inner(&inner)?;
+        let bare = without_inner(&inner, j.window)?;
         let link = format!("{}#{parent}", j.field);
         let found = matches(srv, target, j.inner(typ, &bare, n), mode != "none", Some(&link))?;
         // per parent: the scores of its children
@@ -1006,17 +1150,13 @@ pub fn has_parent(srv: &Server, target: &str, body: &J) -> EsResult<J> {
         body,
         &["parent_type", "query", "score", "ignore_unmapped", "boost", "_name"],
     )?;
-    let typ = o
-        .get("parent_type")
-        .and_then(|t| t.as_str())
-        .ok_or_else(|| EsError::parsing("[has_parent] query requires 'parent_type' field"))?;
-    let inner = o
-        .get("query")
-        .cloned()
-        .ok_or_else(|| EsError::parsing("[has_parent] query requires 'query' field"))?;
-    let boost = o.get("boost").and_then(|b| b.as_f64()).unwrap_or(1.0);
-    let score = o.get("score").and_then(|b| b.as_bool()).unwrap_or(false);
-    let ignore = o.get("ignore_unmapped").and_then(|b| b.as_bool()).unwrap_or(false);
+    let o = &*o;
+    let typ = text(o, "parent_type").ok_or_else(|| EsError::illegal("[has_parent] requires 'parent_type' field"))?;
+    let typ = typ.as_str();
+    let inner = inner_query("has_parent", o)?;
+    let boost = f64::from(crate::query::boost_in("has_parent", o)?);
+    let score = flag("has_parent", o, "score")?;
+    let ignore = flag("has_parent", o, "ignore_unmapped")?;
     let is_parent = |j: &Joined| j.relations.iter().any(|(p, _)| p == typ);
     let (fields, n) = fitting(srv, target, "has_parent", ignore, (typ, "parent"), is_parent)?;
     let mut list = Vec::new();
@@ -1024,7 +1164,7 @@ pub fn has_parent(srv: &Server, target: &str, body: &J) -> EsResult<J> {
         let children = j.relations.iter().filter(|(p, _)| p == typ);
         let children: Vec<&String> = children.map(|(_, c)| c).collect();
         want_inner(o, false, j, typ, "", &inner)?;
-        let bare = without_inner(&inner)?;
+        let bare = without_inner(&inner, j.window)?;
         let mut ids: indexmap::IndexMap<String, Vec<(String, f64)>> = Default::default();
         for m in matches(srv, target, j.inner(typ, &bare, n), score, None)? {
             ids.entry(m.index).or_default().push((m.id, m.score));
@@ -1039,24 +1179,20 @@ pub fn has_parent(srv: &Server, target: &str, body: &J) -> EsResult<J> {
 /// `parent_id` → the children of one parent.
 pub fn parent_id(srv: &Server, target: &str, body: &J) -> EsResult<J> {
     let o = opts("parent_id", body, &["type", "id", "ignore_unmapped", "boost", "_name"])?;
-    let typ = o
-        .get("type")
-        .and_then(|t| t.as_str())
-        .ok_or_else(|| EsError::parsing("[parent_id] query requires 'type' field"))?;
-    let id = match o.get("id") {
-        Some(J::String(s)) => s.clone(),
-        Some(other) => other.to_string(),
-        None => return Err(EsError::parsing("[parent_id] query requires 'id' field")),
-    };
-    let ignore = o.get("ignore_unmapped").and_then(|b| b.as_bool()).unwrap_or(false);
+    let o = &*o;
+    let typ = text(o, "type").ok_or_else(|| EsError::illegal("[parent_id] requires 'type' field"))?;
+    let typ = typ.as_str();
+    let id = text(o, "id").ok_or_else(|| EsError::illegal("[parent_id] requires 'id' field"))?;
+    let ignore = flag("parent_id", o, "ignore_unmapped")?;
+    let boost = crate::query::boost_in("parent_id", o)?;
     let (fields, n) = fitting(srv, target, "parent_id", ignore, (typ, "child"), |j| {
         j.parent_of(typ).is_some()
     })?;
     let list = fields.iter().map(|j| {
         let link = format!("{}#{}", j.field, j.parent_of(typ).unwrap_or_default());
         let mut term = json!({"term": {link.clone(): {"value": id}}});
-        if let Some(b) = o.get("boost") {
-            term["term"][&link]["boost"] = b.clone();
+        if boost != 1.0 {
+            term["term"][&link]["boost"] = json!(boost);
         }
         j.inner(typ, &term, n)
     });

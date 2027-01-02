@@ -33,21 +33,24 @@ run() { # name, command...
 }
 wants() { [ "$2" = "$1" ] || [ "$2" = all ]; }
 # miri does not run external functions (zstd, sysctl, mmap, flock), so such tests are skipped.
-# miri: all unsafe code reachable by the interpreter (codecs, bitmaps, memory accounting, logger, cache, expressions)
+# miri: the unsafe code of rdb-codec, rdb-common and rdb-format (codecs, bitmaps, memory accounting, logger, cache). That of
+# rdb-kv and rdb-server is not run under it: their tests call C code (Lua, QuickJS, zstd) or start servers.
 if wants miri "$WHAT" || [ "$WHAT" = miri-codec ]; then
-  MIRIFLAGS="-Zmiri-disable-isolation" PROPTEST_CASES=2 run miri-codec cargo "+$NIGHTLY" miri test -p rdb-codec --lib -- --skip presence_modes_and_sizes --skip alp_is_compact --skip accuracy --skip compress::tests
+  MIRIFLAGS="-Zmiri-disable-isolation" PROPTEST_CASES=2 run miri-codec cargo "+$NIGHTLY" miri test --locked -p rdb-codec --lib -- --skip presence_modes_and_sizes --skip alp_is_compact --skip accuracy --skip compress::tests
 fi
 if wants miri "$WHAT" || [ "$WHAT" = miri-common ]; then
-  MIRIFLAGS="-Zmiri-disable-isolation" run miri-common cargo "+$NIGHTLY" miri test -p rdb-common --lib -- --skip concurrent_never_exceeds --skip config:: --skip sysinfo::
+  MIRIFLAGS="-Zmiri-disable-isolation" run miri-common cargo "+$NIGHTLY" miri test --locked -p rdb-common --lib -- --skip concurrent_never_exceeds --skip config:: --skip sysinfo::
 fi
 if wants miri "$WHAT" || [ "$WHAT" = miri-format ]; then
-  MIRIFLAGS="-Zmiri-disable-isolation" PROPTEST_CASES=2 run miri-format cargo "+$NIGHTLY" miri test -p rdb-format --lib -- --skip all_backends --skip concurrent
+  MIRIFLAGS="-Zmiri-disable-isolation" PROPTEST_CASES=2 run miri-format cargo "+$NIGHTLY" miri test --locked -p rdb-format --lib -- --skip all_backends --skip concurrent
 fi
+# rdb-server is in neither of the two: its tests start whole servers that watch the memory of the process, which a sanitizer
+# multiplies, and hold them to limits of time. Its unsafe code is seen by its own tests only.
 if [ "$WHAT" = asan ] || [ "$WHAT" = all ]; then
-  RUSTFLAGS="-Zsanitizer=address" CARGO_TARGET_DIR=target/asan run asan cargo "+$NIGHTLY" test -Zbuild-std --target "$HOST" -p rdb-codec -p rdb-format -p rdb-engine -p rdb-kv --lib --tests --no-fail-fast
+  RUSTFLAGS="-Zsanitizer=address" CARGO_TARGET_DIR=target/asan run asan cargo "+$NIGHTLY" test --locked -Zbuild-std --target "$HOST" -p rdb-common -p rdb-codec -p rdb-format -p rdb-engine -p rdb-kv --lib --tests --no-fail-fast
 fi
 if [ "$WHAT" = tsan ] || [ "$WHAT" = all ]; then
-  RUSTFLAGS="-Zsanitizer=thread" CARGO_TARGET_DIR=target/tsan run tsan cargo "+$NIGHTLY" test -Zbuild-std --target "$HOST" -p rdb-common -p rdb-format -p rdb-engine -p rdb-kv --lib --tests --no-fail-fast
+  RUSTFLAGS="-Zsanitizer=thread" CARGO_TARGET_DIR=target/tsan run tsan cargo "+$NIGHTLY" test --locked -Zbuild-std --target "$HOST" -p rdb-common -p rdb-codec -p rdb-format -p rdb-engine -p rdb-kv --lib --tests --no-fail-fast
 fi
 case "$WHAT" in
   miri | miri-codec | miri-common | miri-format | asan | tsan | all) ;;

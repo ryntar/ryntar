@@ -93,6 +93,18 @@ pub struct SparseQ {
     pub boost: f32,
 }
 
+impl SparseQ {
+    /// A search for these words with weights, of the field that is still to be named.
+    pub(crate) fn of(words: &J, boost: f32) -> Option<SparseQ> {
+        Some(SparseQ {
+            field: String::new(),
+            tokens: token_list(words)?,
+            prune: Prune::Mapped,
+            boost,
+        })
+    }
+}
+
 fn token_list(v: &J) -> Option<Vec<(String, f32)>> {
     v.as_object()?
         .iter()
@@ -131,18 +143,18 @@ pub fn parse(body: &J) -> EsResult<Q> {
         .get("field")
         .and_then(|x| x.as_str())
         .ok_or_else(|| EsError::parsing("Required [field]"))?;
-    // exactly one of a vector and an inference endpoint
+    // exactly one of a vector and an inference endpoint (whose place its answer has taken: [`crate::semantic::rewrite`])
     let vector = match (o.get("query_vector"), o.contains_key("inference_id")) {
         (Some(v), false) => v,
-        (None, true) => {
-            return Err(EsError::unsupported(
-                "[inference_id] of a [sparse_vector] query (there are no inference endpoints; give [query_vector])",
-            ))
+        (None, _) if o.contains_key("query") => {
+            return Err(EsError::unsupported("[query] of a [sparse_vector] query in this place"))
         }
         _ => {
-            return Err(EsError::parsing(
-                "Failed to build [sparse_vector] after last required field arrived",
-            ))
+            let why = "[sparse_vector] requires one of [query_vector] or [inference_id] for sparse_vector fields";
+            let e = crate::retrievers::unbuilt(TYPE, EsError::illegal(why));
+            let mut out = EsError::parsing(e.reason.clone());
+            out.extra.push(("caused_by".into(), J::Object(e.cause())));
+            return Err(out);
         }
     };
     let config = o
@@ -380,16 +392,21 @@ fn weights<'v>(values: &[&'v J]) -> Vec<(&'v str, f32)> {
     out
 }
 
+/// A value and those of the lists it is made of, however deep.
+fn flat<'v>(v: &'v J, out: &mut Vec<&'v J>) {
+    match v {
+        J::Array(a) => a.iter().for_each(|x| flat(x, out)),
+        x => out.push(x),
+    }
+}
+
 /// The objects at `path` of a source.
 fn at_path<'v>(v: &'v J, path: &str, out: &mut Vec<&'v J>) {
     match v {
         J::Array(a) => a.iter().for_each(|x| at_path(x, path, out)),
         J::Object(o) => {
             if let Some(x) = o.get(path) {
-                match x {
-                    J::Array(a) => out.extend(a),
-                    x => out.push(x),
-                }
+                flat(x, out);
             }
             for i in crate::util::dots(path, o) {
                 if let Some(x) = o.get(&path[..i]) {
@@ -404,7 +421,11 @@ fn at_path<'v>(v: &'v J, path: &str, out: &mut Vec<&'v J>) {
 /// A value as it is read back from the index: the tokens in order with the weights the index holds.
 pub fn read_back(v: &J) -> Option<J> {
     let values: Vec<&J> = match v {
-        J::Array(a) => a.iter().collect(),
+        J::Array(_) => {
+            let mut all = Vec::new();
+            flat(v, &mut all);
+            all
+        }
         J::Object(_) => vec![v],
         _ => return None,
     };

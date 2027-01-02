@@ -198,20 +198,16 @@ impl Stream {
                 let Some(v) = s.next(run)? else { return Ok(None) };
                 match run.call(f, &[v])? {
                     V::Null => {}
-                    V::Obj(o) => match &mut *o.changing()? {
-                        Obj::Stream(s) => {
-                            let of = s.of;
-                            s.inner(&mut |v| keep(run, [v]));
-                            let mut s = std::mem::replace(s, Stream::from(of, From::Used, 0));
-                            // (a stream in a stream in a stream: each is a call within a call, as the steps are)
-                            if s.steps + steps >= MAX_STEPS {
-                                return Err(super::err(format!("more than [{MAX_STEPS}] steps of a stream")));
-                            }
-                            s.deepen(steps + 1);
-                            *now = Some(Box::new(s));
+                    v @ V::Obj(_) => {
+                        let mut s = taken(&v)?;
+                        s.inner(&mut |v| keep(run, [v]));
+                        // (a stream in a stream in a stream: each is a call within a call, as the steps are)
+                        if s.steps + steps >= MAX_STEPS {
+                            return Err(super::err(format!("more than [{MAX_STEPS}] steps of a stream")));
                         }
-                        o => return Err(call::class_cast_name(o.class_name(), "java.util.stream.Stream")),
-                    },
+                        s.deepen(steps + 1);
+                        *now = Some(Box::new(s));
+                    }
                     v => return Err(call::class_cast(&v, "java.util.stream.Stream")),
                 }
             },
@@ -243,7 +239,8 @@ impl Stream {
                 if now.is_none() {
                     let l = s.all(run)?;
                     let n = l.len();
-                    work_checked(n.saturating_mul(n.max(2).ilog2() as usize))?;
+                    // (and each comparison of two)
+                    work_checked(n)?;
                     let l = sorted(l, |x, y| compared(run, by.as_ref(), x, y))?;
                     keep(run, &l);
                     *now = Some(l.into_iter());
@@ -763,7 +760,8 @@ impl Collector {
                     }
                     let k = k.key()?;
                     m.borrow().takes(&k, true)?;
-                    let old = m.borrow().at(&k).cloned();
+                    // (as `merge` does it: null is nothing that was there, and nothing that stays)
+                    let old = m.borrow().at(&k).filter(|v| !matches!(v, V::Null)).cloned();
                     let v = match (old, join) {
                         (None, _) => v,
                         (Some(old), Some(f)) => run.call(f, &[old, v])?,
@@ -779,7 +777,11 @@ impl Collector {
                             ))
                         }
                     };
-                    grown(m.borrow().len(), "map")?;
+                    if matches!(v, V::Null) {
+                        m.changing()?.remove(&k);
+                        continue;
+                    }
+                    grown_unless(m.borrow().len(), "map", || m.borrow().at(&k).is_some())?;
                     m.putting(false, [&v])?.insert(k, v);
                 }
                 to.clone()

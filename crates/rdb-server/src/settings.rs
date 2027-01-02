@@ -4,6 +4,7 @@ use crate::auth::{self, Credential, Role};
 use crate::http::Limits;
 use crate::inference::OPENAI;
 use rdb_common::config::{parse_cli, parse_size};
+use rdb_common::sync::Arc;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -75,8 +76,12 @@ pub struct Config {
     pub release_memory: Option<fn()>,
     /// The program that reads the files of the ingest processor `attachment`: `ryntar-server`, or one that calls
     /// [`crate::read_file`] when its first argument is [`crate::READ_FILE`]. Each file is then read by a process of its
-    /// own, with a limit of memory and time. Default: none, files are read in this process.
+    /// own, with a limit of memory and time. Default: none, files are read in this process, where only the reading of a
+    /// PDF has the limit of time.
     pub read_files_with: Option<PathBuf>,
+    /// The start waits up to five minutes for a data directory that another process still has; once this is true, it ends
+    /// with an error instead. Default: none.
+    pub stop_waiting: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// Block cache in bytes; at most 15% of the memory limit is used. Default: 40% of the memory limit.
     pub block_cache_size: Option<usize>,
     /// Memory for what running searches hold, in bytes. Default: 40% of the memory limit.
@@ -221,6 +226,7 @@ impl Default for Config {
             memory_limit: None,
             release_memory: None,
             read_files_with: None,
+            stop_waiting: None,
             block_cache_size: None,
             query_memory: None,
             ingest_memory: None,
@@ -423,8 +429,11 @@ fn check_names(args: &[String]) -> Result<(), String> {
             match args.get(i) {
                 // (`--mcp` alone turns it on)
                 next if name == "mcp" && next.is_none_or(|v| v.starts_with("--")) => {}
-                None => return Err(format!("option --{name} requires a value")),
-                Some(_) => i += 1,
+                // (the next option is none: a server would start with a directory or a password of its name)
+                next if next.is_none_or(|v| v.starts_with("--")) => {
+                    return Err(format!("option --{name} requires a value"));
+                }
+                _ => i += 1,
             }
         }
     }
@@ -446,6 +455,23 @@ fn flag(rest: &[String], name: &str, env: &str, default: &str) -> String {
         }
     }
     std::env::var(env).unwrap_or_else(|_| default.to_string())
+}
+
+/// The roles of a node of a cluster, by their names.
+pub(crate) fn has_role(roles: &str, role: &str) -> bool {
+    roles.split(',').any(|r| r.trim() == role)
+}
+
+/// Refuses roles there are not: a node without the one that was meant would do nothing, and say nothing.
+pub(crate) fn check_roles(roles: &str) -> Result<(), Error> {
+    const ALL: [&str; 3] = ["master", "data", "coordinator"];
+    match roles.split(',').map(str::trim).find(|r| !ALL.contains(r)) {
+        None => Ok(()),
+        Some(r) => Err(Error::Config(format!(
+            "--roles / RYNTAR_ROLES: [{r}] is no role; there are {}",
+            ALL.join(", ")
+        ))),
+    }
 }
 
 /// Refuses a variable that is there but says nothing (`RYNTAR_PASSWORD=${DB_PASSWORD}` with the other one not set): the
@@ -637,6 +663,13 @@ impl Config {
         let num = |name: &str, env: &str, default: u64| {
             read(name, env, "an integer ≥ 0", &|v| v.parse().ok()).unwrap_or(default as usize)
         };
+        const MOST: u64 = 10 * 365 * 86_400;
+        // (none of these works with nothing, and a time without an end is one that no clock can show)
+        let some = |name: &str, env: &str, default: u64| {
+            let what = "an integer from 1 to 315360000";
+            let n = read(name, env, what, &|v| v.parse().ok().filter(|n| (1..=MOST).contains(n)));
+            n.unwrap_or(default as usize)
+        };
         let size_of = |name: &str, env: &str| read(name, env, "a size such as 512MB", &|v| parse_size(v));
         let size = |name: &str, env: &str, default: usize| size_of(name, env).unwrap_or(default);
         let on = |name: &str, env: &str, default: bool| {
@@ -658,25 +691,35 @@ impl Config {
         let d = Config::default();
         let http = Limits {
             max_body: size("http-max-body", "RYNTAR_HTTP_MAX_BODY", d.http.max_body),
-            max_inflight: num("http-max-inflight", "RYNTAR_HTTP_MAX_INFLIGHT", 64),
+            max_inflight: some("http-max-inflight", "RYNTAR_HTTP_MAX_INFLIGHT", 64),
             max_queue: num("http-queue", "RYNTAR_HTTP_QUEUE", 1000),
             queue_timeout: Duration::from_millis(
-                num("http-queue-timeout-ms", "RYNTAR_HTTP_QUEUE_TIMEOUT_MS", 30_000) as u64
+                (num("http-queue-timeout-ms", "RYNTAR_HTTP_QUEUE_TIMEOUT_MS", 30_000) as u64).min(MOST * 1000),
             ),
-            idle_timeout: Duration::from_secs(num("http-idle-timeout-s", "RYNTAR_HTTP_IDLE_TIMEOUT_S", 3600) as u64),
-            max_connections: num("http-max-connections", "RYNTAR_HTTP_MAX_CONNECTIONS", 4096),
-            header_timeout: Duration::from_secs(num("http-header-timeout-s", "RYNTAR_HTTP_HEADER_TIMEOUT_S", 30) as u64),
-            body_timeout: Duration::from_secs(num("http-body-timeout-s", "RYNTAR_HTTP_BODY_TIMEOUT_S", 30) as u64),
+            idle_timeout: Duration::from_secs(some("http-idle-timeout-s", "RYNTAR_HTTP_IDLE_TIMEOUT_S", 3600) as u64),
+            max_connections: some("http-max-connections", "RYNTAR_HTTP_MAX_CONNECTIONS", 4096),
+            header_timeout: Duration::from_secs(
+                some("http-header-timeout-s", "RYNTAR_HTTP_HEADER_TIMEOUT_S", 30) as u64
+            ),
+            body_timeout: Duration::from_secs(some("http-body-timeout-s", "RYNTAR_HTTP_BODY_TIMEOUT_S", 30) as u64),
             min_body_rate: size("http-min-body-rate", "RYNTAR_HTTP_MIN_BODY_RATE", d.http.min_body_rate),
-            write_timeout: Duration::from_secs(num("http-write-timeout-s", "RYNTAR_HTTP_WRITE_TIMEOUT_S", 60) as u64),
+            write_timeout: Duration::from_secs(some("http-write-timeout-s", "RYNTAR_HTTP_WRITE_TIMEOUT_S", 60) as u64),
         };
-        let masters = get("masters", "RYNTAR_MASTERS", "");
+        let masters = get("masters", "RYNTAR_MASTERS", "\0");
+        // (a server of a cluster that is not told its masters must not start as one of its own)
+        if masters.split(',').all(|m| m.trim().is_empty()) {
+            return Err(Error::Config(
+                "--masters / RYNTAR_MASTERS is given but names no node: name=host:port, or do not set it".into(),
+            ));
+        }
+        let masters = masters.trim_matches('\0');
         let cluster_secret = secret(args, "cluster-secret", "RYNTAR_CLUSTER_SECRET").map_err(Error::Config)?;
         check_cluster_secret(cluster_secret.as_deref(), !masters.is_empty())?;
         let cluster = if masters.is_empty() {
             None
         } else {
             let c = ClusterConfig::default();
+            check_roles(&get("roles", "RYNTAR_ROLES", &c.roles))?;
             let given = |name: &str, env: &str| {
                 let unset = "\0";
                 Some(get(name, env, unset)).filter(|v| v != unset)
@@ -719,6 +762,7 @@ impl Config {
             memory_limit: Some(core.memory_limit),
             release_memory: None,
             read_files_with: None,
+            stop_waiting: None,
             block_cache_size: Some(core.block_cache_size),
             query_memory: Some(core.query_memory),
             ingest_memory: Some(core.ingest_memory),
@@ -736,7 +780,12 @@ impl Config {
                 .filter(|p| !p.is_empty())
                 .map(PathBuf::from),
             inference_hosts: match list("inference-hosts", "RYNTAR_INFERENCE_HOSTS") {
-                l if l.is_empty() => d.inference_hosts.clone(),
+                _ if get("inference-hosts", "RYNTAR_INFERENCE_HOSTS", "\0") == "\0" => d.inference_hosts.clone(),
+                l if l.is_empty() => {
+                    return Err(Error::Config(
+                        "--inference-hosts / RYNTAR_INFERENCE_HOSTS is given but empty: name hosts, or [none]".into(),
+                    ))
+                }
                 l if l == ["none"] => Vec::new(),
                 l => l,
             },
@@ -763,7 +812,9 @@ impl Config {
                 share(&get("trace-sample", "RYNTAR_TRACE_SAMPLE", &otel_ratio)).unwrap_or(0.0)
             },
             service_name: get("service-name", "RYNTAR_SERVICE_NAME", &d.service_name),
-            drain_timeout: Duration::from_secs(num("drain-timeout-s", "RYNTAR_DRAIN_TIMEOUT_S", 120) as u64),
+            drain_timeout: Duration::from_secs(
+                (num("drain-timeout-s", "RYNTAR_DRAIN_TIMEOUT_S", 120) as u64).min(MOST),
+            ),
             cluster,
             allowed_origins: get("allowed-origins", "RYNTAR_ALLOWED_ORIGINS", "")
                 .split(',')
@@ -792,7 +843,10 @@ impl Config {
                     appendfsync: get("kv-appendfsync", "RYNTAR_KV_APPENDFSYNC", &k.appendfsync),
                     persist: on("kv-persist", "RYNTAR_KV_PERSIST", true),
                     maxclients: num("kv-maxclients", "RYNTAR_KV_MAXCLIENTS", k.maxclients as u64),
-                    shards: num("kv-shards", "RYNTAR_KV_SHARDS", 1).clamp(1, 1024),
+                    shards: read("kv-shards", "RYNTAR_KV_SHARDS", "an integer from 1 to 1024", &|v| {
+                        v.parse().ok().filter(|n| (1..=1024).contains(n))
+                    })
+                    .unwrap_or(1),
                     sentinel_name: get("kv-sentinel-name", "RYNTAR_KV_SENTINEL_NAME", &k.sentinel_name),
                 })
             },
@@ -948,6 +1002,24 @@ mod tests {
         assert_eq!(c.s3_endpoints, ["http://minio:9000"]);
         assert_eq!(c.reindex_remote_whitelist, ["es:9200", "*.example.org:9200"]);
         assert_eq!(c.inference_hosts, ["ollama:11434"]);
+        for (given, why) in [
+            ("--masters=", "names no node"),
+            ("--masters= , ", "names no node"),
+            ("--inference-hosts=", "is given but empty"),
+            ("--inference-hosts=,", "is given but empty"),
+            ("--kv-shards=0", "from 1 to 1024"),
+            ("--kv-shards=5000", "from 1 to 1024"),
+        ] {
+            match Config::from_args(&args(&["--kv-addr=x:1", given])) {
+                Err(Error::Config(m)) => assert!(m.contains(why), "{given}: {m}"),
+                _ => panic!("{given} is taken"),
+            }
+        }
+        for bad in ["dta", "metadata", "", "master,,data"] {
+            assert!(check_roles(bad).is_err(), "{bad}");
+        }
+        assert!(check_roles("master, data").is_ok());
+        assert!(has_role("master, data", "data") && !has_role("metadata", "data"));
         let hosts = |a: &[&str]| Config::from_args(&args(a)).unwrap().inference_hosts;
         assert_eq!(hosts(&[]), [OPENAI]);
         assert!(hosts(&["--inference-hosts=none"]).is_empty());
@@ -973,11 +1045,15 @@ mod tests {
             (&["--mcp", "maybe"], "true or false"),
             (&["--kv-addr=x:1", "--kv-persist=never"], "true or false"),
             (&["--http-idle-timeout-s=bad"][..], "expected an integer"),
+            (&["--http-max-inflight=0"][..], "from 1"),
+            (&["--http-body-timeout-s=0"][..], "from 1"),
+            (&["--http-idle-timeout-s=99999999999"][..], "from 1"),
             (&["--http-max-body", "10 apples"], "expected a size"),
             (&["--memory-limt", "4GB"], "unknown option --memory-limt"),
             (&["--auth-fle=/x"], "unknown option --auth-fle"),
             (&["0.0.0.0:9200"], "unexpected argument"),
             (&["--node-name"], "requires a value"),
+            (&["--data-dir", "--auth-file=x"], "requires a value"),
         ] {
             assert!(
                 matches!(Config::from_args(&args(wrong)), Err(Error::Config(m)) if m.contains(says)),
@@ -1004,5 +1080,41 @@ mod tests {
         for half in ["--tls-cert=/c.pem", "--tls-key=/k.pem", "--tls-client-ca=/a.pem"] {
             assert!(Config::from_args(&args(&[half])).is_err());
         }
+    }
+
+    /// A flag the server does not know stops it, and a variable it does not know does nothing.
+    #[test]
+    fn the_chart_and_the_images_set_what_the_server_knows() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../deploy/");
+        let mut seen = 0;
+        for file in [
+            "helm/ryntar/templates/_helpers.tpl",
+            "helm/ryntar/templates/master.yaml",
+            "helm/ryntar/templates/data.yaml",
+            "helm/ryntar/values.yaml",
+            "docker/Dockerfile.alpine",
+            "docker/Dockerfile",
+        ] {
+            let text = std::fs::read_to_string(format!("{root}{file}")).unwrap();
+            let word = |s: &str, more: char| -> String {
+                let of = |c: &char| c.is_ascii_alphanumeric() || *c == more;
+                s.chars().take_while(of).collect()
+            };
+            for (i, _) in text.match_indices("\"--") {
+                let name = word(&text[i + 3..], '-');
+                let known = FLAGS.iter().any(|f| f.0 == name) || is_common(&name.replace('-', "_"));
+                // (the entry point of the image: `tini --`)
+                assert!(known || name.is_empty(), "{file}: --{name}");
+                seen += 1;
+            }
+            for (i, _) in text.match_indices("RYNTAR_") {
+                let name = word(&text[i..], '_');
+                // (read by the build: see build.rs)
+                let of_build = name == "RYNTAR_REQUIRE_REFUSAL";
+                assert!(of_build || !is_unknown_variable(&name), "{file}: {name}");
+                seen += 1;
+            }
+        }
+        assert!(seen > 50, "{seen}");
     }
 }

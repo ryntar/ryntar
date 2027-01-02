@@ -187,7 +187,9 @@ impl Given {
             "geo_point" => Given::Geohash {
                 null: null.and_then(crate::geo::parse_point),
             },
-            "geo_shape" | "shape" | "dense_vector" | "histogram" | crate::sparse::TYPE => Given::Nothing,
+            "geo_shape" | "shape" | "dense_vector" | "histogram" | crate::sparse::TYPE | crate::aggmetric::TYPE => {
+                Given::Nothing
+            }
             _ => Given::Value,
         }
     }
@@ -313,7 +315,7 @@ impl FieldDef {
         matches!(
             self.declared.as_deref(),
             Some("histogram" | crate::sparse::TYPE | crate::semantic::TYPE)
-        )
+        ) || crate::aggmetric::is(self) && !crate::aggmetric::has_value(self)
     }
 
     /// The analyzer a text of the field goes through when it is indexed; `None`: the field has none.
@@ -547,6 +549,9 @@ pub struct Mapping {
     /// `nested` objects by path (empty for most mappings)
     #[serde(default)]
     pub nested: BTreeMap<String, NestedDef>,
+    /// root `dynamic` was given, and is shown even where it is what holds anyway
+    #[serde(default)]
+    pub dynamic_given: bool,
     /// root `date_detection` (ES default: true)
     #[serde(default)]
     pub date_detection: Option<bool>,
@@ -562,6 +567,13 @@ pub struct Mapping {
     /// about how many bytes all this takes (see [`Mapping::weigh`])
     #[serde(skip)]
     weight: usize,
+    /// bytes of the paths of the hidden fields
+    #[serde(skip)]
+    hidden_bytes: usize,
+    /// Those of [`Self::flattened`] that have no fields within them but hidden ones, which may be many. (One that is not
+    /// here yet is looked through.)
+    #[serde(skip)]
+    alone: crate::btree::BTreeSet<String>,
 }
 
 fn no_names(names: &crate::btree::BTreeSet<String>) -> bool {
@@ -634,7 +646,10 @@ fn def_bytes(f: &FieldDef) -> usize {
 }
 
 /// ES's default `dynamic_date_formats`.
-const DEFAULT_DATE_FORMATS: [&str; 2] = ["strict_date_optional_time", "yyyy/MM/dd HH:mm:ss Z||yyyy/MM/dd Z"];
+const DEFAULT_DATE_FORMATS: [&str; 2] = [
+    "strict_date_optional_time",
+    "yyyy/MM/dd HH:mm:ss||yyyy/MM/dd||epoch_millis",
+];
 
 /// A dynamic template condition that is a pattern or a list of patterns (ES 8+).
 fn template_patterns(v: Option<&J>) -> Option<Vec<String>> {
@@ -713,7 +728,7 @@ fn check_dynamic_template(name: &str, t: &J) -> EsResult<()> {
             "match_pattern" => match v.as_str() {
                 Some("simple") => {}
                 Some("regex") => {
-                    for key in ["match", "unmatch"] {
+                    for key in ["match", "unmatch", "path_match", "path_unmatch"] {
                         for p in template_patterns(o.get(key)).unwrap_or_default() {
                             crate::ingest::cached_regex(&p).map_err(|e| {
                                 bad(format!("Pattern [{p}] of type [regex] is invalid. Cannot create dynamic template [{name}]: {e}"))
@@ -776,13 +791,13 @@ fn placed(v: &J, name: &str, own: &str) -> J {
 /// Whether a dynamic template matches a new field.
 fn template_matches(t: &J, name: &str, path: &str, mtype: &str) -> bool {
     let regex = t.get("match_pattern").and_then(|x| x.as_str()) == Some("regex");
-    let name_like = |p: &str| {
-        if regex {
-            crate::ingest::cached_regex(p).is_ok_and(|r| r.get().is_match(name))
-        } else {
-            crate::util::wildcard(p, name)
-        }
+    // (an expression has to match all of it)
+    let like = |p: &str, text: &str| match regex {
+        true => crate::ingest::cached_regex(&format!("^(?:{p})$")).is_ok_and(|r| r.get().is_match(text)),
+        false => crate::util::stars(p, text),
     };
+    let name_like = |p: &str| like(p, name);
+    let path_like = |p: &str| like(p, path);
     let any = |key: &str, f: &dyn Fn(&str) -> bool| template_patterns(t.get(key)).map(|ps| ps.iter().any(|p| f(p)));
     let type_ok = |p: &str| p == "*" || p == mtype;
     let has = |key: &str| t.get(key).is_some();
@@ -791,8 +806,8 @@ fn template_matches(t: &J, name: &str, path: &str, mtype: &str) -> bool {
         && !any("unmatch_mapping_type", &type_ok).unwrap_or(false)
         && any("match", &name_like).unwrap_or(true)
         && !any("unmatch", &name_like).unwrap_or(false)
-        && any("path_match", &|p: &str| crate::util::wildcard(p, path)).unwrap_or(true)
-        && !any("path_unmatch", &|p: &str| crate::util::wildcard(p, path)).unwrap_or(false)
+        && any("path_match", &path_like).unwrap_or(true)
+        && !any("path_unmatch", &path_like).unwrap_or(false)
 }
 
 /// A `nested` object: every element of its array is matched on its own.
@@ -1069,6 +1084,20 @@ impl Mapping {
         c
     }
 
+    /// The names [`Mapping::parse_type`] takes, but those of objects.
+    #[cfg(test)]
+    pub(crate) fn type_names() -> Vec<&'static str> {
+        let source = include_str!("mapping.rs");
+        let from = source.find("\n    pub(crate) fn parse_type(").unwrap() + 1;
+        let body = &source[from..from + source[from..].find("\n    }\n").unwrap()];
+        let arms = body
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with('"') && l.contains("=>"));
+        let names = arms.flat_map(|l| l[..l.find("=>").unwrap()].split('"').skip(1).step_by(2));
+        names.filter(|n| !matches!(*n, "object" | "nested" | "alias")).collect()
+    }
+
     pub(crate) fn parse_type(path: &str, v: &J) -> EsResult<Option<FType>> {
         let given = v.get("type").filter(|t| !t.is_null()).map(json_word);
         let t = given.as_deref().unwrap_or("object");
@@ -1095,7 +1124,7 @@ impl Mapping {
             "integer" => FType::Integer,
             "short" => FType::Short,
             "byte" => FType::Byte,
-            "double" | "scaled_float" | "histogram" => FType::Double,
+            "double" | "scaled_float" | "histogram" | crate::aggmetric::TYPE => FType::Double,
             "float" | "rank_feature" | "rank_features" => FType::Float,
             "half_float" => FType::HalfFloat,
             "date" | "date_nanos" => FType::Date {
@@ -1116,7 +1145,7 @@ impl Mapping {
             other => match crate::ranges::RangeKind::of_type(other, String::new) {
                 Some(kind) => FType::Range(kind),
                 None => {
-                    if let "point" | "counted_keyword" | "aggregate_metric_double" | "passthrough" = other {
+                    if let "point" | "counted_keyword" | "passthrough" = other {
                         return Err(EsError::mapper_parsing(format!(
                             "not supported by this server: the type [{other}] of the field [{path}]"
                         )));
@@ -1130,7 +1159,8 @@ impl Mapping {
         }))
     }
 
-    fn cols_for(ty: &FType) -> u32 {
+    /// How many columns a field of the type has, one after another.
+    pub(crate) fn cols_for(ty: &FType) -> u32 {
         match ty {
             FType::GeoPoint | FType::Range(_) => 2,
             FType::GeoShape => 4,
@@ -1143,8 +1173,11 @@ impl Mapping {
     pub fn take_dims(&mut self, other: &Mapping) {
         for (path, f) in &mut self.fields {
             let Some(o) = other.fields.get(path) else { continue };
-            if vector_dims(f) == Some(0) && vector_dims(o).is_some_and(|d| d > 0) {
+            // (the vectors of a semantic field may turn out to be sparse ones)
+            let sparse = f.hidden && crate::sparse::is_sparse(o);
+            if vector_dims(f) == Some(0) && (sparse || vector_dims(o).is_some_and(|d| d > 0)) {
                 f.ty = o.ty.clone();
+                f.declared = o.declared.clone();
                 f.extra = o.extra.clone();
                 f.index = o.index;
             }
@@ -1549,6 +1582,7 @@ impl Mapping {
         let mut aliases = Vec::new();
         self.merge_props(prefix, props, &mut aliases)?;
         for (path, name, target) in aliases {
+            self.same_level(&path, &target)?;
             let mut def = self.fields.get(&target).cloned().ok_or_else(|| {
                 EsError::mapper_parsing(format!(
                     "Invalid [path] value [{target}] for field alias [{name}]: an alias must refer to an existing field in the mappings."
@@ -1576,6 +1610,26 @@ impl Mapping {
             self.fields.insert(path, def);
         }
         Ok(())
+    }
+
+    /// An alias has to be at the level of nested objects of its field.
+    fn same_level(&self, alias: &str, target: &str) -> EsResult<()> {
+        let (own, of) = (self.nested_chain(alias), self.nested_chain(target));
+        if own == of || crate::memgov::is_acknowledged() || !self.fields.contains_key(target) {
+            return Ok(());
+        }
+        let says = match (own.last(), of.last()) {
+            (None, Some(t)) => format!("The alias is not nested, but the target's nested scope is [{t}]."),
+            (Some(a), None) => format!("The alias's nested scope is [{a}], but the target is not nested."),
+            (a, t) => format!(
+                "The alias's nested scope is [{}], but the target's nested scope is [{}].",
+                a.unwrap_or(&""),
+                t.unwrap_or(&"")
+            ),
+        };
+        Err(EsError::mapper_parsing(format!(
+            "Invalid [path] value [{target}] for field alias [{alias}]: an alias must have the same nested scope as its target. {says}"
+        )))
     }
 
     fn merge_props(
@@ -1681,13 +1735,28 @@ impl Mapping {
                     self.apply_options(&path, v)?;
                     if matches!(
                         declared_type,
-                        "flattened" | "rank_features" | "histogram" | "join" | "percolator" | crate::sparse::TYPE
+                        "flattened"
+                            | "rank_features"
+                            | "histogram"
+                            | "join"
+                            | "percolator"
+                            | crate::sparse::TYPE
+                            | crate::aggmetric::TYPE
                     ) {
                         self.flattened.insert(path.clone());
                     }
                     if declared_type == "histogram" {
                         // the (value, count) pairs, for aggregations (see `aggs::hist_pairs`)
                         self.flattened_key(&format!("{path}#hist"), &path)?;
+                    }
+                    if declared_type == crate::aggmetric::TYPE {
+                        for m in crate::aggmetric::metrics_of(v.get("metrics")) {
+                            let ty = crate::aggmetric::part_type(m);
+                            self.hidden_part(&crate::aggmetric::part(&path, m), ty, &path)?;
+                        }
+                        if let Some(m) = self.fields.get_mut(&path).and_then(|f| f.extra.get_mut("metrics")) {
+                            *m = serde_json::json!(crate::aggmetric::metrics_of(Some(m)));
+                        }
                     }
                     if declared_type == "join" {
                         crate::join::check_mapping(&path, v)?;
@@ -1784,14 +1853,35 @@ impl Mapping {
     /// A field that is not shown, with values of its own.
     pub(crate) fn hidden_field(&mut self, path: &str, ty: FType) -> EsResult<()> {
         self.add_field(path, ty, path, 0)?;
-        if let Some(f) = self.fields.get_mut(path) {
+        if let Some(f) = self.fields.get_mut(path).filter(|f| !f.hidden) {
             f.hidden = true;
+            self.hidden_bytes += path.len();
         }
         Ok(())
     }
 
-    /// The fields within the field `path`.
+    /// A field that is not shown, with a part of the value of `root`.
+    pub(crate) fn hidden_part(&mut self, path: &str, ty: FType, root: &str) -> EsResult<()> {
+        if self.fields.contains_key(path) {
+            return Ok(());
+        }
+        self.add_field(path, ty, root, 0)?;
+        if let Some(f) = self.fields.get_mut(path) {
+            f.hidden = true;
+            self.weight += def_bytes(f);
+            self.hidden_bytes += path.len();
+        }
+        Ok(())
+    }
+
+    /// The fields within the field `path`. (The keys of a flattened object are fields of their own, not of it.)
     pub(crate) fn subs<'a>(&'a self, path: &'a str) -> impl Iterator<Item = &'a FieldDef> {
+        let some = !self.alone.contains(path);
+        some.then(|| self.subs_of(path)).into_iter().flatten()
+    }
+
+    fn subs_of<'a>(&'a self, path: &'a str) -> impl Iterator<Item = &'a FieldDef> {
+        // (they are right after "path.")
         let below = format!("{path}.");
         self.fields
             .range(below.clone()..)
@@ -2158,6 +2248,7 @@ impl Mapping {
                 f.extra = extra;
             }
             self.weight += def_bytes(f);
+            self.hidden_bytes += path.len();
         }
         Ok(())
     }
@@ -2190,6 +2281,7 @@ impl Mapping {
             self.routing_required = now;
         }
         if let Some(d) = m.get("dynamic") {
+            self.dynamic_given = true;
             self.dynamic = match json_word(d).as_str() {
                 "false" => Dynamic::False,
                 "true" => Dynamic::True,
@@ -2260,19 +2352,24 @@ impl Mapping {
             }
         }
         if let Some(v) = m.get("dynamic_date_formats") {
-            let list: Vec<String> = match v {
-                J::String(s) => vec![s.clone()],
-                J::Array(a) => a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect(),
-                _ => Vec::new(),
+            // (none at all: no string is a date)
+            let list: Vec<&J> = match v {
+                J::String(s) if s == "none" => Vec::new(),
+                J::Array(a) => a.iter().collect(),
+                one => vec![one],
             };
-            if list.is_empty() {
-                return Err(EsError::new(
-                    400,
-                    "mapper_parsing_exception",
-                    format!("Invalid format: [{v}]: expected string or array of strings"),
-                ));
+            // (a mapping of a version that left the others out is read as it did)
+            let firm = !crate::memgov::is_acknowledged();
+            if let Some(x) = list.iter().find(|x| firm && !x.is_string()) {
+                let why = format!("Invalid format: [{x}]: expected string value");
+                return Err(EsError::mapper_parsing(why));
             }
+            let list: Vec<String> = list.iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
             for f in &list {
+                if firm && matches!(f.as_str(), "epoch_millis" | "epoch_second") {
+                    let why = format!("Epoch [{f}] is not supported as dynamic date format");
+                    return Err(EsError::mapper_parsing(why));
+                }
                 for p in f.split("||") {
                     crate::datemath::check_format(p.trim())
                         .map_err(|e| EsError::new(400, "mapper_parsing_exception", e))?;
@@ -2312,6 +2409,7 @@ impl Mapping {
         let weight = self.weigh();
         self.check_weight(weight, self.weight)?;
         self.weight = weight;
+        self.look_at_hidden();
         Ok(())
     }
 
@@ -2349,6 +2447,14 @@ impl Mapping {
 
     pub(crate) fn set_weight(&mut self) {
         self.weight = self.weigh();
+        self.look_at_hidden();
+    }
+
+    fn look_at_hidden(&mut self) {
+        let hidden = self.fields.values().filter(|f| f.hidden);
+        self.hidden_bytes = hidden.map(|f| f.path.len()).sum();
+        let alone = self.flattened.iter().filter(|p| self.subs_of(p).next().is_none());
+        self.alone = alone.cloned().collect();
     }
 
     /// Before the mapping is copied where the work cannot be ended.
@@ -2439,9 +2545,8 @@ impl Mapping {
         fields.sum::<usize>() + self.objects.iter().map(|p| p.len()).sum::<usize>()
     }
 
-    fn hidden_bytes(&self) -> usize {
-        let hidden = self.fields.values().filter(|f| f.hidden);
-        hidden.map(|f| f.path.len()).sum()
+    pub(crate) fn hidden_bytes(&self) -> usize {
+        self.hidden_bytes
     }
 
     pub fn dynamic_field(&mut self, path: &str, v: &J) -> EsResult<Option<()>> {
@@ -2598,6 +2703,9 @@ impl Mapping {
                     "cannot apply index sort to field [{field}] under nested object [{nested}]"
                 )));
             }
+            if let Some(why) = self.get(field).and_then(|f| no_index_sort(field, f)) {
+                return Err(EsError::illegal(why));
+            }
             match self.get(field).map(|f| &f.ty) {
                 Some(FType::Range(_)) => return Err(crate::ranges::no_sort(field)),
                 Some(FType::DenseVector(_)) => return Err(crate::vectors::no_sort(field)),
@@ -2694,13 +2802,13 @@ impl Mapping {
         if let Some(s) = self.source.shown() {
             m.insert("_source".into(), s);
         }
-        if self.dynamic != Dynamic::True {
+        if self.dynamic_given || self.dynamic != Dynamic::True {
             m.insert(
                 "dynamic".into(),
-                J::String(if self.dynamic == Dynamic::Strict {
-                    "strict".into()
-                } else {
-                    "false".into()
+                J::String(match self.dynamic {
+                    Dynamic::Strict => "strict".into(),
+                    Dynamic::True => "true".into(),
+                    _ => "false".into(),
                 }),
             );
         }
@@ -2960,6 +3068,13 @@ fn check_fixed(path: &str, old: &FieldDef, ty: &FType, v: &J) -> EsResult<()> {
     }
     let script = crate::fieldscript::printed;
     differs("script", &script(old.extra.get("script")), &script(v.get("script")));
+    if crate::aggmetric::is(old) {
+        let list = |v: Option<&J>| format!("[{}]", crate::aggmetric::metrics_of(v).join(", "));
+        differs("metrics", &list(old.extra.get("metrics")), &list(v.get("metrics")));
+        let one = |v: Option<&J>| v.map_or_else(|| "null".to_string(), json_word);
+        let (was, now) = (old.extra.get("default_metric"), v.get("default_metric"));
+        differs("default_metric", &one(was), &one(now));
+    }
     use crate::ranges::RangeKind::Date as Dates;
     if let (FType::Date { format: was }, FType::Date { format: now })
     | (FType::Range(Dates { format: was }), FType::Range(Dates { format: now })) = (&old.ty, ty)
@@ -3003,7 +3118,11 @@ fn within_multifield(path: &str, name: &str, v: &J) -> EsResult<()> {
             | "tdigest"
             | "aggregate_metric_double"),
         ) => format!("Field [{name}] of type [{t}] can't be used in multifields"),
-        Some("join") => format!("join field [{path}] cannot be added inside an object or in a multi-field"),
+        // (an exception of Java: the root of the answer is the one around it)
+        Some("join") => {
+            let why = format!("join field [{path}] cannot be added inside an object or in a multi-field");
+            return Err(crate::mapcheck::failed(EsError::illegal(why)));
+        }
         Some(_) => return Ok(()),
     };
     Err(crate::mapcheck::failed(EsError::mapper_parsing(why)))
@@ -3119,6 +3238,31 @@ pub(crate) fn as_read_before(v: &J) -> J {
 
 /// The setting that says that an index is closed.
 pub const CLOSED: &str = "index.verified_before_close";
+
+/// Why the rows of an index cannot be in the order of a field, where its type does not tell already.
+fn no_index_sort(field: &str, f: &FieldDef) -> Option<String> {
+    if f.alias_of.is_some() {
+        return Some(format!("Cannot use alias [{field}] as an index sort field"));
+    }
+    let geo = |t: &str| format!("can't sort on {t} field without using specific sorting feature, like geo_distance");
+    Some(match f.type_name() {
+        "geo_point" => geo("geo_point or point"),
+        "geo_shape" => geo("geo_shape"),
+        "wildcard" | "constant_keyword" | "scaled_float" => format!("invalid index sort field:[{field}]"),
+        "rank_feature" | "rank_features" => {
+            format!(
+                "[{}] fields do not support sorting, scripting or aggregating",
+                f.type_name()
+            )
+        }
+        "histogram" => "can't sort on the [histogram] field".into(),
+        "binary" => format!(
+            "Can't load fielddata on [{field}] because fielddata is unsupported on fields of type [binary]. Use doc values instead."
+        ),
+        "completion" => format!("Fielddata is not supported on field [{field}] of type [completion]"),
+        _ => return None,
+    })
+}
 
 fn no_doc_values(field: &str) -> EsError {
     EsError::illegal(format!("docvalues not found for index sort field:[{field}]"))

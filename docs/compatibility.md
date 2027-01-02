@@ -24,12 +24,12 @@ with `icu_analyzer`, `smartcn`, `kuromoji`, `nori` and `thai`.
 | feature | status |
 |---|---|
 | HTTP/1.1 and HTTP/1.0, keep-alive, chunked and Content-Length | yes; framing is strict (see [security.md](security.md)): `Transfer-Encoding` together with `Content-Length`, conflicting lengths, folded or malformed headers → 400, encodings other than `chunked` → 501 |
-| gzip of request body (`Content-Encoding: gzip`) and response (`Accept-Encoding: gzip`) | yes |
+| request body with `Content-Encoding: gzip`, `x-gzip` or `deflate`, response with `Accept-Encoding: gzip` | yes, also a gzip body of several parts; any other coding → 415 |
 | headers `X-elastic-product: Elasticsearch`, `content-type: application/json` | yes |
 | `Accept: application/vnd.elasticsearch+json;compatible-with=N` → same content-type in the response | yes |
 | content-type of a JSON answer from `format=json` or the JSON type of `Accept` with its parameters (`charset`, `pretty`, `compatible-with`); `_cat` tables as JSON when `Accept` asks for JSON | yes; YAML, CBOR and Smile answers are JSON |
 | `Accept` / `Content-Type` checked as Elasticsearch checks them: 400 `media_type_header_exception` for an empty or unparsable value and for compatible versions other than 8 and 9 or that do not agree; 406 for a body without a type Elasticsearch reads | yes, for the API (not for the routes of an embedding program); `compatible-with=x` is a 400 here, Elasticsearch closes the connection |
-| `typed_keys` of `_search`, `_msearch`, the template searches and `_security/_query/api_key` (names such as `sterms#colors`, which the Java client asks for) | yes; compared with Elasticsearch for every kind of aggregation and suggester here |
+| `typed_keys` of `_search`, `_msearch`, `GET _async_search/<id>` (whatever the search was sent with), the template searches and `_security/_query/api_key` (names such as `sterms#colors`, which the Java client asks for) | yes; compared with Elasticsearch for every kind of aggregation and suggester here |
 | `GET /` and `HEAD /` with version 9.5.7, `lucene_version`, `minimum_*_compatibility_version` | yes |
 | body limit (`--http-max-body`, default 100 MB) → 413; request line 16 KiB → 414; headers 64 KiB → 431 | yes |
 | slow clients: headers within 30 s, body at ≥ 16 KiB/s → 408 | yes (Elasticsearch has no such limit) |
@@ -43,6 +43,8 @@ with `icu_analyzer`, `smartcn`, `kuromoji`, `nori` and `thai`.
 | `filter_path` (includes, `-excludes`, `*`, `**`) | yes |
 | `pretty` | yes: JSON answers are laid out as Elasticsearch does |
 | `error_trace`, `human` | ignored (same response) |
+| a path asked with a method it does not have | 405 with `Allow`, as Elasticsearch; `HEAD` is answered without a body, errors too |
+| parameters with a wrong value: `refresh`, `timeout`, `master_timeout`, `wait_for_completion`, `wait_for_active_shards`, `preference`, and those that are `true` or `false` | 400 before anything is done |
 | JSON key order | as in ES (inserted in ES order), except `_source` — it is returned byte-for-byte as loaded |
 | `/_prometheus/metrics` (not in ES) | process metrics |
 | `/_dashboard` (not in ES) | a page for the browser: how the server or the cluster is doing, its nodes, indices and the load of the shards ([ADR-0047](adr/0047-dashboard.md)) |
@@ -63,7 +65,7 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 | more than 65536 aggregation buckets | 400 `too_many_buckets_exception` |
 | too many clauses / terms, query nested too deep, `fuzziness` outside 0..2 | 400 `illegal_argument_exception` / `parsing_exception` with the ES texts |
 | concurrent change during `_update` (no `retry_on_conflict` left) | 409 `version_conflict_engine_exception` |
-| too many open scrolls / points in time (500 each), `keep_alive` over 24 h or unparsable | 429 `too_many_scroll_contexts_exception`, 400 `illegal_argument_exception` |
+| too many open scrolls / points in time (500 each on a single node; in a cluster each node keeps as many as its general limit of contexts allows), `keep_alive` over 24 h or unparsable | 429 `too_many_scroll_contexts_exception`, 400 `illegal_argument_exception` |
 | `DELETE` by wildcard or `_all` | 400 `illegal_argument_exception` (`action.destructive_requires_name`, default true) |
 | index creation over the shard limit (1000 per data node) | 400 `validation_exception` |
 | aggregation on a text field, script errors | 400 `search_phase_execution_exception` with the cause in `root_cause` |
@@ -81,46 +83,98 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 | `PUT /{index}` (settings, mappings, aliases), `DELETE`, `HEAD`, `GET /{index}` | yes; index auto-creation on write; `DELETE` needs explicit names unless `RYNTAR_DESTRUCTIVE_REQUIRES_NAME=false` |
 | `GET/PUT /{index}/_mapping`, `GET/PUT /{index}/_settings` | yes; `flat_settings` here, for `GET /{index}`, the templates, `_cluster/state` and `_nodes`; `preserve_existing` of `PUT` (settings: `refresh_interval`, `max_result_window`, `number_of_replicas`, etc.) |
 | `_bulk` (index / create / update / delete, per-item errors, `refresh`), `/{index}/_bulk` | yes |
-| `_doc` (PUT/POST/GET/HEAD/DELETE), `_create`, `_update` (`doc`, `doc_as_upsert`, `upsert`, `detect_noop`, `_source`, `if_seq_no`, `if_primary_term`, `retry_on_conflict`), `_source` | yes, including `script` in update (see "Painless"); a wrong body of an update refuses the whole `_bulk`, as in ES |
+| `_doc` (PUT/POST/GET/HEAD/DELETE), `_create`, `_update` (`doc`, `doc_as_upsert`, `upsert`, `detect_noop`, `_source`, `if_seq_no`, `if_primary_term`, `retry_on_conflict`), `_source` | yes, including `script` in update (see "Painless"); a wrong body of an update refuses the whole `_bulk`, as in ES, and so does a parameter of an action line that is not known. `wait_for_active_shards` is waited for. `upsert` and `doc_as_upsert` go through the pipelines of the index |
 | `_refresh`, `_forcemerge` with `max_num_segments`, `only_expunge_deletes` or neither, which leaves as many segments as the merge policy wants (`wait_for_completion=false` returns a task) | yes |
-| `_aliases` (add / remove / remove_index, atomic), `/{index}/_alias/{name}`, `GET _alias` | yes, with filters and `routing` / `index_routing` / `search_routing` |
+| `_aliases` (add / remove / remove_index, atomic), `/{index}/_alias/{name}`, `GET _alias` | yes, with `must_exist` and a result for each action where one of them found no alias, filters and `routing` / `index_routing` / `search_routing` |
 | custom `routing` | a document with a routing lives on the shard of its routing (Elasticsearch's murmur3 placement); `GET` / `_update` / `DELETE` take `routing`; a search `routing` (or an alias's `search_routing`) searches only the shards it leads to (`scripts/compat/dfs.txt`). Indices made by versions before 2026-12-04 place every document by `_id` and refuse search routing over several shards |
 | `search_type` | `query_then_fetch`, `dfs_query_then_fetch` (term statistics of all shards; in cluster mode a DFS phase between nodes, also for a search with a `knn` section and a query) |
 | `_cat/indices`, `_cat/aliases`, `_cat/health`, `_cat/count`, `_cat/shards`, `_cat/segments`, `_cat/nodes`, `_cat/master`, `_cat/allocation`, `_cat/templates`, `_cat/component_templates`, `_cat/recovery`, `_cat/thread_pool`, `_cat/repositories`, `_cat/snapshots[/{repo}]` and the empty tables (`plugins`, `tasks`, `pending_tasks`, `nodeattrs`, `fielddata`); `format=json`, `h=` (names, short names, patterns), `v`, `s=`, `bytes=`, `help` | yes; every column of ES that this server does not know is left out of the answer, and refused in `s=` |
-| `_mget` (`docs` / `ids`, per-document `_source`, `routing`, `stored_fields`, `version`), `/{index}/_explain/{id}`, `_validate/query` (`explain`, `?q=`), `_field_caps` (`fields`, `types`, `filters`, `index_filter`, `include_unmapped`, `include_empty_fields`; `runtime_mappings` are refused), `/{index}/_terms_enum`, `/{index}/_termvectors[/{id}]` (stored or artificial document, `positions`, `offsets`, `term_statistics`, `field_statistics`) | yes |
+| `_mget` (`docs` / `ids`, per-document `_source`, `routing`, `stored_fields`, `version`), `/{index}/_explain/{id}`, `_validate/query` (`explain`, `?q=`), `_field_caps` (`fields`, `types`, `filters`, `index_filter`, `include_unmapped`, `include_empty_fields`; `runtime_mappings` are refused), `/{index}/_terms_enum`, `/{index}/_termvectors[/{id}]` and `_mtermvectors` (stored or artificial document, `positions`, `offsets`, `term_statistics`, `field_statistics`) | yes |
 | `_stats` and `/{index}/_stats[/{metric}]` (`level=cluster\|indices\|shards`; a shard entry has `routing` the statistics and `seq_no`, without `commit`, `retention_leases`, `shard_path`), `_segments`, `_recovery`, `_search_shards`, `_flush`, `_cache/clear`, `_resolve/index` | yes; `docs`, `store` and `segments` are measured, the operation counters this server does not keep are zero; `_flush` and `_cache/clear` are acknowledgements (segments are durable when published) |
-| `_cluster/settings` (persistent / transient, `flat_settings`, `include_defaults`, `null` resets), `_cluster/state[/{metrics}[/{index}]]`, `_cluster/stats`, `_cluster/pending_tasks`, `_cluster/allocation/explain`, `_nodes`, `_nodes/stats`, `_license`, `_xpack` | yes; `search.max_buckets`, `search.default_search_timeout`, `indices.lifecycle.poll_interval` and `xpack.applications.rules.max_rules_per_ruleset` act; those of allocation, recovery, `logger.*`, `cluster.info.*` and `xpack.monitoring.collection.*` are stored and change nothing; any other is 400 |
+| `_cluster/settings` (persistent / transient, `flat_settings`, `include_defaults`, `null` resets), `_cluster/state[/{metrics}[/{index}]]`, `_cluster/stats`, `_cluster/pending_tasks`, `_cluster/allocation/explain`, `_nodes`, `_nodes/stats`, `_license`, `_xpack` | yes; `search.max_buckets`, `search.default_search_timeout`, `indices.lifecycle.poll_interval` and `xpack.applications.rules.max_rules_per_ruleset` act; those of recovery, `logger.*`, `cluster.info.*` and `xpack.monitoring.collection.*` are stored and change nothing; any other is 400. Those of allocation (`cluster.routing.*`) are stored on a single node, which has nothing to place; in a cluster a value that would hold shards back or move them (`allocation.enable: none`, `allocation.exclude._name`) is refused, since shards are placed by rules of this server: a node that is stopped hands its shards over first |
 | `_cluster/health` (`wait_for_status`, per index) | yes; in cluster mode `_cluster/state` prints the cluster's own routing state. `_cat/*`, `_nodes` (by names, roles, `_local`, `_master`; with the metrics asked for), `_recovery`, `_search_shards` and `_cluster/allocation/explain` describe every node and copy, whichever node is asked |
-| snapshots: `_snapshot/{repo}` (`fs` under `path.repo`, `gcs`, `s3`), `_verify`, `_cleanup`, create / list / `_status` / delete / `_restore` | yes, on a single node and in cluster mode; see "Snapshots" |
+| `/{index}/_disk_usage` (`run_expensive_tasks`, `flush`), `/{index}/_field_usage_stats` (`fields`), `_shard_stores` and `/{index}/_shard_stores` (`status`) | yes; see "What shards take, and what is read of them" |
+| `_cluster/reroute` (`move`, `cancel`, `allocate_replica`; `dry_run`, `explain`, `retry_failed`, `metric`), `_cluster/voting_config_exclusions`, `_info/{target}` | yes; see "Moving shards and masters" |
+| snapshots: `_snapshot/{repo}` (`fs` under `path.repo`, `gcs`, `s3`), `_verify`, `_cleanup`, `_analyze`, `_verify_integrity`, create / list / `_status` / delete / `_clone` / `_restore` | yes, on a single node and in cluster mode; see "Snapshots" |
 | `_search` GET/POST, `_count`, `_msearch` | yes |
+| `_rank_eval` (`precision`, `recall`, `mean_reciprocal_rank`, `dcg`, `expected_reciprocal_rank`; `templates`, `metric_details`, `unrated_docs`, `failures`) | yes; a `template_id` that is not among `templates` is an error of the request (Elasticsearch: a null pointer, status 500) |
+| `/{index}/_mvt/{field}/{zoom}/{x}/{y}` | yes, see [Vector tiles](#vector-tiles) |
 | PIT: `POST /{index}/_pit?keep_alive`, search with `pit`, `DELETE /_pit` | yes |
-| scroll: `?scroll=`, `POST /_search/scroll`, `DELETE /_search/scroll` (including `_all`) | yes; pages are continued by cursor, so a deep scroll costs the same per page as a shallow one |
+| scroll: `?scroll=`, `POST /_search/scroll`, `DELETE /_search/scroll` (including `_all`) | yes; pages are continued by cursor, so a deep scroll costs the same per page as a shallow one; the total is exact, and `size: 0`, `search_after`, `request_cache` and `track_total_hits: false` are refused, as in Elasticsearch |
 | `_analyze` (analyzer, field, tokenizer + filter) | yes, up to `index.analyze.max_token_count` tokens (10,000) |
-| `preference=_shards:N` | yes |
+| `preference=_shards:0,2` | yes; the other values are taken and change nothing, one that Elasticsearch does not know is a 400 |
 | `?q=` with `df`, `default_operator`, `analyzer`, `lenient` on `_search` and `_count` (replaces the query of the body) | yes |
-| `_delete_by_query`, `_update_by_query`, `_reindex` (`max_docs`, `conflicts`, `scroll_size` / `source.size`, `slice` by `_id`, `refresh`, `?q=`, `source._source`, `dest.op_type`) | yes, with scripts (see "Painless"); any other key, `sort` among them, is refused; `wait_for_completion=false` gives a task |
+| `_delete_by_query`, `_update_by_query`, `_reindex` (`max_docs`, `conflicts`, `scroll_size` / `source.size`, `slice` by `_id`, `refresh`, `?q=`, `source._source`, `dest.op_type`) | yes, with scripts (see "Painless"); `max_docs` counts the documents that were changed; any other key, `sort` among them, is refused; `wait_for_completion=false` gives a task |
 | `_reindex` from another cluster (`source.remote`: `host`, `username` and `password`, `api_key`, `headers`, `socket_timeout`, `connect_timeout`) | yes, from hosts the server was started with in `--reindex-remote-whitelist` (`reindex.remote.whitelist` of Elasticsearch, with `*`); certificates are checked against the public authorities or those of `--reindex-ssl-ca`. Tried with Elasticsearch 9.5.7, with and without security. The source is read from a point in time, so a page that got lost, or is larger than 100 MB (less where memory is small), is asked for again, in smaller pages if need be; a source without points in time (before 7.12) is read by a scroll, and then a lost page ends the copy. The mapping is not copied, as in Elasticsearch: create the index first. Refused where Elasticsearch takes them: a host with a user or a query string in it, `sort`, `runtime_mappings` |
-| `_inference`: `PUT` (also `/_update`), `GET`, `POST`, `DELETE` of an endpoint, `_services` | embeddings (`text_embedding`) of a service with the API of OpenAI (`"service": "openai"`), see "Inference and `semantic_text`" |
+| `_inference`: `PUT` (also `/_update`), `GET`, `POST`, `DELETE` of an endpoint, `_services` | embeddings (`text_embedding`) of a service with the API of OpenAI (`"service": "openai"`); `text_embedding`, `sparse_embedding` and `rerank` of one with the API of Hugging Face (`hugging_face`, `hugging_face_elser`), see "Inference and `semantic_text`" |
 | `_transform`: `PUT`, `GET`, `DELETE`, `_update`, `_start`, `_stop`, `_reset`, `_schedule_now`, `_preview`, `_stats`, `_node_stats`, `_upgrade`, `set_upgrade_mode`; `_cat/transforms` | `pivot` and `latest`, once and continuous, see "Transforms" |
-| index templates: `_index_template`, `_component_template`, `_template` (PUT / GET / HEAD / DELETE, `?create`, `_simulate_index`), applied to explicit and automatic index creation | yes, including data streams (a template with `data_stream`, then `PUT _data_stream/{name}` or a first write), `allow_auto_create`, `ignore_missing_component_templates`; layers are joined and templates checked when they are put as in ES. Refused: `downsampling` and `frozen_after` of `lifecycle`, the options of `data_stream_options` but a failure store that is off, `runtime` fields of a mapping. |
+| index templates: `_index_template`, `_component_template`, `_template` (PUT / GET / HEAD / DELETE, `?create`, `_simulate_index`), applied to explicit and automatic index creation | yes, including data streams (a template with `data_stream`, then `PUT _data_stream/{name}` or a first write), `allow_auto_create`, `ignore_missing_component_templates`; layers are joined and templates checked when they are put as in ES. Refused: `frozen_after` of `lifecycle`, the options of `data_stream_options` but a failure store that is off, `runtime` fields of a mapping. |
 | optimistic concurrency: `if_seq_no` + `if_primary_term` on `_doc`, `_create`, `DELETE` and bulk actions; `seq_no_primary_term` and `version` in search | yes |
 | ingest pipelines | yes, see "Ingest pipelines" |
 | indices options: `ignore_unavailable`, `allow_no_indices`, `expand_wildcards` (`open`, `closed`, `hidden`, `none`, `all`) | yes, for every API that takes index names, each with Elasticsearch's own defaults (`ixopts.rs`); names that start with a point are hidden unless `index.hidden` says otherwise |
-| tasks: `GET /_tasks` (`actions`, `nodes`, `group_by`), `GET /_tasks/{id}` (`wait_for_completion`, `timeout`) | yes, for what can run in the background with `wait_for_completion=false`: `_forcemerge`, `_reindex`, `_update_by_query`, `_delete_by_query`. The by-query requests show how far they are (`status`; in the list with `detailed`). Results of finished tasks are kept in memory (the last 1000) and are lost on restart; the documents that failed are shown whole only to who started the task; `_cat/tasks` answers an empty table; `_tasks/_cancel` — no |
-| a search ends with its client | yes: when the client closes the connection, when an async search is deleted and when the server stops, with `task_cancelled_exception`. In a cluster the part another node works on goes on until the first node closes the connection, for 60 s at most. `_tasks/_cancel` is not there |
-| `_async_search` (submit, get, status, delete) and `_query/async` | yes; the answers are kept in memory on the node that ran them until `keep_alive` ends (a second at least for `_async_search`, as in Elasticsearch), and are lost on restart; a search shows its result when it is done, not in parts; `POST _query/async/{id}/stop` is not there. One user takes at most three quarters of the room for kept answers and of the 256 searches that may run at once; who has the privilege `cancel_task` may delete those of others |
-| data stream lifecycle (`lifecycle` of a template, `_data_stream/{name}/_lifecycle`, `_lifecycle/explain`), `_rollover?lazy` | yes: rollover and `data_retention`; `downsampling` — no |
+| `_script_context`, `_script_language` | yes: the contexts and languages that are here (none of Watcher, of similarities or of analysis) |
+| `_ssl/certificates` | yes: the certificate of this node, those that signed it and the files of the authorities. Written after the documentation, **not compared**: it needs TLS in the reference |
+| `_cat/circuit_breaker` | yes, with the one limit there is (`parent`) for each node; `tripped` counts the requests refused with 429 |
+| tasks: `GET /_tasks` (`actions`, `nodes`, `parent_task_id`, `group_by`), `GET /_tasks/{id}` (`wait_for_completion`, `timeout`), `POST /_tasks/_cancel`, `/_tasks/{id}/_cancel` (`actions`, `nodes`, `parent_task_id`, `wait_for_completion`), `_rethrottle` of `_reindex`, `_update_by_query` and `_delete_by_query` | yes, for what can run in the background with `wait_for_completion=false` (`_forcemerge`, the execution of an enrich policy) and for `_reindex`, `_update_by_query`, `_delete_by_query` whether their client waits or not. See [tasks](#tasks) below. The by-query requests show how far they are (`status`; in the list with `detailed`). Results of finished tasks are kept in memory (the last 1000) and are lost on restart; the documents that failed are shown whole only to who started the task; `_cat/tasks` answers an empty table |
+| `GET /_reindex`, `GET /_reindex/{id}`, `POST /_reindex/{id}/_cancel` | yes: the same tasks, shown as Elasticsearch shows them there |
+| `GET /_health_report`, `/_health_report/{indicator}` (`verbose`, `size`) | yes, see [health report](#health-report) below |
+| a search ends with its client | yes: when the client closes the connection, when an async search is deleted and when the server stops, with `task_cancelled_exception`. In a cluster the part another node works on goes on until the first node closes the connection, for 60 s at most. Searches are not listed as tasks, so `_tasks/_cancel` does not reach them |
+| `_async_search` (submit, get, status, delete) and `_query/async` | yes; the answers are kept in memory on the node that ran them until `keep_alive` ends (a second at least for `_async_search`, as in Elasticsearch), and are lost on restart; a search shows its result when it is done, not in parts; `POST _query/async/{id}/stop` ends the reading of a query, and the rest of its steps run on what it has read (`is_partial: true`; counts and sums that are answered from the index alone are whole). One user takes at most three quarters of the room for kept answers and of the 256 searches that may run at once; who has the privilege `cancel_task` may delete those of others |
+| `/{index}/_clone/{target}`, `_split`, `_shrink` (`settings`, `aliases`, `max_primary_shard_size`, `wait_for_active_shards`, `timeout`) | yes, on a single node and in cluster mode: documents keep `_id`, `_version`, `_seq_no` and routing. The source must be blocked for writes and is checked again at the end. Its files are copied, never linked, so the copy takes the room of the source. The new index is there only when it is whole: a copy that fails or is killed leaves nothing. Differences: a request that runs out of its `timeout` answers `acknowledged: false` and the copy goes on, its index appears later (Elasticsearch shows a red one); a shrink in a cluster does not need a copy of every shard on one node; `index.number_of_routing_shards` is shown in the settings of the new index where it is not the default; `index.verified_before_close` of a closed source is not carried over |
+| `POST /{index}/_downsample/{target}` (`fixed_interval`, `sampling_method`: `aggregate` or `last_value`, `timeout`) | yes, on a single node and in cluster mode, of an index with `index.mode: time_series` that is blocked for writes, also of one that is downsampled already: one document for each series and interval, gauges as `aggregate_metric_double` (or the last value), counters with their resets, labels with the last value, `_doc_count`, the settings `index.downsample.*`. The source is only read; what was read is counted against it, and the target is there only when it is whole. Differences: the `_id` of a document is made of its dimensions and its time in another way, its `_seq_no` is an ordinary one; an index with fields of the types `nested`, ranges, `geo_shape`, `join` or with dimensions in a `flattened` field is refused; an `exponential_histogram` is no type here. |
+| data stream lifecycle (`lifecycle` of a template, `_data_stream/{name}/_lifecycle`, `_lifecycle/explain`, `_lifecycle/stats`), `_rollover?lazy` | yes: rollover, `data_retention` and `downsampling` with `downsampling_method`: an index is downsampled once its `index.time_series.end_time` has passed, and takes the place of the source in the stream; `frozen_after` — no. The errors and times of the last rounds are kept in the memory of the server that runs them (the leader of a cluster) |
+| changes of data streams: `_data_stream/_modify`, `_migrate/{alias}`, `_promote/{name}`; `_data_stream/{name}/_settings`, `_mappings` (with `dry_run`) and `_options` | yes, see "Data streams" |
 | `index.auto_expand_replicas` | yes |
 | parts this server does not have, asked what there is of them: `_remote/info`, `_xpack/usage`, `_streams/status`, `/{index}/_ccr/info`, `/{index}/_rollup/data`; `_monitoring/bulk` | an empty answer, as Elasticsearch has with none made; making one is refused |
-| ILM: policies, `index.lifecycle.*` settings, `_ilm/explain`, `retry`, `remove`, `move`, `start` / `stop` / `status` | yes on a single node (`ilmrun.rs`, `scripts/compat/ilm-run.txt`): phases by `min_age`, actions `rollover` (alias or data stream), `set_priority`, `readonly`, `forcemerge`, `allocate`, `migrate` (waits while replicas have nowhere to go, as on a one-node Elasticsearch), `delete`, `unfollow` / `freeze` (nothing to do); `shrink`, `downsample`, `searchable_snapshot`, `wait_for_snapshot` put the index in the `ERROR` step; a step that failed is done again at every poll; `forcemerge` runs beside the loop, two indices at a time, and is seen in `_tasks`, and its `index_codec` is taken and changes nothing. In cluster mode the leader runs the policies; `migrate` does not wait, the cluster places replicas |
-| `_sql`, `_eql` | in part, see the stopped-tasks list |
+| ILM: policies, `index.lifecycle.*` settings, `_ilm/explain`, `retry`, `remove`, `move`, `start` / `stop` / `status` | yes on a single node (`ilmrun.rs`, `scripts/compat/ilm-run.txt`): phases by `min_age`, actions `rollover` (alias or data stream), `set_priority`, `readonly`, `forcemerge`, `allocate`, `migrate` (waits while replicas have nowhere to go, as on a one-node Elasticsearch), `delete`, `wait_for_snapshot`, `downsample` (the new index takes over the aliases, or the place in the data stream, and goes on with the policy; then the source is deleted), `unfollow` / `freeze` (nothing to do); `shrink`, `searchable_snapshot` put the index in the `ERROR` step; a step that failed is done again at every poll; `forcemerge` runs beside the loop, two indices at a time, and is seen in `_tasks`, and its `index_codec` is taken and changes nothing. In cluster mode the leader runs the policies; `migrate` does not wait, the cluster places replicas. A new version of a policy reaches the indices that are in a phase already when the phase has the same steps in it, `_ilm/move` takes only steps the policy has, and a client that rolls over at the same moment does not make a second rollover |
+| `_sql` with pages, `_sql/close`, `_sql/async`, `_sql/translate` | yes, for the statements this server knows; see "SQL and field presentation: differences" |
+| `_eql` | in part, see the stopped-tasks list; in the background with `wait_for_completion_timeout`, as `_async_search` (`_eql/search/{id}`, `_eql/search/status/{id}`, `DELETE`) |
+| `_query/queries`, `_query/queries/{id}` | yes: the queries of ES\|QL at work on all nodes, also those whose client waits. One that is not there is 404, where Elasticsearch says 500 |
 | ES\|QL (`_query`, `_query/async`, `_query/view`) | most of it, see "ES\|QL"; the rest is refused with 400 |
+
+### Tasks
+
+* A cancelled `_reindex`, `_update_by_query` or `_delete_by_query` finishes the batch in hand and answers as
+  Elasticsearch does: 200, what was done, and `"canceled": "by user request"`. Its wait for `requests_per_second` ends at
+  once, and so does the search for its documents (that of a request whose client waits goes on to its end).
+* The execution of an enrich policy ends with `task_cancelled_exception` and leaves no index. A merge cannot be
+  cancelled, as in Elasticsearch.
+* `_rethrottle` takes a higher `requests_per_second` at once and a lower one with the next batch. Of a task that is none of
+  the three it says `doesn't support this operation`; Elasticsearch answers with an exception of Java.
+* `_tasks/_cancel` without a filter cancels all that can be cancelled and lists it. In Elasticsearch it cancels itself
+  first, and the answer is `task_cancelled_exception`.
+* There are no slices that run side by side (`slices`), so no task has a parent: `parent_task_id` finds nothing.
+* A node of a version before 1.7 cannot cancel: it is listed in `node_failures`.
+
+### Health report
+
+All ten indicators that Elasticsearch 9.5.7 shows are there, in its order, with its texts, impacts and diagnoses. They
+were recorded from it, but for what one could not be brought to: a master that changes or is away, an index that
+stagnates in ILM, and a repository that is not allowed. Each is looked up when it is asked for (Elasticsearch takes some of them every half a minute or so).
+
+* `master_is_stable`: red without a master, yellow after four changes in 30 minutes, as far as the node that is asked saw
+  them. The other indicators are `unknown` while there is no master.
+* `repository_integrity`: a repository is `corrupted` when its own file could not be read the last time it was used, and
+  `invalid` when a node does not allow its place or endpoint. Clusters may share a repository here, so the reason that
+  Elasticsearch gives (another cluster writes to it) does not exist, and the diagnosis is another.
+* `disk`: by the default watermarks of Elasticsearch (90% and 95% full, unless 150 and 100 GB are free). The server itself
+  has no watermarks: it neither moves shards away nor blocks indices, so a disk over the last one is red without a blocked
+  index.
+* `shards_capacity`: the limit is 1000 copies for each data node and cannot be changed. There is no `frozen` part.
+* `file_settings` and `cluster_state_encryption`: there is neither here, and the answer is that of an Elasticsearch where
+  none is set up.
+* `data_stream_lifecycle`: a write index whose lifecycle failed ten times in a row.
+* `ilm`: an index stagnates when its action and its step are older than a day, or its step failed more than 100 times;
+  not one that waits for its rollover or a snapshot. The settings `health.*` cannot be set.
+* `shards_availability`: the copies of an index that was just made count as `creating` (a primary for 5 s, a replica for
+  25 s); `restarting` is always 0.
 
 ## Indexes and mappings
 
 * index blocks (`scripts/compat/index-blocks.txt`): `index.blocks.write`, `read_only`, `read_only_allow_delete`,
   `metadata` as settings and through `PUT/DELETE <index>/_block/<block>`, with Elasticsearch's
-  `cluster_block_exception` on document writes, mapping and settings changes, metadata reads and index deletion.
+  `cluster_block_exception` on document writes, mapping and settings changes, metadata reads and index deletion (429 where
+  `read_only_allow_delete` is the only block in the way, else 403; that block leaves mappings to be changed).
   The `read` block is refused.
 * `POST <index>/_close` and `_open`, with the answers and errors of Elasticsearch: no document of a closed index is read
   or written (400 `index_closed_exception`; 403 `cluster_block_exception` for `_update`, `_query` and `_eql`), wildcards
@@ -160,9 +214,16 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
   and `version` fields got fields below them), and so is an object or a point given as an array to a field with `copy_to`.
   Refused where ES takes them: `properties` of a `flattened` field, `store`, `doc_values` and `copy_to` of a `binary`
   one, `fields` of `rank_features`, `copy_to`
-  of vectors, `doc_values: true` of `match_only_text`, the types `point`, `counted_keyword`, `aggregate_metric_double` and
+  of vectors, `doc_values: true` of `match_only_text`, the types `point`, `counted_keyword` and
   `passthrough`, a `locale` other than of English words with a format that writes words, and an
   `unsigned_long` above 9223372036854775807;
+* `aggregate_metric_double` (`metrics`, `default_metric`, `ignore_malformed`, `time_series_metric: gauge`): `min`, `max`,
+  `sum`, `avg` and `value_count` read the metrics, other aggregations and `missing` are refused with the error of ES; a
+  query, a sort and `exists` read the one metric there is, or the average of `sum` and `value_count`. ES|QL and SQL do not
+  read it. In a cluster every node that may be master has to be of version 1.7;
+* `_doc_count`, a positive whole number, says for how many documents a document stands: the `doc_count` of buckets adds it
+  up, hits and metrics do not, and a nested document counts as one, as in ES. `significant_terms` and `significant_text`
+  count documents (ES may fail such a request). While a cluster is updated, nodes before 1.7 count such a document as one;
 * the fields within a `geo_point` get its geohash of 12 letters, those within a `binary` field its text, and those within
   shapes, vectors and histograms nothing, as in ES. Points and shapes are neither sorted nor the key of a bucket (up to 1.5.2
   a sort and aggregations took their latitude), and `exists` of a field does not look at the fields within it;
@@ -221,9 +282,14 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
   `missing` aggregation is ignored where ES fails the request;
 * also accepted: `percolator` (and the `percolate` query), `join` (and `has_child` / `has_parent` /
   `parent_id`), `completion` (the `completion` suggester), `rank_feature` / `rank_features` (the
-  `rank_feature` query), `sparse_vector` (the `sparse_vector` query with `query_vector`), `semantic_text` (see "Inference and `semantic_text`"),
+  `rank_feature` query), `sparse_vector` (the `sparse_vector` query with `query_vector`, or with `query` and `inference_id`), `semantic_text` (see "Inference and `semantic_text`"),
   `histogram`, `version`;
 * not supported — rejected at mapping time: the Cartesian `point`;
+* as in Elasticsearch since 1.7, for new requests (an index keeps the mapping it has, and its documents): a `rank_features` value
+  may hold nulls and come in a list of objects, and its names have no dots; `rank_feature` and `histogram` take one value in a document;
+  a `flattened` field takes objects only; the length of a term of a `keyword` field is that of the normalized text; a dynamic
+  template with an unknown type is refused when it is sent; `match_pattern: regex` fits the whole name; dates such as `2015/09/02`
+  are found by the dynamic mapping; `null_value` has to fit the type; a field alias cannot go into a nested object it is not in;
 * dynamic mapping as in ES (string → text + keyword(256), integer → long, fractional → float), `dynamic: false/strict`,
   `dynamic: runtime` is refused, for objects too; a field keeps its type and its analyzer once it is mapped (400, as in ES);
   `dynamic_templates` (`match`, `path_match`, `match_mapping_type`), with `{name}` and `{dynamic_type}` anywhere in them;
@@ -259,6 +325,7 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 * `_routing.required: true`: a request for a document without a routing fails with `routing_missing_exception`, as in ES;
 * settings: `number_of_shards`, `number_of_replicas`, `refresh_interval` (including `-1` and `null`), `max_result_window`,
   `mapping.total_fields.limit`, `index.sort.*`, `analysis` (custom analyzers, tokenizers, filters);
+* a template with the pattern `*` does not apply to hidden indices, as in ES;
 * index settings are checked by the list of those ES 9.5.7 has, in `PUT /{index}`, templates and `PUT _settings`: unknown,
   private and ill-typed ones are 400, and so are those an open index cannot change (`?reopen=true` allows the static ones,
   and so does a closed index; but not `analysis` and `similarity`). A setting that is taken and has no effect here is still possible. Not
@@ -282,13 +349,17 @@ and their `_cleanup` and deletions leave them where they are. A snapshot is not 
 | request | options that work | refused or different |
 |---|---|---|
 | `PUT/POST /_snapshot/{repo}` | `verify`; types `fs`, `gcs`, `s3`; settings `readonly`, `max_snapshot_bytes_per_sec` (40 MB by default), `max_restore_bytes_per_sec`, `location`, and those of S3 below; `compress` is kept and has no effect | `url`, `azure`, `hdfs`, `source`: unknown type; `chunk_size`, `max_number_of_snapshots`: refused; credentials in the settings: refused. An extension: `max_snapshots` keeps the last N |
-| `GET /_snapshot/{repo}`, `DELETE`, `_verify`, `_cleanup` | `GET`: names, lists, wildcards, exclusions, `_all`; `DELETE`: a name or one pattern, as in Elasticsearch | `_analyze`, `_verify_integrity`: refused |
+| `GET /_snapshot/{repo}`, `DELETE`, `_verify`, `_cleanup` | `GET`: names, lists, wildcards, exclusions, `_all`; `DELETE`: a name or one pattern, as in Elasticsearch | |
+| `POST /_snapshot/{repo}/_analyze` | `blob_count`, `concurrency`, `register_operation_count`, `read_node_count`, `early_read_node_count`, `max_blob_size`, `max_total_data_size`, `seed`, `rare_action_probability`, `rarely_abort_writes`, `check_overwrite_protection`, `timeout`, `detailed` | see [checks of a repository](#checks-of-a-repository) below |
+| `POST /_snapshot/{repo}/_verify_integrity` | `verify_blob_contents`, `max_bytes_per_sec`, `max_failed_shard_snapshots`, the five `*_concurrency` | see there |
 | `PUT/POST /_snapshot/{repo}/{snapshot}` | `wait_for_completion`, `indices` (with data streams), `ignore_unavailable`, `expand_wildcards`, `allow_no_indices`, `include_global_state`, `metadata`, `partial`, `feature_states: []` / `["none"]` | other `feature_states`: refused. In cluster mode the captured shards are refreshed |
 | `GET /_snapshot/{repo}/{snapshot}` | names, lists, wildcards, exclusions, `_all`, `_current`, several repositories; `verbose`, `ignore_unavailable`, `index_names`, `index_details`, `include_repository`, `sort`, `order`, `size`, `offset`, `after`, `from_sort_value`, `slm_policy_filter`, `state` | `index_details` counts ryntar's files and segments |
 | `_status` | `/_snapshot/_status`, `/_snapshot/{repo}/_status`, `/_snapshot/{repo}/{snapshot}/_status`, `ignore_unavailable` | files and sizes are those of ryntar's segments |
 | `DELETE /_snapshot/{repo}/{snapshot}` | names, lists, wildcards; a running snapshot is aborted | |
-| `_restore` | `wait_for_completion`, `indices`, `ignore_unavailable`, `rename_pattern`, `rename_replacement`, `include_aliases`, `include_global_state`, `partial`, `index_settings`, `ignore_index_settings` | `rename_pattern` with look-around or backreferences, changes of `index.sort.*` and `index.analysis.*`: refused. Data streams: refused in cluster mode. A closed index of the same number of shards is replaced, and is open then; it gets a new `uuid` |
-| `_clone`, `_mount`, `_slm/*` | | refused |
+| `_restore` | `wait_for_completion`, `indices`, `ignore_unavailable`, `allow_no_indices`, `rename_pattern`, `rename_replacement`, `include_aliases`, `include_global_state`, `partial`, `index_settings`, `ignore_index_settings` | `rename_pattern` with look-around or backreferences, changes of `index.sort.*` and `index.analysis.*`: refused. Data streams: refused in cluster mode. A closed index of the same number of shards is replaced, and is open then; it gets a new `uuid` |
+| `_slm/policy` (`PUT`, `GET`, `DELETE`, `_execute`), `_slm/_execute_retention`, `_slm/stats`, `_slm/status`, `_slm/start`, `_slm/stop` | `schedule` (a cron expression in UTC or a time such as `1h`), `name` with date math, `repository`, `config`, `retention` (`expire_after`, `min_count`, `max_count`), `unhealthy_if_no_snapshot_within`; the settings `slm.minimum_interval`, `slm.retention_schedule`, `slm.retention_duration`, `slm.health.failed_snapshot_warn_threshold` | see [lifecycle policies](#snapshot-lifecycle-policies) below |
+| `PUT /_snapshot/{repo}/{snapshot}/_clone/{target}` | `indices`, `ignore_unavailable`, `expand_wildcards`, `allow_no_indices` and the other options of indices | no file is copied; each of the two snapshots can be deleted without the other. The clone has the global state of its source, as in Elasticsearch |
+| `_mount` | | refused |
 
 * A restored index appears when all of it is there. Without `wait_for_completion` the answer is `accepted` after the
   request, the snapshot and the presence of every file are checked; until the copy is finished the index does not
@@ -301,12 +372,19 @@ and their `_cleanup` and deletions leave them where they are. A snapshot is not 
   name, and `metadata` is returned in the order it was sent: in Elasticsearch both orders differ from one
   process to the next.
 * `include_global_state` covers the persistent cluster settings, index and component templates, legacy templates,
-  ingest pipelines, ILM policies, enrich policies and stored scripts. A restore puts each of the last four in the place
+  ingest pipelines, ILM policies, SLM policies, enrich policies and stored scripts. A restore puts each of the last five in the place
   of all there are: those the snapshot does not have are deleted.
 * A snapshot that is being restored cannot be deleted (503); retention leaves it for the next run.
 * An index that is being copied cannot be deleted (`snapshot_in_progress_exception`) unless the snapshot has
   `partial: true`, as in Elasticsearch.
-* A shard whose files cannot be read makes the snapshot `PARTIAL` and is listed under `failures`.
+* A shard whose files cannot be read makes the snapshot `PARTIAL` and is listed under `failures`; one that cannot be captured at
+  all ends the snapshot, unless the request has `partial: true`.
+* A snapshot made in the background that fails before its end leaves no trace but a line in the server's log: it is not
+  listed as `FAILED`.
+* A node makes at most 100 snapshots at once; one more is refused (503 `concurrent_snapshot_execution_exception`).
+* A server knows of the restores of its own cluster only: another one that shares the repository can delete a snapshot while
+  it is being restored, and the restore fails then.
+* A snapshot whose segments have a format newer than the server reads is refused before anything is copied (told since 1.7).
 * A server that is shut down gives up the snapshots and restores it is making, without waiting for them.
 * Servers that share a repository need clocks that agree to within a few minutes.
 
@@ -316,6 +394,46 @@ a multipart upload, 5–64 MB, 8 MB by default), `server_side_encryption`, `stor
 has to be allowed, see `docs/security.md`); `path_style_access` is true by default for endpoints that are not
 Amazon's. The service must support conditional writes (`If-None-Match: *`), which the verification checks. Not
 supported: credentials from instance metadata or a web identity, a certificate authority of one's own.
+
+### Checks of a repository
+
+Both can be cancelled as tasks (`cluster:admin/repository/analyze`, `cluster:admin/repository/verify_integrity`).
+
+* `_analyze` writes under `temp-analysis-…` in the repository and deletes it at the end, also after a failure, a timeout or
+  a cancellation; what a server leaves that is killed meanwhile has to be deleted by hand, as in Elasticsearch. It checks
+  what ryntar needs: whole and ranged reads on every node, reads during a write, overwriting, writes that are broken off,
+  lengths, lists, deletes, and objects that only one of many writers may create (its locks are made of them, so the
+  operations on registers are that here). Copying of objects inside the storage is not checked: ryntar does not use it.
+* At most 16 objects are worked on at the same time, whatever `concurrency` is; `register_operation_count` may be 100,000
+  at most; an analysis that could fill more than nine tenths of what is free on the disk of an `fs` repository is refused.
+  In a cluster, nodes of versions before 1.7 take no part.
+* The same `seed` gives other objects than in Elasticsearch. An error has no `suppressed` ones.
+* `_verify_integrity` changes nothing and holds no lock. The files are those of ryntar: `blob_name` is the whole name in the
+  repository, a file is never in parts, and there is no `metadata_blob`. Files of the kv module are checked as well; they
+  have no `index`. `generation` is the number of snapshots there were, and `final_repository_generation` that number and the
+  changes seen meanwhile (Elasticsearch counts all changes the repository ever had). A `repository.json` that cannot be read
+  is a finding too (`failed to load repository data`). The first 100,000 findings are listed, the others only counted.
+* Without `verify_blob_contents=true` only the descriptions, the presence and the lengths of the files are checked, as in
+  Elasticsearch.
+
+### Snapshot lifecycle policies
+
+Policies, answers and errors were compared with Elasticsearch 9.5.7 (209 requests, 153 cron expressions, and what its
+retention left in 10 repositories). In a cluster the leader makes the snapshots. What is different:
+
+* The retention deletes only snapshots that the server itself has marked as made by this policy of this cluster.
+  Elasticsearch goes by `metadata.policy` alone: there a snapshot that somebody made with this field counts as one of the
+  policy, and so does one of another cluster that has the same repository. Here both stay, and do not count. So do the
+  snapshots that Elasticsearch has made.
+* A time that passed less than ten minutes ago while no server could make the snapshot (the master changed, a single
+  server was started again) is made up for, once. Elasticsearch leaves it out. Each time has one snapshot at most.
+* A snapshot that ended with its server counts as a failure; whether it was finished after all is looked up in the
+  repository.
+* `15W` in a cron expression is the weekday nearest to the 15th, as the documentation of Elasticsearch says; 9.5.7 itself
+  finds no time for most of them. Letters behind a value (`5x`) are refused, Elasticsearch does not read them.
+* There is no history index: `slm.history_index_enabled` can only be `false`.
+* A restore with `include_global_state` brings the policies back, without what they had done.
+* A policy is refused until every master of a cluster is of version 1.7.
 
 ## Visibility and refresh
 
@@ -346,7 +464,8 @@ wildcards), `combined_fields`, `geo_bounding_box` (corners as two opposite point
 `geo_distance` (`distance` with units, `distance_type` arc / plane), `geo_shape` on shape and point fields
 (`intersects`, `disjoint`, `within`, `contains`; envelope / polygon / point; `indexed_shape`; a `circle` with a
 `radius` on point fields only), `geo_polygon`, `geo_grid` (`geohash`, `geotile` and `geohex` cells; H3 through the `h3o` crate). A `geo_shape` `shape` may be
-given as a WKT string.
+given as a WKT string, with a third coordinate (left out) and with rings that are not closed (the index closes those only with
+`coerce: true`).
 A point is accepted as `{lat, lon}`, `[lon, lat]`, `"lat,lon"`, a geohash, WKT `POINT` or GeoJSON. A point beyond the
 globe is refused by `geo_distance` and `geo_bounding_box`, as `validation_method` says (`STRICT`, `COERCE`,
 `IGNORE_MALFORMED`), and an `envelope` beyond it by `geo_shape`; what lies on an edge of a box is inside.
@@ -415,7 +534,10 @@ nothing for a broken pattern.
 one is refused. Without a default field a word is searched in every field it can be a value of; a pattern of some
 fields (`price*`) is an error for a value that one of them cannot hold, unless the query is `lenient`. A word the
 analyzer drops is no clause. A syntax error is 400 `query_shard_exception`. `analyze_wildcard`, `rewrite` and
-`fuzzy_rewrite` (a name there is) are taken and change nothing: the words of a pattern are lower-cased (text) or go through the
+`fuzzy_rewrite` (a name there is) are taken and change nothing. The same holds for `rewrite` of `prefix`, `wildcard`,
+`regexp`: every word that fits is looked for, where the `top_terms_N` ways of ES keep the best `N` words and find fewer
+documents, and the score is the constant one, where `scoring_boolean` and the `top_terms` ways count the words. A `fuzzy`
+query has the constant score with the `constant_score` ways, and its own with all others. In a `query_string` the words of a pattern are lower-cased (text) or go through the
 normalizer (keyword), they are not analyzed.
 
 `kql`: the language of Kibana's search box (`field:value`, `field:(a or b)`, ranges, `*`, `nested:{ .. }`, names with
@@ -434,6 +556,8 @@ error. Groups nest up to 256 levels.
   `percolator` field a query or an aggregation names has no hits, where ES reports its shards as failed. `parent_id` scores
   by the children alone (in ES the parent's own document counts as one of them). A `has_child`
   or `has_parent` whose inner query matches more than 10,000 documents is refused.
+* A stored query with a `more_like_this` of documents (`like` or `unlike` with an `_id`) is refused when it is
+  stored.
 * `percolate` reads the document as each index maps it. `boost` of the query has no effect, as in ES.
 
 Not supported — a "not supported" error: `field_masking_span`, `span_multi` over `fuzzy`, intervals `fuzzy`
@@ -467,7 +591,7 @@ deletes, after a force merge and after a restart (`scripts/bench_nested.py` meas
 * Mapping: `type: nested` with `properties`, `include_in_parent`, `include_in_root` (the fields are indexed
   with the enclosing object or the document too, level by level as in Elasticsearch), `dynamic` (`true`,
   `false`, `strict`), `enabled: false`; nested inside nested; a dynamic template may map an object as nested.
-  `index.mapping.nested_fields.limit` (50) and `index.mapping.nested_objects.limit` (10000) with the ES errors.
+  `index.mapping.nested_fields.limit` (100), `index.mapping.nested_parents.limit` (50) and `index.mapping.nested_objects.limit` (10000) with the ES errors.
   An object cannot become nested or the reverse, `include_in_parent` / `include_in_root` cannot change, and a
   `copy_to` may only go to the same nested object or to an enclosing level — refused as in ES.
 * Documents: an array of objects, a single object, `null` and empty arrays; `_source` is untouched. Updates,
@@ -551,8 +675,11 @@ scanned on the int8 form (float vectors from 32 dimensions on), and the best of 
   paging, sorting, `post_filter`, `min_score`, aggregations, `collapse`, `rescore`, highlighting, `explain`
   and scroll work on the combined result. Such a search scores text queries with the statistics of all
   shards of the index, as ES does (it runs them as `dfs_query_then_fetch`). Retrievers `knn` and `standard`
-  (`query`, `filter`) are read as the request they stand for; `rrf`, `rescorer` and
-  `random_reranker` rank the lists of the retrievers inside them.
+  (`query`, `filter`) are read as the request they stand for; `rrf`, `linear`, `rescorer`,
+  `text_similarity_reranker` and `random_reranker` rank the lists of the retrievers inside them, which may be such retrievers, too.
+  `rrf` and `linear` take `query` with `fields` in the place of `retrievers`. Compared with Elasticsearch 9.5.7 with 470 requests on
+  2027-01-01. What differs: in cluster mode these retrievers are refused, `explain` describes the score as that of a found
+  document and not how it was made, and the place in the request that an error names is that of the outer key.
 * Vectors in `nested` objects: every object has its own. `k` counts the enclosing documents, each found and scored by
   its nearest object, in the `knn` section and in a `knn` query inside a `nested` query; a `knn` query outside of it
   matches nothing, as in ES. A `filter` applies to the objects when it is about their fields, otherwise to the
@@ -583,11 +710,11 @@ Differences from Elasticsearch:
   from the full vectors here; ES scores from the quantised ones unless it rescores, so its scores for such a
   field differ in the third or fourth digit;
 * **cluster mode**: the `knn` section of a search works (each clause finds its `k` nearest documents over all
-  shards first); only `profile` with it is refused; the dimensions a first document gives a field without `dims` are recorded per node and not
+  shards first), also with `profile`; the dimensions a first document gives a field without `dims` are recorded per node and not
   published in the cluster mapping;
 * not supported (refused): `element_type: bfloat16`, `copy_to` on a vector field,
-  `query_vector_builder`, the retrievers `linear`, `pinned`, `rule`,
-  `diversify` and `text_similarity_reranker` (the last needs a model), `inner_hits` of a `knn` section in cluster mode, loops over `vectorValue` and the other methods of
+  `query_vector_builder`, the retrievers `pinned`, `rule` and
+  `diversify`, `inner_hits` of a `knn` section in cluster mode, loops over `vectorValue` and the other methods of
   `doc['f']` in scripts, a change of `index_options` by a mapping update (ES allows some);
 * a search over several indices with a `knn` section takes term statistics per index, ES over all of them;
 * a decimal that lies exactly between two floats is rounded through double precision.
@@ -632,7 +759,7 @@ different shard layout.
 
 Sums (`sum`, `avg`, `stats`, `extended_stats`, `weighted_avg`, `t_test`, `rate`, `geo_centroid`) are added as
 Elasticsearch adds them: one compensated sum per shard over its rows in order, then the plain results of the
-shards in the order Elasticsearch reduces them. The last digit can still differ when the rows lie differently in the two stores, and
+shards in the order Elasticsearch reduces them. The last digit can still differ when the rows lie differently in the two stores (that of the value of a `t_test`, which comes out of series, anywhere), and
 where Elasticsearch searches a shard in several slices at once (two or more large segments, more than 50,000
 rows to a slice): it then reduces the slices first, which rounds once more and lists sibling aggregations in
 the order of a Java hash map. The slices depend on the merges, the processors and the load of the node, so
@@ -651,6 +778,8 @@ Added on 2026-12-03 and compared with the reference request by request: `rare_te
 `geotile_grid` (both with `size`, `shard_size`, `bounds`). The geo aggregations read the points as the
 reference's doc values hold them (Lucene's 32-bit lattice). Differences: `auto_date_histogram` with
 `minimum_interval: year` answers where the reference fails with a 500; the geo grids take no `missing`;
+`bounds` of a geo grid without one of their corners, and with `top` below `bottom`, are refused; a range of `geo_distance` may have
+a text and a number for its ends (a null pointer in Elasticsearch);
 a point that lies within a rounding error of a tile edge may fall into the neighbouring tile
 of a `geotile_grid` (the reference computes the tile row with its own approximation of the cosine).
 
@@ -669,7 +798,8 @@ Scripts (`{"source", "lang", "params"}`, a string, or the `id` of a stored one) 
 script gets each of its values as `_value`), are taken by every aggregation where the reference takes them: `terms`,
 `rare_terms`, `multi_terms`, `composite` sources, `histogram`, `date_histogram`, `range`, `date_range`, `missing`,
 `diversified_sampler`, the metrics from `min` to `median_absolute_deviation`, `string_stats`, `rate`, `weighted_avg`
-and `t_test`; `value_type` too. `scripted_metric` keeps lists, maps and sets as its state. The answers and errors to some
+and `t_test`; `value_type` too. `scripted_metric` keeps lists, maps, sets and the `keySet()` of a map as its state, and an array as a list; a
+`BigInteger` or a `Date` in it is refused. The answers and errors to some
 500 requests were compared (`testdata/es_recorded_agg_scripts.jsonl`); see "Painless" for what a script may do. Different: `_score` in the script of an aggregation under one that collects its
 documents afterwards (`sampler` and others) is refused; `value_type: ip`, a script over an `ip` field and maps whose
 keys are numbers in the answer of a `scripted_metric` are answered, where the reference drops the connection.
@@ -684,7 +814,8 @@ Elasticsearch gives only under a paid licence (`geo_line`, `categorize_text`,
 
 A date pattern has every letter of Java's `DateTimeFormatter`, optional parts in brackets and padding (`p`), and all
 named formats of Elasticsearch are read and printed; a format that is none is refused when the mapping is made. The
-whole names of time zones (`zzzz`, `v` and `vvvv` of a named zone) are not printed: such a request is refused.
+whole names of time zones (`zzzz`, `v` and `vvvv` of a named zone) are not printed: such a request is refused. They are read,
+except `IST` and the names of Kazakh cities; `BST` is the time of London in summer and winter, Elasticsearch takes it for UTC.
 A number in a `range` or `term` query on a date is milliseconds, whatever the format of the field, unless the query has
 a `format`; in a document, in a `date_range`, a decay or a `distance_feature`, and on a `date_range` field it is a text
 that the format reads (`2024` is a year by the default one).
@@ -723,7 +854,8 @@ The language of the reference as a whole, in every context of a search (`script`
   references, ternaries, `?:`, `?.`;
 * the classes and methods each context allows (`painless/allow.txt`, taken from
   `GET _scripts/painless/_context`), streams, `String.format`, `StringBuilder`, `java.time`, `BigDecimal`, and
-  `InternalSqlScriptUtils` / `InternalQlScriptUtils` that `_sql/translate` writes;
+  `InternalSqlScriptUtils` / `InternalQlScriptUtils` that `_sql/translate` writes; those that compile and are not there
+  are listed below;
 * regular expressions (`=~`, `==~`, `/re/`, `Pattern`, `Matcher`) with the reference's `script.painless.regex.limit-factor`
   of 6; the work of a match is bounded too;
 * `HashMap` / `HashSet` in the order of Java; `position` and `script_stack` of an error.
@@ -733,12 +865,22 @@ the time limit and the cancelling of a search reach into it. It is limited to 65
 (`script.max_size_in_bytes`). Scripts stored and pipelines made with versions before 1.4 keep running where they
 relied on what the reference refuses; the same script inline is refused.
 
-About 1,300 scripts and 1,100 requests were compared (`testdata/es_recorded_painless.jsonl`,
+About 1,800 scripts and 1,100 requests were compared (`testdata/es_recorded_painless.jsonl`,
 `testdata/es_recorded_script_requests.jsonl`). Different: the values of a range field cannot be read (the
 reference gives their binary form); a lone half of a surrogate pair becomes U+FFFD where a string is cut there; the order
 in which a comparator is asked; lists that are views or cannot be changed in Java are copies here
-(`subList`, `Collections.unmodifiableList`); a stream is at most 500 steps long; `Spliterator`, `Calendar`,
-`Collator` and the rarer calendars of `java.time.chrono` are not there; the texts of some parse errors; and the frames of Java in a
+(`subList`, `Collections.unmodifiableList`), and so are parts of sorted maps and sets and those that go down (`headMap`,
+`subSet`, `descendingMap` and the like), which refuse to be changed; a list, a map or a set that is a key of a map or is in a set is a copy
+there, which later changes do not reach; `===` of two
+variables with one large number (`def k = l`) is false; a `BigInteger` has at most 2^20 bits (Java: 2^31); the flag `c` (`CANON_EQ`) of a regular
+expression changes nothing; a stream is at most 500 steps long; classes that are
+allowed there and are not here do not compile (`painless/absent.txt` has all of them: `Calendar`, `TimeZone`, `Currency`,
+`Formatter`, `HexFormat`, `Normalizer`, `MessageFormat`, `ChoiceFormat`, `BreakIterator`, `Collator`, `Bidi`, `ByteBuffer`,
+`Character.UnicodeBlock` and `UnicodeScript`, `Spliterator`, `MonthDay`, `OffsetTime`, `DateTimeFormatterBuilder`,
+`FormatStyle`, `ZoneRules`, `WeekFields`, `ValueRange`, the calendars of `java.time.chrono` and some smaller ones), and some
+methods of the others say `not supported by this server` when they are called: the settings of `NumberFormat`,
+`DecimalFormat` and `DateFormat`, all of `Locale` but its constants, the chronology, locale and zone of a
+`DateTimeFormatter` with `ofLocalizedDate` and the like, `ZoneId.getRules`, `Clock.fixed` (see "Methods that are not there"); the texts of some parse errors; and the frames of Java in a
 `script_stack`. Also: a stored script without `lang` is accepted (the reference refuses it), as is
 `script` in an ordinary field of them, without a warning; a `BigDecimal` beyond the range of a double is
 `null` in the answer; and `too_many_buckets` that is found when the parts of an answer are put together is not wrapped in
@@ -746,17 +888,45 @@ another error.
 
 `"lang": "expression"` is one expression over numbers, where `doc['f']` is the value itself, a document without a value gives
 0, a condition counts as 1 or 0, and the functions are bare: `abs`, `ceil`, `exp`, `floor`, `ln`, `log10`, `max`, `min`, `pow`, `sqrt`; other
-functions of the expression language are refused.
+functions of the expression language are refused. Parameters are called by their names alone (`factor`, not `params.factor`).
+
+### Methods that are not there
+
+The list of what a script may call is that of Elasticsearch, so these compile; a script that gets to one of them ends
+with `not supported by this server: [class.method] in a script`:
+
+* `Matcher`: `hitEnd`, `requireEnd`, `usePattern`, `useAnchoringBounds`, `useTransparentBounds` and the questions about them;
+* `DecimalFormat` and `NumberFormat`: what changes one that was made or asks for its parts (`applyPattern`, `set…`, `get…`,
+  `is…`), and `NumberFormat.getCurrencyInstance`; the pattern given to `new DecimalFormat(…)` is followed;
+* `SimpleDateFormat` and `DateFormat`: `applyPattern`, `setLenient`, `setTimeZone`, `setCalendar` and the other `set…`;
+* `Base64`: `getMimeEncoder(int, byte[])`, and `encode` / `decode` into an array that is given;
+* whole classes: `Calendar`, `TimeZone`, `Collator`, `BreakIterator`, `Normalizer`, `Bidi`, `Currency`, `AttributedString`,
+  `ByteBuffer` beyond what the reference's own scripts use, `Spliterator`, `java.time.zone` and `java.time.chrono` beyond
+  the ISO calendar.
 
 ## Inference and `semantic_text`
 
-The server runs no models. An endpoint of `_inference` names a service over HTTP that has the API of OpenAI for embeddings: OpenAI
-itself, or one of your own, such as Ollama, LocalAI, vLLM or `llama.cpp`:
+The server runs no models. An endpoint of `_inference` names a service over HTTP. For embeddings that may be one with the API of
+OpenAI: OpenAI itself, or one of your own, such as Ollama, LocalAI, vLLM or `llama.cpp`:
 
 ```
 PUT /_inference/text_embedding/words
 {"service": "openai", "service_settings": {"api_key": "...", "model_id": "nomic-embed-text", "url": "http://ollama:11434/v1/embeddings"}}
 ```
+
+For sparse vectors and for reranking it is one with the API of Hugging Face: an inference endpoint there, or Text Embeddings
+Inference on a machine of your own:
+
+```
+PUT /_inference/rerank/judge
+{"service": "hugging_face", "service_settings": {"api_key": "...", "url": "http://tei:80/rerank"}}
+PUT /_inference/sparse_embedding/splade
+{"service": "hugging_face", "service_settings": {"api_key": "...", "url": "http://tei:80/embed_sparse"}}
+```
+
+The texts of a window (10, unless `rank_window_size` says more) go to the reranker in one request; Text Embeddings Inference takes 32 unless
+it is started with a larger `--max-client-batch-size`. Its sparse vectors, which name words by their numbers, are read, too; Elasticsearch
+refuses them.
 
 Only hosts the server was started with are called: `--inference-hosts` / `RYNTAR_INFERENCE_HOSTS` (`host:port`, comma-separated,
 `*` for any characters; `api.openai.com:443` by default, `none` for none). See [security.md](security.md).
@@ -765,7 +935,8 @@ A `semantic_text` field cuts its text into pieces (`chunking_settings`: `sentenc
 their vectors when a document is written, and is searched by `semantic`, `match` and `knn` queries. As in Elasticsearch: the vectors are not in `_source` unless asked for
 (`_source.exclude_vectors: false`), an update of another field does not ask again, `copy_to` into the field, the highlighter `semantic`,
 `index_options.dense_vector`, `search_inference_id`, a refusal of a change to an endpoint with another model, the type `text` in
-`_field_caps`; in ES|QL the field is read as `text` and is searched by `match` and `:`.
+`_field_caps`. The endpoint may give dense or sparse vectors; for sparse ones there are `index_options.sparse_vector` and the query
+`sparse_vector`. In ES|QL the field is read as `text` and is searched by `match` and `:`.
 
 How many texts go into a request follows from how fast the service has answered: 16 at first, up to 256, fewer for a model that runs on a
 processor at home. A service that has not answered a request within 30 s gets fewer texts at a time; one that takes longer for a single text fails
@@ -773,9 +944,8 @@ the document. Tried with Ollama 0.40 (`all-minilm`, `nomic-embed-text`, on a pro
 
 Compared with Elasticsearch 9.5.7 with 361 requests on 2026-12-30. What differs:
 
-* one service, `openai`, and one task, `text_embedding`: no `sparse_embedding`, `rerank`, `completion` and `chat_completion`, no stream;
+* three services, `openai`, `hugging_face` and `hugging_face_elser`: no `completion` and `chat_completion`, no stream;
   the endpoints Elasticsearch brings with it (`.elser-2-elasticsearch` and the like) are not there, so `inference_id` has to be given;
-* `rrf` and `linear` retrievers with `query` and `fields` are refused: name the retrievers;
 * the `knn` *section* of a search is refused on such a field, as in Elasticsearch: use the `knn` query;
 * a few texts are cut a few words sooner or later: Chinese, emoji and abbreviations by `recursive` with `separators` of
   one's own, and words with a hyphen by `sentence`;
@@ -789,11 +959,12 @@ Compared with Elasticsearch 9.5.7 with 361 requests on 2026-12-30. What differs:
 that an index names as its default or final pipeline cannot be deleted), `_simulate` (also `verbose`) with an inline or a stored
 pipeline. Pipelines run on `_bulk` (request-level and per-action `pipeline`) and on single-document indexing:
 `?pipeline=`, `index.default_pipeline`, `index.final_pipeline`, `_none`; a pipeline may change `_index` and `_id`
-or drop the document. Stored in the cluster state in cluster mode.
+or drop the document, and sees `_routing`. Differences: a write whose pipeline changes `_routing`, `_version`, `_version_type`,
+`_if_seq_no`, `_if_primary_term` or `_dynamic_templates` is refused; `field_access_pattern` may be `classic` only. Stored in the cluster state in cluster mode.
 
-Processors: `set`, `remove` (`keep`), `rename`, `lowercase`, `uppercase`, `trim`, `convert`, `split`, `join`,
+Processors: `set`, `remove` (`keep`, with templates), `rename`, `lowercase`, `uppercase`, `trim`, `convert`, `split`, `join`,
 `append`, `gsub`, `sort`, `json`, `kv`, `urldecode`, `html_strip`, `bytes`, `date`, `dissect`, `csv`,
-`dot_expander`, `fail`, `drop`, `script`, `foreach`, `pipeline`, `grok`, `uri_parts`, `fingerprint`,
+`dot_expander`, `fail`, `drop`, `script`, `foreach`, `pipeline`, `grok` (`ecs_compatibility: v1` too), `uri_parts`, `fingerprint`,
 `community_id`, `registered_domain`, `user_agent`, `geoip`, `ip_location`, `attachment`, `enrich`, `redact`, `network_direction`, `terminate`, `date_index_name`, `reroute` (`destination`, or data stream
 `type` / `dataset` / `namespace` with field references and fallbacks; the target index's own pipelines run next,
 with index cycle detection); `if` conditions, `on_failure`, `ignore_failure`,
@@ -803,10 +974,22 @@ through indexing with every way of naming a pipeline. The newer processors have 
 `scripts/compat/ingest-*.txt`, all matching Elasticsearch 9.5.7. Date math index names (`<logs-{now/d}>`)
 resolve in request paths, bulk actions and the `_index` a pipeline sets.
 
+`grok` has the whole library of Elasticsearch, without and with ECS (`GET _ingest/processor/grok` lists it). Patterns may
+look ahead and behind, have atomic groups and possessive quantifiers; a field named more than once has all its values.
+Texts are read by an engine that takes time in proportion to them, and only where a look at a place of the match says no,
+or a pattern needs it, by one that tries one way after another. `redact` and `GROK` of ES|QL have the same patterns. Different:
+
+* references to groups (`\1`, `\k<name>`) in a pattern are refused when the pipeline is put;
+* Elasticsearch gives up a text after a second; here the second engine has a limit of steps instead, and takes texts up to
+  400 KiB. The error is the same;
+* ten patterns of ECS lost their brackets in Elasticsearch (`S3_ACCESS_LOG`, `ELB_URI`, `EXIM_REMOTE_HOST`, `IPTABLES`,
+  `CISCOFW106023`, `CISCOFW106100`, `CISCOFW106100_2_3`, `CISCOFW733100`, `ZEEK_FILES_TX_HOSTS`, `ZEEK_FILES_RX_HOSTS`) and are
+  refused there or find less than they are to. Here they are as in logstash-patterns-core, which they come from.
+
 As in Elasticsearch, `{{field}}` escapes the value for JSON; `{{{field}}}` or a `media_type` of `text/plain` does not.
 `html_strip` is a port of Lucene's `HTMLStripCharFilter`, `dissect` of Elasticsearch's parser. `date` reads names of
 months and days in English (another `locale` is refused where a format has such names), half days, days of the year,
-zone names, optional parts and `TAI64N`; a text without a year is in this one. Some 2,450 requests to `_simulate`,
+zone names, optional parts and `TAI64N`, and `output_format` writes those names in English; a text without a year is in this one. Some 2,450 requests to `_simulate`,
 `PUT` and the write path were compared with Elasticsearch 9.5.7 on 2026-12-25. What is left differs in the wording of
 errors, and in this: a bad `dissect` pattern or `script` configuration is a 400, where Elasticsearch answers with 500;
 `sort` takes values of mixed types; the keys of a printed object are in the order of the document.
@@ -832,9 +1015,8 @@ were compared with Elasticsearch 9.5.7, the last two over some 430 files of Tika
 * **Text in an old encoding** (windows-1251, Shift_JIS, GBK) is read by what its bytes say. Elasticsearch takes a file without a
   `resource_name` for binary where a tenth of its bytes are not ASCII, and gives no text; with a name it may choose a wrong encoding
   (windows-1251 as `x-MacCyrillic`, whose letters are others). A few bytes that are no file at all may so have a text here.
-* **Office files before 2007**: a workbook that is only protected against changes may be encrypted by Excel with a password of its own;
-  Elasticsearch knows it, here the file counts as encrypted. Workbooks of Excel 4 and before are not read. A date that a file leaves
-  empty is left out; Elasticsearch gives it as `1601-01-01T00:00:00Z`.
+* **Office files before 2007**: workbooks of Excel 4 and before are not read. A date that a file leaves empty is left out;
+  Elasticsearch gives it as `1601-01-01T00:00:00Z`.
 * Of a file whose type is known but has no text here (a picture, an archive) only `content_type` and `content_length` are set, as in
   Elasticsearch. Some rare types have another name or `text/plain`.
 * `language` is found in another way and is left out where the text is too short to tell; Elasticsearch always names one.
@@ -885,6 +1067,9 @@ What differs:
 * `use_point_in_time` is taken and has no effect: a pass reads what is there when each page is asked for.
 * An endpoint that changes something, and `_preview`, ask for the role `admin`; `manage_transform` and `monitor_transform`
   alone do not open them. Whoever may read may see the transforms there are.
+* While `set_upgrade_mode` is on, every request that changes a transform is refused (409); turning it on waits for what is being
+  written (`timeout`, 30 seconds) and answers 408 if that goes on.
+* `delete_dest_index` deletes an index, also the write index behind an alias; a data stream is refused.
 * `_schedule_now`, `_stop` and a change take effect within half a second. The counters of a pass that runs are written down every 10 seconds
   and at its end; those of `trigger_count` at the end of a checkpoint.
 * In errors, the positions of the outer parts of a definition can differ by a few characters; a `_preview` gives them in the text that
@@ -920,17 +1105,135 @@ here. Where matches overlap or touch they become one, with the name of the longe
 Not implemented (a pipeline that uses one is refused): `inference`, `circle`, `geo_grid`, `cef`,
 `set_security_user`. Processors may be nested 100 deep in a pipeline, and pipelines may call each other 10 deep.
 
+## What shards take, and what is read of them
+
+`POST /{index}/_disk_usage?run_expensive_tasks=true` measures the files of one copy of each shard, in Ryntar's own
+format: the parts of a field and the parts of all fields add up to `store_size_in_bytes`, which is what `_stats` has as
+the size of the store. The values of a column and its dictionary are `doc_values`; postings, the terms of a text and the sorted index of
+strings `inverted_index`; the sorted index of numbers and that of geo points `points`. What
+belongs to no field (heads of the files, what fills them up, the list of the segments) is under `_source`, `stored_fields`.
+There is no `_nested_path`, `_primary_term` or `_field_names`, as nothing is kept for them.
+
+`GET /{index}/_field_usage_stats` counts, for each copy of a shard since it was opened, the requests that read a part of a
+field. A search counts a field once in a shard, whether it was read by a query, a sort, an aggregation or for a hit;
+Elasticsearch counts twice where the query and the hits of a search of several shards both read it. What is counted is
+what Ryntar reads, which is not always what Lucene reads. In 62 recorded requests the fields and their `any` were the same
+but for two requests; of the kinds of reads, these differ:
+
+- a query of a `keyword` counts `doc_values` too, as the dictionary of a column is there, and so do ranges of numbers,
+  dates and points; prefixes and lists of terms count no `term_frequencies`, which are read for scores only;
+- a sum, a script or `exists` of a number counts no `points`, and `exists` no `terms`: the column alone is read;
+- `terms` aggregations may count `terms` and `postings`, and `cardinality` does not;
+- a document read by its id counts no `stored_fields` of `_id`; `_explain` counts `_source`; `_termvectors` counts nothing
+  of the field, as its terms come from `_source`.
+
+`GET /_shard_stores` and `/{index}/_shard_stores` list the nodes with a copy; a copy on a node that is away is not
+listed, as in Elasticsearch, and there is no `store_exception`; a node has no `min_index_version` and
+`max_index_version`.
+
+## Moving shards and masters
+
+`POST /_cluster/reroute` takes `move`, `cancel` and `allocate_replica`, in a cluster; on a single node each of them is
+answered as Elasticsearch with one node does, as there is nowhere to move a shard to. A move makes a new copy first. The old
+one goes, and gives its role to the new one, once that has every write. A copy that was moved or allocated stays there: the
+balancer moves others, until a data node joins that was not there. Differences:
+
+- `cancel` of a primary (`allow_primary`) is refused unless another copy has started that takes its place. Elasticsearch
+  would recover the shard from the same disk.
+- `allocate_stale_primary` and `allocate_empty_primary` answer as Elasticsearch while the primary is assigned, and are
+  refused when it is not: a shard without copies is opened from the store by any data node, without a command, and what
+  these two accept to lose is not lost.
+- `decisions` lists the rules Ryntar has (`replica_after_primary_active`, `enable`, `node_version`, `node_shutdown`,
+  `same_shard`), not the other twenty of Elasticsearch. Zones are kept apart by the balancer, not by a command.
+- `retry_failed` has nothing to do: a copy that could not be made is tried again all the time.
+- A copy that is being moved is shown as a replica that initializes; `relocating_shards` stays 0.
+- The body may have 10,000 commands at most.
+
+`POST` and `DELETE /_cluster/voting_config_exclusions` take masters out of the vote, so that they can be stopped for good.
+The masters of a cluster are those of `--masters`; an excluded one keeps the state and may be asked, but it neither votes nor
+leads. The vote is taken from one after another, and only while most of those that stay answer: a request that would leave
+no majority changes nothing and ends with `timeout_exception`, as in Elasticsearch. After `DELETE` a master votes again as
+soon as it answers and has the whole log. On a single node the list is kept, and its only node cannot be excluded.
+
+Commands that change something, and exclusions, are refused (400) while a master of version 1.6 or older belongs to the cluster.
+
+`GET /_info/{http,ingest,thread_pool,script,_all}` adds up the numbers of all nodes: open connections and those since the
+start, documents that went through pipelines (without `processors` and the sizes in bytes of each), compiled scripts. `clients`,
+`compilations_history` and the thread pools other than `search` are not kept, and are empty or 0.
+
 ## Not served
 
-Checked on 2026-12-19 against `develop` (`f467dde`), one request each: these Elasticsearch APIs, all in its free
-Basic licence, have no endpoint here: `_mtermvectors`, `_rank_eval`, `_health_report`, `_script_context`, `_shrink`, `_split`, `_clone`, `_disk_usage` and
-`_field_usage_stats` of an index, `_data_stream/_modify`, `_cluster/reroute`, `_nodes/hot_threads`, `_nodes/usage`,
-`_ingest/processor/grok`, `_reindex/{id}/_rethrottle`; the parts of `_security` not
-named in `security.md` (tokens, SAML, OIDC, role mappings, service accounts); `_ml/*` (this server runs no models; `_inference` calls services outside); `_synonyms`; cross-cluster search (`cluster:index` names are read as
-ordinary index names, no remote cluster can be set); `_tasks/_cancel`. Bodies in YAML, CBOR and SMILE are
-refused: JSON only. Also not served: the `plain` and `fvh`
-highlighters, the Cartesian `point` type, the `passthrough` type, failure stores of data streams.
+Checked on 2027-01-02, one request for each path of the specification of 9.5.7. These APIs of its free Basic licence have no
+endpoint here:
+
+* `_nodes/hot_threads` and `_nodes/usage`;
+* `_security/enroll/*`, `_security/settings` and `_security/stats`;
+* `_text_structure`, `_simulate/ingest`, `_ilm/migrate_to_data_tiers`, `_create_from` and `_migration/*`;
+* `_rollup/*`, which Elasticsearch itself has given up for downsampling;
+* data sources and datasets of ES|QL, behavioural analytics, `_connector/*`, `_features`, `_dangling`, `_fleet/*`;
+* streamed answers of `_inference`.
+
+Nor is there anything of the paid licences: sign-in with SAML, OpenID Connect and certificates, `_ml/*` (this server runs no models; `_inference` calls services outside),
+`_watcher`, `_ccr`, `_graph`, `_logstash`, searchable snapshots. There is no cross-cluster search: `cluster:index` names are
+read as ordinary index names, no remote cluster can be set. Bodies in YAML, CBOR and SMILE are refused: JSON only. Also not
+served: the `plain` and `fvh` highlighters, the Cartesian `point` type, the `passthrough` type, failure stores of data streams.
 Kibana 9.5.7 works in its main parts: see [kibana.md](kibana.md).
+
+## Vector tiles
+
+`_mvt` gives a tile of the format of Mapbox (version 2) with the layers `hits`, `aggs` and `meta`, for `geo_point` and
+`geo_shape` fields: `grid_agg` (`geotile`, `geohex`), `grid_precision`, `grid_type`, `extent`, `buffer`, `exact_bounds`,
+`size`, `sort`, `fields`, `query`, `runtime_mappings`, `track_total_hits`, `with_labels`, and the metric aggregations
+Elasticsearch takes here. Compared by decoding the tiles of both. What differs:
+
+* Lines and polygons are made simpler and cut at the edge of the tile by other code: the same outline may have a point
+  more or less, by about one step of the tile, and its rings may begin at another point.
+* With `with_labels` the label of a shape whose centre is outside of it is another point on the shape.
+* Shapes are ordered by size in a cluster only when all its masters are of 1.7; before that, tiles of `geo_shape` fields
+  without a `sort` are refused.
+
+## Roles, service accounts and role mappings
+
+These are there when clients sign in ([security.md](security.md)). They were compared with Elasticsearch 9.5.7 with its
+security on, in its free licence. What differs:
+
+* The place in the text (`[1:20]`, `line`, `col`) is left out of the errors about a body, and a body that is no JSON has an
+  error of its own words.
+* `POST /_security/role` with many roles takes and refuses each for itself, as Elasticsearch does. A name that `PUT
+  /_security/role/{name}` refuses is refused here too (Elasticsearch takes any name there), and so are `remote_indices`,
+  `remote_cluster` and regular expressions as names of indices.
+* `GET /_security/service` tells the accounts and their roles word for word. What they may do here is in `security.md`.
+* A token of a service account is one of the index (`_service_account_index`); the file of tokens, `service_tokens`, is
+  not read: `file_tokens` is always empty. There can be 10,000 tokens.
+* Role mappings are checked and stored, and give nobody a role: there is no realm here they apply to. Their rules may be
+  nested 100 deep. A stored script in a template must be a mustache template.
+* `_clear_cache` has nothing to clear: a change counts from the next request on. `default_file` and `default_native` are
+  the realms there are; another one fails on every node, as in Elasticsearch.
+
+## Data streams
+
+`_data_stream/_modify` does all of its actions or none of them, and `_migrate` turns an alias into a stream in one step,
+also in a cluster. The settings and mappings of a stream (`PUT _data_stream/{name}/_settings`, `_mappings`) lie over its
+template when its next index is made, whoever asks for it (a rollover, a lazy one, a policy, the lifecycle), and are in
+snapshots. The same settings as in Elasticsearch can be given: `index.number_of_shards` (for the next index),
+`index.number_of_replicas` (for the index that is written to, too), `index.refresh_interval`, `index.lifecycle.name` and
+`index.lifecycle.prefer_ilm` (for all indices).
+
+What differs:
+
+* There are no failure stores. `_options` and `data_stream_options` take one that is off; `enabled: true`, a `lifecycle`
+  of it and `failure_store: true` in an action of `_modify` are refused.
+* `_modify` asks for the privilege `manage` on the streams and on the indices its actions name: the documents of an index
+  that is added are shown to everybody who may read the stream.
+* `_modify`, `_migrate` and the statistics of the lifecycle are refused while a master, settings and mappings of a
+  stream while any node, is of a version before 1.7, or is away and may be.
+* The aliases of a stream are kept with its indices: `GET {index}/_alias` of an index that was added shows them.
+* `_migrate` of an alias of a data stream, and an action of `_modify` without an index, are a 400; Elasticsearch fails
+  with a 500.
+* A backing index that is deleted does not raise the `generation` of its stream.
+* A document may be written to a backing index by the name of that index; Elasticsearch refuses it.
+* The settings of a backing index do not name `index.hidden`, and its mapping not `_data_stream_timestamp`; the index is
+  hidden all the same while its name begins with `.ds-`.
 
 ## Query rules, search applications, templates
 
@@ -943,7 +1246,8 @@ documentation and code and **were not compared** with a running one. Search temp
 * `_application/search_application/{name}` (`PUT`, `GET`, `DELETE`, list), `_search`, `_render_query`. The template is
   a mustache script; `dictionary` is refused. Behavioural analytics is not served.
 * `_search/template`, `_render/template`, stored scripts with `lang: mustache`: variables, sections, inverted
-  sections, `toJson`, `join`, `url`, default values. `_msearch/template` is not served.
+  sections, `toJson`, `join`, `url`, default values. `_msearch/template`, also with an index: the templates are read before the
+  first search runs, and an error of one is that of its answer, as in Elasticsearch.
 
 ## Text analysis
 
@@ -1011,8 +1315,7 @@ same way, as common nouns (`scripts/compat/nori-user-dict.txt`). Both take the r
 (`user_dictionary`). A filter that reads dictionary attributes (part of speech, base form, reading) right after the
 tokenizer is applied inside it; elsewhere the words carry their attributes along.
 
-Refused with an error rather than ignored: `nbest_cost` / `nbest_examples`, `synonyms_set` (there is no `_synonyms`
-API), `keywords_pattern`, `remove_trailing: false` of `stop`, `hyphenation_decompounder`, options of `cjk_bigram`,
+Refused with an error rather than ignored: `nbest_cost` / `nbest_examples`, `keywords_pattern`, `remove_trailing: false` of `stop`, `hyphenation_decompounder`, options of `cjk_bigram`,
 and the tokenizers and filters not listed here.
 
 ### Synonyms
@@ -1022,6 +1325,15 @@ and the tokenizers and filters not listed here.
 and the filters before the synonym filter, with the exceptions and the errors of Elasticsearch (a
 `word_delimiter_graph`, `shingle` or similar filter before it "cannot be used to parse synonyms"). An `updateable`
 filter may only be used by a search analyzer.
+
+`synonyms_set` takes the rules from one set or several of `_synonyms`: `_synonyms` (the list, `from` / `size`),
+`_synonyms/{set}` and `_synonyms/{set}/{rule}` (`PUT`, `GET`, `DELETE`, `refresh`). A change reaches the search analyzers
+of every open index that uses the set, on every node, before the answer; with `refresh=false` it waits for
+`_reload_search_analyzers`. The sets are part of the cluster state, and of the global state of a snapshot. A set has at
+most 100,000 rules, and one that an open index uses is not deleted. Two differences: a set that is not there is one
+without rules, as in Elasticsearch, but with `lenient: false` an index whose sets are not there or have rules that its
+analyzer cannot read is refused when it is created (Elasticsearch makes an index whose shards do not start); and in a
+cluster the sets need masters of 1.7.
 
 ### Token graphs in queries
 
@@ -1040,7 +1352,9 @@ multi-word synonym one by one when the phrase was searched as adjacent spans (`m
 Elasticsearch does. Only clauses that match the document are marked: the words of a `match` with `operator: and`, or
 of a `bool` inside `should` or `dis_max`, are left alone when the clause as a whole does not match; inside a filter,
 `constant_score` or a clause with `boost: 0` optional clauses beside required ones are not marked. A query with a
-`nested` or `knn` part is highlighted by its terms, whatever clause they are in. The words of
+`nested` or `knn` part is highlighted by its terms, whatever clause they are in, and the words of a phrase one by one. (Those of a
+`match_phrase` with a `slop` that stand in the other order are marked where the phrase matches, by ES also a little further
+apart.) The words of
 `span_*` queries and `intervals` are marked where the query matches (Elasticsearch marks the words of a `span_not` everywhere).
 
 `intervals` follow Lucene's interval iterators (minimal intervals, `max_gaps`, the choice of the next interval in an
@@ -1139,10 +1453,26 @@ BM25 with Lucene arithmetic (float, SmallFloat norms, k1 + 1 in the weight) — 
 ## SQL and field presentation: differences
 
 * `_sql`: a chain of more than 1,000 operators, `MIN` / `MAX` of a text or keyword and `SELECT` without `FROM` are
-  refused; there are no cursors (`fetch_size` above the rows there are is taken, up to `index.max_result_window`, 10,000);
-  `date_nanos` have milliseconds.
+  refused; `date_nanos` have milliseconds. `params` with values, `runtime_mappings`, `catalog`, `project_routing`, a
+  `time_zone` other than UTC, `index_include_frozen` and `allow_partial_search_results` that are true, and the formats
+  `yaml`, `cbor` and `smile` (also the binary answers the JDBC, ODBC and CLI clients ask for) are refused, too.
+* `_sql` with `fetch_size`: the rows come in pages, each with a `cursor` (the header `Cursor` for `csv`, `tsv` and `txt`)
+  until there are no more, as they were when the first page was read, whatever is written meanwhile. A cursor lives for
+  `page_timeout` after each page, is that of the credential that asked (for another one it is not there) and can be read
+  at any node. It keeps a point in time open and counts among them; `_sql/close` frees it. The rights are looked at again
+  for every page. What is ordered by an aggregate is computed once, and its rows are kept like an asynchronous answer, on
+  one node: they are gone when that node is, and after their last page (Elasticsearch gives that page again).
+* `_sql` with `wait_for_completion_timeout`: asynchronous, with `keep_on_completion` and `keep_alive`, under the limits of
+  asynchronous searches. `GET _sql/async/{id}` and `_sql/async/status/{id}`; it is deleted with
+  `DELETE _sql/async/delete/{id}`, the path Elasticsearch has.
+* `_sql/translate`: the search Elasticsearch gives for the same statement; the names of aggregations are numbers made by
+  this server. It may nest or order conditions that mean the same in another way, and translates `NOT` of a boolean
+  column, where Elasticsearch fails. Conditions on computed values or between columns, `NULL` in a comparison, `HAVING`
+  with arithmetic, `ORDER BY` a computed column, `NULLS FIRST / LAST` and the options of `MATCH` and `QUERY` are refused.
 * `fields`: values that `copy_to` brings from several fields may come in another order; `docvalue_fields: ["*"]` leaves out the fields without doc values.
-* `_termvectors`: text fields only; `filter` and `per_field_analyzer` are refused; the statistics are those of the
+* `_termvectors`, `_mtermvectors`: text fields only, whatever their `term_vector` (Elasticsearch leaves out the fields without
+  stored vectors when no `fields` are given, and the positions that are not stored);
+  `filter`, `per_field_analyzer`, `dfs`, `version` and `version_type` are refused; the statistics are those of the
   index (Elasticsearch: of one shard) and left out for an alias with a filter.
 * `_validate/query`: errors are given as `type: reason`; `all_shards` is not looked at.
 
@@ -1150,7 +1480,7 @@ BM25 with Lucene arithmetic (float, SmallFloat norms, k1 + 1 in the weight) — 
 
 `POST /_query`, `POST /_query/async` and views (`_query/view/{name}`). The language is that of 9.5.7: the answers, the
 warnings and the texts of the errors were compared with a real one, function by function over the types, with null and
-with several values (some 9,100 recorded answers are tests: `testdata/es_recorded_esql*.jsonl`).
+with several values (some 9,900 recorded answers are tests: `testdata/es_recorded_esql*.jsonl`).
 
 * Commands: `FROM` with `METADATA` and patterns, `ROW`, `SHOW INFO`, `WHERE`, `EVAL`, `STATS ... BY` with a `WHERE` of
   every aggregate, `INLINE STATS`, `SORT`, `LIMIT` (`BY` too), `KEEP`, `DROP`, `RENAME`, `MV_EXPAND`, `DISSECT`, `GROK`;
@@ -1198,7 +1528,10 @@ the documents with that key, not those with any; what is similar to an unknown n
 only those the query names; of several problems in a query the first is told, not all ("Found 2 problems"); groups without a
 `SORT`, and rows that are equal by it, may come in another order; an `unsigned_long` ends at 2^63-1; functions that need
 a paid licence there (`ST_GEOHEX` of shapes, `ST_EXTENT_AGG` of shapes, ...) answer here; the statistics
-(`documents_found`, `cpu_nanos`, ...) are counts of this server.
+(`documents_found`, `cpu_nanos`, ...) are counts of this server; a condition with a constant that the field cannot have
+(`dn == TO_DATETIME("9999-12-31")` of a `date_nanos`) finds the rows it holds for, where Elasticsearch refuses it in a
+`WHERE` and answers it in an `EVAL`; a function that fails for a row says "evaluation of [...] failed, treating result
+as null" also where Elasticsearch, whose function reads the field itself, says "warnings during evaluation of [...]".
 
 How it runs: conditions the index can answer are part of the search. The rows
 are read from doc values on the nodes of the shards, whatever index, alias or number of nodes; only a column that has
@@ -1220,7 +1553,7 @@ by another race make their queries fail.
 | track | result | operations that fail, and why |
 |---|---|---|
 | `geonames` | passes, 30 operations, no errors | — |
-| `http_logs` | passes, 31 operations, no errors | — (the default challenge has no `grok` pipeline; `grok` is implemented, without the composite log patterns) |
+| `http_logs` | passes, 31 operations, no errors | — (the default challenge has no `grok` pipeline; `grok` is implemented) |
 | `pmc` | passes, 7 operations, no errors | — |
 | `nested` | passes, 8 operations, no errors | — |
 | `dense_vector` | passes, 11 operations, no errors | — |
@@ -1277,7 +1610,9 @@ time, error rate, store size and segment count are real.
    primary; `percolate` queries, `suggest` (term and phrase suggestions of every shard reduced as Elasticsearch
    reduces them), data streams, rollover, the `_block` API and index lifecycle policies (run by the leader) work as
    on a single node. `_cluster/stats`, `_segments`, `_cat/segments`, `_cat/shards[/{index}]` and the statistics of
-   `_termvectors` take every shard from the node of its primary.
+   `_termvectors` take every shard from the node of its primary. A change that a node has not applied within its time is
+   made and answered with `acknowledged: false`. `index.unassigned.node_left.delayed_timeout` is not applied: the copies
+   of a node that left are made on others at once. `_ryntar/termstats` is refused, it knows the shards of one node only.
 6. **Results with several segments in a shard**: the metric summation order is the same as ES's for one segment;
    after `_forcemerge?max_num_segments=1` (as in the bench) the match is exact when the merged segment keeps
    the documents in the order they were indexed. Floating-point sums of sub-aggregations reduced over several
@@ -1321,6 +1656,7 @@ time, error rate, store size and segment count are real.
 
 ### EQL notes (2026-12-05)
 
+* As in Elasticsearch, an event without a timestamp is found by a query of events, and is in no sequence.
 * An EQL search ends after 90 s, an ES|QL query after 10 minutes, with 429 `timeout_exception`.
 
 * Functions `startsWith`, `endsWith`, `stringContains`, `concat`, `length`, `between` and their `~` forms. Every shard

@@ -36,7 +36,14 @@ static ALLOWED: RwLock<Option<Allowed>> = RwLock::new(None);
 pub(crate) fn hosts_of(name: &str, hosts: &[String]) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
     for h in hosts.iter().map(|h| h.trim()).filter(|h| !h.is_empty()) {
-        if h.contains("://") || !h.contains(':') {
+        let port =
+            |p: &str| p.contains('*') || p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok_and(|p| p > 0);
+        let parts = h.rsplit_once(':').filter(|(host, p)| {
+            // (the colons of an IPv6 address stand in brackets)
+            let bare = host.strip_prefix('[').and_then(|h| h.strip_suffix(']'));
+            !host.is_empty() && port(p) && (bare.is_some() || !host.contains(':'))
+        });
+        if h.contains("://") || parts.is_none() {
             return Err(format!(
                 "{name}: [{h}] is not of the form host:port (`*` stands for any characters)"
             ));
@@ -152,17 +159,12 @@ pub(crate) fn of(source: &J) -> EsResult<Option<Remote>> {
             unknown.join(",")
         )));
     }
-    let time = |k: &str| match text(k)? {
-        None => Ok(TIMEOUT),
+    let time = |k: &str| -> EsResult<Duration> {
+        let Some(t) = text(k)? else { return Ok(TIMEOUT) };
         // (no limit there; a source that says nothing for an hour has gone)
-        Some("-1") => Ok(Duration::from_secs(3600)),
-        Some(t) => crate::util::parse_duration(t)
-            .map(|d| d.max(Duration::from_millis(1)))
-            .ok_or_else(|| {
-                wrong(format!(
-                    "failed to parse setting [{k}] with value [{t}] as a time value: unit is missing or unrecognized"
-                ))
-            }),
+        let t = crate::ixsettings::time(k, t).map_err(|e| wrong(e.reason))?;
+        Ok(t.filter(|t| !t.is_zero())
+            .map_or(LONGEST, |t| t.clamp(Duration::from_millis(1), LONGEST)))
     };
     let (socket_timeout, connect_timeout) = (time("socket_timeout")?, time("connect_timeout")?);
     let mut headers = Vec::new();
@@ -293,8 +295,19 @@ enum Again {
     Yes,
 }
 
+/// The longest wait for a source, for its silence and for the whole of an answer.
+const LONGEST: Duration = Duration::from_secs(3600);
+/// For the text of an error, and for a source to forget a search that is over.
+const MOST_FOR_WHY: Duration = Duration::from_secs(5);
+
 /// What calls a server the operator allows.
-pub(crate) fn agent(connect: Duration, socket: Duration, tls: Option<&Arc<rustls::ClientConfig>>) -> ureq::Agent {
+/// It reads and writes each part within `socket`; with `whole`, all of a request and its answer have that time together.
+pub(crate) fn agent(
+    connect: Duration,
+    socket: Duration,
+    whole: bool,
+    tls: Option<&Arc<rustls::ClientConfig>>,
+) -> ureq::Agent {
     let mut agent = ureq::AgentBuilder::new()
         .timeout_connect(connect)
         .timeout_read(socket)
@@ -304,6 +317,10 @@ pub(crate) fn agent(connect: Duration, socket: Duration, tls: Option<&Arc<rustls
         // (ureq takes the timeouts off a connection it keeps: a source that stands still would keep us for ever)
         .max_idle_connections(0)
         .user_agent("ryntar");
+    if whole {
+        // (an answer that comes byte by byte would never let a read wait too long)
+        agent = agent.timeout(socket);
+    }
     if let Some(tls) = tls {
         agent = agent.tls_config(tls.clone());
     }
@@ -334,8 +351,16 @@ pub(crate) fn exchange(
         Ok(r) if r.status() < 300 => r,
         Ok(r) | Err(ureq::Error::Status(_, r)) => {
             let status = r.status();
-            let mut text = Vec::new();
-            let _ = r.into_reader().take(4096).read_to_end(&mut text);
+            // (a source that sends it byte by byte is not waited for)
+            let until = std::time::Instant::now() + MOST_FOR_WHY;
+            let mut from = r.into_reader().take(4096);
+            let (mut text, mut part) = (Vec::new(), [0u8; 512]);
+            while let Ok(n @ 1..) = from.read(&mut part) {
+                text.extend_from_slice(&part[..n]);
+                if std::time::Instant::now() >= until {
+                    break;
+                }
+            }
             return Err(Failed::Status(status, String::from_utf8_lossy(&text).into_owned()));
         }
         Err(ureq::Error::Transport(t)) => {
@@ -354,7 +379,12 @@ pub(crate) fn exchange(
     }
     let mut from = r.into_reader();
     let (mut all, mut part) = (Vec::new(), vec![0u8; 64 << 10]);
+    let until = std::time::Instant::now() + LONGEST;
     loop {
+        if std::time::Instant::now() >= until {
+            let why = "the answer did not come to its end within an hour".to_string();
+            return Err(Failed::Lost { why, sent: true });
+        }
         let n = from.read(&mut part).map_err(|e| Failed::Lost {
             why: e.to_string(),
             sent: true,
@@ -374,8 +404,10 @@ pub(crate) fn exchange(
 struct Client<'r> {
     remote: &'r Remote,
     agent: ureq::Agent,
+    /// ends what was opened at the source
+    closing: ureq::Agent,
     /// see [`Wanted::keep`]
-    keep: String,
+    keep: std::cell::RefCell<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -413,7 +445,7 @@ pub(crate) struct Wanted<'a> {
     /// documents in a page
     pub size: usize,
     /// how long the source keeps what we read from, between two pages
-    pub keep: String,
+    pub keep: &'a dyn Fn() -> String,
     pub max_docs: Option<u64>,
     /// a `_source` is given as its text (see [`crate::util::raw_json`])
     pub as_written: bool,
@@ -467,8 +499,8 @@ impl Remote {
     /// Hands the documents of the source to `batch`, page by page, until it returns `false`.
     pub(crate) fn scan(&self, want: &Wanted, batch: impl FnMut(&[J]) -> EsResult<bool>) -> EsResult<()> {
         let _one = Reading::start()?;
-        let mut c = Client::new(self)?;
-        c.keep.clone_from(&want.keep);
+        let c = Client::new(self)?;
+        c.keep.replace((want.keep)());
         c.scan(want, batch)
     }
 }
@@ -489,22 +521,31 @@ impl<'r> Client<'r> {
         };
         Ok(Client {
             remote,
-            agent: agent(remote.connect_timeout, remote.socket_timeout, a.tls.as_ref()),
-            keep: "5m".into(),
+            agent: agent(remote.connect_timeout, remote.socket_timeout, false, a.tls.as_ref()),
+            closing: agent(
+                remote.connect_timeout.min(MOST_FOR_WHY),
+                remote.socket_timeout.min(MOST_FOR_WHY),
+                true,
+                a.tls.as_ref(),
+            ),
+            keep: std::cell::RefCell::new("5m".into()),
         })
     }
 
     fn once(&self, method: &str, path: &str, body: Option<&J>, limit: usize) -> Result<Vec<u8>, Failed> {
+        self.by(&self.agent, method, path, body, limit)
+    }
+
+    fn by(
+        &self,
+        agent: &ureq::Agent,
+        method: &str,
+        path: &str,
+        body: Option<&J>,
+        limit: usize,
+    ) -> Result<Vec<u8>, Failed> {
         let url = format!("{}{path}", self.remote.base);
-        exchange(
-            &self.agent,
-            method,
-            &url,
-            &self.remote.headers,
-            body,
-            limit,
-            "<reindex>",
-        )
+        exchange(agent, method, &url, &self.remote.headers, body, limit, "<reindex>")
     }
 
     fn call(&self, again: Again, method: &str, path: &str, body: Option<&J>, limit: usize) -> Result<Vec<u8>, Failed> {
@@ -525,6 +566,7 @@ impl<'r> Client<'r> {
             while std::time::Instant::now() < until {
                 std::thread::sleep(Duration::from_millis(100));
                 crate::search::check_time("the source could not be reached")?;
+                crate::tasks::go_on()?;
                 crate::util::in_time();
             }
         }
@@ -553,7 +595,7 @@ impl<'r> Client<'r> {
     }
 
     fn open(&self, index: &str) -> EsResult<Place> {
-        let path = format!("/{}/_pit?keep_alive={}", named(index)?, self.keep);
+        let path = format!("/{}/_pit?keep_alive={}", named(index)?, self.keep.borrow());
         match self.call(Again::Yes, "POST", &path, None, 1 << 20) {
             Ok(b) => match self.json(&b)?["id"].as_str() {
                 Some(id) => Ok(Place::Pit {
@@ -575,7 +617,7 @@ impl<'r> Client<'r> {
             Place::Scroll { id: None } => return,
         };
         // (it would end by itself)
-        let _ = self.once("DELETE", path, Some(&body), 1 << 20);
+        let _ = self.by(&self.closing, "DELETE", path, Some(&body), 1 << 20);
     }
 
     fn page(&self, from: &Place, search: &J, index: &str, size: usize, limit: usize) -> Result<Page, Failed> {
@@ -584,7 +626,7 @@ impl<'r> Client<'r> {
         let whole = "allow_partial_search_results=false";
         let (again, path) = match from {
             Place::Pit { id, after } => {
-                body["pit"] = json!({"id": id, "keep_alive": self.keep});
+                body["pit"] = json!({"id": id, "keep_alive": *self.keep.borrow()});
                 body["sort"] = json!(["_shard_doc"]);
                 body["track_total_hits"] = json!(after.is_none());
                 if let Some(after) = after {
@@ -596,11 +638,14 @@ impl<'r> Client<'r> {
                 body["sort"] = json!(["_doc"]);
                 body["track_total_hits"] = json!(true);
                 let index = named(index).map_err(|e| Failed::Status(400, e.reason))?;
-                (Again::Yes, format!("/{index}/_search?scroll={}&{whole}", self.keep))
+                (
+                    Again::Yes,
+                    format!("/{index}/_search?scroll={}&{whole}", self.keep.borrow()),
+                )
             }
             // (one that was carried out has gone on to the next page)
             Place::Scroll { id: Some(id) } => {
-                body = json!({"scroll": self.keep, "scroll_id": id});
+                body = json!({"scroll": *self.keep.borrow(), "scroll_id": id});
                 (Again::Unsent, "/_search/scroll".to_string())
             }
         };
@@ -657,6 +702,7 @@ impl<'r> Client<'r> {
             crate::memgov::check_search("<reindex>")?;
             crate::search::check_time("the documents from here on were not read")?;
             let left = want.max_docs.map_or(u64::MAX, |m| m.saturating_sub(seen));
+            self.keep.replace((want.keep)());
             let ask = size.min(usize::try_from(left).unwrap_or(usize::MAX)).max(1);
             let page = match self.page(from, search, want.index, ask, if ask == 1 { MOST } else { limit }) {
                 Ok(p) => p,

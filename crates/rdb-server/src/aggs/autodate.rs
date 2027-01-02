@@ -77,7 +77,7 @@ pub struct AutoDef {
     /// the finest rounding (`minimum_interval`)
     first: usize,
     zone: Option<crate::tz::Zone>,
-    missing: Option<J>,
+    pub(super) missing: Option<J>,
     /// the aggregation is below one with several buckets: the shard keeps one rounding per bucket of its
     /// parent and estimates where Elasticsearch does (set by [`ext::mark_many`])
     pub many: bool,
@@ -172,8 +172,8 @@ impl AutoDef {
     fn coarser(&self, idx: usize, key: i64) -> i64 {
         match self.changing() {
             // (a day begins once, also where its first hour comes twice)
-            Some(z) if idx >= DAYS => z.to_utc(round(idx, z.to_local(key))).min(key),
-            Some(z) => z.begin(round(idx, z.to_local(key)), key),
+            Some(z) if idx >= DAYS => z.start_of(round(idx, z.to_local(key))).min(key),
+            Some(z) => z.begin_of(key, |local| round(idx, local)),
             None => round(idx, key),
         }
     }
@@ -184,7 +184,7 @@ impl AutoDef {
             return next(idx, key);
         };
         if idx >= DAYS {
-            return z.to_utc(next(idx, z.to_local(key)));
+            return z.start_of(next(idx, z.to_local(key)));
         }
         let len = LADDER[idx].rough_ms;
         // (a unit may be longer than the others by what the clock is set back)
@@ -462,8 +462,8 @@ impl AutoSt {
             }
             previous = rounded;
             let count = self.counts.entry(rounded).or_default();
-            *count += 1;
-            let new = *count == 1;
+            let new = *count == 0;
+            *count += crate::doccount::here();
             if let Some(doc) = doc {
                 self.docs.push(doc);
                 self.keys.push(rounded);

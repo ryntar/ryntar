@@ -613,14 +613,8 @@ impl Parser {
 
     fn ternary(&mut self) -> R<E> {
         let at = self.at();
-        let cond = self.binary(0)?;
+        let cond = self.elvis()?;
         let is = |k: Ek| Ok(E { at, k });
-        if self.eat("?:") {
-            self.deeper()?;
-            let other = self.ternary()?;
-            self.depth -= 1;
-            return is(Ek::Bin("?:", Box::new(cond), Box::new(other)));
-        }
         if self.eat("?") {
             let a = self.expr()?;
             self.expect(":")?;
@@ -628,6 +622,23 @@ impl Parser {
             return is(Ek::Tern(Box::new(cond), Box::new(a), Box::new(b)));
         }
         Ok(cond)
+    }
+
+    /// `a ?: b ?: c`, which belongs together more closely than `a ? b : c`.
+    fn elvis(&mut self) -> R<E> {
+        let at = self.at();
+        let of = self.binary(0)?;
+        if !self.eat("?:") {
+            return Ok(of);
+        }
+        self.deeper()?;
+        // (scripts of before 1.4 mean all that follows)
+        let other = if self.free { self.ternary()? } else { self.elvis()? };
+        self.depth -= 1;
+        Ok(E {
+            at,
+            k: Ek::Bin("?:", Box::new(of), Box::new(other)),
+        })
     }
 
     fn binary(&mut self, min: u8) -> R<E> {
@@ -691,6 +702,7 @@ impl Parser {
             T::Type(_) => false,
             T::Op(o) => {
                 matches!(*o, "new" | "true" | "false" | "null" | "$" | "(" | "!" | "~")
+                    || *o == "[" && self.is_literal(end + 1)
                     || known && matches!(*o, "+" | "-" | "++" | "--" | "[")
                     || self.free
                         && *o == "-"
@@ -700,6 +712,34 @@ impl Parser {
             _ => true,
         };
         value.then_some(end)
+    }
+
+    /// Whether the bracket at `i` begins a list or a map that is written out, which no index is: `[]`, `[:]`, `[a, b]`,
+    /// `[a: b]`.
+    fn is_literal(&self, i: usize) -> bool {
+        if self.is_at(i + 1, "]") || self.is_at(i + 1, ":") {
+            return true;
+        }
+        let (mut depth, mut choices) = (0, 0);
+        for t in &self.t[i..] {
+            match &t.t {
+                T::Op("[" | "(" | "{") => depth += 1,
+                T::Op("]" | ")" | "}") => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return false;
+                    }
+                }
+                T::Op(",") if depth == 1 => return true,
+                T::Op("?") if depth == 1 => choices += 1,
+                T::Op(":") if depth == 1 => match choices {
+                    0 => return true,
+                    _ => choices -= 1,
+                },
+                _ => {}
+            }
+        }
+        false
     }
 
     fn unary_inner(&mut self) -> R<E> {
@@ -791,7 +831,12 @@ impl Parser {
                 op => {
                     let by = if op == "++" { 1 } else { -1 };
                     let k = Ek::Step(of, by, true);
-                    E { at: start, k }
+                    e = E { at: start, k };
+                    // (nothing can be asked of what it gives)
+                    if self.free {
+                        continue;
+                    }
+                    break;
                 }
             };
         }

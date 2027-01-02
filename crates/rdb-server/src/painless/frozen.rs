@@ -1,8 +1,8 @@
 //! A value of a script that leaves the thread it was made on: the state of a `scripted_metric` between the collection of
 //! a shard and the merge of the shards, there or on another node.
 use super::table::{Key, Order, Table};
-use super::time::Time;
-use super::{Kind, V};
+use super::time::{Id, Time};
+use super::{Kind, Part, V};
 use crate::error::{EsError, EsResult};
 use crate::tz::Zone;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -61,7 +61,7 @@ impl Key {
                     .collect::<EsResult<_>>()?,
             ),
             Key::Set(l) => Frozen::Set(Order::Put, l.iter().map(Key::freeze).collect::<EsResult<_>>()?),
-            Key::Obj(_) => return Err(foreign(&V::from_key(self))),
+            Key::Entry(_) | Key::Obj(_) => return Err(foreign(&V::from_key(self))),
             Key::Big(u) => Frozen::Big(*u),
             Key::Num(x) => Frozen::Num(f64::from_bits(*x)),
             Key::Str(s) => Frozen::Str((**s).into()),
@@ -95,7 +95,7 @@ impl V {
             V::Str(s) => Frozen::Str((**s).into()),
             V::Time(t) => date(t)?,
             V::List(l) | V::Arr(l, _) => Frozen::List(l.borrow().iter().map(V::frozen).collect::<EsResult<_>>()?),
-            V::Vals(d) => Frozen::List(d.list().iter().map(V::frozen).collect::<EsResult<_>>()?),
+            V::Vals(d) => Frozen::List(d.list()?.iter().map(V::frozen).collect::<EsResult<_>>()?),
             V::Map(m) if m.kind() == Kind::Point => {
                 let (lat, lon) = super::point(&m.borrow()).unwrap_or_default();
                 Frozen::Point(lat, lon)
@@ -113,6 +113,20 @@ impl V {
                     s.as_they_came().map(|(k, _)| k.freeze()).collect::<EsResult<_>>()?,
                 )
             }
+            // (any `Set` is written as one)
+            V::View(m, Part::Keys) => {
+                let m = m.borrow();
+                let order = match m.order() {
+                    Order::Sorted | Order::Reversed => Order::Put,
+                    o => o,
+                };
+                let keys: EsResult<_> = match order == m.order() {
+                    true => m.as_they_came().map(|(k, _)| k.freeze()).collect(),
+                    false => m.keys().map(Key::freeze).collect(),
+                };
+                Frozen::Set(order, keys?)
+            }
+            // (a `BigInteger` and a `Date` would need marks that a node of version 1.6 takes for an empty map)
             V::Entry(_) | V::Rng(_) | V::Doc(_) | V::View(..) | V::Fn(_) | V::Obj(_) => return Err(foreign(self)),
         })
     }
@@ -122,7 +136,7 @@ impl V {
 fn foreign(v: &V) -> EsError {
     super::thrown(
         "illegal_argument_exception",
-        format!("Cannot write type [{}] to stream", v.java_name()),
+        format!("Cannot write type [{}] to stream", v.java_name().replace('$', ".")),
     )
 }
 
@@ -138,7 +152,7 @@ impl Frozen {
             Frozen::Num(x) => V::Num(x),
             Frozen::Str(s) => V::Str(Rc::from(s)),
             Frozen::Point(lat, lon) => super::point_of(lat, lon),
-            Frozen::Date(s, n, z, offset) => V::time(Time::Zoned(s, n, z, offset)),
+            Frozen::Date(s, n, z, offset) => V::time(Time::Zoned(s, n, z, id_of(offset))),
             Frozen::List(l) => V::list(l.into_iter().map(Frozen::thaw).collect()),
             Frozen::Map(order, l) => {
                 let mut t = Table::new(order);
@@ -178,7 +192,7 @@ impl Frozen {
                 let of = |k: &str, x: f64| (Key::from(k), Key::Num(x.to_bits()));
                 Key::map([of("lat", lat), of("lon", lon)].into_iter().collect())
             }
-            Frozen::Date(s, n, z, offset) => Key::Time(Rc::new(Time::Zoned(s, n, z, offset))),
+            Frozen::Date(s, n, z, offset) => Key::Time(Rc::new(Time::Zoned(s, n, z, id_of(offset)))),
             Frozen::List(l) => Key::list(l.into_iter().map(Frozen::key).collect()),
         }
     }
@@ -208,6 +222,7 @@ impl Frozen {
     pub fn from_json(j: J) -> Frozen {
         let order = |v: &J| match v.as_i64() {
             Some(-2) => Order::Sorted,
+            Some(-3) => Order::Reversed,
             Some(room @ 0..) => Order::Hash(room as u32),
             _ => Order::Put,
         };
@@ -291,9 +306,16 @@ impl Frozen {
     }
 }
 
+fn id_of(offset: bool) -> Id {
+    match offset {
+        true => Id::Offset,
+        false => Id::UTC,
+    }
+}
+
 fn date(t: &Time) -> EsResult<Frozen> {
     match t {
-        Time::Zoned(s, n, z, offset) => Ok(Frozen::Date(*s, *n, z.clone(), *offset)),
+        Time::Zoned(s, n, z, offset) => Ok(Frozen::Date(*s, *n, z.clone(), *offset == Id::Offset)),
         t => Err(foreign(&V::time(t.clone()))),
     }
 }
@@ -312,6 +334,69 @@ pub fn written<R>(older: bool, f: impl FnOnce() -> R) -> R {
     }
     let _back = Back(OLDER.replace(older));
     f()
+}
+
+/// The most levels of JSON one level of a value is written with: a marked map, the list with its order, that of its keys
+/// and values.
+const LEVELS: usize = 3;
+
+/// Runs `f`, which goes down into a value of so many levels: where they are many, on a thread whose stack has nothing else.
+fn roomy<R: Send>(levels: usize, f: impl FnOnce() -> R + Send) -> R {
+    if levels <= 40 {
+        return f();
+    }
+    let older = OLDER.get();
+    let f = crate::memgov::along(move || written(older, f));
+    let done = rdb_common::thread::scope(|s| s.spawn(f).join());
+    done.unwrap_or_else(|p| std::panic::resume_unwind(p))
+}
+
+/// What states are made of.
+pub trait Deep {
+    /// How many levels it has.
+    fn levels(&self) -> usize;
+}
+
+impl Deep for Frozen {
+    fn levels(&self) -> usize {
+        1 + match self {
+            Frozen::List(l) | Frozen::Set(_, l) => l.iter().map(Frozen::levels).max().unwrap_or(0),
+            Frozen::Map(_, l) => l.iter().map(|(k, v)| k.levels().max(v.levels())).max().unwrap_or(0),
+            _ => 0,
+        }
+    }
+}
+
+impl Deep for Vec<Frozen> {
+    fn levels(&self) -> usize {
+        1 + self.iter().map(Frozen::levels).max().unwrap_or(0)
+    }
+}
+
+/// A state for another node.
+pub fn to_text<T: Deep + Serialize + Sync>(v: &T) -> serde_json::Result<String> {
+    roomy(v.levels(), || serde_json::to_string(v))
+}
+
+/// What [`to_text`] wrote. (A value may have more levels than a reader of JSON takes from strangers.)
+pub fn from_text<T: serde::de::DeserializeOwned + Send>(text: &str) -> serde_json::Result<T> {
+    const SHALLOW: usize = 100;
+    if !crate::util::deeper_than(text.as_bytes(), SHALLOW) {
+        return crate::jsonin::from_str(text);
+    }
+    let most = (super::MAX_VALUE_DEPTH + 2) * LEVELS;
+    if crate::util::deeper_than(text.as_bytes(), most) {
+        let why = format!("nested deeper than {most} levels");
+        return Err(serde::de::Error::custom(why));
+    }
+    roomy(SHALLOW, || {
+        let b = crate::jsonin::whole_zeros(text.as_bytes());
+        let mut d = crate::jsonin::reader(&b);
+        d.disable_recursion_limit();
+        let v = T::deserialize(&mut d)?;
+        d.end()?;
+        Ok(v)
+    })
 }
 
 /// For another node, as JSON. What was there before sets and dates is as it was then.
@@ -333,6 +418,7 @@ impl Serialize for Frozen {
         let order = |o: &Order| match o {
             Order::Put => -1,
             Order::Sorted => -2,
+            Order::Reversed => -3,
             Order::Hash(room) => *room as i64,
         };
         if OLDER.get() {
@@ -414,6 +500,42 @@ mod tests {
         let back: Frozen = crate::jsonin::from_str(&sent).unwrap();
         assert_eq!(back, v);
         assert_eq!(back.clone().thaw().to_json(), v.thaw().to_json());
+    }
+
+    #[test]
+    fn a_deep_value_goes_to_another_node() {
+        for (n, older) in [(60, false), (400, false), (400, true)] {
+            let src = format!(
+                "def m = 1; for (int i = 0; i < {n}; i++) {{ def t = new TreeMap(); t.put('a', m); m = t; }} return m"
+            );
+            let v = crate::painless::tried(&src).unwrap().run(vec![]).unwrap();
+            let v = vec![v.freeze(1 << 20).unwrap()];
+            let back: Vec<Frozen> = from_text(&written(older, || to_text(&v)).unwrap()).unwrap();
+            assert_eq!(back[0].levels(), v[0].levels());
+            assert!(older || back == v);
+        }
+        let deep = "[".repeat(5000) + &"]".repeat(5000);
+        assert!(from_text::<Frozen>(&deep).is_err());
+    }
+
+    /// `Set`s are written, other views of a map are not.
+    #[test]
+    fn the_keys_of_a_map_go_as_a_set() {
+        let run = |src: &str| {
+            let m = "def m = new TreeMap(); m.put('b', 1); m.put('a', 2); ";
+            let p = crate::painless::tried(&format!("{m}{src}")).unwrap();
+            let v = p.run(vec![]).unwrap().freeze(1 << 20);
+            v.map(|v| v.thaw().text().unwrap())
+                .map_err(|e| crate::painless::said(&e))
+        };
+        assert_eq!(run("return m.keySet()").unwrap(), "[a, b]");
+        for (src, typ) in [
+            ("m.values()", "java.util.TreeMap.Values"),
+            ("new BigDecimal('1.5')", "java.math.BigDecimal"),
+        ] {
+            let e = run(&format!("return {src}")).unwrap_err();
+            assert!(e.contains(&format!("Cannot write type [{typ}] to stream")), "{e}");
+        }
     }
 
     /// What another node says need not be true, and what an older one takes has no end to its years.

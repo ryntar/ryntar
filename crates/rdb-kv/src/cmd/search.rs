@@ -124,12 +124,30 @@ pub struct Index {
     pub name: String,
     pub json: bool,
     pub prefixes: Vec<Bytes>,
+    /// The prefixes in their order, without those that begin with another of them: see [`Index::takes`].
+    cover: Vec<Bytes>,
     pub fields: Vec<Field>,
     pub stopwords: Arc<HashSet<String>>,
     pub score: f64,
     pub score_field: String,
     /// The arguments it was created with, then those of each `FT.ALTER` (kept in the metadata).
     pub args: Vec<Vec<Bytes>>,
+}
+
+impl Index {
+    /// Whether a key is under one of the prefixes: there may be a thousand of them, and every key of the server is asked.
+    fn takes(&self, k: &[u8]) -> bool {
+        let after = self.cover.partition_point(|p| p.as_slice() <= k);
+        after > 0 && k.starts_with(&self.cover[after - 1]) && crate::dbs::is_of(0, k)
+    }
+
+    fn set_cover(&mut self) {
+        let mut all = self.prefixes.clone();
+        all.sort_unstable();
+        // (what begins with another one comes after it)
+        all.dedup_by(|p, kept| p.starts_with(kept));
+        self.cover = all;
+    }
 }
 
 /// The indexes and the ids of the documents (each write gives a document a new id, as in RediSearch: ties of
@@ -190,10 +208,16 @@ struct Ids {
     parts: Vec<HashMap<Bytes, u64>>,
     how: std::hash::RandomState,
     len: usize,
+    bytes: usize,
 }
 
 impl Ids {
     const PARTS: usize = 1024;
+
+    /// About what the table takes for a key.
+    fn mem(k: &[u8]) -> usize {
+        64 + k.len()
+    }
 
     fn part(&self, k: &[u8]) -> usize {
         use std::hash::BuildHasher;
@@ -208,9 +232,10 @@ impl Ids {
         if self.parts.is_empty() {
             self.parts.resize_with(Self::PARTS, HashMap::new);
         }
-        let i = self.part(&k);
+        let (i, size) = (self.part(&k), Self::mem(&k));
         if self.parts[i].insert(k, id).is_none() {
             self.len += 1;
+            self.bytes += size;
         }
     }
 
@@ -218,6 +243,7 @@ impl Ids {
         let i = self.part(k);
         if self.parts.get_mut(i).is_some_and(|p| p.remove(k).is_some()) {
             self.len -= 1;
+            self.bytes -= Self::mem(k);
         }
     }
 }
@@ -323,6 +349,7 @@ impl Cache {
 
     fn add(&mut self, ix: &Index, d: &Doc) {
         self.st.n += 1;
+        self.st.records += d.places();
         for (fi, f) in ix.fields.iter().enumerate() {
             if matches!(f.kind, Kind::Numeric) {
                 for x in &d.nums[fi] {
@@ -351,6 +378,7 @@ impl Cache {
     }
     fn sub(&mut self, ix: &Index, d: &Doc) {
         self.st.n -= 1;
+        self.st.records -= d.places();
         for (fi, f) in ix.fields.iter().enumerate() {
             if matches!(f.kind, Kind::Numeric) {
                 if let Some(m) = self.st.num_post.get_mut(&fi) {
@@ -395,11 +423,15 @@ impl Cache {
 }
 
 impl Ft {
-    pub fn touched(&mut self, keys: &[Bytes]) {
+    /// Keys were written. `there`: whether a key is still there; one that is gone needs no id.
+    pub fn touched(&mut self, kv: &crate::Kv, keys: &[Bytes], mut there: impl FnMut(&[u8]) -> bool) {
         for k in keys {
-            if self.idx.values().any(|i| i.prefixes.iter().any(|p| k.starts_with(p))) {
+            if self.idx.values().any(|i| i.takes(k)) {
                 self.next += 1;
-                self.ids.insert(k.clone(), self.next);
+                match there(k) {
+                    true => self.ids.insert(k.clone(), self.next),
+                    false => self.ids.remove(k),
+                }
                 if !self.cache.is_empty() {
                     self.recent.push(self.next, k.clone());
                 }
@@ -408,6 +440,23 @@ impl Ft {
         if self.recent.keys.len() >= self.recent.look_at.max(Recent::FEW) || self.recent.bytes >= Recent::BYTES {
             self.trim();
         }
+        self.tell_ids(kv);
+    }
+
+    /// Without an index no key has an id.
+    pub fn drop_ids(&mut self, kv: &crate::Kv) {
+        if self.idx.is_empty() && !self.ids.parts.is_empty() {
+            const MUCH: usize = 10_000;
+            let old = std::mem::take(&mut self.ids);
+            let much = old.len > MUCH;
+            crate::db::free((old, std::mem::take(&mut self.recent)), much);
+            self.tell_ids(kv);
+        }
+    }
+
+    /// The ids are counted apart from what was built: they do not go when memory runs out.
+    fn tell_ids(&self, kv: &crate::Kv) {
+        kv.ft_ids.store(self.ids.bytes, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Forgets the recent keys that every index has looked at, and those that were written again since.
@@ -496,10 +545,7 @@ pub(crate) fn tidy(kv: &crate::Kv) {
     let lock = || kv.ft.lock().unwrap_or_else(|p| p.into_inner());
     {
         let mut ft = lock();
-        if ft.idx.is_empty() {
-            ft.ids = Ids::default();
-            ft.recent = Recent::default();
-        }
+        ft.drop_ids(kv);
         kv.ft_mem.store(ft.mem(), std::sync::atomic::Ordering::Relaxed);
         if ft.ids.len <= ft.tidy_at.max(1000) {
             return;
@@ -527,6 +573,7 @@ pub(crate) fn tidy(kv: &crate::Kv) {
     }
     let mut ft = lock();
     ft.tidy_at = 2 * ft.ids.len;
+    ft.tell_ids(kv);
 }
 
 fn doc_id(ids: &mut Ids, next: &mut u64, k: &[u8]) -> u64 {
@@ -548,15 +595,18 @@ fn no_such_index(name: &[u8]) -> Reply {
 
 // ---- schema ----
 
-fn parse_create(name: &str, a: &[Bytes]) -> Result<Index, Reply> {
+/// `new`: a definition that is given now, and not one that was taken before (by another version, say): what does nothing
+/// here, or nothing good, is refused.
+fn parse_create(name: &str, a: &[Bytes], new: bool) -> Result<Index, Reply> {
     let mut ix = Index {
         name: name.to_string(),
         json: false,
         prefixes: Vec::new(),
+        cover: Vec::new(),
         fields: Vec::new(),
         stopwords: Arc::new(STOPWORDS.iter().map(|s| s.to_string()).collect()),
         score: 1.0,
-        score_field: "__score".into(),
+        score_field: String::new(),
         args: vec![a.to_vec()],
     };
     let mut i = 0;
@@ -598,6 +648,9 @@ fn parse_create(name: &str, a: &[Bytes]) -> Result<Index, Reply> {
             i += 2 + n;
         } else if eq(w, "score") {
             ix.score = cmd::float(need(i + 1, "SCORE")?)?;
+            if new && !(0.0..=1.0).contains(&ix.score) {
+                return Err(Reply::err("Invalid score: it must be from 0 to 1"));
+            }
             i += 2;
         } else if eq(w, "score_field") {
             ix.score_field = s(need(i + 1, "SCORE_FIELD")?);
@@ -610,6 +663,8 @@ fn parse_create(name: &str, a: &[Bytes]) -> Result<Index, Reply> {
             .any(|x| eq(w, x))
         {
             // (an index without them has other documents than were asked for)
+            return Err(unsupported(w));
+        } else if new && ["nofields", "nofreqs", "skipinitialscan"].iter().any(|x| eq(w, x)) {
             return Err(unsupported(w));
         } else if [
             "maxtextfields",
@@ -630,10 +685,20 @@ fn parse_create(name: &str, a: &[Bytes]) -> Result<Index, Reply> {
     if ix.prefixes.is_empty() {
         ix.prefixes.push(Vec::new());
     }
+    ix.set_cover();
     if i > a.len() || i == a.len() {
         return Err(Reply::err("Fields arguments are missing"));
     }
-    add_fields(&mut ix, &a[i..])?;
+    if ix.score_field.is_empty() && !ix.json {
+        ix.score_field = "__score".into();
+    }
+    if new && ix.json && !ix.score_field.is_empty() && Path::parse(ix.score_field.as_bytes()).is_err() {
+        return Err(Reply::err(format!(
+            "Invalid JSONPath '{}' in SCORE_FIELD",
+            ix.score_field
+        )));
+    }
+    add_fields(&mut ix, &a[i..], new)?;
     Ok(ix)
 }
 
@@ -673,7 +738,8 @@ fn storable(a: &[Bytes]) -> Result<(), Reply> {
     }
 }
 
-fn add_fields(ix: &mut Index, a: &[Bytes]) -> Result<(), Reply> {
+/// `new`: see [`parse_create`].
+fn add_fields(ix: &mut Index, a: &[Bytes], new: bool) -> Result<(), Reply> {
     let s = |b: &[u8]| String::from_utf8_lossy(b).to_string();
     let mut i = 0;
     while i < a.len() {
@@ -686,6 +752,12 @@ fn add_fields(ix: &mut Index, a: &[Bytes]) -> Result<(), Reply> {
                 .map(|b| s(b))
                 .ok_or_else(|| Reply::err("Missing argument for AS"))?;
             i += 2;
+        }
+        if new && ix.json && Path::parse(path.as_bytes()).is_err() {
+            return Err(Reply::err(format!(
+                "Invalid JSONPath '{path}' in attribute '{name}' in index '{}'",
+                ix.name
+            )));
         }
         let Some(t) = a.get(i) else {
             return Err(Reply::err(format!("Field `{name}` does not have a type")));
@@ -707,13 +779,19 @@ fn add_fields(ix: &mut Index, a: &[Bytes]) -> Result<(), Reply> {
         };
         let (mut sortable, mut unf, mut noindex) = (false, false, false);
         while let Some(o) = a.get(i) {
+            let of_text = matches!(kind, Kind::Text { .. }) && eq(o, "phonetic");
+            if new && (of_text || eq(o, "indexempty") || eq(o, "indexmissing")) {
+                return Err(unsupported(o));
+            }
             match &mut kind {
-                Kind::Text { weight, nostem } if eq(o, "weight") => {
+                Kind::Text { weight, .. } if eq(o, "weight") => {
                     *weight = a.get(i + 1).and_then(|b| crate::num::parse_f64(b)).ok_or_else(|| {
                         Reply::err("Bad arguments for WEIGHT: Could not convert argument to expected type")
                     })?;
+                    if new && !(weight.is_finite() && *weight >= 0.0) {
+                        return Err(Reply::err("Bad arguments for WEIGHT: it must be a number not below 0"));
+                    }
                     i += 2;
-                    let _ = nostem;
                     continue;
                 }
                 Kind::Text { nostem, .. } if eq(o, "nostem") => *nostem = true,
@@ -796,6 +874,23 @@ struct Doc {
     content: Vec<(Bytes, Bytes)>,
 }
 
+impl Doc {
+    fn places(&self) -> usize {
+        self.terms.values().map(|t| t.pos.len()).sum()
+    }
+
+    /// The value of a field as RETURN and LOAD give it: that of a hash byte for byte.
+    fn shown(&self, ix: &Index, fi: usize) -> Option<Bytes> {
+        let t = self.text[fi].as_ref()?;
+        // (only what was no text is not in it as it was)
+        let path = ix.fields[fi].path.as_bytes();
+        let raw = (!ix.json && t.contains(char::REPLACEMENT_CHARACTER))
+            .then(|| self.content.iter().find(|(k, _)| k == path))
+            .flatten();
+        Some(raw.map_or_else(|| t.clone().into_bytes(), |(_, v)| v.clone()))
+    }
+}
+
 fn is_sep(c: u8) -> bool {
     b" \t,./(){}[]:;~!@#$%^&*-=+|'`\"<>?".contains(&c)
 }
@@ -865,51 +960,131 @@ fn found(p: &Path, root: &J) -> Vec<Vec<json::Step>> {
     paths
 }
 
-/// The values of a field in a document as texts, none when they take more than `room`: a path may name one value again
-/// and again (`$['a','a','a']`), and values that are in one another.
-fn field_values(ix: &Index, f: &Field, v: &Value, room: &mut usize) -> Vec<String> {
-    match v {
-        Value::Hash(h) if !ix.json => h
-            .map()
-            .get(f.path.as_bytes())
-            .map(|x| vec![String::from_utf8_lossy(x).to_string()])
-            .unwrap_or_default(),
-        Value::Json(root) if ix.json => {
-            let Ok(p) = Path::parse(f.path.as_bytes()) else {
+/// What all fields read of one document together: a schema may name one value a thousand times. The values of what is
+/// past it are not indexed.
+fn room_of(v: &Value) -> usize {
+    let size = match v {
+        Value::Json(root) => root.held(),
+        Value::Hash(h) => h.bytes(),
+        _ => 0,
+    };
+    (8 * size + (1 << 20)).min(super::max_reply())
+}
+
+/// The values of a field in a JSON document, none when they take more than `room`: a path may name one value again and
+/// again (`$['a','a','a']`), and values that are in one another.
+fn json_values<'a>(f: &Field, root: &'a J, room: &mut usize) -> Vec<&'a J> {
+    let Ok(p) = Path::parse(f.path.as_bytes()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for q in found(&p, root) {
+        let v = json::at(root, &q);
+        match room.checked_sub(32 + v.map_or(0, J::held)) {
+            Some(left) => *room = left,
+            None => {
+                *room = 0;
                 return Vec::new();
-            };
-            let mut out = Vec::new();
-            for q in found(&p, root) {
-                let v = json::at(root, &q);
-                match room.checked_sub(32 + v.map_or(0, J::held)) {
-                    Some(left) => *room = left,
-                    None => {
-                        *room = 0;
-                        return Vec::new();
-                    }
-                }
-                match v {
-                    Some(J::Str(s)) => out.push(s.clone()),
-                    Some(J::Arr(a)) => {
-                        for x in a {
-                            match x {
-                                J::Str(s) => out.push(s.clone()),
-                                J::Null => {}
-                                x => out.push(x.to_text()),
-                            }
-                        }
-                    }
-                    Some(J::Null) | None => {}
-                    Some(x) => out.push(x.to_text()),
-                }
             }
-            out
         }
-        _ => Vec::new(),
+        out.extend(v);
+    }
+    out
+}
+
+/// The value of a field of a hash, if there is `room` for it.
+fn hash_value<'a>(h: &'a crate::types::Hash, f: &Field, room: &mut usize) -> Option<&'a Bytes> {
+    // (all fields together read little of those)
+    const SHORT: usize = 1 << 10;
+    let x = h.map().get(f.path.as_bytes())?;
+    if x.len() > SHORT {
+        *room = room.checked_sub(x.len()).unwrap_or(0);
+        if *room == 0 {
+            return None;
+        }
+    }
+    Some(x)
+}
+
+/// A value as RETURN and LOAD show it: a string as it is, any other as JSON.
+fn shown(v: &J) -> String {
+    match v {
+        J::Str(s) => s.clone(),
+        x => x.to_text(),
     }
 }
 
+/// The values of a field in a document as texts, and what RETURN shows of them.
+fn field_values(ix: &Index, f: &Field, v: &Value, room: &mut usize) -> (Vec<String>, String) {
+    match v {
+        Value::Hash(h) if !ix.json => {
+            let x = hash_value(h, f, room).map(|x| String::from_utf8_lossy(x).to_string());
+            (x.iter().cloned().collect(), x.unwrap_or_default())
+        }
+        Value::Json(root) if ix.json => {
+            let vals = json_values(f, root, room);
+            let mut out = Vec::new();
+            for v in &vals {
+                match v {
+                    J::Arr(a) => out.extend(a.iter().filter(|x| !matches!(x, J::Null)).map(shown)),
+                    J::Null => {}
+                    x => out.push(shown(x)),
+                }
+            }
+            let first = match out.is_empty() {
+                true => String::new(),
+                false => vals.first().map_or(String::new(), |v| shown(v)),
+            };
+            (out, first)
+        }
+        _ => Default::default(),
+    }
+}
+
+/// The point a text names, `lon,lat`.
+fn point(s: &str) -> Option<[f64; 2]> {
+    let mut it = s.split(',').map(|x| x.trim().parse::<f64>());
+    match (it.next(), it.next()) {
+        (Some(Ok(lon)), Some(Ok(lat))) => Some([lon, lat]),
+        _ => None,
+    }
+}
+
+/// Whether [`build_doc`] makes a document of it, without that: only numbers and points that are none stand in the way.
+fn makes_doc(ix: &Index, v: &Value) -> bool {
+    if !matches!((v, ix.json), (Value::Hash(_), false) | (Value::Json(_), true)) {
+        return false;
+    }
+    let strict = |f: &Field| matches!(f.kind, Kind::Numeric | Kind::Geo) && !f.noindex;
+    let Some(last) = ix.fields.iter().rposition(strict) else {
+        return true;
+    };
+    json::work_anew();
+    let mut room = room_of(v);
+    for f in &ix.fields[..=last] {
+        let fine = |s: &str| match f.kind {
+            Kind::Numeric => crate::num::parse_f64(s.as_bytes()).is_some(),
+            _ => point(s).is_some(),
+        };
+        if strict(f) {
+            if !field_values(ix, f, v, &mut room).0.iter().all(|s| fine(s)) {
+                return false;
+            }
+            continue;
+        }
+        // (what it takes of the room is missing for those after it)
+        match v {
+            Value::Hash(h) => drop(hash_value(h, f, &mut room)),
+            Value::Json(root) => drop(json_values(f, root, &mut room)),
+            _ => {}
+        }
+    }
+    true
+}
+
 fn build_doc(ix: &Index, key: &[u8], v: &Value, id: u64) -> Option<Doc> {
+    #[cfg(test)]
+    tests::BUILT.set(tests::BUILT.get() + 1);
     let mut d = Doc {
         key: key.to_vec(),
         id,
@@ -932,34 +1107,31 @@ fn build_doc(ix: &Index, key: &[u8], v: &Value, id: u64) -> Option<Doc> {
                 d.score = s;
             }
         }
-        Value::Json(j) if ix.json => d.content = vec![(b"$".to_vec(), j.to_text().into_bytes())],
+        Value::Json(j) if ix.json => {
+            d.content = vec![(b"$".to_vec(), j.to_text().into_bytes())];
+            if let Some(p) = Some(&ix.score_field).filter(|p| !p.is_empty()) {
+                json::work_anew();
+                let p = Path::parse(p.as_bytes()).ok();
+                let first = p.and_then(|p| found(&p, j).into_iter().next());
+                match first.and_then(|q| json::at(j, &q)) {
+                    Some(J::Int(x)) => d.score = *x as f64,
+                    Some(J::UInt(x)) => d.score = *x as f64,
+                    Some(J::Float(x)) => d.score = *x,
+                    _ => {}
+                }
+            }
+        }
         _ => return None,
     }
     let mut pos = 0u32;
-    // (what all fields read of a JSON document together, and the work of their paths)
     json::work_anew();
-    let mut room = match v {
-        Value::Json(root) => (8 * root.held() + (1 << 20)).min(super::max_reply()),
-        _ => 0,
-    };
+    let mut room = room_of(v);
     for (fi, f) in ix.fields.iter().enumerate() {
-        let vals = field_values(ix, f, v, &mut room);
+        let (vals, first) = field_values(ix, f, v, &mut room);
         if vals.is_empty() {
             continue;
         }
-        d.text[fi] = Some(match v {
-            Value::Json(root) => {
-                // (RETURN of a JSON field: a string as it is, any other value as JSON)
-                let p = Path::parse(f.path.as_bytes()).ok();
-                let found = p.as_ref().map(|p| found(p, root)).unwrap_or_default();
-                match found.first().and_then(|q| json::at(root, q)) {
-                    Some(J::Str(s)) => s.clone(),
-                    Some(x) => x.to_text(),
-                    None => String::new(),
-                }
-            }
-            _ => vals[0].clone(),
-        });
+        d.text[fi] = Some(first);
         if f.noindex {
             continue;
         }
@@ -980,7 +1152,7 @@ fn build_doc(ix: &Index, key: &[u8], v: &Value, id: u64) -> Option<Doc> {
                             for (m, b) in e.mask.iter_mut().zip(halves(f.bit)) {
                                 *m |= b;
                             }
-                            e.freq += (score as u32).max(1);
+                            e.freq = e.freq.saturating_add((score as u32).max(1));
                             e.pos.push(pos);
                             d.max_freq = d.max_freq.max(e.freq);
                         };
@@ -1007,7 +1179,8 @@ fn build_doc(ix: &Index, key: &[u8], v: &Value, id: u64) -> Option<Doc> {
                             continue;
                         }
                         let p = if *case { p.to_string() } else { p.to_lowercase() };
-                        if seen.insert(p.clone()) {
+                        if !seen.contains(&p) {
+                            seen.insert(p.clone());
                             d.tags[fi].push(p);
                         }
                     }
@@ -1021,14 +1194,7 @@ fn build_doc(ix: &Index, key: &[u8], v: &Value, id: u64) -> Option<Doc> {
             }
             Kind::Geo => {
                 for s in &vals {
-                    let mut it = s.split(',').map(|x| x.trim().parse::<f64>());
-                    match (it.next(), it.next()) {
-                        (Some(Ok(lon)), Some(Ok(lat))) => {
-                            d.nums[fi].push(lon);
-                            d.nums[fi].push(lat);
-                        }
-                        _ => return None,
-                    }
+                    d.nums[fi].extend(point(s)?);
                 }
             }
         }
@@ -1050,7 +1216,7 @@ fn update(c: &mut Ctx, ix: &Index, ft: &mut Ft, until: &Until) -> Result<bool, R
     kv.ft_mem.store(ft.mem(), Relaxed);
     let building = ft.building.as_ref();
     let (ids, next, caches, recent) = (&mut ft.ids, &mut ft.next, &mut ft.cache, &ft.recent);
-    let mine = |k: &[u8]| ix.prefixes.iter().any(|p| k.starts_with(p)) && crate::dbs::is_of(0, k);
+    let mine = |k: &[u8]| ix.takes(k);
     let mut fits = |cache: &Cache| {
         if cache.mem.saturating_add(others) > most && others > 0 {
             // (what was built for the other indexes can be built again; the one that is being built would never be done)
@@ -1151,6 +1317,7 @@ fn update(c: &mut Ctx, ix: &Index, ft: &mut Ft, until: &Until) -> Result<bool, R
     cache.built |= done;
     ft.cache.insert(ix.name.clone(), cache);
     kv.ft_mem.store(ft.mem(), Relaxed);
+    ft.tell_ids(kv);
     Ok(done)
 }
 
@@ -1423,7 +1590,7 @@ enum Node {
     },
     Tag {
         field: usize,
-        vals: Vec<(String, bool)>,
+        vals: Vec<(String, Like)>,
     },
     Num {
         field: usize,
@@ -1525,7 +1692,7 @@ fn lex(q: &str, stop: &HashSet<String>, params: &Params) -> Result<(Vec<Tok>, Ha
                 }
                 let more = b.get(i) == Some(&b'*');
                 i += usize::from(more);
-                if more && !anywhere {
+                if more || anywhere {
                     written.insert(out.len(), v.to_string());
                 }
                 out.push(match (anywhere, more) {
@@ -1640,7 +1807,9 @@ fn lex(q: &str, stop: &HashSet<String>, params: &Params) -> Result<(Vec<Tok>, Ha
             b'*' => {
                 i += 1;
                 if i < b.len() && (is_term(b[i]) || b[i] == b'\\') {
-                    let w = word(&mut i).to_lowercase();
+                    let w = word(&mut i);
+                    written.insert(out.len(), w.clone());
+                    let w = w.to_lowercase();
                     if i < b.len() && b[i] == b'*' {
                         i += 1;
                         out.push(Tok::Contains(w));
@@ -1815,9 +1984,11 @@ impl Parser<'_> {
                 let mut names = vec![m];
                 while self.peek() == Some(&Tok::Or) {
                     self.i += 1;
+                    // (a name is not in lower case, as a word is)
+                    let written = self.written.get(&self.i).cloned();
                     match self.peek().cloned() {
-                        Some(Tok::Term(t)) | Some(Tok::Mod(t)) => {
-                            names.push(t);
+                        Some(Tok::Term(t) | Tok::Stop(t) | Tok::Mod(t)) => {
+                            names.push(written.unwrap_or(t));
                             self.i += 1;
                         }
                         _ => return Err(self.err()),
@@ -1998,11 +2169,18 @@ impl Parser<'_> {
         let case = matches!(self.ix.fields[fi].kind, Kind::Tag { case: true, .. });
         let mut vals = Vec::new();
         let mut cur: Vec<String> = Vec::new();
-        let mut prefix = false;
-        let push = |cur: &mut Vec<String>, prefix: bool, vals: &mut Vec<(String, bool)>| {
+        // (a star before the value, and one behind it)
+        let (mut front, mut back) = (false, false);
+        let push = |cur: &mut Vec<String>, stars: (bool, bool), vals: &mut Vec<(String, Like)>| {
             if !cur.is_empty() {
                 let v = cur.join(" ");
-                vals.push((if case { v } else { v.to_lowercase() }, prefix));
+                let like = match stars {
+                    (false, false) => Like::Same,
+                    (false, true) => Like::Begins,
+                    (true, false) => Like::Ends,
+                    (true, true) => Like::Has,
+                };
+                vals.push((if case { v } else { v.to_lowercase() }, like));
             }
             cur.clear();
         };
@@ -2011,13 +2189,13 @@ impl Parser<'_> {
             match self.peek().cloned() {
                 Some(Tok::Rb) => {
                     self.i += 1;
-                    push(&mut cur, prefix, &mut vals);
+                    push(&mut cur, (front, back), &mut vals);
                     break;
                 }
                 Some(Tok::Or) => {
                     self.i += 1;
-                    push(&mut cur, prefix, &mut vals);
-                    prefix = false;
+                    push(&mut cur, (front, back), &mut vals);
+                    (front, back) = (false, false);
                 }
                 Some(Tok::Term(t)) | Some(Tok::Num(t)) | Some(Tok::Param(t, _)) => {
                     cur.push(written.unwrap_or(t));
@@ -2025,7 +2203,14 @@ impl Parser<'_> {
                 }
                 Some(Tok::Prefix(t)) => {
                     cur.push(written.unwrap_or(t));
-                    prefix = true;
+                    back = true;
+                    self.i += 1;
+                }
+                Some(t @ (Tok::Suffix(_) | Tok::Contains(_))) if cur.is_empty() => {
+                    (front, back) = (true, matches!(t, Tok::Contains(_)));
+                    if let Tok::Suffix(t) | Tok::Contains(t) = t {
+                        cur.push(written.unwrap_or(t));
+                    }
                     self.i += 1;
                 }
                 Some(Tok::Stop(t)) => {
@@ -2282,9 +2467,20 @@ impl R<'_> {
     }
 }
 
+/// What a tag that a query names has to do with one of a document.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Like {
+    Same,
+    Begins,
+    Ends,
+    Has,
+}
+
 #[derive(Default)]
 struct Stats {
     n: usize,
+    /// The places of all terms in all documents together.
+    records: usize,
     /// Documents of each term, in the order of the terms (prefix and fuzzy queries go through them).
     df: BTreeMap<String, usize>,
     tag_df: Words<(usize, String), usize>,
@@ -2463,9 +2659,9 @@ fn eval<'a>(n: &Node, d: &'a Doc, st: &Stats, cost: &Until) -> Result<Option<R<'
             cost.step(1 + have.len() + vals.len())?;
             // (many values asked for, or there: each is looked up)
             let set: Option<WordSet<&String>> = (have.len() > 16 && vals.len() > 4).then(|| have.iter().collect());
-            for (v, prefix) in vals {
+            for (v, like) in vals {
                 let of: &[String] = match &set {
-                    Some(set) if !*prefix => match set.get(v) {
+                    Some(set) if *like == Like::Same => match set.get(v) {
                         Some(h) => std::slice::from_ref(*h),
                         None => &[],
                     },
@@ -2473,10 +2669,12 @@ fn eval<'a>(n: &Node, d: &'a Doc, st: &Stats, cost: &Until) -> Result<Option<R<'
                 };
                 cost.step(1 + of.len())?;
                 for h in of {
-                    let hit = if *prefix {
-                        v.chars().count() >= MIN_PREFIX && h.starts_with(v.as_str())
-                    } else {
-                        h == v
+                    let hit = match like {
+                        Like::Same => h == v,
+                        _ if v.chars().count() < MIN_PREFIX => false,
+                        Like::Begins => h.starts_with(v.as_str()),
+                        Like::Ends => h.ends_with(v.as_str()),
+                        Like::Has => h.contains(v.as_str()),
                     };
                     if hit && seen.insert(h) {
                         let df = st.tag_df.get(&(*field, h.clone())).copied().unwrap_or(1);
@@ -2668,7 +2866,7 @@ fn candidates(n: &Node, st: &Stats, cost: &Until) -> Result<Option<Vec<u64>>, Re
             all.dedup();
             Some(all)
         }
-        Node::Tag { field, vals } if vals.iter().all(|(_, prefix)| !prefix) => {
+        Node::Tag { field, vals } if vals.iter().all(|(_, like)| *like == Like::Same) => {
             let lists = vals.iter().filter_map(|(v, _)| st.tag_post.get(&(*field, v.clone())));
             Some(union(lists.map(|p| &p.ids[..]), st.n, cost)?)
         }
@@ -2867,6 +3065,61 @@ fn cmp_opt(a: &Option<SortV>, b: &Option<SortV>) -> std::cmp::Ordering {
     }
 }
 
+/// What RETURN or LOAD asks for.
+enum Asked {
+    /// A field of the schema, by its name or its path.
+    Field(usize),
+    /// Any other field of the hash.
+    Other(Bytes),
+    /// Any other value of the JSON document.
+    Path(Path),
+    Nothing,
+}
+
+/// `names` as they are found in the documents of `ix`.
+fn asked<'a>(ix: &Index, names: impl Iterator<Item = &'a str>) -> Vec<Asked> {
+    // (the first field that has it as its name, or else as its path)
+    let mut named: HashMap<&str, usize> = HashMap::new();
+    for (fi, f) in ix.fields.iter().enumerate() {
+        named.entry(&f.name).or_insert(fi);
+    }
+    for (fi, f) in ix.fields.iter().enumerate() {
+        named.entry(&f.path).or_insert(fi);
+    }
+    names
+        .map(|n| match named.get(n) {
+            Some(fi) => Asked::Field(*fi),
+            None if !ix.json => Asked::Other(n.as_bytes().to_vec()),
+            None => Path::parse(n.as_bytes()).map_or(Asked::Nothing, Asked::Path),
+        })
+        .collect()
+}
+
+/// The value of it in the document `d`, as the key is now.
+fn value_of(c: &mut Ctx, ix: &Index, d: &Doc, what: &Asked) -> Result<Option<Bytes>, Reply> {
+    let of_hash = |k: &[u8]| {
+        let x = d.content.iter().find(|(name, _)| name == k && !ix.json);
+        x.map(|(_, v)| v.clone())
+    };
+    Ok(match what {
+        Asked::Field(fi) => d.shown(ix, *fi).or_else(|| of_hash(ix.fields[*fi].path.as_bytes())),
+        Asked::Other(k) => of_hash(k),
+        Asked::Path(p) => {
+            let h = c.kv.db.hash(&d.key);
+            let Some(Value::Json(root)) = c.lk.shard(h).get(h, &d.key).map(|e| &*e.val) else {
+                return Ok(None);
+            };
+            let first = p.find(root).into_iter().next();
+            if json::too_many() {
+                return Err(json::too_many_error());
+            }
+            let v = first.and_then(|q| json::at(root, &q));
+            v.filter(|v| !matches!(v, J::Null)).map(|v| shown(v).into_bytes())
+        }
+        Asked::Nothing => None,
+    })
+}
+
 /// Options of FT.SEARCH that would change what it answers.
 const NOT_SERVED: [&str; 10] = [
     "highlight",
@@ -2880,6 +3133,25 @@ const NOT_SERVED: [&str; 10] = [
     "expander",
     "payload",
 ];
+
+/// The `n` arguments of `what` from the one at `at` on.
+fn args_of<'a>(a: &'a [Bytes], at: usize, n: usize, what: &str) -> Result<&'a [Bytes], Reply> {
+    a.get(at..at.saturating_add(n)).ok_or_else(|| {
+        Reply::err(format!(
+            "Bad arguments for {what}: Expected an argument, but none provided"
+        ))
+    })
+}
+
+/// The names and values after PARAMS.
+fn params_of(a: &[Bytes], at: usize, n: usize) -> Result<Vec<(String, String)>, Reply> {
+    let s = |b: &[u8]| String::from_utf8_lossy(b).to_string();
+    let all = args_of(a, at, n, "PARAMS")?;
+    if !n.is_multiple_of(2) {
+        return Err(Reply::err("Parameters must be specified in PARAM VALUE pairs"));
+    }
+    Ok(all.chunks_exact(2).map(|p| (s(&p[0]), s(&p[1]))).collect())
+}
 
 pub fn search(c: &mut Ctx, a: &[Bytes]) -> Reply {
     let Ok(ix) = index_of(c, a) else {
@@ -2922,10 +3194,7 @@ pub fn search(c: &mut Ctx, a: &[Bytes]) -> Reply {
             let n = tryr!(cmd::count(tryr!(arg(1))));
             let mut v = Vec::new();
             let mut j = i + 2;
-            let end = i + 2 + n;
-            if end > a.len() {
-                return Reply::err("Bad arguments for RETURN: Expected an argument, but none provided");
-            }
+            let end = j + tryr!(args_of(a, j, n, "RETURN")).len();
             while j < end {
                 let f = s(&a[j]);
                 if j + 2 < end + 1 && a.get(j + 1).is_some_and(|x| eq(x, "as")) && j + 2 < end {
@@ -2963,11 +3232,12 @@ pub fn search(c: &mut Ctx, a: &[Bytes]) -> Reply {
             i += 1;
         } else if eq(w, "inkeys") {
             let n = tryr!(cmd::count(tryr!(arg(1))));
-            inkeys = Some(a.get(i + 2..i + 2 + n).unwrap_or(&[]).to_vec());
+            inkeys = Some(tryr!(args_of(a, i + 2, n, "INKEYS")).to_vec());
             i += 1 + n;
         } else if eq(w, "infields") {
             let n = tryr!(cmd::count(tryr!(arg(1))));
-            infields = Some(a.get(i + 2..i + 2 + n).unwrap_or(&[]).iter().map(|x| s(x)).collect());
+            let names = tryr!(args_of(a, i + 2, n, "INFIELDS"));
+            infields = Some(names.iter().map(|x| s(x)).collect());
             i += 1 + n;
         } else if eq(w, "filter") {
             let f = s(tryr!(arg(1)));
@@ -2996,12 +3266,7 @@ pub fn search(c: &mut Ctx, a: &[Bytes]) -> Reply {
             i += 3;
         } else if eq(w, "params") {
             let n = tryr!(cmd::count(tryr!(arg(1))));
-            let kv = a.get(i + 2..i + 2 + n).unwrap_or(&[]);
-            for p in kv.chunks(2) {
-                if p.len() == 2 {
-                    params.push((s(&p[0]), s(&p[1])));
-                }
-            }
+            params.extend(tryr!(params_of(a, i + 2, n)));
             i += 1 + n;
         } else if eq(w, "dialect") {
             tryr!(cmd::count(tryr!(arg(1))));
@@ -3080,12 +3345,8 @@ pub fn search(c: &mut Ctx, a: &[Bytes]) -> Reply {
         }),
     }
     let mut out = vec![Reply::Int(total as i64)];
-    // (the names of RETURN: the first field that has it as its name or path)
-    let mut named: HashMap<&str, usize> = HashMap::new();
-    for (fi, f) in ix.fields.iter().enumerate() {
-        named.entry(&f.name).or_insert(fi);
-        named.entry(&f.path).or_insert(fi);
-    }
+    let shows = asked(&ix, ret.iter().flatten().map(|(f, _)| f.as_str()));
+    json::work_anew();
     // (a field may be asked for many times)
     let mut room = super::Room::new();
     for (d, score) in hits.into_iter().skip(off).take(num) {
@@ -3106,13 +3367,13 @@ pub fn search(c: &mut Ctx, a: &[Bytes]) -> Reply {
                 let mut skip: Option<&str> = None;
                 if let Some((fi, _)) = sortby {
                     let f = &ix.fields[fi];
-                    if let Some(t) = &d.text[fi] {
+                    if let Some(t) = d.shown(&ix, fi) {
                         let shown = match (&f.kind, d.nums[fi].first()) {
-                            (Kind::Numeric, Some(x)) => fmt_g12(*x),
-                            _ => t.clone(),
+                            (Kind::Numeric, Some(x)) => fmt_g12(*x).into_bytes(),
+                            _ => t,
                         };
                         v.push(Reply::Bulk(f.name.clone().into_bytes()));
-                        v.push(Reply::Bulk(shown.into_bytes()));
+                        v.push(Reply::Bulk(shown));
                         if !ix.json {
                             skip = Some(f.path.as_str());
                         }
@@ -3132,23 +3393,15 @@ pub fn search(c: &mut Ctx, a: &[Bytes]) -> Reply {
             }
             Some(rs) => {
                 let mut v = Vec::new();
-                for (f, alias) in rs {
+                for (what, (_, alias)) in shows.iter().zip(rs) {
                     tryr!(cost.step(4 + d.content.len()));
-                    let val = match named.get(f.as_str()) {
-                        Some(&fi) => d.text[fi].clone(),
-                        None if !ix.json => d
-                            .content
-                            .iter()
-                            .find(|(k, _)| k == f.as_bytes())
-                            .map(|(_, v)| String::from_utf8_lossy(v).to_string()),
-                        None => None,
-                    };
+                    let val = tryr!(value_of(c, &ix, &d, what));
                     if let Some(val) = val {
                         if let Err(e) = room.take(96 + val.len() + alias.len()) {
                             return e;
                         }
                         v.push(Reply::Bulk(alias.clone().into_bytes()));
-                        v.push(Reply::Bulk(val.into_bytes()));
+                        v.push(Reply::Bulk(val));
                     }
                 }
                 v
@@ -3188,7 +3441,7 @@ pub fn create(c: &mut Ctx, a: &[Bytes]) -> Reply {
     if there >= MAX_INDEXES && !c.loading {
         return Reply::err(format!("There may be no more than {MAX_INDEXES} indexes"));
     }
-    let ix = match parse_create(&name, &a[2..]) {
+    let ix = match parse_create(&name, &a[2..], !c.loading) {
         Ok(i) if i.prefixes.len() > MAX_PREFIXES => {
             return Reply::err(format!("An index is limited to {MAX_PREFIXES} prefixes"))
         }
@@ -3204,7 +3457,7 @@ pub fn create(c: &mut Ctx, a: &[Bytes]) -> Reply {
     let mut keys: Vec<Bytes> = Vec::new();
     for g in c.lk.shards() {
         for e in g.all() {
-            if !e.expired(now) && crate::dbs::is_of(0, &e.key) && ix.prefixes.iter().any(|p| e.key.starts_with(p)) {
+            if !e.expired(now) && ix.takes(&e.key) {
                 keys.push(e.key.clone());
             }
         }
@@ -3218,6 +3471,7 @@ pub fn create(c: &mut Ctx, a: &[Bytes]) -> Reply {
     for k in keys {
         doc_id(&mut ft.ids, &mut ft.next, &k);
     }
+    ft.tell_ids(c.kv);
     Reply::Ok
 }
 
@@ -3270,9 +3524,9 @@ pub fn load(ft: &mut Ft, name: &str, v: Option<&[u8]>) {
             })
             .collect();
         match &mut ix {
-            None => ix = parse_create(name, &args).ok(),
+            None => ix = parse_create(name, &args, false).ok(),
             Some(i) => {
-                if add_fields(i, &args).is_ok() {
+                if add_fields(i, &args, false).is_ok() {
                     i.args.push(args);
                 }
             }
@@ -3294,14 +3548,13 @@ pub fn dropindex(c: &mut Ctx, a: &[Bytes]) -> Reply {
         _ => return cmd::syntax(),
     };
     if dd {
-        // (looked at one by one: what is built for a search may not fit)
+        // (looked at one by one, and no more of each than it takes: everyone else waits. What is built for a search may not
+        // fit)
         let now = c.now;
         let mut recs = Vec::new();
         for g in c.lk.shards() {
             for e in g.all() {
-                let mine =
-                    !e.expired(now) && crate::dbs::is_of(0, &e.key) && ix.prefixes.iter().any(|p| e.key.starts_with(p));
-                if mine && build_doc(&ix, &e.key, &e.val, 0).is_some() {
+                if !e.expired(now) && ix.takes(&e.key) && makes_doc(&ix, &e.val) {
                     recs.push(vec![b"DEL".to_vec(), e.key.clone()]);
                 }
             }
@@ -3350,7 +3603,10 @@ pub fn alter(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Err(e) => return e,
     };
     let mut i = 2;
-    if a.get(i).is_some_and(|w| eq(w, "skipinitialscan")) {
+    if let Some(w) = a.get(i).filter(|w| eq(w, "skipinitialscan")) {
+        if !c.loading {
+            return unsupported(w);
+        }
         i += 1;
     }
     if !(a.get(i).is_some_and(|w| eq(w, "schema")) && a.get(i + 1).is_some_and(|w| eq(w, "add"))) {
@@ -3364,7 +3620,7 @@ pub fn alter(c: &mut Ctx, a: &[Bytes]) -> Reply {
         return e;
     }
     let had = text_fields(&ix);
-    if let Err(e) = add_fields(&mut ix, add) {
+    if let Err(e) = add_fields(&mut ix, add, !c.loading) {
         return e;
     }
     if text_fields(&ix) > MAX_TEXT_FIELDS.max(had) {
@@ -3404,7 +3660,10 @@ pub fn tagvals(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Ok(v) => v,
         Err(e) => return e,
     };
-    Reply::Set(vals.into_iter().map(|v| Reply::Bulk(v.into_bytes())).collect())
+    match super::Room::new().many(vals.len(), vals.iter().map(String::len).sum()) {
+        Ok(()) => Reply::Set(vals.into_iter().map(|v| Reply::Bulk(v.into_bytes())).collect()),
+        Err(e) => e,
+    }
 }
 
 pub fn info(c: &mut Ctx, a: &[Bytes]) -> Reply {
@@ -3412,11 +3671,7 @@ pub fn info(c: &mut Ctx, a: &[Bytes]) -> Reply {
         return Reply::err("Unknown index name");
     };
     let counts = with_docs(c, &ix, |ds, st| {
-        let records: usize = ds
-            .values()
-            .map(|d| d.terms.values().map(|t| t.pos.len()).sum::<usize>())
-            .sum();
-        (ds.len(), st.df.len(), records, ds.keys().next_back().copied())
+        (ds.len(), st.df.len(), st.records, ds.keys().next_back().copied())
     });
     let (ndocs, nterms, records, with_max_id) = match counts {
         Ok(n) => n,
@@ -3519,7 +3774,7 @@ type Row = indexmap::IndexMap<String, AV>;
 
 #[derive(Clone, Debug, PartialEq)]
 enum AV {
-    S(String),
+    S(Bytes),
     N(f64),
     L(Vec<AV>),
     Nil,
@@ -3528,7 +3783,7 @@ enum AV {
 impl AV {
     fn reply(&self) -> Reply {
         match self {
-            AV::S(s) => Reply::Bulk(s.clone().into_bytes()),
+            AV::S(s) => Reply::Bulk(s.clone()),
             AV::N(x) => Reply::Bulk(fmt_g12(*x).into_bytes()),
             AV::L(v) => Reply::Array(v.iter().map(AV::reply).collect()),
             AV::Nil => Reply::Nil,
@@ -3547,7 +3802,7 @@ impl AV {
     fn num(&self) -> Option<f64> {
         match self {
             AV::N(x) => Some(*x),
-            AV::S(s) => s.trim().parse().ok(),
+            AV::S(s) => std::str::from_utf8(s).ok()?.trim().parse().ok(),
             _ => None,
         }
     }
@@ -3555,24 +3810,24 @@ impl AV {
     /// What values have in common that are the same one: a number is told apart by more digits than are shown.
     fn same(&self) -> Same {
         match self {
-            AV::Nil => (0, 0, String::new()),
-            AV::N(x) => (1, (x + 0.0).to_bits(), String::new()),
+            AV::Nil => (0, 0, Bytes::new()),
+            AV::N(x) => (1, (x + 0.0).to_bits(), Bytes::new()),
             v => (2, 0, v.key()),
         }
     }
 
-    fn key(&self) -> String {
+    fn key(&self) -> Bytes {
         match self {
             AV::S(s) => s.clone(),
-            AV::N(x) => fmt_g12(*x),
-            AV::L(v) => v.iter().map(AV::key).collect::<Vec<_>>().join(","),
-            AV::Nil => String::new(),
+            AV::N(x) => fmt_g12(*x).into_bytes(),
+            AV::L(v) => v.iter().map(AV::key).collect::<Vec<_>>().join(&b','),
+            AV::Nil => Bytes::new(),
         }
     }
 }
 
 /// See [`AV::same`].
-type Same = (u8, u64, String);
+type Same = (u8, u64, Bytes);
 
 /// `%.12g`, as RediSearch prints numbers of an aggregation.
 fn fmt_g12(x: f64) -> String {
@@ -3609,7 +3864,7 @@ fn sorted(rows: Vec<Row>, by: &[(String, bool)], cost: &Until) -> Result<Vec<Row
     enum Key {
         None,
         Num(f64),
-        Text(String),
+        Text(Bytes),
     }
     let mut order: Vec<usize> = (0..rows.len()).collect();
     // (the rows from one to the other are equal so far)
@@ -3756,7 +4011,8 @@ pub fn aggregate(c: &mut Ctx, a: &[Bytes]) -> Reply {
     };
     let s = |b: &[u8]| String::from_utf8_lossy(b).to_string();
     let q = s(&a[2]);
-    let mut load: Vec<String> = Vec::new();
+    // (the property, and the name it gets)
+    let mut load: Vec<(String, String)> = Vec::new();
     let mut load_all = false;
     let mut steps: Vec<Step> = Vec::new();
     let mut verbatim = false;
@@ -3780,16 +4036,20 @@ pub fn aggregate(c: &mut Ctx, a: &[Bytes]) -> Reply {
                 continue;
             }
             let n = tryr!(count(i + 1));
-            load.extend(
-                a.get(i + 2..i + 2 + n)
-                    .unwrap_or(&[])
-                    .iter()
-                    .map(|x| s(x).trim_start_matches('@').to_string()),
-            );
+            let names = tryr!(args_of(a, i + 2, n, "LOAD"));
+            let mut j = 0;
+            while let Some(f) = names.get(j) {
+                let f = s(f).trim_start_matches('@').to_string();
+                let named = names.get(j + 1).filter(|x| eq(x, "as")).and(names.get(j + 2));
+                j += if named.is_some() { 3 } else { 1 };
+                let name = named.map_or(f.clone(), |x| s(x));
+                load.push((f, name));
+            }
             i += 2 + n;
         } else if eq(w, "groupby") {
             let n = tryr!(count(i + 1));
-            let by: Vec<String> = a.get(i + 2..i + 2 + n).unwrap_or(&[]).iter().map(|x| s(x)).collect();
+            let by = tryr!(args_of(a, i + 2, n, "GROUPBY"));
+            let by: Vec<String> = by.iter().map(|x| s(x)).collect();
             if let Some(b) = by.iter().find(|b| !b.starts_with('@')) {
                 return Reply::err(
                     "Bad arguments for GROUPBY: Unknown property `".to_string() + b + "`. Did you mean `@" + b + "`?",
@@ -3798,9 +4058,10 @@ pub fn aggregate(c: &mut Ctx, a: &[Bytes]) -> Reply {
             i += 2 + n;
             let mut reducers = Vec::new();
             while a.get(i).is_some_and(|x| eq(x, "reduce")) {
-                let f = a.get(i + 1).map(|x| s(x)).unwrap_or_default();
+                let f = s(&tryr!(args_of(a, i + 1, 1, "REDUCE"))[0]);
                 let n = tryr!(count(i + 2));
-                let args: Vec<String> = a.get(i + 3..i + 3 + n).unwrap_or(&[]).iter().map(|x| s(x)).collect();
+                let args = tryr!(args_of(a, i + 3, n, &f.to_uppercase()));
+                let args: Vec<String> = args.iter().map(|x| s(x)).collect();
                 i += 3 + n;
                 let most = match f.to_lowercase().as_str() {
                     "count" => 0,
@@ -3810,9 +4071,15 @@ pub fn aggregate(c: &mut Ctx, a: &[Bytes]) -> Reply {
                 if args.len() > most {
                     return Reply::err(format!("Bad arguments for {}: too many of them", f.to_uppercase()));
                 }
+                if args.is_empty() && most > 0 {
+                    return Reply::err(format!(
+                        "Bad arguments for {}: Expected an argument, but none provided",
+                        f.to_uppercase()
+                    ));
+                }
                 let mut name = reducer_default_name(&f, &args);
                 if a.get(i).is_some_and(|x| eq(x, "as")) {
-                    name = a.get(i + 1).map(|x| s(x)).unwrap_or_default();
+                    name = s(&tryr!(args_of(a, i + 1, 1, "AS"))[0]);
                     i += 2;
                 }
                 reducers.push((f, args, name));
@@ -3826,7 +4093,8 @@ pub fn aggregate(c: &mut Ctx, a: &[Bytes]) -> Reply {
             });
         } else if eq(w, "sortby") {
             let n = tryr!(count(i + 1));
-            let args: Vec<String> = a.get(i + 2..i + 2 + n).unwrap_or(&[]).iter().map(|x| s(x)).collect();
+            let args = tryr!(args_of(a, i + 2, n, "SORTBY"));
+            let args: Vec<String> = args.iter().map(|x| s(x)).collect();
             i += 2 + n;
             let mut by = Vec::new();
             let mut j = 0;
@@ -3855,11 +4123,7 @@ pub fn aggregate(c: &mut Ctx, a: &[Bytes]) -> Reply {
             i += 3;
         } else if eq(w, "params") {
             let n = tryr!(count(i + 1));
-            for p in a.get(i + 2..i + 2 + n).unwrap_or(&[]).chunks(2) {
-                if p.len() == 2 {
-                    params.push((s(&p[0]), s(&p[1])));
-                }
-            }
+            params.extend(tryr!(params_of(a, i + 2, n)));
             i += 2 + n;
         } else if eq(w, "dialect") {
             tryr!(count(i + 1));
@@ -3877,10 +4141,30 @@ pub fn aggregate(c: &mut Ctx, a: &[Bytes]) -> Reply {
     // (fields the steps name are read from the documents; sort keys are shown with the loaded fields)
     let mut refs: Vec<String> = Vec::new();
     let mut shown_extra: Vec<String> = Vec::new();
-    let mut known: HashSet<String> = load.iter().cloned().collect();
+    let mut known: HashSet<String> = load.iter().map(|(_, n)| n.clone()).collect();
+    // (the properties there are before a step; with `LOAD *` a document may have any)
+    let mut there: Option<HashSet<&str>> = (!load_all).then(|| {
+        let names = ix.fields.iter().map(|f| f.name.as_str());
+        names.chain(load.iter().map(|(_, n)| n.as_str())).collect()
+    });
+    let unknown = |there: &Option<HashSet<&str>>, f: &str| there.as_ref().is_some_and(|t| !t.contains(f));
     for st in &steps {
         match st {
             Step::Group { by, reducers } => {
+                if let Some(b) = by.iter().find(|b| unknown(&there, b)) {
+                    return Reply::err(format!("No such property `{b}`"));
+                }
+                for (_, args, _) in reducers {
+                    // (the property, and the one of FIRST_VALUE ... BY)
+                    let named = args.first().into_iter().chain(args.get(2));
+                    for f in named.map(|f| f.trim_start_matches('@')) {
+                        if unknown(&there, f) {
+                            return Reply::err(format!("Property `{f}` not present in document or pipeline"));
+                        }
+                    }
+                }
+                let after = by.iter().chain(reducers.iter().map(|(_, _, name)| name));
+                there = Some(after.map(String::as_str).collect());
                 refs.extend(by.iter().cloned());
                 for (_, args, _) in reducers {
                     refs.extend(
@@ -3892,6 +4176,9 @@ pub fn aggregate(c: &mut Ctx, a: &[Bytes]) -> Reply {
             }
             Step::Sort { by, .. } => {
                 for (f, _) in by {
+                    if unknown(&there, f) {
+                        return Reply::err(format!("Property `{f}` not loaded nor in schema"));
+                    }
                     refs.push(f.clone());
                     if known.insert(f.clone()) {
                         shown_extra.push(f.clone());
@@ -3908,12 +4195,14 @@ pub fn aggregate(c: &mut Ctx, a: &[Bytes]) -> Reply {
     let mut rows: Vec<Row> = Vec::new();
     // (the rows are copies of the documents)
     let mut room = super::Room::new();
-    let load: Vec<String> = {
+    let load: Vec<(String, String)> = {
         let mut seen = HashSet::new();
-        load.into_iter().filter(|l| seen.insert(l.clone())).collect()
+        load.into_iter().filter(|(_, n)| seen.insert(n.clone())).collect()
     };
+    let loads = asked(&ix, load.iter().map(|(f, _)| f.as_str()));
+    json::work_anew();
     // (sortable fields are there without LOAD; LOAD adds the others)
-    let loaded: HashSet<&str> = load.iter().map(String::as_str).collect();
+    let loaded: HashSet<&str> = load.iter().map(|(_, n)| n.as_str()).collect();
     let refs: HashSet<String> = refs.into_iter().collect();
     let wanted = |f: &Field| load_all || loaded.contains(f.name.as_str()) || f.sortable || refs.contains(&f.name);
     let fields: Vec<(usize, &Field)> = ix.fields.iter().enumerate().filter(|(_, f)| wanted(f)).collect();
@@ -3921,34 +4210,23 @@ pub fn aggregate(c: &mut Ctx, a: &[Bytes]) -> Reply {
         let mut r = Row::new();
         tryr!(cost.step(fields.len() + load.len() * (1 + d.content.len())));
         for &(fi, f) in &fields {
-            if let Some(t) = &d.text[fi] {
+            if let Some(t) = d.shown(&ix, fi) {
                 let v = match (&f.kind, d.nums[fi].first()) {
                     (Kind::Numeric, Some(x)) if !loaded.contains(f.name.as_str()) => AV::N(*x),
-                    _ => AV::S(t.clone()),
+                    _ => AV::S(t),
                 };
                 r.insert(f.name.clone(), v);
             }
         }
-        if !ix.json {
-            for l in &load {
-                if !r.contains_key(l) {
-                    if let Some((_, v)) = d.content.iter().find(|(k, _)| k == l.as_bytes()) {
-                        r.insert(l.clone(), AV::S(String::from_utf8_lossy(v).to_string()));
-                    }
-                }
+        for (what, (_, name)) in loads.iter().zip(&load) {
+            if let Some(v) = tryr!(value_of(c, &ix, d, what)) {
+                r.insert(name.clone(), AV::S(v));
             }
-            if load_all {
-                for (k, v) in &d.content {
-                    r.entry(String::from_utf8_lossy(k).to_string())
-                        .or_insert(AV::S(String::from_utf8_lossy(v).to_string()));
-                }
-            }
-        } else if load_all {
+        }
+        if load_all {
             for (k, v) in &d.content {
-                r.insert(
-                    String::from_utf8_lossy(k).to_string(),
-                    AV::S(String::from_utf8_lossy(v).to_string()),
-                );
+                r.entry(String::from_utf8_lossy(k).to_string())
+                    .or_insert(AV::S(v.clone()));
             }
         }
         // (only what LOAD named, the sortables and later steps show up)
@@ -3958,7 +4236,12 @@ pub fn aggregate(c: &mut Ctx, a: &[Bytes]) -> Reply {
     let shown: Option<Vec<String>> = if load_all {
         None
     } else {
-        Some(load.iter().cloned().chain(shown_extra.iter().cloned()).collect())
+        Some(
+            load.iter()
+                .map(|(_, n)| n.clone())
+                .chain(shown_extra.iter().cloned())
+                .collect(),
+        )
     };
     let mut grouped = false;
     for st in &steps {
@@ -4035,6 +4318,101 @@ pub fn aggregate(c: &mut Ctx, a: &[Bytes]) -> Reply {
 mod tests {
     use super::*;
 
+    thread_local! {
+        /// Documents built on this thread.
+        pub(super) static BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    fn words(t: &str) -> Vec<Bytes> {
+        t.split(' ').map(|w| w.as_bytes().to_vec()).collect()
+    }
+
+    /// Whether a value makes a document is told without making it, and is the same.
+    #[test]
+    fn documents_are_told_without_being_built() {
+        let hash = |pairs: &[(&str, &str)]| {
+            let mut h = crate::types::Hash::new();
+            for (k, v) in pairs {
+                h.insert(k.as_bytes().to_vec(), v.as_bytes().to_vec());
+            }
+            Value::Hash(h)
+        };
+        let doc = |t: &str| Value::Json(Box::new(json::Doc::new(json::parse(t.as_bytes()).unwrap())));
+        let long = "7".repeat(300_000);
+        let values = [
+            hash(&[("t", "some words"), ("n", "1"), ("g", "1,2")]),
+            hash(&[("t", "x"), ("n", "one")]),
+            hash(&[("g", "1,2,3")]),
+            hash(&[("g", "1;2")]),
+            hash(&[("t", &long), ("n", &long)]),
+            hash(&[("t", &long), ("n", "x")]),
+            hash(&[]),
+            doc(r#"{"t":["a","b"],"n":[1,null,2],"g":"1,2"}"#),
+            doc(r#"{"t":1,"n":"x"}"#),
+            doc(r#"{"n":[[1]]}"#),
+            doc(r#"{"g":["1,2","3"]}"#),
+            doc("[1]"),
+            Value::Str(b"x".to_vec()),
+        ];
+        let many: String = (0..20).map(|i| format!(" t AS t{i} TEXT")).collect();
+        let (mut yes, mut no) = (0, 0);
+        for on in ["HASH", "JSON"] {
+            for schema in [
+                "t TEXT",
+                "t TEXT n NUMERIC",
+                "g GEO t TAG n NUMERIC",
+                "n NUMERIC NOINDEX g GEO",
+                &format!("t TAG{many} n NUMERIC"),
+            ] {
+                let mut args = words(&format!("ON {on} SCHEMA {schema}"));
+                if on == "JSON" {
+                    for w in args.iter_mut().filter(|w| w.len() == 1) {
+                        *w = [b"$.", &w[..]].concat();
+                    }
+                }
+                let ix = parse_create("i", &args, true).unwrap_or_else(|e| panic!("{e:?}"));
+                for v in &values {
+                    let want = build_doc(&ix, b"k", v, 0).is_some();
+                    assert_eq!(makes_doc(&ix, v), want, "{on} {schema}: {v:.200?}");
+                    (yes, no) = (yes + want as usize, no + !want as usize);
+                }
+            }
+        }
+        assert!(yes > 20 && no > 20, "{yes} {no}");
+    }
+
+    /// A schema that names one value a thousand times reads it a few times; those that are short are all read.
+    #[test]
+    fn one_value_under_many_names_is_not_read_for_each() {
+        let fields: String = (0..500).map(|i| format!(" f AS n{i} TAG s AS s{i} TAG")).collect();
+        let ix = parse_create("i", &words(&format!("SCHEMA{fields}")), true).unwrap_or_else(|e| panic!("{e:?}"));
+        let mut h = crate::types::Hash::new();
+        h.insert(b"f".to_vec(), b"a,".repeat(250_000));
+        h.insert(b"s".to_vec(), b"x,y".to_vec());
+        let d = build_doc(&ix, b"k", &Value::Hash(h), 0).unwrap();
+        let of = |n: usize| d.tags.iter().filter(|t| t.len() == n).count();
+        assert!((8..=10).contains(&of(1)), "{}", of(1));
+        assert_eq!(of(2), ix.fields.len() / 2);
+    }
+
+    #[test]
+    fn an_index_is_dropped_with_its_documents_and_none_is_built() {
+        let kv = crate::Kv::open(crate::Config::default()).unwrap();
+        let call = |t: &str| kv.call(words(t));
+        call("FT.CREATE i PREFIX 1 d: SCHEMA t TEXT n NUMERIC");
+        for i in 0..50 {
+            call(&format!(
+                "HSET d:{i} t word n {}",
+                if i % 5 == 0 { "none" } else { "1" }
+            ));
+        }
+        let before = BUILT.get();
+        assert_eq!(call("FT.DROPINDEX i DD"), Reply::Ok);
+        assert_eq!(BUILT.get(), before);
+        // (those that were no documents stay)
+        assert_eq!(call("DBSIZE"), Reply::Int(10));
+    }
+
     #[test]
     fn tokens_and_numbers() {
         let stop: HashSet<String> = STOPWORDS.iter().map(|s| s.to_string()).collect();
@@ -4064,7 +4442,7 @@ mod tests {
                 let b = if i % 7 == 0 {
                     AV::Nil
                 } else {
-                    AV::S(format!("t{}", i % 5))
+                    AV::S(format!("t{}", i % 5).into_bytes())
                 };
                 row(AV::N((i % 3) as f64), b, i)
             })

@@ -12,6 +12,18 @@ empty) and from those of `networkPolicy.metrics` (the namespace `monitoring`; th
 `auth.disabled` these pods can do everything). The chart does not install without `auth.existingSecret` or
 `auth.disabled=true`. The client `Service` is `ClusterIP` by default.
 
+## What a release is made of
+
+The release workflow signs who built its files and its image, from 1.7 on. To check one that was downloaded, or the image:
+
+```bash
+gh attestation verify ryntar-server-1.7.0-linux-x86_64-musl.tar.gz -R ryntar/ryntar
+gh attestation verify oci://docker.io/ryntar/ryntar:1.7.0 -R ryntar/ryntar
+```
+
+The attestation is not a condition of a release: if GitHub could not make it, the release is there without one, and the
+command says that it finds none. `SHA256SUMS` is always there; it shows that a download is whole, not who made it.
+
 ## Node-to-node traffic
 
 Raft, cluster state, replication and shard-level search run under `/_internal/` on the same port as the client
@@ -32,7 +44,9 @@ run the cluster over an encrypted transport (service-mesh mTLS, WireGuard).
 
 Off by default. With a certificate the port speaks HTTPS only (HTTP/1.1 over TLS 1.2 or 1.3); there is no second
 plain port for it. The Redis port (`--kv-addr`, off by default) has no TLS: passwords and data go over it in clear, also
-between the nodes (see [kv.md](kv.md)).
+between the nodes (see [kv.md](kv.md)). Who signs in there needs the role `read` at least, and after ten wrong passwords the
+connection is closed. Its files in `<data dir>/kv` are for the user of the server alone (mode 600, the
+directory 700).
 
 | flag | variable | |
 |---|---|---|
@@ -48,7 +62,8 @@ A program that embeds the server sets `Config.tls`.
   contents.
 * The files are looked at every 10 seconds. A changed certificate is used for new connections, without a restart;
   what cannot be used is logged once and the old one stays. Renew by replacing the files (rename over them, or a
-  mounted Kubernetes secret).
+  mounted Kubernetes secret). From 14 days before the end of a certificate on, and after it, the log says so once a day;
+  the metric `ryntar_tls_certificate_expires_seconds` is its end as Unix time.
 * A handshake has 10 seconds (or `--http-header-timeout-s`, if that is less), runs on the thread of its connection,
   and the connection counts towards the limit of connections from its first byte: a client that stalls does not keep
   others waiting. Failures are counted in `ryntar_tls_handshake_failures_total` and logged at `debug`.
@@ -75,6 +90,7 @@ Optional. Without credentials the client API is open — the same as Elasticsear
   * `write` — `read` plus document writes (index, bulk, update, delete, by-query, refresh); a write may create its
     index;
   * `admin` — everything: index and alias management, mappings, settings, snapshots, cluster APIs.
+  A blank beside a name or at the end of a secret is an error at the start: nobody could log in with it.
   The file is read once, at the start: after a change of it the nodes have to be restarted (with the Helm chart: change
   `podAnnotations`). Users that come and go are better kept in the database, see below.
 * `RYNTAR_PASSWORD` (or `RYNTAR_PASSWORD_FILE`): password of the built-in `elastic` user with the `admin` role,
@@ -116,8 +132,8 @@ What a credential without its role everywhere may do, as in Elasticsearch:
 * **Wildcards, `_all` and no index** mean the permitted names they match, and nothing is no error. A name without
   permission is answered with 403 `security_exception`, whether or not it exists; with `ignore_unavailable=true` it is
   left out. A client without the right on any index gets 403 also for a wildcard.
-* **Names in bodies** are checked the same way: `_msearch`, `_mget`, `_reindex`, the actions of `_aliases`, aliases of
-  a new index, `terms` lookup, `more_like_this`, `percolate`, `indexed_shape`, ES|QL, SQL, EQL. In `_bulk` each item is
+* **Names in bodies** are checked the same way: `_msearch`, `_mget`, `_reindex`, the actions of `_aliases` and of
+  `_data_stream/_modify` (its streams and its indices), aliases of a new index, `terms` lookup, `more_like_this`, `percolate`, `indexed_shape`, ES|QL, SQL, EQL. In `_bulk` each item is
   checked by the index it goes to after the pipelines, and refused alone.
 * The `term` and `phrase` suggesters read the words of whole indices: through an alias with a filter they are refused to
   a client without a right on the index behind it.
@@ -143,14 +159,16 @@ Elasticsearch answers with an empty list or 404; there is no security by field o
 With client authentication on, an administrator of the credentials file can keep roles and users in the database, with
 the requests of Elasticsearch: `_security/role/{name}` and `_security/user/{name}` (`PUT`, `POST`, `GET`, `DELETE`),
 `_security/user/{name}/_password`, `_enable`, `_disable`, `_security/_authenticate`,
-`_security/user/_has_privileges` and `_privileges`, `_security/_query/role` and `_query/user`. Applications such as
+`_security/user/_has_privileges` and `_privileges`, `_security/_query/role` and `_query/user`; `POST` and `DELETE
+/_security/role` change many roles at once, each for itself. Applications such as
 Kibana also keep their privileges (`_security/privilege`) and the profiles of their users (`_security/profile`) here.
 Without client authentication these paths do not exist.
 
 * Passwords are kept as PBKDF2-HMAC-SHA256 with 10,000 iterations and a salt of their own, are never returned or
   logged, and have at least 6 characters. Names of the credentials file cannot be taken.
-* The privileges of a role are turned into the rights of this server (see above), never into more than Elasticsearch
-  would allow: cluster `monitor` and up — monitoring, index `read` — reading, `write` together with `read` — reading and
+* The privileges of a role are turned into the rights of this server (see above), with one exception never into more than
+  Elasticsearch would allow (`write` together with `read` may create an index by writing to it, which takes
+  `auto_configure` or `create_index` there): cluster `monitor` and up — monitoring, index `read` — reading, `write` together with `read` — reading and
   writing, `all` on indices — their administration, cluster `all` with index `all` on `*` (or the role `superuser`) —
   administration. A privilege with no right of its own here gives nothing: `write` without `read` is an example.
   `_has_privileges` answers by the privileges as they are written in the roles, with Elasticsearch's table of which
@@ -162,6 +180,11 @@ Without client authentication these paths do not exist.
 * A profile is made when an application signs a user in (`_security/profile/_activate`, for administrators); its data is
   at most 1 MB.
 * An asynchronous search and its result belong to the user who sent it; for another they do not exist (404).
+* Role mappings (`_security/role_mapping/{name}`) can be stored, and nothing reads them: they give roles to the users of
+  outside realms (LDAP, SAML, Kerberos, PKI ..), which this server has not. A TLS client certificate lets a client
+  connect and makes nobody a user. Give a user his roles with `_security/user`.
+* `_security/role/{names}/_clear_cache` and those of `realm`, `privilege`, `api_key` and the tokens of service accounts
+  answer as in Elasticsearch. There is nothing to clear: what is changed or deleted counts from the next request on.
 * Refused: field and document level security, index names given as regular expressions, realms other than these users.
   Tokens (`_security/oauth2/token`) are answered as by an Elasticsearch where they are turned off. `run_as` is kept with
   a role and has no effect.
@@ -184,7 +207,8 @@ POST /_security/api_key
   invalidate the keys of who leaves (`DELETE /_security/api_key` with `username` and `realm_name`).
 * The secret (128 random bits) is shown once. The server keeps its hash with SHA-256 and a salt of its own.
 * An invalidated or expired key is refused from the next request on; in a cluster, on a node that is behind the others, a
-  moment later. A week after its end it is removed when another key is made, and earlier if that key needs the room.
+  moment later. A node that is cut off from the masters goes on taking a key that was revoked meanwhile until it is
+  connected again: shut off such a node when a key has leaked. A week after its end it is removed when another key is made, and earlier if that key needs the room.
 * Every user of the credentials file and of the API can own keys. Who may manage which is decided by the cluster
   privileges `manage_own_api_key`, `manage_api_key`, `read_security`, `grant_api_key` and `clone_api_key`, as in
   Elasticsearch. An administrator of the credentials file has them all; the other roles of that file have none.
@@ -193,6 +217,39 @@ POST /_security/api_key
 * Refused: `restriction`, `remote_indices` and `remote_cluster` in `role_descriptors`, `run_as` of a grant, keys for
   other clusters (`_security/cross_cluster/api_key`, which need a paid licence in Elasticsearch).
 * The Redis protocol does not take API keys; `/_kv` and `/_queue` take them, with the rights of the key.
+
+### Service accounts
+
+Kibana, the Fleet server and the other programs that belong to Elasticsearch can sign in as the service accounts it has
+for them, without a user and a password: `elastic/kibana`, `elastic/fleet-server`, `elastic/fleet-server-remote`,
+`elastic/auto-ops` (`GET /_security/service` tells all of them and their roles). An administrator makes a token,
+
+```
+POST /_security/service/elastic/kibana/credential/token/kibana-1
+```
+
+and the program sends it as `Authorization: Bearer <value>` (`elasticsearch.serviceAccountToken` in `kibana.yml`; not tried with Kibana itself yet).
+`GET /_security/service/elastic/kibana/credential` names the tokens, `DELETE .../credential/token/{name}` ends one.
+
+* The secret (128 random bits) is shown once. The server keeps its hash with SHA-256 and a salt of its own, and logs
+  neither.
+* A deleted token is refused from the next request on; in a cluster it is with it as with an API key that is invalidated
+  (see above). A token does not expire. API keys the account has made stay good when its token is deleted.
+* Tokens are made, named and deleted by administrators only.
+* The role of an account is turned into rights as any role is (see above). Beyond these an account may use what its
+  cluster privileges name one by one: templates of indices and components, pipelines, lifecycle policies, enrich policies,
+  inference endpoints, stored scripts, `_tasks/_cancel`, profiles, and the privileges of the applications that its role
+  names (`kibana-*`). Three are narrower than in Elasticsearch: a lifecycle policy that is in use is changed only by an
+  account that has `all` on the indices that use it, an enrich policy is made only over indices the account may read, and
+  transforms need the role `admin` to be changed (to see them `monitor` is enough).
+* What two accounts have in Elasticsearch and not here: `elastic/fleet-server` and `elastic/fleet-server-remote` may write
+  to `logs-*`, `metrics-*` and `traces-*` and not read them, and `write` without `read` gives nothing here, so a Fleet
+  server cannot store its data with such a token; `elastic/auto-ops` may see the numbers of every index, which here takes
+  the right to read it.
+* An API key of an account has the rights its roles are turned into, without what the account may use beyond them.
+* Privileges on what this server has not (Fleet secrets, connectors, other clusters) are told by `GET
+  /_security/service` and `_privileges`, and have no effect.
+* An account is not the user of the same name, if there is one: neither sees the searches or the keys of the other.
 
 ### Open endpoints
 
@@ -213,7 +270,15 @@ A Prometheus that finds the pods by their annotations sends no credentials: give
 or, with the Prometheus Operator, `metrics.serviceMonitor=true` and `metrics.existingSecret` of the Helm chart.
 
 `/_dashboard` requires the `monitor` role as well. The browser asks for the name and the password by itself. The page shows
-the names of the indices and nodes, numbers and what is running, no documents and no queries, and it changes nothing.
+the names of the indices and nodes, numbers and what is running, no documents and no queries, and it changes nothing. To
+whoever may not see it the browser shows a page that says so, with a link to `/_dashboard/sign-in`, where it asks for another
+name.
+
+### Failed requests in the log
+
+A request that fails with a 5xx status leaves a warning in the log: method, path (shortened), status, type and reason of the
+error, at most one line in a second with the number of those left out. Names of indices and ids of documents may be in the
+path, and the reason may name them; the body of the request is not written down.
 
 ### Calls from web pages
 
@@ -244,7 +309,7 @@ PDF and office files come from people nobody knows, and reading them is much cod
 through a pipe to a process of its own, the same program started as `ryntar-server read-file`. It gets no environment, no
 data directory, no secret and no argument from the document; it has a limit of memory and of time, and what it answers is
 checked. A program that has the server as a library names such a program in `Config::read_files_with`; without it files are read in
-its own process. The reading code is Rust without `unsafe` of its own.
+its own process, where only the reading of a PDF ends when its time is over. The reading code is Rust without `unsafe` of its own.
 
 ## Policies of enrichment
 
@@ -309,7 +374,7 @@ encryption by ryntar (`server_side_encryption` asks S3 to encrypt them).
 ## Inference services
 
 An endpoint of `_inference` makes the server call an address that a request named, and send it the texts of documents. It calls only
-hosts the operator names: `--inference-hosts` / `RYNTAR_INFERENCE_HOSTS` (`host:port`, comma-separated, `*` for any characters);
+hosts the operator names: `--inference-hosts` / `RYNTAR_INFERENCE_HOSTS` (`host:port`, comma-separated, `*` for any characters; `none` for no host, an empty value is an error);
 `api.openai.com:443` by default, `none` for none. No redirect is followed, the answer is limited in size and checked, and at most half of
 the requests the server works on may wait for services (the others get 429).
 

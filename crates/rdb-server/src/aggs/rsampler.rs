@@ -59,7 +59,7 @@ impl RsDef {
                 "probability" => {
                     let p = match x {
                         J::Number(n) => n.as_f64().ok_or_else(bad)?,
-                        J::String(s) => s.trim().parse::<f64>().map_err(|_| bad())?,
+                        J::String(s) => super::params::number_text(s).map_err(|e| super::params::failed(KIND, k, e))?,
                         _ => return Err(bad()),
                     };
                     let shown = crate::util_fmt::java_double_string(p);
@@ -375,6 +375,21 @@ fn no_op(d: &AggDef, ctx: &ShardCtx<'_>) -> bool {
         Kind::Histogram { field, missing, .. } | Kind::Range { field, missing, .. } => {
             missing.is_none() && unmapped(field)
         }
+        Kind::IpRange { field, missing, .. } => missing.is_none() && unmapped(field),
+        // (one of two fields collects as long as the other is there)
+        Kind::Nums {
+            op: NumsOp::GeoBounds | NumsOp::GeoCentroid,
+            fields,
+            ..
+        } => fields.iter().all(|f| unmapped(f)),
+        Kind::X(x) => match &**x {
+            ext::XDef::RareTerms { field, missing, .. } => missing.is_none() && unmapped(field),
+            ext::XDef::SigTerms(_) | ext::XDef::GeoDistance(_) | ext::XDef::GeoGrid(_) => {
+                x.fields().into_iter().all(unmapped)
+            }
+            ext::XDef::AutoDate(def) => def.missing.is_none() && unmapped(&def.field),
+            _ => false,
+        },
         Kind::Pipe(_) | Kind::BucketScript { .. } | Kind::BucketSort { .. } => true,
         _ => false,
     }

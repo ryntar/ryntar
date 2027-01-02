@@ -2,11 +2,26 @@
 use super::{count, cursor, eq, int, not_float, scan_opts, syntax};
 use crate::ctx::{note, Ctx};
 use crate::glob;
-use crate::num::{fmt_f64, parse_f64};
+use crate::num::{fmt_f64, parse_bound, parse_f64};
 use crate::resp::Reply;
 use crate::types::{Bytes, Value, ZSet};
 
-fn pairs(items: Vec<(Bytes, f64)>, withscores: bool, v3: bool) -> Reply {
+/// The reply of these members, if it fits into one.
+pub(super) fn pairs(items: Vec<(Bytes, f64)>, withscores: bool, v3: bool) -> Reply {
+    match fits(&items, withscores, super::Room::new()) {
+        Ok(()) => popped(items, withscores, v3),
+        Err(e) => e,
+    }
+}
+
+/// Whether the reply of these members fits: for what removes them, before it does.
+pub(super) fn fits(items: &[(Bytes, f64)], withscores: bool, mut room: super::Room) -> Result<(), Reply> {
+    let n = items.len() * if withscores { 2 } else { 1 };
+    room.many(n, items.iter().map(|(m, _)| m.len()).sum())
+}
+
+/// [`pairs`] of members that are not in the set any more.
+pub(super) fn popped(items: Vec<(Bytes, f64)>, withscores: bool, v3: bool) -> Reply {
     if !withscores {
         return Reply::Array(items.into_iter().map(|(m, _)| Reply::Bulk(m)).collect());
     }
@@ -218,7 +233,18 @@ fn bound(b: &[u8]) -> Option<(f64, bool)> {
     } else {
         (false, b)
     };
-    parse_f64(v).map(|f| (f, ex))
+    parse_bound(v).map(|f| (f, ex))
+}
+
+/// The end of a range as every version reads it again from the journal: older ones take fewer forms of a number.
+fn plain_bound(b: &Bytes) -> Bytes {
+    let digits = b.strip_prefix(b"(").unwrap_or(b);
+    match bound(b) {
+        Some((v, ex)) if parse_f64(digits).is_none() => {
+            format!("{}{}", if ex { "(" } else { "" }, fmt_f64(v)).into_bytes()
+        }
+        _ => b.clone(),
+    }
 }
 
 impl SRange {
@@ -343,7 +369,14 @@ fn by_lex(z: &ZSet, r: &LRange, rev: bool, lim: Option<(i64, i64)>) -> Vec<(Byte
     } else {
         Box::new(z.iter())
     };
-    limit(it.filter(|(m, _)| r.has(m)).map(|(m, s)| (m.clone(), s)).collect(), lim)
+    let (off, n) = lim.unwrap_or((0, -1));
+    let Ok(off) = usize::try_from(off) else { return vec![] };
+    let n = usize::try_from(n).unwrap_or(usize::MAX);
+    it.filter(|(m, _)| r.has(m))
+        .skip(off)
+        .take(n)
+        .map(|(m, s)| (m.clone(), s))
+        .collect()
 }
 
 fn by_rank(z: &ZSet, start: i64, stop: i64, rev: bool) -> Vec<(Bytes, f64)> {
@@ -355,23 +388,6 @@ fn by_rank(z: &ZSet, start: i64, stop: i64, rev: bool) -> Vec<(Bytes, f64)> {
     }
 }
 
-fn limit(v: Vec<(Bytes, f64)>, lim: Option<(i64, i64)>) -> Vec<(Bytes, f64)> {
-    match lim {
-        None => v,
-        Some((off, n)) => {
-            if off < 0 {
-                return vec![];
-            }
-            let it = v.into_iter().skip(off as usize);
-            if n < 0 {
-                it.collect()
-            } else {
-                it.take(n as usize).collect()
-            }
-        }
-    }
-}
-
 #[derive(PartialEq, Clone, Copy)]
 enum By {
     Rank,
@@ -379,103 +395,99 @@ enum By {
     Lex,
 }
 
-/// ZRANGE and its older forms, all in one.
-#[allow(clippy::too_many_arguments)]
-fn range_generic(
-    c: &mut Ctx,
-    key: &[u8],
-    lo: &[u8],
-    hi: &[u8],
-    opts: &[Bytes],
-    mut by: By,
-    mut rev: bool,
-    old: bool,
-) -> Reply {
+/// The ends of a range, as its kind reads them.
+enum Ends {
+    Rank(i64, i64),
+    Score(SRange),
+    Lex(LRange),
+}
+
+/// ZRANGE and its older forms, all in one: `old` ones have their kind and their direction by name.
+fn range_generic(c: &mut Ctx, a: &[Bytes], old: Option<(By, bool)>) -> Reply {
+    let (key, lo, hi, opts) = (&a[1], &a[2], &a[3], &a[4..]);
+    let (mut by, mut rev) = (old.map(|o| o.0), old.map(|o| o.1));
     let (mut withscores, mut lim) = (false, None);
     let mut i = 0;
     while i < opts.len() {
         let o = &opts[i];
-        if eq(o, "withscores") && by != By::Lex {
+        if eq(o, "withscores") {
             withscores = true;
-        } else if eq(o, "withscores") {
-            return Reply::err("ERR syntax error, WITHSCORES not supported in combination with BYLEX");
         } else if eq(o, "limit") && i + 2 < opts.len() {
             match (int(&opts[i + 1]), int(&opts[i + 2])) {
                 (Ok(a), Ok(b)) => lim = Some((a, b)),
                 _ => return super::not_int(),
             }
             i += 2;
-        } else if !old && eq(o, "byscore") {
-            by = By::Score;
-        } else if !old && eq(o, "bylex") {
-            by = By::Lex;
-        } else if !old && eq(o, "rev") {
-            rev = true;
+        } else if by.is_none() && eq(o, "byscore") {
+            by = Some(By::Score);
+        } else if by.is_none() && eq(o, "bylex") {
+            by = Some(By::Lex);
+        } else if rev.is_none() && eq(o, "rev") {
+            rev = Some(true);
         } else {
             return syntax();
         }
         i += 1;
     }
+    let (by, rev) = (by.unwrap_or(By::Rank), rev.unwrap_or(false));
+    // (a count of -1 is none at all there, and the words after a mistake are read before it is told)
+    if lim.is_some_and(|(_, n)| n != -1) && by == By::Rank {
+        return Reply::err("ERR syntax error, LIMIT is only supported in combination with either BYSCORE or BYLEX");
+    }
     if withscores && by == By::Lex {
         return Reply::err("ERR syntax error, WITHSCORES not supported in combination with BYLEX");
     }
-    if lim.is_some() && by == By::Rank {
-        return Reply::err("ERR syntax error, LIMIT is only supported in combination with either BYSCORE or BYLEX");
-    }
     // with REV the first bound is the high one
     let (min, max) = if rev && by != By::Rank { (hi, lo) } else { (lo, hi) };
-    let v3 = c.v3;
-    let z = match c.zset_of(key) {
-        Ok(z) => z,
+    // (wrong ends are an error of a missing key, too)
+    let ends = match by {
+        By::Rank => match (int(lo), int(hi)) {
+            (Ok(s), Ok(e)) => Ok(Ends::Rank(s, e)),
+            _ => Err(super::not_int()),
+        },
+        By::Score => SRange::parse(min, max).map(Ends::Score),
+        By::Lex => LRange::parse(min, max).map(Ends::Lex),
+    };
+    let ends = match ends {
+        Ok(e) => e,
         Err(e) => return e,
     };
-    let items = match by {
-        By::Rank => {
-            let (Ok(s), Ok(e)) = (int(lo), int(hi)) else {
-                return super::not_int();
-            };
-            z.map(|z| by_rank(z, s, e, rev)).unwrap_or_default()
-        }
-        By::Score => {
-            let r = match SRange::parse(min, max) {
-                Ok(r) => r,
-                Err(e) => return e,
-            };
-            z.map(|z| by_score(z, r, rev, lim)).unwrap_or_default()
-        }
-        By::Lex => {
-            let r = match LRange::parse(min, max) {
-                Ok(r) => r,
-                Err(e) => return e,
-            };
-            z.map(|z| by_lex(z, &r, rev, lim)).unwrap_or_default()
-        }
+    let v3 = c.v3;
+    let z = match c.zset_of(key) {
+        Ok(Some(z)) => z,
+        Ok(None) => return Reply::Array(Vec::new()),
+        Err(e) => return e,
+    };
+    let items = match ends {
+        Ends::Rank(s, e) => by_rank(z, s, e, rev),
+        Ends::Score(r) => by_score(z, r, rev, lim),
+        Ends::Lex(r) => by_lex(z, &r, rev, lim),
     };
     pairs(items, withscores, v3)
 }
 
 pub fn zrange(c: &mut Ctx, a: &[Bytes]) -> Reply {
-    range_generic(c, &a[1], &a[2], &a[3], &a[4..], By::Rank, false, false)
+    range_generic(c, a, None)
 }
 
 pub fn zrevrange(c: &mut Ctx, a: &[Bytes]) -> Reply {
-    range_generic(c, &a[1], &a[2], &a[3], &a[4..], By::Rank, true, true)
+    range_generic(c, a, Some((By::Rank, true)))
 }
 
 pub fn zrangebyscore(c: &mut Ctx, a: &[Bytes]) -> Reply {
-    range_generic(c, &a[1], &a[2], &a[3], &a[4..], By::Score, false, true)
+    range_generic(c, a, Some((By::Score, false)))
 }
 
 pub fn zrevrangebyscore(c: &mut Ctx, a: &[Bytes]) -> Reply {
-    range_generic(c, &a[1], &a[2], &a[3], &a[4..], By::Score, true, true)
+    range_generic(c, a, Some((By::Score, true)))
 }
 
 pub fn zrangebylex(c: &mut Ctx, a: &[Bytes]) -> Reply {
-    range_generic(c, &a[1], &a[2], &a[3], &a[4..], By::Lex, false, true)
+    range_generic(c, a, Some((By::Lex, false)))
 }
 
 pub fn zrevrangebylex(c: &mut Ctx, a: &[Bytes]) -> Reply {
-    range_generic(c, &a[1], &a[2], &a[3], &a[4..], By::Lex, true, true)
+    range_generic(c, a, Some((By::Lex, true)))
 }
 
 pub fn zcount(c: &mut Ctx, a: &[Bytes]) -> Reply {
@@ -510,7 +522,8 @@ fn rank_generic(c: &mut Ctx, a: &[Bytes], rev: bool) -> Reply {
     let withscore = match a.len() {
         3 => false,
         4 if eq(&a[3], "withscore") => true,
-        _ => return syntax(),
+        4 => return syntax(),
+        _ => return super::wrong_args(if rev { "zrevrank" } else { "zrank" }),
     };
     let z = match c.zset_of(&a[1]) {
         Ok(z) => z,
@@ -558,6 +571,10 @@ pub fn zremrangebyscore(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Ok(z) => z.map(|z| by_score(z, r, false, None)).unwrap_or_default(),
         Err(e) => return e,
     };
+    let (min, max) = (plain_bound(&a[2]), plain_bound(&a[3]));
+    if !items.is_empty() && (min != a[2] || max != a[3]) {
+        c.journals(vec![vec![a[0].clone(), a[1].clone(), min, max]]);
+    }
     remove_items(c, &a[1], items, "zremrangebyscore")
 }
 
@@ -607,6 +624,9 @@ fn pop(c: &mut Ctx, a: &[Bytes], max: bool) -> Reply {
         Err(e) => return e,
     };
     if !items.is_empty() {
+        if let Err(e) = fits(&items, true, super::Room::of_write(c)) {
+            return e;
+        }
         // (the reply, which is made of them)
         crate::refuse::room(items.len() * 200);
         if let Ok(Some(z)) = c.zset_mut(&a[1], false) {
@@ -617,8 +637,8 @@ fn pop(c: &mut Ctx, a: &[Bytes], max: bool) -> Reply {
         c.notify(note::ZSET, if max { "zpopmax" } else { "zpopmin" }, &a[1]);
     }
     match n {
-        Some(_) => pairs(items, true, v3),
-        None => pairs(items, true, false),
+        Some(_) => popped(items, true, v3),
+        None => popped(items, true, false),
     }
 }
 
@@ -636,21 +656,25 @@ pub fn zscan(c: &mut Ctx, a: &[Bytes]) -> Reply {
     if let Err(e) = cursor(&a[2]) {
         return e;
     }
-    let o = match scan_opts(&a[3..], false) {
+    let o = match scan_opts(&a[3..], "zscan") {
         Ok(o) => o,
         Err(e) => return e,
     };
     match c.zset_of(&a[1]) {
         Ok(z) => {
-            let mut v = Vec::new();
-            for (m, s) in z
-                .map(|z| z.iter().map(|(m, s)| (m.clone(), s)).collect::<Vec<_>>())
-                .unwrap_or_default()
-            {
-                if o.pattern.as_ref().map(|p| glob::matches(p, &m)).unwrap_or(true) {
-                    v.push(Reply::Bulk(m));
-                    v.push(Reply::str(&fmt_f64(s)));
+            let (mut v, mut work, mut room) = (Vec::new(), glob::Work::default(), super::Room::new());
+            for (m, s) in z.iter().flat_map(|z| z.iter()) {
+                if o.pattern.as_ref().map(|p| work.matches(p, m)).unwrap_or(true) {
+                    for x in [m.as_slice(), fmt_f64(s).as_bytes()] {
+                        match room.copy(x) {
+                            Ok(x) => v.push(x),
+                            Err(e) => return e,
+                        }
+                    }
                 }
+            }
+            if let Err(e) = work.done() {
+                return e;
             }
             Reply::Array(vec![Reply::str("0"), Reply::Array(v)])
         }

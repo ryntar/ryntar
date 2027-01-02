@@ -90,6 +90,8 @@ pub struct ParsedDoc {
     /// the document is receiving the fields of a nested object a second time (`include_in_parent`,
     /// `include_in_root`)
     copying: bool,
+    /// the columns of fields that take one value in a document and have it
+    held_once: std::collections::HashSet<u32>,
 }
 
 /// One object of a `nested` array: a row of the table of `path`. Of the row, only the parsed fields and the
@@ -496,22 +498,41 @@ fn encode_meta_r(
     Ok(())
 }
 
+/// The length and the CRC-32 of a file as it was written.
+type Sum = (u64, u32);
+
+/// The files of a segment that are never written again once it is published, by suffix, with what they were then.
+pub(crate) type Sums = Vec<(String, u64, u32)>;
+
+/// Whether a file of a segment stays as it was written. (A text index may be built anew, in a file of its own.)
+fn is_final(suffix: &str) -> bool {
+    suffix == rdb_format::pack::EXT || ["seg", "src", "meta"].iter().any(|s| suffix.ends_with(s))
+}
+
+/// The sums of a segment that was just written: its tables' files, its own and its pack.
+fn sums_of(nested: &[NestedTable], own: [(String, Sum); 3], pack: Option<Sum>) -> Sums {
+    let tables = nested.iter().flat_map(|t| t.seg.sums.iter().cloned());
+    let pack = pack.map(|p| (rdb_format::pack::EXT.to_string(), p));
+    let own = own.into_iter().chain(pack).map(|(s, (len, crc))| (s, len, crc));
+    tables.chain(own).collect()
+}
+
 /// Writes a meta file piece by piece: the shapes of a segment may be most of the memory it takes.
 fn write_meta(
     storage: &dyn Storage,
     path: &str,
     f: impl FnOnce(&mut dyn std::io::Write) -> Result<(), bincode::Error>,
-) -> EsResult<()> {
-    let mut w = std::io::BufWriter::with_capacity(64 << 10, Written(storage.create(path)?, None));
+) -> EsResult<Sum> {
+    let mut w = std::io::BufWriter::with_capacity(64 << 10, Written::new(storage.create(path)?));
     let done = f(&mut w).and_then(|()| Ok(std::io::Write::flush(&mut w)?));
     // (what is left in the buffer after an error is not written)
     let (mut w, _) = w.into_parts();
-    if let Some(e) = w.1.take() {
+    if let Some(e) = w.failed.take() {
         return Err(e.into());
     }
     done.map_err(|e| EsError::new(500, "exception", e.to_string()))?;
-    w.0.finish()?;
-    Ok(())
+    let len = w.to.finish()?;
+    Ok((len, w.sum.finalize()))
 }
 
 #[cfg(test)]
@@ -616,11 +637,18 @@ fn decode_meta_r(raw: impl std::io::Read, size: u64, base: &str) -> EsResult<Dec
         }
     }
     let bad = |e: bincode::Error| EsError::new(500, "corrupt_index_exception", format!("segment meta [{base}]: {e}"));
+    /// The next part of the file, which takes no more than is left of it: a damaged length would ask for memory.
+    fn part<T: serde::de::DeserializeOwned>(cur: &mut Counted<impl std::io::Read>, size: u64) -> bincode::Result<T> {
+        use bincode::Options;
+        let left = size.saturating_sub(cur.1);
+        let how = bincode::options().with_fixint_encoding().allow_trailing_bytes();
+        how.with_limit(left).deserialize_from(cur)
+    }
     let mut cur = Counted(raw, 0);
-    let meta: SegMeta = bincode::deserialize_from(&mut cur).map_err(bad)?;
+    let meta: SegMeta = part(&mut cur, size).map_err(bad)?;
     let mut multi = MetaMulti::new();
     if cur.1 < size {
-        multi = bincode::deserialize_from(&mut cur).map_err(bad)?;
+        multi = part(&mut cur, size).map_err(bad)?;
         for (c, m) in &multi {
             if !m.is_marker() && m.offs.len() != m.rows.len() + 1 {
                 return Err(EsError::new(
@@ -633,17 +661,32 @@ fn decode_meta_r(raw: impl std::io::Read, size: u64, base: &str) -> EsResult<Dec
     }
     let mut vectors = Vec::new();
     if cur.1 < size {
-        vectors = bincode::deserialize_from(&mut cur).map_err(bad)?;
+        vectors = part(&mut cur, size).map_err(bad)?;
     }
     let mut nested: Vec<NestedDir> = Vec::new();
     if cur.1 < size {
-        nested = bincode::deserialize_from(&mut cur).map_err(bad)?;
+        nested = part(&mut cur, size).map_err(bad)?;
     }
     let mut routing = HashMap::new();
     if cur.1 < size {
-        routing = bincode::deserialize_from::<_, Routings>(&mut cur).map_err(bad)?.0;
+        routing = part::<Routings>(&mut cur, size).map_err(bad)?.0;
     }
     Ok((meta, multi, vectors, nested, routing))
+}
+
+/// The ids of a segment whose files with them are at `base`, the `_routing` of its rows, and how many it has.
+pub(crate) fn ids_of(
+    storage: &Arc<dyn Storage>,
+    base: &str,
+) -> EsResult<(crate::idtable::IdTable, HashMap<u32, Arc<str>>, u32)> {
+    let (meta, .., routing) = read_meta(&**storage, format!("{base}.meta"), base)?;
+    let file = format!("{base}.ids");
+    let ids = match meta.ids.is_empty() && storage.exists(&file)? {
+        true => crate::idtable::IdTable::open(storage.clone(), &file)?,
+        // (written before the id file)
+        false => crate::idtable::IdTable::mem(meta.ids, meta.vers),
+    };
+    Ok((ids, routing, meta.rows))
 }
 
 /// The multi-value structures of a segment from its meta-file section: a marker opens the column's `.mv` file
@@ -726,8 +769,8 @@ fn as_string(t: &FType) -> EsError {
 
 /// An `unsigned_long` value (number or numeric string, one with a decimal part is refused). Values are stored
 /// as `i64`: negatives are rejected like ES, values above `i64::MAX` are reported unsupported rather than clamped.
-fn unsigned_long(v: &str) -> EsResult<i64> {
-    let out = || EsError::illegal(format!("Value [{v}] is out of range for unsigned_long"));
+pub(crate) fn unsigned_long(v: &str) -> EsResult<i64> {
+    let out = || EsError::illegal(format!("Value [{v}] is out of range for unsigned long."));
     if let Ok(u) = v.parse::<u64>() {
         return i64::try_from(u).map_err(|_| {
             EsError::new(
@@ -748,10 +791,11 @@ fn unsigned_long(v: &str) -> EsResult<i64> {
             }
             if t < 0.0 || t >= 1.8446744073709552e19 {
                 Err(out())
-            } else if t >= -(i64::MIN as f64) {
-                unsigned_long(&format!("{t:.0}"))
             } else {
-                Ok(t as i64)
+                match crate::util_fmt::whole_part(v) {
+                    Some(whole) => unsigned_long(&whole.to_string()),
+                    None => unsigned_long(&format!("{t:.0}")),
+                }
             }
         }
         _ => Err(EsError::illegal(format!("For input string: \"{v}\""))),
@@ -765,6 +809,27 @@ fn too_many_flattened(key: &str) -> EsError {
         "Limit of [{MAX_FLATTENED_KEYS}] distinct keys of flattened and rank_features fields has been exceeded while adding [{}]",
         crate::util::shortened(key)
     ))
+}
+
+/// A flattened field takes objects, in arrays too.
+fn flattened_objects(root: &str, v: &J) -> EsResult<()> {
+    match v {
+        J::Object(_) | J::Null => Ok(()),
+        J::Array(l) => l.iter().try_for_each(|x| {
+            crate::util::paced(1);
+            flattened_objects(root, x)
+        }),
+        other => {
+            let why = format!(
+                "Failed to parse object: expecting token of type [START_OBJECT] but found [{}]",
+                crate::vectors::token_name(other)
+            );
+            let mut e = EsError::parsing(why);
+            e.extra.push(("line".into(), J::String(crate::error::DOC_LINE.into())));
+            e.extra.push(("col".into(), J::String(crate::error::DOC_COL.into())));
+            Err(EsError::doc_field(root, "flattened", other, e))
+        }
+    }
 }
 
 /// A key of a flattened object is a term of the index together with its value: Lucene takes no longer ones.
@@ -1045,7 +1110,8 @@ impl SrcFile {
         };
         if let SrcDir::Tail { nb, offs_at, .. } = f.dir {
             let end = f.off(nb);
-            if end as usize > offs_at || (0..nb).any(|i| f.off(i) > f.off(i + 1)) {
+            let after_it = |i: usize| f.off(i) <= f.off(i + 1) && f.first(i) < f.block_rows(i).end;
+            if end as usize > offs_at || nb > 0 && f.first(0) != 0 || !(0..nb).all(after_it) {
                 return Err(bad());
             }
             let at = end as usize + SRC_SUMS.len();
@@ -1055,7 +1121,9 @@ impl SrcFile {
             let after = at + nb * 4;
             match kept {
                 Some(Kept::Whole) if after == offs_at => f.sums_at = Some(at),
-                None | Some(Kept::Whole) => {}
+                // (a file from before the sums has nothing there)
+                None if end as usize == offs_at => {}
+                None | Some(Kept::Whole) => return Err(bad()),
                 Some(kept) => {
                     let b = f.map.bytes();
                     let n = u32_le(b, after).ok_or_else(bad)? as usize;
@@ -1203,6 +1271,8 @@ struct SrcWriter {
     offs: Vec<u64>,
     firsts: Vec<u32>,
     sums: Vec<u32>,
+    /// of the whole file
+    sum: crc32fast::Hasher,
     rows: u32,
     first: u32,
     lens: Vec<u32>,
@@ -1220,6 +1290,7 @@ impl SrcWriter {
             offs: Vec::new(),
             firsts: Vec::new(),
             sums: Vec::new(),
+            sum: crc32fast::Hasher::new(),
             rows: 0,
             first: 0,
             lens: Vec::with_capacity(SRC_BLOCK_DOCS),
@@ -1251,6 +1322,7 @@ impl SrcWriter {
         self.w.write_all(stored)?;
         self.offs.push(self.pos);
         self.firsts.push(first);
+        self.sum.update(stored);
         self.sums.push(crc32fast::hash(stored));
         self.pos += stored.len() as u64;
         Ok(())
@@ -1316,15 +1388,15 @@ impl SrcWriter {
     }
 
     /// Writes the directory into the tail of the file (the old layout: returns it for the meta file).
-    fn finish(mut self) -> EsResult<Vec<(u64, u32, u32)>> {
+    fn finish(mut self) -> EsResult<(Vec<(u64, u32, u32)>, Sum)> {
         self.close()?;
         if self.legacy {
             let ends = self.offs.iter().skip(1).chain(std::iter::once(&self.pos));
             let dir = (self.offs.iter().zip(ends).zip(&self.firsts))
                 .map(|((&a, &b), &f)| (a, (b - a) as u32, f))
                 .collect();
-            self.w.finish()?;
-            return Ok(dir);
+            let len = self.w.finish()?;
+            return Ok((dir, (len, self.sum.finalize())));
         }
         let nb = self.firsts.len();
         let mut tail = Vec::with_capacity((nb + 1) * 8 + nb * 8 + 24);
@@ -1347,8 +1419,9 @@ impl SrcWriter {
         tail.extend_from_slice(&(nb as u64).to_le_bytes());
         tail.extend_from_slice(SRC_MAGIC);
         self.w.write_all(&tail)?;
-        self.w.finish()?;
-        Ok(Vec::new())
+        self.sum.update(&tail);
+        let len = self.w.finish()?;
+        Ok((Vec::new(), (len, self.sum.finalize())))
     }
 }
 
@@ -1638,19 +1711,32 @@ pub struct Seg {
     pub child: Option<Box<ChildOf>>,
     /// the value indexes opened so far (`Seg::vix`)
     pub(crate) vix_cache: crate::vixpart::VixCache,
-    /// bytes on disk of all files of the segment (its tables included), with the [`STORE_EPOCH`] they were
-    /// counted at (`Seg::store_bytes`)
+    /// bytes on disk of all files of the segment (its tables included), with how many files were added by then
+    /// (`Seg::store_bytes`)
     store_bytes: Mutex<Option<(u64, u64)>>,
+    /// the files added since it was published (a text index built on first use)
+    added: AtomicU64,
+    /// the largest sequence number of its rows, once it was asked for
+    newest: rdb_common::sync::OnceLock<u64>,
+    /// the columns with long values ([`Seg::long_values`])
+    long_values: rdb_common::sync::OnceLock<Vec<(u32, LongValues)>>,
+    /// what its files were when they were written (none of a segment of a version that did not note it)
+    sums: Sums,
     /// the files stay when the segment is dropped ([`Index::keep_files`])
     keep: std::sync::atomic::AtomicBool,
     storage: Arc<dyn Storage>,
     cache: Arc<BlockCache>,
     mapping: SharedMapping,
+    /// counts what searches read of it
+    pub(crate) usage: Arc<crate::usage::Tracker>,
 }
 
-/// Raised when a file is added to a segment that is already published (a text index built on first use), so
-/// that the cached store sizes of the segments are counted again.
-static STORE_EPOCH: AtomicU64 = AtomicU64::new(0);
+/// What the long values of a column take: the widest chunk of its dictionary as it is read, and all of them as stored.
+#[derive(Clone, Copy, Default, Debug)]
+struct LongValues {
+    widest: u64,
+    stored: u64,
+}
 
 /// What a table of nested objects is a table of.
 #[derive(Clone, Debug)]
@@ -1671,6 +1757,44 @@ pub struct NestedDir {
     /// for a path inside another nested path: the index of the table of the enclosing path and, per object,
     /// the row of the object it is in there (never decreases either)
     pub parent: Option<(u32, Vec<u32>)>,
+}
+
+impl NestedDir {
+    /// What it takes in the meta file.
+    pub(crate) fn bytes(&self) -> u64 {
+        bincode::serialized_size(self).unwrap_or(0)
+    }
+
+    /// Whether its `n` objects are in the `docs` documents of the segment and in the objects of the tables `before` it, in
+    /// order: what reads them relies on it.
+    fn belongs(&self, n: u32, docs: u32, before: &[NestedTable]) -> bool {
+        let within = |rows: &[u32], of: u32| {
+            rows.len() == n as usize && rows.is_sorted() && rows.last().is_none_or(|last| *last < of)
+        };
+        within(&self.root, docs)
+            && self.parent.as_ref().is_none_or(|(table, rows)| {
+                let of = before.get(*table as usize);
+                of.is_some_and(|t| within(rows, t.seg.rows))
+            })
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn objects_belong_to_documents() {
+    let dir = |root: &[u32], parent: Option<(u32, Vec<u32>)>| NestedDir {
+        path: "a".into(),
+        tag: "n0".into(),
+        root: root.to_vec(),
+        parent,
+    };
+    assert!(dir(&[0, 0, 2], None).belongs(3, 3, &[]));
+    assert!(dir(&[], None).belongs(0, 3, &[]));
+    // (too few, one of no document, not in order, in a table that is not before it)
+    assert!(!dir(&[0, 0], None).belongs(3, 3, &[]));
+    assert!(!dir(&[0, 0, 3], None).belongs(3, 3, &[]));
+    assert!(!dir(&[0, 2, 1], None).belongs(3, 3, &[]));
+    assert!(!dir(&[0, 0, 2], Some((0, vec![0, 1, 2]))).belongs(3, 3, &[]));
 }
 
 /// The nested objects of one path of a segment: a segment of their own (columns, text indices, the objects
@@ -1718,40 +1842,87 @@ impl Drop for Unfinished<'_> {
     }
 }
 
-/// How many `Seg` objects in the process are open over the files of each segment. Files are deleted when
-/// the last one is closed: a shard copy removed from the node and returned to it opens the same files, while the old
-/// objects are still alive in queries and pinned contexts (ADR-0032).
-static OPEN_SEGS: rdb_common::sync::LazyLock<Mutex<HashMap<String, usize>>> =
-    rdb_common::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+/// The `Seg` objects of the process that are open over the files of each segment. Files are deleted when the last one is
+/// closed: a shard copy removed from the node and returned to it opens the same files, while the old objects are still
+/// alive in queries and pinned contexts (ADR-0032).
+#[derive(Default)]
+struct OpenSegs {
+    /// by the files of a segment, or of a table of nested objects of one
+    open: HashMap<String, usize>,
+    /// by the base path of a segment: who is about to open its files ([`hold_files`]), and how many of its objects are
+    /// deleting theirs
+    files: HashMap<String, (usize, usize)>,
+}
+
+static OPEN_SEGS: rdb_common::sync::LazyLock<Mutex<OpenSegs>> = rdb_common::sync::LazyLock::new(Default::default);
+static FILES_GONE: rdb_common::sync::Condvar = rdb_common::sync::Condvar::new();
 
 fn seg_opened(base: &str, child: Option<&ChildOf>) {
-    *OPEN_SEGS
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .entry(seg_file(base, child, ""))
-        .or_default() += 1;
+    let mut m = OPEN_SEGS.lock().unwrap_or_else(|p| p.into_inner());
+    *m.open.entry(seg_file(base, child, "")).or_default() += 1;
+}
+
+/// The files of a segment are not deleted as long as this is there.
+pub(crate) struct HeldFiles(String);
+
+/// For who fetches or opens the files of a segment: waits until an object closed before has deleted them, and keeps the
+/// others from it.
+pub(crate) fn hold_files(base: &str) -> HeldFiles {
+    let m = OPEN_SEGS.lock().unwrap_or_else(|p| p.into_inner());
+    let going = |m: &mut OpenSegs| m.files.get(base).is_some_and(|f| f.1 > 0);
+    let mut m = FILES_GONE.wait_while(m, going).unwrap_or_else(|p| p.into_inner());
+    m.files.entry(base.to_string()).or_default().0 += 1;
+    HeldFiles(base.to_string())
+}
+
+/// One fewer holds (`.0`) or deletes (`.1`) the files of a segment.
+fn files_left(base: &str, which: fn(&mut (usize, usize)) -> &mut usize) {
+    let mut m = OPEN_SEGS.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(f) = m.files.get_mut(base) {
+        *which(f) -= 1;
+        if *f == (0, 0) {
+            m.files.remove(base);
+        }
+    }
+    drop(m);
+    FILES_GONE.notify_all();
+}
+
+impl Drop for HeldFiles {
+    fn drop(&mut self) {
+        files_left(&self.0, |f| &mut f.0);
+    }
+}
+
+/// The files of a segment are being deleted.
+struct Deleting<'a>(&'a str);
+
+impl Drop for Deleting<'_> {
+    fn drop(&mut self) {
+        files_left(self.0, |f| &mut f.1);
+    }
 }
 
 impl Drop for Seg {
     fn drop(&mut self) {
         let _firm = rdb_common::sync::Firm::new();
-        {
+        let _deleting = {
             let mut m = OPEN_SEGS.lock().unwrap_or_else(|p| p.into_inner());
             let key = seg_file(&self.base, self.child.as_deref(), "");
-            let last = match m.get_mut(&key) {
+            match m.open.get_mut(&key) {
                 Some(n) if *n > 1 => {
                     *n -= 1;
-                    false
+                    return;
                 }
-                _ => {
-                    m.remove(&key);
-                    true
-                }
+                _ => m.open.remove(&key),
             };
-            if !last {
+            let files = m.files.entry(self.base.clone()).or_default();
+            if files.0 > 0 {
                 return;
             }
-        }
+            files.1 += 1;
+            Deleting(&self.base)
+        };
         if self.keep.load(Ordering::SeqCst) {
             return;
         }
@@ -1782,12 +1953,22 @@ impl Seg {
         }
     }
 
+    /// The largest sequence number of its rows.
+    fn newest(&self) -> EsResult<u64> {
+        if let Some(n) = self.newest.get() {
+            return Ok(*n);
+        }
+        let all = (0..self.rows).map(|r| self.idt.ver(r).1);
+        let n = all.max().unwrap_or(0);
+        Ok(*self.newest.get_or_init(|| n))
+    }
+
     /// Bytes on disk of all files of the segment: core files, part files (ids, text, value and geo indexes,
     /// vectors, ...) and the files of its tables of nested objects, i.e. every `{base}.*` file. Counted once
-    /// and cached until a file is added to a published segment ([`STORE_EPOCH`]). `listing`: the files of the
+    /// and cached until a file is added to it ([`Seg::added`]). `listing`: the files of the
     /// segment's directory, when the caller has listed it already.
     pub fn store_bytes(&self, listing: Option<&[String]>) -> u64 {
-        let epoch = STORE_EPOCH.load(Ordering::Relaxed);
+        let epoch = self.files_added();
         let mut c = self.store_bytes.lock().unwrap_or_else(|p| p.into_inner());
         if let Some((e, n)) = *c {
             if e == epoch {
@@ -1797,11 +1978,16 @@ impl Seg {
         let Some((dir, name)) = self.base.rsplit_once('/') else {
             return 0;
         };
+        // (what could not be looked at is asked for again)
+        let mut sure = true;
         let own;
         let list = match listing {
             Some(l) => l,
             None => {
-                own = self.storage.list(dir).unwrap_or_default();
+                own = self.storage.list(dir).unwrap_or_else(|_| {
+                    sure = false;
+                    Vec::new()
+                });
                 &own
             }
         };
@@ -1815,16 +2001,25 @@ impl Seg {
                 } else {
                     format!("{dir}/{f}")
                 };
-                self.storage.size(&p).unwrap_or(0)
+                self.storage.size(&p).unwrap_or_else(|_| {
+                    sure = false;
+                    0
+                })
             })
             .sum();
-        *c = Some((epoch, n));
+        *c = sure.then_some((epoch, n));
         n
+    }
+
+    /// How many files were added to the segment since it was opened, its tables of nested objects included.
+    fn files_added(&self) -> u64 {
+        let below: u64 = self.nested.iter().map(|t| t.seg.files_added()).sum();
+        self.added.load(Ordering::Relaxed) + below
     }
 
     /// Whether [`Seg::store_bytes`] has a valid cached count.
     fn store_bytes_cached(&self) -> bool {
-        let epoch = STORE_EPOCH.load(Ordering::Relaxed);
+        let epoch = self.files_added();
         matches!(*self.store_bytes.lock().unwrap_or_else(|p| p.into_inner()), Some((e, _)) if e == epoch)
     }
 
@@ -1837,9 +2032,18 @@ impl Seg {
         }
     }
 
+    /// Notes that a search reads `kinds` of a column, if the segment has it ([`crate::usage`]).
+    #[inline]
+    pub(crate) fn reads(&self, col: u32, kinds: crate::usage::Kinds) {
+        if crate::usage::current().is_some() && self.reader.column_type(col).is_some() {
+            self.usage.read(col, kinds);
+        }
+    }
+
     /// Doc values column (cached in the segment).
     /// Decoded column: structure cache (own memory quota, LRU, one build per key; ADR-0030).
     pub fn dv(&self, col: u32) -> EsResult<Arc<Dv>> {
+        self.reads(col, crate::usage::DOC_VALUES);
         STRUCTS.get_or_build((self.reader.file_id(), 10, col), || {
             if let Some(meta) = self.reader.column(col)? {
                 // (codes and, per value of the dictionary, a string of its own)
@@ -1848,7 +2052,7 @@ impl Seg {
                     None => self.rows as usize * 8,
                 };
                 // (twice as strings: as they are read, and one by one)
-                let text = self.reader.dict_bytes(&meta)?.saturating_mul(3);
+                let text = self.reader.dict_text_bytes(&meta)?.saturating_mul(3);
                 if bytes + text > 1 << 20 {
                     crate::memgov::check_room(bytes + text, "<fielddata>")?;
                 }
@@ -2004,6 +2208,12 @@ impl Seg {
         Ok(out)
     }
 
+    /// What a file of the segment was when it was written, if that was noted.
+    pub(crate) fn sum_of(&self, suffix: &str) -> Option<(u64, u32)> {
+        let s = self.sums.iter().find(|x| x.0 == suffix)?;
+        Some((s.1, s.2))
+    }
+
     /// Suffixes of the files a copy of the segment is made of: those of [`Seg::file_suffixes`], with the pack in the place of
     /// what is in it. (A segment with thousands of columns is a few files on the disk, and stays that on its way.)
     pub fn carried_suffixes(&self) -> EsResult<Vec<String>> {
@@ -2023,7 +2233,7 @@ impl Seg {
     }
 
     /// The core files and the part files of this segment or table, without its tables.
-    fn own_suffixes(&self) -> EsResult<Vec<String>> {
+    pub(crate) fn own_suffixes(&self) -> EsResult<Vec<String>> {
         let mut out: Vec<String> = ["seg", "src", "meta"].iter().map(|s| self.suffix(s)).collect();
         for s in crate::segparts::suffixes(self)? {
             if !out.contains(&s) {
@@ -2056,7 +2266,26 @@ impl Seg {
     /// value in it, or the segment was written before value indexes (it gets them when merged); readers fall
     /// back to the column then.
     pub fn vix(&self, col: u32) -> EsResult<Option<Arc<crate::vix::ValueIndex>>> {
-        crate::vixpart::open_vix(self, col)
+        let v = crate::vixpart::open_vix(self, col)?;
+        if v.is_some() {
+            // (of strings it is what an inverted index is)
+            let strings = self.reader.column_type(col) == Some(ColType::Keyword);
+            self.reads(
+                col,
+                if strings {
+                    crate::usage::TERMS | crate::usage::POSTINGS
+                } else {
+                    crate::usage::POINTS
+                },
+            );
+        }
+        Ok(v)
+    }
+
+    /// What the rings of each `geo_shape` field take in the meta file.
+    pub(crate) fn shapes_bytes(&self) -> Vec<(String, u64)> {
+        let size = |rows: &Vec<Option<Arc<Vec<Rings>>>>| bincode::serialized_size(rows).unwrap_or(0);
+        self.shapes.iter().map(|(f, rows)| (f.clone(), size(rows))).collect()
     }
 
     /// Suffixes of the `.mv` files of the segment (with the tag of a table of nested objects), by column.
@@ -2078,6 +2307,7 @@ impl Seg {
         let Some(dir) = self.vectors.iter().find(|d| d.col == col) else {
             return Ok(None);
         };
+        self.usage.read(col, crate::usage::VECTORS);
         STRUCTS
             .get_or_build((self.reader.file_id(), 12, col), || {
                 if dir.len > 1 << 20 {
@@ -2093,7 +2323,10 @@ impl Seg {
     /// The vector of one row, alone in a column, straight from the file.
     pub fn vector_of(&self, col: u32, row: u32) -> EsResult<Option<VecCol>> {
         match self.vectors.iter().find(|d| d.col == col) {
-            Some(dir) => crate::vectors::read_one(&*self.storage, &self.vec_base(), dir, row),
+            Some(dir) => {
+                self.usage.read(col, crate::usage::VECTORS);
+                crate::vectors::read_one(&*self.storage, &self.vec_base(), dir, row)
+            }
             None => Ok(None),
         }
     }
@@ -2109,6 +2342,7 @@ impl Seg {
         let Some(dir) = self.vectors.iter().find(|d| d.col == col) else {
             return Ok(None);
         };
+        self.usage.read(col, crate::usage::VECTORS);
         let key = (self.reader.file_id(), 14, col);
         if let Some(g) = STRUCTS.get::<crate::vectors::VecGraph>(key) {
             return Ok(Some(g));
@@ -2185,6 +2419,10 @@ impl Seg {
 
     /// The source of a row as it was written (raw JSON bytes), for the index itself.
     pub fn source(&self, row: u32) -> EsResult<Arc<[u8]>> {
+        #[cfg(test)]
+        for (base, n) in TEST_SOURCES.lock().unwrap_or_else(|p| p.into_inner()).iter_mut() {
+            *n += self.base.starts_with(&**base) as u64;
+        }
         let mut memo = None;
         let raw = self.source_in(row, &mut memo)?;
         // vectors kept in the vector file only are put back
@@ -2218,11 +2456,15 @@ impl Seg {
         }
         let Some((_, blk)) = memo.as_ref() else { return Ok(&[]) };
         let i = (row - first) as usize;
-        let (s, e) = (
-            *blk.offs.get(i).unwrap_or(&0) as usize,
-            *blk.offs.get(i + 1).unwrap_or(&0) as usize,
-        );
-        Ok(blk.data.get(s..e).unwrap_or(&[]))
+        let of = blk.offs.get(i).zip(blk.offs.get(i + 1));
+        of.and_then(|(s, e)| blk.data.get(*s as usize..*e as usize))
+            .ok_or_else(|| {
+                EsError::new(
+                    500,
+                    "corrupt_index_exception",
+                    format!("the block {bi} of a [_source] file does not have the row [{row}]"),
+                )
+            })
     }
 
     fn src_key(&self, bi: usize) -> CacheKey {
@@ -2253,6 +2495,7 @@ impl Seg {
 
     /// A decoded `_source` block (from the cache, or decoded into it).
     fn src_block(&self, bi: usize) -> EsResult<Arc<SrcBlock>> {
+        self.usage.read(crate::usage::SOURCE, crate::usage::STORED);
         let key = self.src_key(bi);
         let blk = match self.cache.get_as::<SrcBlock>(&key) {
             Some(b) => b,
@@ -2285,21 +2528,58 @@ impl Seg {
 
     /// String values of field `path` of row `row` from `_source` (None — no such field). `stored`: the field keeps its values
     /// itself (`store: true`), whatever the mapping leaves out of the source.
-    pub fn text_values(&self, path: &str, row: u32, stored: bool) -> EsResult<Option<Vec<String>>> {
+    /// The values of the row at any of the `paths`; `read`: the source of the row once it is read, as it is seen and as it
+    /// is stored.
+    pub fn text_values(
+        &self,
+        paths: &[&str],
+        row: u32,
+        stored: bool,
+        read: &mut [Option<J>; 2],
+    ) -> EsResult<Option<Vec<String>>> {
         // the source of a nested object is the object: paths inside it are relative to its own
-        let path = match &self.child {
-            None => path,
-            Some(c) => match path.strip_prefix(c.path.as_str()).and_then(|p| p.strip_prefix('.')) {
-                Some(rest) => rest,
-                None => return Ok(None),
-            },
+        let own = |path| match &self.child {
+            None => Some(path),
+            Some(c) => str::strip_prefix(path, c.path.as_str()).and_then(|p| p.strip_prefix('.')),
         };
-        let src = if stored { self.source(row)? } else { self.seen(row)? };
-        let v: J = crate::jsonin::from_slice(&src).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
+        let paths: Vec<&str> = paths.iter().copied().filter_map(own).collect();
+        if paths.is_empty() {
+            return Ok(None);
+        }
+        let read = &mut read[usize::from(stored)];
+        if read.is_none() {
+            let src = if stored { self.source(row)? } else { self.seen(row)? };
+            let v = crate::jsonin::from_slice(&src).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
+            *read = Some(v);
+        }
         let mut out = Vec::new();
-        let parts: Vec<&str> = path.split('.').collect();
-        collect_path(&v, &parts, &mut out);
+        for path in paths {
+            let parts: Vec<&str> = path.split('.').collect();
+            read.iter().for_each(|v| collect_path(v, &parts, &mut out));
+        }
         Ok(if out.is_empty() { None } else { Some(out) })
+    }
+
+    /// The keyword columns whose dictionary has chunks of a mebibyte and more: as many values make a chunk, however long
+    /// they are.
+    fn long_values(&self, mapping: &Mapping) -> &[(u32, LongValues)] {
+        const LONG: u64 = 1 << 20;
+        self.long_values.get_or_init(|| {
+            // (what is cut off at a kilobyte does not come to that)
+            let may = |f: &&FieldDef| f.ty.is_keyword_column() && f.longest() > 1024;
+            let mut out = Vec::new();
+            for f in mapping.fields.values().filter(may) {
+                let Ok(Some(meta)) = self.reader.column(f.col) else {
+                    continue;
+                };
+                let widest = self.reader.dict_widest(&meta).unwrap_or(0) as u64;
+                if widest >= LONG && !out.iter().any(|(c, _)| *c == f.col) {
+                    let stored = self.reader.dict_bytes(&meta).unwrap_or(0) as u64;
+                    out.push((f.col, LongValues { widest, stored }));
+                }
+            }
+            out
+        })
     }
 
     /// Text index of a field (built on first access).
@@ -2310,6 +2590,7 @@ impl Seg {
                 Some(t) => t,
                 None => {
                     // (the lock of the entry is held here)
+                    let _apart = crate::usage::apart();
                     off_pool(|| self.build_text(f, reg))?;
                     self.load_text(f.col)?.ok_or_else(|| {
                         EsError::new(500, "exception", format!("text index of [{}] was not written", f.path))
@@ -2318,14 +2599,18 @@ impl Seg {
             };
             let w = t.bytes();
             let _ = t.cache_key.set(key);
+            let _ = t.usage.set((self.usage.clone(), f.col));
             Ok((t, w))
         })
     }
 
     /// The postings of a `sparse_vector` field.
     pub fn sparse_col(&self, f: &FieldDef) -> EsResult<Arc<crate::sparse::SparseCol>> {
+        use crate::usage::{FREQS, POSTINGS, TERMS};
+        self.usage.read(f.col, TERMS | POSTINGS | FREQS);
         STRUCTS.get_or_build((self.reader.file_id(), 19, f.col), || {
             // (the source of a nested object is the object; the lock of the entry is held here)
+            let _apart = crate::usage::apart();
             let path = match &self.child {
                 None => Some(f.source_path.as_str()),
                 Some(c) => f
@@ -2350,7 +2635,8 @@ impl Seg {
     /// Text index from disk (built during a merge or on the first query).
     fn load_text(&self, col: u32) -> EsResult<Option<TextField>> {
         let p = self.text_path(col);
-        if self.storage.size(&p).is_err() {
+        // (a file that cannot be looked at is not one that is missing)
+        if !self.storage.exists(&p)? {
             // (never an empty one in its place: nobody would know that documents are not found)
             if self.src.texts.contains(&col) {
                 return Err(EsError::new(
@@ -2363,7 +2649,7 @@ impl Seg {
         }
         // unreadable file (another format version) — the index will be rebuilt, if the texts are still there
         match TextField::open(self.storage.clone(), &p) {
-            Err(e) if self.src.kept != Kept::Whole => Err(e),
+            Err(e) if self.src.kept != Kept::Whole || e.typ != "corrupt_index_exception" => Err(e),
             t => Ok(t.ok()),
         }
     }
@@ -2375,7 +2661,7 @@ impl Seg {
         if (f.nested.is_some() || self.child.is_some()) && !f.in_scope(self.child.as_deref().map(|c| c.path.as_str())) {
             // the field belongs to another level (a nested object, or the document): no row here has it
             let r = TextField::build_to(f, reg, self.rows, &|_| Ok(None), &self.storage, &path);
-            STORE_EPOCH.fetch_add(1, Ordering::Relaxed);
+            self.added.fetch_add(1, Ordering::Relaxed);
             return r;
         }
         // (with the values other fields copy into this one)
@@ -2385,19 +2671,33 @@ impl Seg {
             Ok(text_values_in(self.child.as_deref(), f, &v))
         };
         let r = TextField::build_to(f, reg, self.rows, &get, &self.storage, &path);
-        STORE_EPOCH.fetch_add(1, Ordering::Relaxed);
+        self.added.fetch_add(1, Ordering::Relaxed);
         r
     }
 
-    /// Build and save field text indices ahead of time (without putting them into the cache).
+    /// Build and save the text indexes of fields of this level that are not there (without putting them into the cache).
     pub fn prebuild_text(&self, fields: &[FieldDef], reg: &Registry) -> EsResult<()> {
+        let mut missing = Vec::new();
         for f in fields {
-            if self.storage.size(&self.text_path(f.col)).is_err() {
-                self.load_text(f.col)?;
-                self.build_text(f, reg)?;
+            // (one that cannot be read is an error where its texts are gone)
+            if self.load_text(f.col)?.is_none() {
+                missing.push(f.clone());
             }
         }
-        Ok(())
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let r = crate::text::build_fields(
+            self.child.as_deref(),
+            &missing,
+            reg,
+            self.rows,
+            &|r| self.source(r),
+            &self.storage,
+            &|f| self.text_path(f.col),
+        );
+        self.added.fetch_add(1, Ordering::Relaxed);
+        r
     }
 }
 
@@ -2420,6 +2720,10 @@ fn block_rows(storage: &Arc<dyn Storage>) -> u32 {
 #[cfg(test)]
 pub(crate) static TEST_BLOCK_ROWS: rdb_common::sync::Mutex<Vec<(usize, u32)>> =
     rdb_common::sync::Mutex::new(Vec::new());
+
+/// The sources read of segments whose files begin so, counted for tests.
+#[cfg(test)]
+pub(crate) static TEST_SOURCES: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
 
 #[derive(Clone)]
 pub struct SegState {
@@ -2448,6 +2752,19 @@ pub struct ShardSnapshot {
 }
 
 impl ShardSnapshot {
+    /// The bytes on disk of each segment ([`Seg::store_bytes`]), with one look at their directory for those that are
+    /// not counted yet.
+    pub(crate) fn store_bytes(&self) -> Vec<u64> {
+        let dir = |s: &SegState| s.seg.base.rsplit_once('/').map(|(d, _)| d.to_string());
+        let new = self.segs.iter().find(|s| !s.seg.store_bytes_cached());
+        let listed = new.and_then(|s| Some((dir(s)?, s.seg.storage.list(&dir(s)?).ok()?)));
+        let of = |s: &SegState| {
+            let here = listed.as_ref().filter(|(d, _)| Some(d) == dir(s).as_ref());
+            s.seg.store_bytes(here.map(|(_, files)| &files[..]))
+        };
+        self.segs.iter().map(of).collect()
+    }
+
     pub fn new(segs: Vec<SegState>, version: u64) -> Self {
         ShardSnapshot {
             segs,
@@ -2623,8 +2940,6 @@ fn inflight_bytes_room(inflight: usize, budget: usize) -> bool {
 const SEARCH_IDLE_MS: u64 = 30_000;
 /// How long a write on a single node is in the memory only, whatever `refresh_interval` says.
 pub const WRITTEN_OUT: std::time::Duration = std::time::Duration::from_secs(30);
-/// A refresh writes a buffer of less than this under the shard lock (see `refresh_shard`).
-const REFRESH_LOCKED_BYTES: usize = 4 << 20;
 
 /// Indexing buffers of all shards of the process (estimate) and the node-wide budget for them: above the budget a
 /// shard flushes its buffer once it holds at least 4 MiB (many shards × 48 MiB used to exceed the container limit).
@@ -2913,6 +3228,9 @@ pub struct ShardWrite {
     flush_bytes: usize,
     /// repository snapshots waiting for the batches in flight: no new batch is started (`capture_shard`)
     holds: usize,
+    /// A manifest of the shard is being written without the lock ([`Index::publish`]). Operations and batches go on; what
+    /// changes the published segments, or the lists of what waits to be published other than by adding to them, waits.
+    publishing: bool,
 }
 
 impl ShardWrite {
@@ -2988,6 +3306,8 @@ pub struct Shard {
     /// stored manifest has; `u64::MAX` where there are no copies.
     stored: AtomicU64,
     snap: RwLock<Arc<ShardSnapshot>>,
+    /// what searches read of its fields
+    pub(crate) usage: Arc<crate::usage::Tracker>,
 }
 
 /// The size of the journal from which unpublished segments get into the manifest ([`Index::keep_flushed`]).
@@ -3002,14 +3322,21 @@ const MERGE_ALWAYS: u64 = crate::merge_policy::MERGE_FACTOR as u64 * crate::merg
 const MERGE_ALWAYS_BYTES: f64 = (32 << 20) as f64;
 
 impl Shard {
-    /// The write state once no batch is being written out: what a refresh, a recovery or a replica operation
-    /// changes must not race an install.
+    /// The write state once no manifest is being written out without the lock.
+    fn lock_unpublishing(&self) -> EsResult<rdb_common::sync::MutexGuard<'_, ShardWrite>> {
+        let poisoned = |_| EsError::new(500, "exception", "shard lock");
+        let w = self.write.lock().map_err(poisoned)?;
+        self.settled.wait_while(w, |w| w.publishing).map_err(poisoned)
+    }
+
+    /// The write state once no batch is being written out, and no manifest: what a refresh, a recovery or a replica
+    /// operation changes must not race an install.
     fn lock_settled(&self) -> EsResult<rdb_common::sync::MutexGuard<'_, ShardWrite>> {
         let mut w = self
             .write
             .lock()
             .map_err(|_| EsError::new(500, "exception", "shard lock"))?;
-        while !w.inflight.is_empty() {
+        while !w.inflight.is_empty() || w.publishing {
             w = self
                 .settled
                 .wait(w)
@@ -3048,12 +3375,12 @@ impl Shard {
 /// of a bulk's document, which needs the same lock. With a writer queued between the two both waited for ever.
 ///
 /// The number goes up with every change that may alter the answer of a search over the same segments: a part of the
-/// keys of cached results.
-pub struct MappingCell(Arc<RwLock<Arc<Mapping>>>, AtomicU64);
+/// keys of cached results. The third counts those of the changes that were a new key of a flattened field and no more.
+pub struct MappingCell(Arc<RwLock<Arc<Mapping>>>, AtomicU64, AtomicU64);
 
 impl MappingCell {
     pub fn new(m: Mapping) -> Self {
-        MappingCell(Arc::new(RwLock::new(Arc::new(m))), AtomicU64::new(0))
+        MappingCell::restored(m, 0)
     }
 
     /// The mapping as it is at any time, for the segments of the index.
@@ -3066,14 +3393,25 @@ impl MappingCell {
     }
 
     /// A mapping read from the disk, with the number it was written with.
-    fn restored(m: Mapping, generation: u64) -> Self {
-        MappingCell(Arc::new(RwLock::new(Arc::new(m))), AtomicU64::new(generation))
+    fn restored(mut m: Mapping, generation: u64) -> Self {
+        m.set_weight();
+        MappingCell(
+            Arc::new(RwLock::new(Arc::new(m))),
+            AtomicU64::new(generation),
+            AtomicU64::new(0),
+        )
     }
 
     /// The mapping together with its number (a change moves the number under the write lock).
     pub fn stamped(&self) -> (u64, Arc<Mapping>) {
         let m = self.0.read().unwrap_or_else(|p| p.into_inner());
         (self.generation(), m.clone())
+    }
+
+    /// The mapping with its number, and how many keys of flattened fields were added until then.
+    fn counted(&self) -> ((u64, u64), Arc<Mapping>) {
+        let m = self.0.read().unwrap_or_else(|p| p.into_inner());
+        ((self.generation(), self.2.load(Ordering::Acquire)), m.clone())
     }
 
     pub fn snapshot(&self) -> Arc<Mapping> {
@@ -3169,7 +3507,8 @@ pub struct Index {
     /// The aliases and data streams it is in (`_index` in a query matches them too), kept by [`CatalogWrite::put`].
     names: RwLock<Arc<Vec<String>>>,
     /// the number of the mapping in `{uuid}/mapping.json` (see [`Index::keep_mapping`])
-    mapping_kept: Mutex<Option<u64>>,
+    /// and how many keys of flattened fields it has of those added since the start
+    mapping_kept: Mutex<Option<(u64, u64)>>,
     /// the documents that bring new fields, one after another (see [`Index::learn`])
     learning: rdb_common::sync::Turn,
     /// it is a copy that takes the new fields of a document (see [`Index::learner`])
@@ -3181,14 +3520,31 @@ pub struct Index {
 }
 
 /// A file of the storage as a writer of `std`; the error of the storage is kept.
-struct Written(Box<dyn rdb_format::storage::StorageWrite>, Option<rdb_common::Error>);
+struct Written {
+    to: Box<dyn rdb_format::storage::StorageWrite>,
+    failed: Option<rdb_common::Error>,
+    sum: crc32fast::Hasher,
+}
+
+impl Written {
+    fn new(to: Box<dyn rdb_format::storage::StorageWrite>) -> Written {
+        Written {
+            to,
+            failed: None,
+            sum: crc32fast::Hasher::new(),
+        }
+    }
+}
 
 impl std::io::Write for Written {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        match self.0.write_all(b) {
-            Ok(()) => Ok(b.len()),
+        match self.to.write_all(b) {
+            Ok(()) => {
+                self.sum.update(b);
+                Ok(b.len())
+            }
             Err(e) => {
-                self.1 = Some(e);
+                self.failed = Some(e);
                 Err(std::io::ErrorKind::Other.into())
             }
         }
@@ -3202,7 +3558,7 @@ impl std::io::Write for Written {
 /// Puts `v` in the place of the file `path`, as JSON. It is written as it is made: this cannot be refused.
 pub(crate) fn write_json(storage: &dyn Storage, path: &str, v: &impl serde::Serialize) -> EsResult<()> {
     let tmp = format!("{path}.tmp");
-    let mut w = Written(storage.create_small(&tmp)?, None);
+    let mut w = Written::new(storage.create_small(&tmp)?);
     let done = {
         let mut out = std::io::BufWriter::with_capacity(64 << 10, &mut w);
         serde_json::to_writer(&mut out, v)
@@ -3210,21 +3566,22 @@ pub(crate) fn write_json(storage: &dyn Storage, path: &str, v: &impl serde::Seri
             .and_then(|_| std::io::Write::flush(&mut out).map_err(|e| e.to_string()))
     };
     if let Err(why) = done {
-        return Err(match w.1 {
+        return Err(match w.failed {
             Some(e) => e.into(),
             None => EsError::new(500, "exception", why),
         });
     }
-    w.0.finish()?;
+    w.to.finish()?;
     storage.rename(&tmp, path)?;
     Ok(())
 }
 
 /// What a new mapping is checked for (an index that exists is opened as it is): its analyzers exist, and no
 /// field is indexed with one that is for searches only.
-/// The similarities a mapping names are those of the settings, `BM25` and `boolean`.
+/// The similarities a mapping names are those of the settings, `BM25` and `boolean`; it has one join field at most.
 /// (`now`: the mapping before the change. What it has already does not stand in the way of another one.)
 pub fn check_similarities(mapping: &Mapping, now: Option<&Mapping>, settings: &Settings) -> EsResult<()> {
+    crate::join::check_one(mapping, now)?;
     let mut flat = Default::default();
     crate::mapping::flatten_settings("", &settings.raw, &mut flat);
     let of_settings: std::collections::HashSet<String> = {
@@ -3451,10 +3808,13 @@ fn date_of_text(s: &str, format: &str) -> Option<i64> {
 }
 
 pub fn parse_date_str(s: &str) -> Option<i64> {
-    crate::datemath::parse_default(s).or_else(|| parse_date_loosely(s))
+    crate::datemath::parse_default(s).or_else(|| match crate::memgov::is_acknowledged() {
+        true => parse_date_loosely(s),
+        false => None,
+    })
 }
 
-/// A date as versions before 1.3.2 read it: whatever came after what they knew was left out.
+/// A date as versions before 1.3.2 read it, for the documents they took: whatever came after what they knew was left out.
 fn parse_date_loosely(s: &str) -> Option<i64> {
     let s = s.trim();
     if !s.is_ascii() {
@@ -3521,7 +3881,7 @@ fn parse_date_loosely(s: &str) -> Option<i64> {
 type Rings = Vec<Vec<(f64, f64)>>;
 
 /// The parts of a WKT text that is not one of [`crate::esql::wkt_geojson`]: several points, or several shapes.
-fn wkt_parts(s: &str, level: usize, clockwise: bool) -> Option<Vec<Rings>> {
+fn wkt_parts(s: &str, level: usize, close: bool, clockwise: bool) -> Option<Vec<Rings>> {
     let s = s.trim();
     let open = s.find('(')?;
     let inner = s[open..].strip_prefix('(')?.strip_suffix(')')?;
@@ -3545,14 +3905,29 @@ fn wkt_parts(s: &str, level: usize, clockwise: bool) -> Option<Vec<Rings>> {
             })
             .collect::<Option<_>>()?,
         "GEOMETRYCOLLECTION" if level < 20 => of
-            .map(|p| match crate::esql::wkt_geojson(p) {
-                Some(g) => parse_shape(&g, false, clockwise),
-                None => wkt_parts(p, level + 1, clockwise),
+            .map(|p| match crate::esql::wkt_geojson(p, close) {
+                Some(g) => parse_shape(&g, close, clockwise),
+                None => wkt_parts(p, level + 1, close, clockwise),
             })
             .collect::<Option<_>>()?,
         _ => return None,
     };
     Some(all.concat())
+}
+
+/// Whether the index takes `v` for a shape of the field.
+pub(crate) fn is_shape(f: &FieldDef, v: &J) -> bool {
+    let (close, clockwise) = shape_ways(f);
+    parse_shape(v, close, clockwise).is_some()
+}
+
+/// What `coerce` and `orientation` of a field of shapes say: see [`parse_shape`].
+fn shape_ways(f: &FieldDef) -> (bool, bool) {
+    let word = |k: &str| f.extra.get(k).map(crate::mapping::json_word);
+    (
+        word("coerce").is_some_and(|c| c == "true"),
+        word("orientation").is_some_and(|w| is_clockwise(&w)),
+    )
 }
 
 /// The parts of a shape: polygons, lines ([`crate::geo::line_part`]) and points. An array of shapes is one of all
@@ -3562,9 +3937,9 @@ pub fn parse_shape(v: &J, close: bool, clockwise: bool) -> Option<Vec<Rings>> {
     // (a document that was accepted is read as it was then)
     let as_before = crate::memgov::is_acknowledged();
     if let J::String(s) = v {
-        return match crate::esql::wkt_geojson(s) {
+        return match crate::esql::wkt_geojson(s, close && !as_before) {
             Some(g) => parse_shape(&g, close, clockwise),
-            None => wkt_parts(s, 0, clockwise),
+            None => wkt_parts(s, 0, close && !as_before, clockwise),
         };
     }
     let all = |of: &J| -> Option<Vec<Rings>> {
@@ -3644,6 +4019,11 @@ pub fn parse_shape(v: &J, close: bool, clockwise: bool) -> Option<Vec<Rings>> {
     })
 }
 
+/// Whether a field of shapes closes the open rings of its polygons (`coerce`).
+pub(crate) fn closes_rings(f: &FieldDef) -> bool {
+    shape_ways(f).0
+}
+
 fn is_clockwise(orientation: &str) -> bool {
     matches!(orientation.to_ascii_lowercase().as_str(), "left" | "cw" | "clockwise")
 }
@@ -3665,19 +4045,24 @@ impl<B: std::ops::Deref<Target = Arc<Mapping>>> std::ops::Deref for MappingRead<
     }
 }
 
-/// Index blocks (`index.blocks.*`): (setting, id, description), in the order Elasticsearch reports them.
+/// Index blocks (`index.blocks.*`): (setting, its key, id, description), in the order Elasticsearch reports them. That of
+/// a full disk says `TOO_MANY_REQUESTS`, the others `FORBIDDEN`.
 const BLOCKS: [(&str, &str, u8, &str); 5] = [
     ("write", "index.blocks.write", 8, "index write (api)"),
     ("read_only", "index.blocks.read_only", 5, "index read-only (api)"),
     (
         "read_only_allow_delete",
         "index.blocks.read_only_allow_delete",
-        12,
-        "index read-only / allow delete (api)",
+        FULL_DISK,
+        "disk usage exceeded flood-stage watermark, index has read-only-allow-delete block; for more information, see \
+         https://www.elastic.co/docs/troubleshoot/elasticsearch/fix-watermark-errors?version=9.5",
     ),
     ("metadata", "index.blocks.metadata", 9, "index metadata (api)"),
     ("read", "index.blocks.read", 7, "index read (api)"),
 ];
+
+/// The id of the block a full disk sets.
+const FULL_DISK: u8 = 12;
 
 /// Whether the settings set the block of the key `index.blocks.<name>`.
 fn block_set(raw: &J, key: &str) -> bool {
@@ -3752,6 +4137,28 @@ impl Forced {
 type NewerRow = (Arc<Seg>, u32, u64, u64);
 
 impl Index {
+    /// What `index.query.default_field` names: every field, unless it is set.
+    pub(crate) fn default_field_names(&self) -> Vec<String> {
+        let set = self
+            .settings
+            .read()
+            .map(|s| s.shown(&self.name, true))
+            .unwrap_or(J::Null);
+        match &set["index.query.default_field"] {
+            J::Array(a) => a.iter().map(crate::query::value_text).collect(),
+            J::String(s) => s.split(',').map(|f| f.trim().to_string()).collect(),
+            _ => vec!["*".into()],
+        }
+    }
+
+    /// [`Index::default_field_names`] with their boosts.
+    pub(crate) fn default_fields(&self) -> Vec<(String, f32)> {
+        let all = self.default_field_names().into_iter();
+        // (a boost that is none leaves the field without)
+        all.map(|f| crate::query::field_spec(&J::String(f.clone())).unwrap_or((f, 1.0)))
+            .collect()
+    }
+
     /// The memory budget of the node, where requests reserve what they materialize (`qmem`).
     pub(crate) fn query_budget(&self) -> Arc<rdb_common::mem::MemoryBudget> {
         self.cache.budget().clone()
@@ -3772,13 +4179,17 @@ impl Index {
         if !BLOCKS.iter().any(|(n, key, _, _)| set(n, key)) {
             return Ok(());
         }
-        let hit: Vec<String> = BLOCKS
-            .iter()
-            .filter(|(n, key, _, _)| set(n, key))
-            .map(|(_, _, id, d)| format!("FORBIDDEN/{id}/{d}"))
+        let hit = || BLOCKS.iter().filter(|(n, key, _, _)| set(n, key));
+        // (may be tried again only where nothing but the full disk is in the way)
+        let status = if hit().all(|b| b.2 == FULL_DISK) { 429 } else { 403 };
+        let hit: Vec<String> = hit()
+            .map(|(_, _, id, d)| match *id {
+                FULL_DISK => format!("TOO_MANY_REQUESTS/{id}/{d}"),
+                _ => format!("FORBIDDEN/{id}/{d}"),
+            })
             .collect();
         Err(EsError::new(
-            403,
+            status,
             "cluster_block_exception",
             format!("index [{name}] blocked by: [{}];", hit.join(", ")),
         ))
@@ -3841,25 +4252,36 @@ impl Index {
     /// The blocks that keep an index from being deleted.
     pub(crate) const KEEP: [&'static str; 2] = ["read_only", "metadata"];
 
-    /// Changes of mappings and settings are refused under a read-only or metadata block.
+    /// Changes of a mapping are refused under a read-only or metadata block, and not for a full disk.
+    pub fn check_mapping_block(&self) -> EsResult<()> {
+        self.check_whole()?;
+        self.check_blocks(&Self::KEEP)
+    }
+
+    /// Changes of the aliases and of the state (open or closed) are refused under a read-only or metadata block; the one
+    /// that a full disk sets does not hold them back.
+    pub(crate) fn check_kept(&self) -> EsResult<()> {
+        self.check_blocks(&Self::KEEP)
+    }
+
+    /// Changes of settings are refused under a read-only or metadata block.
     pub fn check_metadata_block(&self) -> EsResult<()> {
         self.check_whole()?;
         self.check_blocks(&["read_only", "read_only_allow_delete", "metadata"])
     }
 
-    /// Reads the files of the `updateable` filters again: the analyzers that use them, and the files of the
-    /// index with the new ones. Nothing changes before [`Index::set_analysis_files`].
-    pub fn reread_analysis_files(&self) -> EsResult<(Vec<String>, crate::analysis_files::Files)> {
+    /// Reads the files and synonym sets of the `updateable` filters again: the files of the index with the new ones.
+    /// Nothing changes before [`Index::set_analysis_files`].
+    pub fn reread_analysis_files(&self, sets: crate::analysis_files::Sets) -> EsResult<crate::analysis_files::Files> {
         let settings = self
             .settings
             .read()
             .map_err(|_| EsError::new(500, "exception", "settings lock"))?
             .clone();
-        let names = self.analyzers.reloadable();
-        let newer = crate::analysis_files::collect_updateable(&settings.analysis)?;
+        let newer = crate::analysis_files::collect_updateable(&settings.analysis, sets)?;
         let files = settings.analysis_files.updated(&newer);
         crate::api::guarded_reading(|| Registry::new(&settings.analysis, settings.analysis_version, &files))?;
-        Ok((names, files))
+        Ok(files)
     }
 
     /// Merges the `body` of a mapping request into the mapping. The new one is built beside the old one, outside of the
@@ -3927,8 +4349,9 @@ impl Index {
         self.update_mapping(body, |generation, copy| self.adopt(generation, copy))
     }
 
-    /// Changes the settings of all these indices as `v` says, or of none.
-    pub fn change_settings(list: &[Arc<Index>], v: &J) -> EsResult<()> {
+    /// Changes the settings of all these indices as `v` says, or of none. `only`: of those that have this setting with
+    /// this value when it is done.
+    pub fn change_settings(list: &[Arc<Index>], v: &J, only: Option<(&str, &str)>) -> EsResult<()> {
         let failed = || EsError::new(500, "exception", "settings lock");
         let changed = |now: &Settings| {
             let mut s = now.clone();
@@ -3944,6 +4367,10 @@ impl Index {
         for (i, s, was) in new {
             let mut now = i.settings.write().map_err(|_| failed())?;
             // (another request may have changed them meanwhile)
+            let has = |(k, v): (&str, &str)| now.raw.get(k).is_some_and(|x| crate::mapping::json_word(x) == v);
+            if !only.is_none_or(has) {
+                continue;
+            }
             *now = if Arc::ptr_eq(&now, &was) { s } else { changed(&now)? };
         }
         Ok(())
@@ -3969,6 +4396,11 @@ impl Index {
                 return Ok(());
             }
         }
+    }
+
+    /// It is in the catalog: its metrics go when it does. (One that is made for a moment has none of its own.)
+    pub fn listed(&self) {
+        self._series.listed();
     }
 
     pub fn new(
@@ -4033,6 +4465,7 @@ impl Index {
                     failing: None,
                     flush_bytes: crate::memgov::sizes().flush,
                     holds: 0,
+                    publishing: false,
                     ids: HashMap::new(),
                     next_seq: 0,
                     dirty: false,
@@ -4048,6 +4481,7 @@ impl Index {
                 operations: AtomicU64::new(0),
                 stored: AtomicU64::new(u64::MAX),
                 snap: RwLock::new(Arc::new(ShardSnapshot::default())),
+                usage: Arc::new(crate::usage::Tracker::new()),
             })
             .collect();
         Ok(Index {
@@ -4060,7 +4494,7 @@ impl Index {
             seg_ids: SegIds::new(),
             storage,
             cache,
-            _series: crate::obs::Series(series),
+            _series: crate::obs::Series::new(series),
             last_refresh: Mutex::new(std::time::Instant::now()),
             last_search: AtomicU64::new(crate::util::now_ms() as u64),
             waking: Default::default(),
@@ -4085,14 +4519,14 @@ impl Index {
             name: self.name.clone(),
             uuid: self.uuid.clone(),
             settings: self.settings.clone(),
-            mapping: MappingCell(Arc::new(RwLock::new(mapping)), AtomicU64::new(0)),
+            mapping: MappingCell(Arc::new(RwLock::new(mapping)), AtomicU64::new(0), AtomicU64::new(0)),
             analyzers: self.analyzers.clone(),
             shards: Vec::new(),
             seg_ids: SegIds::new(),
             storage: self.storage.clone(),
             cache: self.cache.clone(),
             // (the metrics are those of the index it stands for)
-            _series: crate::obs::Series(String::new()),
+            _series: crate::obs::Series::new(String::new()),
             last_refresh: Mutex::new(std::time::Instant::now()),
             last_search: AtomicU64::new(0),
             waking: Default::default(),
@@ -4114,7 +4548,10 @@ impl Index {
     /// all once the whole document is good, and none of a document that is refused: they are found on a copy, in work
     /// that may be ended, and the copy is then put in place.
     fn learn(&self, root: &serde_json::Map<String, J>, mut seen: u64) -> EsResult<ParsedDoc> {
-        let _turn = self.learning.wait();
+        let _turn = self.learning.wait_while(|| {
+            crate::util::in_time();
+            Ok::<_, EsError>(())
+        })?;
         loop {
             // (the document before may have brought them)
             if self.mapping.generation() != seen {
@@ -4162,9 +4599,16 @@ impl Index {
     /// gives a field to, and the catalog, which has the mapping too, is written later: after a crash in between the
     /// columns would have no field, and the next new field would be given the column of another one.
     fn keep_mapping(&self) -> EsResult<()> {
+        self.keep_mapping_for(false)
+    }
+
+    /// `journal`: for operations that are to be in the journal only. Who does them again finds the keys of the flattened
+    /// fields in the documents, and gives them columns anew: no segment has those of before, as none is named without the
+    /// whole mapping. So new keys alone are not written down (any document may have some, and the mapping is large then).
+    fn keep_mapping_for(&self, journal: bool) -> EsResult<()> {
         let mut kept = self.mapping_kept.lock().unwrap_or_else(|p| p.into_inner());
-        let (generation, mapping) = self.mapping.stamped();
-        if *kept == Some(generation) {
+        let ((generation, keys), mapping) = self.mapping.counted();
+        if kept.is_some_and(|(of, had)| of == generation || journal && generation - of == keys - had) {
             return Ok(());
         }
         #[derive(serde::Serialize)]
@@ -4178,7 +4622,7 @@ impl Index {
             &format!("{}/mapping.json", self.uuid),
             &Kept { generation, mapping },
         )?;
-        *kept = Some(generation);
+        *kept = Some((generation, keys));
         Ok(())
     }
 
@@ -4306,7 +4750,7 @@ impl Index {
         };
         self.parse_into("".into(), root, &mut out, None, &mut state)?;
         if !self.mapping_brief().semantic.is_empty() {
-            crate::semantic::index(self, root, &mut out)?;
+            crate::semantic::index(self, root, &mut out, state.count)?;
         }
         // the fields of `include_in_root` objects from deeper levels
         for (path, obj) in std::mem::take(&mut state.root_copies) {
@@ -4372,6 +4816,9 @@ impl Index {
         while let Some(next) = stack.pop() {
             let prefix = next.path();
             for (k, v) in next.obj {
+                if k == crate::doccount::FIELD && prefix.is_empty() {
+                    return Ok(false);
+                }
                 out.dotted |= k.contains('.');
                 let path: &str = if prefix.is_empty() {
                     k
@@ -4509,6 +4956,12 @@ impl Index {
                     (has_disabled, has_flattened, has_nested) = has();
                 }
                 if k == crate::semantic::KEY && prefix.is_empty() && !self.mapping_brief().semantic.is_empty() {
+                    continue;
+                }
+                if k == crate::doccount::FIELD && prefix.is_empty() {
+                    if !out.copying {
+                        self.index_count(v, out)?;
+                    }
                     continue;
                 }
                 path_length(prefix.len() + 1 + k.len())?;
@@ -4748,7 +5201,7 @@ impl Index {
         };
         let Some((dot, f)) = found else { return Ok(false) };
         let field = &path[..start + dot];
-        let object = crate::fieldnames::below(k, dot, v);
+        let object = crate::fieldnames::below(k, dot, v.clone());
         let done = match f.alias_of.is_none() && (f.ty.is_text() || f.ty.is_keyword_column()) {
             true => {
                 let typ = f.declared.as_deref().unwrap_or(f.ty.name());
@@ -4887,8 +5340,17 @@ impl Index {
         let limit = self.settings.read().map(|s| s.total_fields_limit).unwrap_or(1000);
         self.change_own(|m| {
             let count = |m: &Mapping| (m.fields.len(), m.objects.len(), m.disabled.len());
-            let before = count(m);
+            let (before, nested) = (count(m), m.nested.len());
+            let join = |f: &&FieldDef| f.declared.as_deref() == Some("join");
+            let had = m.fields.values().find(join).map(|f| f.path.clone());
             let added = m.dynamic_field(path, probe)?;
+            if let (true, Some(had)) = (m.fields.get(path).is_some_and(|f| join(&f)), had) {
+                if added.is_some() && had != path {
+                    return Err(EsError::illegal(format!(
+                        "Only one [parent-join] field can be defined per index, got [{path}, {had}]"
+                    )));
+                }
+            }
             // (an object of a template brings fields of its own)
             if added.is_some() {
                 let settings = self.settings.read().map_err(|_| EsError::illegal("settings"))?;
@@ -4904,6 +5366,10 @@ impl Index {
                 return Err(EsError::illegal(format!(
                     "Limit of total fields [{limit}] has been exceeded while adding new fields [1]"
                 )));
+            }
+            if m.nested.len() > nested {
+                let settings = self.settings.read().map_err(|_| EsError::illegal("settings"))?;
+                crate::nested::check_nested_limits(m, &settings)?;
             }
             Ok(added.is_some())
         })
@@ -5071,6 +5537,7 @@ impl Index {
         let declared = self.mapping_brief().get(root).and_then(|f| f.declared.clone());
         match declared.as_deref() {
             Some("rank_features") => return self.index_rank_features(root, v, out),
+            Some("flattened") if !crate::memgov::is_acknowledged() => flattened_objects(root, v)?,
             // (an object that is one value)
             Some("histogram") => {
                 self.index_value(root, v, out)?;
@@ -5100,6 +5567,7 @@ impl Index {
                 }
                 return Ok(());
             }
+            Some(crate::aggmetric::TYPE) => return self.index_aggmetric(root, v, out),
             Some(crate::sparse::TYPE) => {
                 crate::sparse::check_value(root, v)?;
                 self.has_vectors.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -5112,13 +5580,27 @@ impl Index {
             Some("percolator") => {
                 // the query is kept in `_source`; one value marks the document for `exists`
                 crate::painless::from_client(v)?;
-                crate::percolate::check_query(self, root, v)?;
-                return self.index_value(root, &J::String(String::new()), out);
+                let col = self.mapping_brief().get(root).map(|f| f.col);
+                let all = v.as_array().map_or(std::slice::from_ref(v), |a| a);
+                for v in all {
+                    crate::percolate::check_query(self, root, v)?;
+                    if out.vals.iter().any(|(c, _)| Some(*c) == col) {
+                        // (one that is stored already stays)
+                        if crate::memgov::is_acknowledged() {
+                            continue;
+                        }
+                        return Err(crate::percolate::second_query(root, v));
+                    }
+                    self.index_value(root, &J::String(String::new()), out)?;
+                }
+                return Ok(());
             }
             Some("join") => {
                 let def = self.mapping_brief().get(root).cloned();
                 if let Some(def) = def {
-                    let (name, parent) = crate::join::values(&def, v)?;
+                    let Some((name, parent)) = crate::join::values(&def, v)? else {
+                        return Ok(());
+                    };
                     self.index_value(root, &J::String(name), out)?;
                     if let Some((field, id)) = parent {
                         self.index_value(&field, &J::String(id), out)?;
@@ -5236,7 +5718,7 @@ impl Index {
         if new == 0 || crate::memgov::is_acknowledged() {
             return Ok(());
         }
-        let known: usize = m.fields.iter().filter(|(_, f)| f.hidden).map(|(k, _)| k.len()).sum();
+        let known = m.hidden_bytes();
         let most = crate::mapping::most_path_bytes();
         if known + new > most {
             return Err(EsError::illegal(format!(
@@ -5267,16 +5749,19 @@ impl Index {
                 }
                 o
             }
-            J::Null => return Ok(()),
+            J::Null if crate::memgov::is_acknowledged() => return Ok(()),
+            // (the objects of an array are one: see `HeldOnce` for a feature that is in two of them)
+            J::Array(l) if !crate::memgov::is_acknowledged() => {
+                for x in l {
+                    crate::util::paced(1);
+                    self.index_rank_features(root, x, out)?;
+                }
+                return Ok(());
+            }
             other => {
-                let token = match other {
-                    J::Number(_) => "VALUE_NUMBER",
-                    J::String(_) => "VALUE_STRING",
-                    J::Bool(_) => "VALUE_BOOLEAN",
-                    _ => "START_ARRAY",
-                };
                 return Err(fail(format!(
-                    "[rank_features] fields must be json objects, expected a START_OBJECT but got: {token}"
+                    "[rank_features] fields must be json objects, expected a START_OBJECT but got: {}",
+                    crate::vectors::token_name(other)
                 )));
             }
         };
@@ -5286,20 +5771,26 @@ impl Index {
         };
         self.flattened_room(keys.iter().map(|k| k.as_str()))?;
         for ((k, x), key) in o.iter().zip(keys) {
+            if k.contains('.') && !crate::memgov::is_acknowledged() {
+                return Err(fail(format!(
+                    "[rank_features] fields do not support dots in feature names but found [{k}]"
+                )));
+            }
+            if x.is_null() {
+                continue;
+            }
             if !x.is_number() && !x.is_string() {
                 return Err(fail(format!(
                     "[rank_features] fields take hashes that map a feature to a strictly positive float, but got unexpected token {}",
-                    if x.is_object() { "START_OBJECT" } else { "START_ARRAY" }
+                    crate::vectors::token_name(x)
                 )));
             }
             let value = x
                 .as_f64()
                 .or_else(|| x.as_str().and_then(|t| t.parse().ok()))
                 .unwrap_or(f64::NAN);
-            if !(value >= f32::MIN_POSITIVE as f64) || value > f32::MAX as f64 {
-                return Err(fail_at(format!(
-                    "featureValue must be a positive normal float, got: {value:?} for feature {k} on field {root} which is less than the minimum positive normal float: 1.1754944E-38"
-                ), &format!("{root}.{k}"), x));
+            if let Some(why) = no_feature_value(value as f32, k, root) {
+                return Err(fail_at(why, &format!("{root}.{k}"), x));
             }
             if self.mapping_brief().get(&key).is_none() {
                 self.add_flattened_key(&key, root)?;
@@ -5320,8 +5811,14 @@ impl Index {
     /// to keep documents with random keys from growing it without bound.
     fn add_flattened_key(&self, key: &str, root: &str) -> EsResult<()> {
         let most = self.most_flattened();
-        if self.mapping_brief().fields.len() >= most {
-            return Err(too_many_flattened(key));
+        {
+            let m = self.mapping_brief();
+            if m.get(key).is_some() {
+                return Ok(());
+            }
+            if m.fields.len() >= most {
+                return Err(too_many_flattened(key));
+            }
         }
         if self.learns {
             return self.change_own(|m| m.flattened_key(key, root));
@@ -5342,7 +5839,68 @@ impl Index {
         if m.fields.len() >= most {
             return Err(too_many_flattened(key));
         }
-        m.flattened_key(key, root)
+        let before = self.mapping.generation();
+        let done = m.flattened_key(key, root);
+        self.mapping
+            .2
+            .fetch_add(self.mapping.generation() - before, Ordering::AcqRel);
+        done
+    }
+
+    /// An `aggregate_metric_double`: a column for each of its metrics, and its own one.
+    fn index_aggmetric(&self, root: &str, v: &J, out: &mut ParsedDoc) -> EsResult<()> {
+        let m = self.mapping();
+        let Some(def) = m.get(root) else { return Ok(()) };
+        for v in each_of(v).into_iter().filter(|v| !v.is_null()) {
+            if !def.copy_to.is_empty() && v.is_object() && !crate::memgov::is_acknowledged() {
+                return Err(no_copy(def, v));
+            }
+            let value = match crate::aggmetric::read(def, v) {
+                Err(_) if def.ignore_malformed || crate::memgov::is_acknowledged() => {
+                    out.ignore(root)?;
+                    continue;
+                }
+                value => value?,
+            };
+            if !out.held_once.insert(def.col) {
+                if crate::memgov::is_acknowledged() {
+                    continue;
+                }
+                return Err(second_value(def, v));
+            }
+            out.hold((1 + value.parts.len()) * std::mem::size_of::<(u32, Val)>())?;
+            for (metric, n) in value.parts {
+                let Some(part) = m.get(&crate::aggmetric::part(root, metric)) else {
+                    continue;
+                };
+                let n = match n.as_i64().filter(|_| matches!(part.ty, FType::Long)) {
+                    Some(n) => Val::I(n),
+                    None => Val::F(n.as_f64().unwrap_or(0.0)),
+                };
+                out.vals.push((part.col, n));
+            }
+            out.vals.push((def.col, Val::F(value.own)));
+        }
+        Ok(())
+    }
+
+    /// How many documents this one stands for ([`crate::doccount`]).
+    fn index_count(&self, v: &J, out: &mut ParsedDoc) -> EsResult<()> {
+        let n = match crate::doccount::read(v) {
+            Err(_) if crate::memgov::is_acknowledged() => return Ok(()),
+            n => n?,
+        };
+        let name = crate::doccount::FIELD;
+        if self.mapping_brief().get(name).is_none() {
+            if !self.learns {
+                return Err(crate::mapping::not_agreed(name));
+            }
+            self.change_own(|m| m.hidden_part(name, FType::Long, name))?;
+        }
+        if let Some(f) = self.mapping_brief().get(name).filter(|f| matches!(f.ty, FType::Long)) {
+            out.vals.push((f.col, Val::I(n)));
+        }
+        Ok(())
     }
 
     /// A `binary` field has nothing in the index, the fields within it have its text.
@@ -5385,28 +5943,9 @@ impl Index {
             if values.is_empty() {
                 return Ok(());
             }
-            let mut key = String::with_capacity(path.len() + 1);
-            key.push_str(path);
-            key.push('.');
-            let subs = mapping
-                .fields
-                .range::<str, _>((std::ops::Bound::Excluded(key.as_str()), std::ops::Bound::Unbounded))
-                .take_while(|(k, _)| k.starts_with(key.as_str()))
-                .map(|(_, s)| s)
-                .filter(|s| s.source_path == path && !s.hidden && s.alias_of.is_none());
-            return self.index_defs(std::iter::once(f).chain(subs), &values, out);
+            return self.index_defs(std::iter::once(f).chain(mapping.subs(path)), &values, out);
         }
-        // subfields (multi-fields) are in the BTreeMap right after "path."
-        let prefix = format!("{path}.");
-        let subs: Vec<FieldDef> = mapping
-            .fields
-            .range(prefix.clone()..)
-            .take_while(|(k, _)| k.starts_with(&prefix))
-            .map(|(_, s)| s)
-            // (the keys of a flattened object are fields of their own, not multi-fields of the object)
-            .filter(|s| s.source_path == path && !s.hidden && s.alias_of.is_none())
-            .cloned()
-            .collect();
+        let subs: Vec<FieldDef> = mapping.subs(path).cloned().collect();
         let f = f.clone();
         drop(mapping);
         if let (J::Array(a), FType::Range(_)) = (v, &f.ty) {
@@ -5472,7 +6011,7 @@ impl Index {
             values
                 .iter()
                 .filter_map(|v| v.as_str())
-                .any(|t| t.len() > crate::analysis::unchecked())
+                .any(|t| t.len() > crate::analysis::unchecked().min(MAX_TERM))
         };
         if crate::memgov::is_acknowledged() || !(self.analyzers.grows() || long()) {
             return Ok(());
@@ -5492,6 +6031,12 @@ impl Index {
                     "failed to parse field [{}] of type [text]: {}",
                     def.path, e.reason
                 )));
+            }
+            if an.may_exceed(text, MAX_TERM) {
+                let toks = an.analyze(text);
+                if let Some(t) = toks.iter().find(|t| t.term.len() > MAX_TERM) {
+                    return Err(immense_term(&def.path, &t.term));
+                }
             }
         }
         Ok(())
@@ -5565,6 +6110,15 @@ impl Index {
             // a histogram is kept in `_source` only; one value marks the document for `exists`
             let zero = J::from(0.0);
             let marker = [&zero];
+            // (the fields that take one value: a second one may also come with another object of an array)
+            let single = matches!(def.declared.as_deref(), Some("histogram" | "rank_feature"));
+            if single && !crate::memgov::is_acknowledged() {
+                if let Some(v) = values.iter().find(|v| !v.is_null()) {
+                    if !out.held_once.insert(def.col) {
+                        return Err(second_value(def, v));
+                    }
+                }
+            }
             let values: &[&J] = if def.declared.as_deref() == Some("histogram") {
                 match histogram_check(def, values) {
                     Err(_) if def.ignore_malformed => {
@@ -5772,8 +6326,10 @@ impl Index {
                                 ignored_above = true;
                                 return Ok(None);
                             }
-                            // (a wildcard field is there for texts of any length)
-                            let long = s.len() > MAX_TERM && def.declared.as_deref() != Some("wildcard");
+                            // (a wildcard field is there for texts of any length. The term is what the normalizer makes)
+                            let long = (s.len() > MAX_TERM || !def.norm_ops.is_empty() && s.len() > MAX_TERM / 4)
+                                && def.declared.as_deref() != Some("wildcard")
+                                && def.normalize(&s).len() > MAX_TERM;
                             if long && !crate::memgov::is_acknowledged() {
                                 if def.index || def.extra.get("doc_values") != Some(&J::Bool(false)) {
                                     return Err(fail(immense_term(&def.path, &s)));
@@ -5859,15 +6415,18 @@ impl Index {
                                         None => None,
                                         Some(f)
                                             if !(f.trunc() >= lo && f.trunc() <= hi)
-                                                || (v.parse::<i64>().is_err() && f.trunc() >= hi && hi > 1e18) =>
+                                                // (the fraction counts where a double has one at the limit)
+                                                || (firm && hi < 1e18 && !(f >= lo && f <= hi))
+                                                // (a double rounds the last of them up)
+                                                || (hi > 1e18
+                                                    && f.abs() >= hi
+                                                    && crate::util_fmt::long_part(v).is_none()) =>
                                         {
                                             return Err(fail(EsError::illegal(format!(
                                                 "Value [{v}] is out of range for {an}"
                                             ))))
                                         }
-                                        Some(_) => v
-                                            .parse::<i64>()
-                                            .ok()
+                                        Some(_) => crate::util_fmt::long_part(v)
                                             .or_else(|| v.parse::<f64>().ok().map(|f| f.trunc() as i64)),
                                     }
                                 }
@@ -5944,28 +6503,19 @@ impl Index {
                                     return Err(plain(EsError::new(400, "parse_exception", why), true));
                                 }
                             }
-                            // (a geohash has no spaces around it)
-                            let spaced = |t: &str| firm && t.trim() != t && !t.contains([',', '(']);
-                            let point = match x {
-                                J::String(t) if spaced(t) => None,
-                                x => crate::geo::parse_point(x),
-                            };
-                            let Some((lat, lon)) = point else {
-                                if let J::String(t) = x {
-                                    if !t.contains(',') && !t.trim().to_ascii_uppercase().starts_with("POINT") {
-                                        if let Some(c) =
-                                            t.chars().find(|c| !"0123456789bcdefghjkmnpqrstuvwxyz".contains(*c))
-                                        {
-                                            let why = format!("unsupported symbol [{c}] in geohash [{t}]");
-                                            let mut p = EsError::new(400, "parse_exception", why.clone());
-                                            p.extra
-                                                .push(("caused_by".into(), J::Object(EsError::illegal(why).cause())));
-                                            return Err(plain(p, true));
-                                        }
+                            let point = match firm {
+                                true => crate::geo::read_point(x).map_err(|why| {
+                                    let hash = why.starts_with("unsupported symbol");
+                                    let mut p = EsError::new(400, "parse_exception", why.clone());
+                                    if hash {
+                                        let cause = EsError::illegal(why).cause();
+                                        p.extra.push(("caused_by".into(), J::Object(cause)));
                                     }
-                                }
-                                return Err(bad("geo_point"));
+                                    plain(p, hash)
+                                })?,
+                                false => crate::geo::parse_point(x).ok_or_else(|| bad("geo_point"))?,
                             };
+                            let (lat, lon) = point;
                             // (a point outside of the map is put where it lies on it)
                             let (lat, lon) = match def.ignore_malformed {
                                 true => crate::geo::normalize_point(lat, lon, true),
@@ -5999,12 +6549,7 @@ impl Index {
                                     return Err(fail(EsError::illegal(no_altitude(z))));
                                 }
                             }
-                            let close = def
-                                .extra
-                                .get("coerce")
-                                .is_some_and(|c| crate::mapping::json_word(c) == "true");
-                            let way = def.extra.get("orientation").map(crate::mapping::json_word);
-                            let way = way.is_some_and(|w| is_clockwise(&w));
+                            let (close, way) = shape_ways(def);
                             let polys = parse_shape(x, close, way).ok_or_else(|| bad("geo_shape"))?;
                             let mut polys = crate::geo::on_earth(polys);
                             // (an empty collection is no value)
@@ -6112,7 +6657,7 @@ impl Index {
     fn keep_writes(&self) -> EsResult<()> {
         let Some(j) = self.journal.get() else { return Ok(()) };
         if j.is_much() {
-            j.commit(false, &|| self.keep_mapping())?;
+            j.commit(false, &|| self.keep_mapping_for(true))?;
         }
         if self
             .this
@@ -6130,7 +6675,24 @@ impl Index {
     pub fn sync_journal(&self) -> EsResult<()> {
         let Some(j) = self.journal.get() else { return Ok(()) };
         let sync = self.settings.read().map_or(true, |s| s.synced_writes());
-        j.commit(sync, &|| self.keep_mapping())
+        j.commit(sync, &|| self.keep_mapping_for(true))
+    }
+
+    /// Syncs asynchronous writes, when `index.translog.sync_interval` has passed.
+    pub fn sync_in_time(&self) -> EsResult<()> {
+        // (one that has failed refuses that until it is begun anew: see `tend_journal`)
+        let Some(j) = self.journal.get().filter(|j| !j.is_empty() && !j.has_failed()) else {
+            return Ok(());
+        };
+        {
+            let s = self.settings.read().unwrap_or_else(|p| p.into_inner());
+            let mut seen = self.journal_seen.lock().unwrap_or_else(|p| p.into_inner());
+            if s.synced_writes() || seen.0.elapsed() < s.sync_interval() {
+                return Ok(());
+            }
+            seen.0 = std::time::Instant::now();
+        }
+        j.commit(true, &|| self.keep_mapping_for(true))
     }
 
     /// What the journal needs now and then: a sync of asynchronous writes, a refresh where it has grown too large or
@@ -6139,23 +6701,14 @@ impl Index {
         let Some(j) = self.journal.get().filter(|j| !j.is_empty()) else {
             return Ok(());
         };
-        let (wait_for, every, most) = {
-            let s = self.settings.read().unwrap_or_else(|p| p.into_inner());
-            (s.synced_writes(), s.sync_interval(), s.journal_most())
-        };
-        let (sync, look) = {
+        self.sync_in_time()?;
+        let most = self.settings.read().unwrap_or_else(|p| p.into_inner()).journal_most();
+        {
             let mut seen = self.journal_seen.lock().unwrap_or_else(|p| p.into_inner());
-            let (sync, look) = (!wait_for && seen.0.elapsed() >= every, seen.1.elapsed().as_secs() >= 1);
-            let now = std::time::Instant::now();
-            *seen = (if sync { now } else { seen.0 }, if look { now } else { seen.1 });
-            (sync, look)
-        };
-        // (one that has failed refuses that until it is begun anew, below)
-        if sync && !j.has_failed() {
-            j.commit(true, &|| self.keep_mapping())?;
-        }
-        if !look {
-            return Ok(());
+            if seen.1.elapsed().as_secs() < 1 {
+                return Ok(());
+            }
+            seen.1 = std::time::Instant::now();
         }
         if j.has_failed() {
             // (everything acknowledged, and what was not, gets into segments: then the journal may begin anew)
@@ -6513,6 +7066,21 @@ impl Index {
                 // (a write of the client with an older version may still be on its way, and the next write goes on
                 // from this version)
                 w.bury(id, version, seq_no);
+                // (a version the client gave has to hold after a restart too)
+                let kept = journal.filter(|_| version != 1);
+                if let Some(j) = kept {
+                    j.add(crate::journal::Op {
+                        shard: sh,
+                        seq_no,
+                        version,
+                        id: id.into(),
+                        doc: None,
+                    });
+                }
+                drop(w);
+                if kept.is_some() {
+                    self.keep_writes()?;
+                }
                 Ok(OpOutcome {
                     result: OpResult::NotFound,
                     version,
@@ -6610,6 +7178,9 @@ impl Index {
                         return Ok(Some((seg.source(r)?, seq_no, version)));
                     }
                     if let Some(st) = snap.segs.iter().find(|x| x.seg.id == s) {
+                        st.seg
+                            .usage
+                            .read(crate::usage::ID, crate::usage::TERMS | crate::usage::POSTINGS);
                         return Ok(Some((st.seg.source(r)?, seq_no, version)));
                     }
                     return Ok(None);
@@ -6620,6 +7191,9 @@ impl Index {
         for st in &snap.segs {
             if let Some(r) = st.seg.idt.row_of(id) {
                 if st.live(r) {
+                    st.seg
+                        .usage
+                        .read(crate::usage::ID, crate::usage::TERMS | crate::usage::POSTINGS);
                     let (version, seq_no) = st.seg.idt.ver(r);
                     return Ok(Some((st.seg.source(r)?, seq_no, version)));
                 }
@@ -6676,12 +7250,9 @@ impl Index {
             return self.refresh();
         }
         for shard in &self.shards {
-            let mut w = shard
-                .write
-                .lock()
-                .map_err(|_| EsError::new(500, "exception", "shard lock"))?;
+            let w = shard.lock_unpublishing()?;
             if !w.flushed.is_empty() {
-                self.publish_locked(shard, &mut w)?;
+                self.publish(shard, w)?;
             }
         }
         Ok(())
@@ -7021,7 +7592,8 @@ impl Index {
                 .map_err(|_| EsError::new(500, "exception", "shard lock"))
         };
         for _ in 0..3 {
-            let mut w = lock()?;
+            // (what was done before this call may be in the manifest that is being written: it is waited for)
+            let mut w = shard.lock_unpublishing()?;
             if !w.dirty {
                 w.forget_tombs();
                 return Ok(());
@@ -7029,11 +7601,6 @@ impl Index {
             if w.base >= u32::MAX / 2 {
                 drop(w);
                 return self.refresh_shard_settled(shard);
-            }
-            if w.inflight.is_empty() && w.pending_bytes < REFRESH_LOCKED_BYTES {
-                // a small buffer and nothing in flight: written under the lock
-                self.flush_locked(&mut w, shard.id)?;
-                return self.publish_locked(shard, &mut w);
             }
             while w.holds > 0 {
                 // a repository snapshot waits for the batches in flight: no further one is started meanwhile
@@ -7061,7 +7628,7 @@ impl Index {
                 // a batch taken before the call went back into the buffer: once more
                 continue;
             }
-            return self.publish_locked(shard, &mut w);
+            return self.publish(shard, w);
         }
         Err(EsError::new(
             500,
@@ -7080,11 +7647,11 @@ impl Index {
         // the buffer is built into a segment without the shard lock (bulk requests go on meanwhile); what arrives
         // during the build is written under the lock below, so everything acknowledged before the refresh is in
         // the published segments
-        // what arrived during a build is built without the lock too while it is large: only a small rest is
-        // written under the lock, which holds up the writers of the shard
+        // what arrived during a build is built without the lock too: only a rest is written under the lock, which holds
+        // up the writers of the shard, and those who read by `_id`
         let mut w = w;
         for _ in 0..2 {
-            if w.pending.is_empty() || w.pending_bytes < REFRESH_LOCKED_BYTES || w.base >= u32::MAX / 2 {
+            if w.pending.is_empty() || w.base >= u32::MAX / 2 {
                 break;
             }
             self.flush_unlocked(shard, w)?;
@@ -7092,7 +7659,7 @@ impl Index {
         }
         let mut w = w;
         self.flush_locked(&mut w, shard.id)?;
-        self.publish_locked(shard, &mut w)
+        self.publish(shard, w)
     }
 
     /// What a publication of the shard would make of it now: the segments of the snapshot and those written out so
@@ -7207,9 +7774,9 @@ impl Index {
         shard.write.lock().map_err(|_| poisoned())?.holds += 1;
         let _hold = Hold(shard);
         let mut w = shard.lock_settled()?;
-        // the large part of the buffer is written out without the lock, only the rest under it
+        // the buffer is written out without the lock, only what came meanwhile under it
         for _ in 0..2 {
-            if w.pending_bytes < REFRESH_LOCKED_BYTES || w.base >= u32::MAX / 2 {
+            if w.pending.is_empty() || w.base >= u32::MAX / 2 {
                 break;
             }
             self.flush_unlocked(shard, w)?;
@@ -7229,10 +7796,7 @@ impl Index {
         let Some(j) = self.journal.get().filter(|j| j.size().1 >= KEEP_FROM) else {
             return Ok(());
         };
-        let mut w = shard
-            .write
-            .lock()
-            .map_err(|_| EsError::new(500, "exception", "shard lock"))?;
+        let mut w = shard.lock_unpublishing()?;
         let next = w.first_waiting();
         if w.flushed.is_empty() || next <= w.settled {
             return Ok(());
@@ -7247,35 +7811,61 @@ impl Index {
 
     /// Publishes the segments written out so far (`flushed`) and the queued deletes. Documents still buffered or
     /// in a batch being written out stay unpublished, and so do the deletes of the rows they replace.
-    fn publish_locked(&self, shard: &Shard, w: &mut ShardWrite) -> EsResult<()> {
+    ///
+    /// The manifest goes to the disk without the lock of the shard: whoever reads a document by its `_id`, or writes one,
+    /// does not wait for the disk. What is published is what there was when the lock went, and so is the number up to
+    /// which the journal is not needed; what came meanwhile is left to the next refresh.
+    fn publish(&self, shard: &Shard, w: rdb_common::sync::MutexGuard<'_, ShardWrite>) -> EsResult<()> {
+        /// However it ends, the others do not wait for ever.
+        struct Publishing<'a>(&'a Shard);
+        impl Drop for Publishing<'_> {
+            fn drop(&mut self) {
+                self.0.write.lock().unwrap_or_else(|p| p.into_inner()).publishing = false;
+                self.0.settled.notify_all();
+            }
+        }
+        let poisoned = |_| EsError::new(500, "exception", "shard lock");
+        let mut w = shard.settled.wait_while(w, |w| w.publishing).map_err(poisoned)?;
         // (the rows that go are noted a few times until it is done, in a part of what the operations on them took)
         crate::memgov::granted(w.staging());
         // (the buffered state is cleared only once the manifest is written: a storage error keeps it)
-        let (segs, published, kept) = self.staged(shard, w);
+        let (segs, published, kept) = self.staged(shard, &w);
         let version = shard.snapshot().version;
-        // manifest — before swapping the snapshot: deleting old files (segment Drop) does not get ahead of it
         let next = w.first_waiting();
+        // (both lists only grow until this is done)
+        let (queued, flushed) = (w.pending_deletes.len(), w.flushed.len());
+        w.publishing = true;
+        let publishing = Publishing(shard);
+        drop(w);
+        // manifest — before swapping the snapshot: deleting old files (segment Drop) does not get ahead of it
         self.write_local_manifest(shard.id, &segs, published, next)?;
+        let snap = Arc::new(ShardSnapshot::new(segs, version + 1));
+        let mut w = shard.write.lock().map_err(poisoned)?;
         w.published_seq = published;
         w.settled = next;
         if let Some(j) = self.journal.get() {
             j.settle(shard.id, next);
         }
-        if kept.is_empty() {
+        let later = w.pending_deletes.split_off(queued);
+        w.pending_deletes = kept;
+        w.pending_deletes.extend(later);
+        if w.pending_deletes.is_empty() {
             w.replaced_by.clear();
         } else {
-            let k: std::collections::HashSet<(u64, u32)> = kept.iter().copied().collect();
-            w.replaced_by.retain(|d, _| k.contains(d));
+            let wr = &mut *w;
+            let k: std::collections::HashSet<(u64, u32)> = wr.pending_deletes.iter().copied().collect();
+            wr.replaced_by.retain(|d, _| k.contains(d));
         }
-        w.pending_deletes = kept;
-        w.flushed.clear();
+        w.flushed.drain(..flushed);
         w.forget_tombs();
-        w.dirty = !(w.inflight.is_empty() && w.pending.is_empty() && w.pending_deletes.is_empty());
-        let snap = Arc::new(ShardSnapshot::new(segs, version + 1));
+        let waits = !(w.inflight.is_empty() && w.pending.is_empty() && w.flushed.is_empty());
+        w.dirty = waits || !w.pending_deletes.is_empty() || w.next_seq > published + 1;
         *shard
             .snap
             .write()
             .map_err(|_| EsError::new(500, "exception", "snapshot lock"))? = snap;
+        drop(w);
+        drop(publishing);
         Ok(())
     }
 
@@ -7299,9 +7889,15 @@ impl Index {
             last.or_else(|| d.doc.vals.iter().find(|(c, _)| *c == col))
                 .map(|(_, v)| v)
         }
+        // (found once: a document may have thousands of values)
+        let mut found: Vec<Vec<Option<&Val>>> = Vec::with_capacity(docs.len());
+        for d in docs {
+            crate::util::paced(1);
+            found.push(keys.iter().map(|(col, key)| get(d, *col, key.largest)).collect());
+        }
         order.sort_by(|&a, &b| {
-            for (col, key) in &keys {
-                let (x, y) = (get(docs[a], *col, key.largest), get(docs[b], *col, key.largest));
+            for (i, (_, key)) in keys.iter().enumerate() {
+                let (x, y) = (found[a][i], found[b][i]);
                 let o = match (x, y) {
                     (None, None) => std::cmp::Ordering::Equal,
                     (None, Some(_)) => key.of_missing(),
@@ -7453,14 +8049,7 @@ impl Index {
                 for seg in std::iter::once(&*st.seg).chain(st.seg.nested.iter().map(|t| &*t.seg)) {
                     let scope = seg.child.as_ref().map(|c| c.path.as_str());
                     let texts = mapping.fields.values().filter(|f| f.ty.is_text() && f.in_scope(scope));
-                    let missing = |f: &&FieldDef| !matches!(seg.load_text(f.col), Ok(Some(_)));
-                    let missing: Vec<FieldDef> = texts.filter(missing).cloned().collect();
-                    for f in &missing {
-                        // (one that cannot be read is an error where its texts are gone)
-                        if seg.load_text(f.col)?.is_none() {
-                            seg.build_text(f, &self.analyzers)?;
-                        }
-                    }
+                    seg.prebuild_text(&texts.cloned().collect::<Vec<_>>(), &self.analyzers)?;
                 }
             }
         }
@@ -7661,7 +8250,7 @@ impl Index {
                 shapes.insert(d.path.clone(), Arc::new(rings));
             }
         }
-        w.finish()?;
+        let seg_sum = w.finish()?;
         // _source: a block of a source whose rows all come over, in order and together, is copied as it is;
         // the other documents are packed into new blocks
         let src_path = file("src");
@@ -7720,7 +8309,7 @@ impl Index {
             }
             i += 1;
         }
-        let src_blocks = sw.finish()?;
+        let (src_blocks, src_sum) = sw.finish()?;
         drop(memo);
         let mut ignored = IgnoredRows::default();
         let mut routing = HashMap::new();
@@ -7759,12 +8348,20 @@ impl Index {
             ignored: ignored.clone(),
             shapes: shapes.clone(),
         };
-        if child.is_none() {
-            pack_parts(self.storage.as_ref(), base)?;
-        }
-        write_meta(&*self.storage, &file("meta"), |w| {
+        let pack = match child {
+            None => pack_parts(self.storage.as_ref(), base)?,
+            Some(_) => None,
+        };
+        let meta_sum = write_meta(&*self.storage, &file("meta"), |w| {
             encode_meta_r(w, &meta, &multi_markers(&multi), &vectors, &nested, &routing)
         })?;
+        let name = |ext: &str| child.as_ref().map_or(ext.to_string(), |c| format!("{}{ext}", c.tag));
+        let own = [
+            (name("seg"), (seg_sum.bytes, seg_sum.crc32)),
+            (name("src"), src_sum),
+            (name("meta"), meta_sum),
+        ];
+        let sums = sums_of(&nested, own, pack);
         let src = SrcFile::open(&*self.storage, &src_path, src_blocks, n as u32)?;
         let _firm = rdb_common::sync::Firm::new();
         seg_opened(base, child.as_ref());
@@ -7786,9 +8383,14 @@ impl Index {
             vix_cache: Default::default(),
             keep: Default::default(),
             store_bytes: Default::default(),
+            added: Default::default(),
+            newest: Default::default(),
+            long_values: Default::default(),
+            sums,
             storage: self.storage.clone(),
             cache: self.cache.clone(),
             mapping: self.mapping.shared(),
+            usage: self.tracker(base),
         })
     }
 
@@ -7997,10 +8599,10 @@ impl Index {
                 }
             }
         }
-        w.finish()?;
+        let seg_sum = w.finish()?;
         // _source in blocks, beside the parts' files
         let src_path = file("src");
-        let write_src = || -> EsResult<Vec<(u64, u32, u32)>> {
+        let write_src = || -> EsResult<(Vec<(u64, u32, u32)>, Sum)> {
             let mut sw = SrcWriter::create(&*self.storage, &src_path, legacy_layout(base))?;
             // (indexed vectors are kept in the vector file only, see `vectors::stored_sources`)
             let stripped = crate::vectors::stored_sources(self, docs, order, child.is_some());
@@ -8042,7 +8644,7 @@ impl Index {
             })
         };
         let (src_blocks, out) = rayon::join(write_src, build_parts);
-        let (src_blocks, out) = (src_blocks?, out?);
+        let ((src_blocks, src_sum), out) = (src_blocks?, out?);
         drop(multi);
         let idt = out.idt.unwrap_or_else(crate::idtable::IdTable::empty);
         let vectors = out.vectors.unwrap_or_default();
@@ -8056,12 +8658,20 @@ impl Index {
             ignored: ignored.clone(),
             shapes: shapes.clone(),
         };
-        if child.is_none() {
-            pack_parts(self.storage.as_ref(), base)?;
-        }
-        write_meta(&*self.storage, &file("meta"), |w| {
+        let pack = match child {
+            None => pack_parts(self.storage.as_ref(), base)?,
+            Some(_) => None,
+        };
+        let meta_sum = write_meta(&*self.storage, &file("meta"), |w| {
             encode_meta_r(w, &meta, &multi_markers(&multi), &vectors, &nested, &routing)
         })?;
+        let name = |ext: &str| child.as_ref().map_or(ext.to_string(), |c| format!("{}{ext}", c.tag));
+        let own = [
+            (name("seg"), (seg_sum.bytes, seg_sum.crc32)),
+            (name("src"), src_sum),
+            (name("meta"), meta_sum),
+        ];
+        let sums = sums_of(&nested, own, pack);
         let src = SrcFile::open(&*self.storage, &src_path, src_blocks, n as u32)?;
         let _firm = rdb_common::sync::Firm::new();
         seg_opened(base, child.as_ref());
@@ -8083,9 +8693,14 @@ impl Index {
             vix_cache: Default::default(),
             keep: Default::default(),
             store_bytes: Default::default(),
+            added: Default::default(),
+            newest: Default::default(),
+            long_values: Default::default(),
+            sums,
             storage: self.storage.clone(),
             cache: self.cache.clone(),
             mapping: self.mapping.shared(),
+            usage: self.tracker(base),
         };
         Ok(seg)
     }
@@ -8101,12 +8716,13 @@ impl Index {
         crate::memgov::commit();
         match how {
             Forced::Needed => self.merge_as_needed(),
-            how => self.force_merge_shards(how, &|_| true),
+            how => self.force_merge_shards(how, &|_| true, &|| true),
         }
     }
 
     /// [`Index::forcemerge`] of one shard (in a cluster: of a primary copy of this node).
-    pub fn forcemerge_shard(&self, shard_id: u32, how: Forced) -> EsResult<()> {
+    /// `allowed`: whether the copy may still publish what was merged.
+    pub fn forcemerge_shard(&self, shard_id: u32, how: Forced, allowed: &dyn Fn() -> bool) -> EsResult<()> {
         /// The places of the shards that are merged at once on this node, however many it is asked for: each merge takes
         /// memory of its own.
         struct Place;
@@ -8125,16 +8741,16 @@ impl Index {
         drop(taken);
         let _place = Place;
         if how != Forced::Needed {
-            return self.force_merge_shards(how, &|x| x == shard_id);
+            return self.force_merge_shards(how, &|x| x == shard_id, allowed);
         }
         self.refresh_shard_id(shard_id)?;
-        self.merge_shard_as_needed(shard_id, MAX_MERGES_AT_ONCE)
+        self.merge_shard_as_needed(shard_id, MAX_MERGES_AT_ONCE, allowed)
     }
 
     /// Merges a shard until the merge policy asks for nothing more. (A merge that lost its sources to one in the
     /// background returns false, too.)
-    fn merge_shard_as_needed(&self, shard_id: u32, width: usize) -> EsResult<()> {
-        while self.merge_some(shard_id, &|| true, width, true)? || self.merge_wanted(shard_id, true) {}
+    fn merge_shard_as_needed(&self, shard_id: u32, width: usize, allowed: &dyn Fn() -> bool) -> EsResult<()> {
+        while allowed() && self.merge_some(shard_id, allowed, width, true)? || self.merge_wanted(shard_id, true) {}
         Ok(())
     }
 
@@ -8152,7 +8768,7 @@ impl Index {
                 let Some(shard) = self.shards.get(next.fetch_add(1, Ordering::SeqCst)) else {
                     return Ok(());
                 };
-                self.merge_shard_as_needed(shard.id, width)?;
+                self.merge_shard_as_needed(shard.id, width, &|| true)?;
             }
         };
         rdb_common::thread::scope(|sc| {
@@ -8182,7 +8798,8 @@ impl Index {
     }
 
     /// About how many bytes a merge of these segments holds per row: its gather list, row map and id table
-    /// ([`MERGE_ROW_BYTES`]), one column ([`MERGE_COL_BYTES`]), and the vectors of a field with their graph.
+    /// ([`MERGE_ROW_BYTES`]), one column ([`MERGE_COL_BYTES`]), and the vectors of a field with their graph, or the long
+    /// values of one.
     fn merge_bytes_per_row(&self, segs: &[SegState]) -> f64 {
         let rows: u64 = segs.iter().map(|s| s.seg.rows as u64).sum();
         let nested: u64 = segs
@@ -8203,7 +8820,21 @@ impl Index {
             *vectors.entry(d.col).or_default() += d.count as u64 * (d.width as u64 * elem + links);
         }
         let all = (rows + nested) * (MERGE_ROW_BYTES + MERGE_COL_BYTES) as u64;
-        let widest = vectors.values().copied().max().unwrap_or(0);
+        let mut long: HashMap<u32, LongValues> = HashMap::new();
+        let tables = segs.iter().flat_map(|s| s.seg.nested.iter()).map(|t| &*t.seg);
+        for (col, v) in segs
+            .iter()
+            .map(|s| &*s.seg)
+            .chain(tables)
+            .flat_map(|s| s.long_values(&mapping))
+        {
+            let of = long.entry(*col).or_default();
+            of.widest += v.widest;
+            of.stored += v.stored;
+        }
+        // (a chunk of each source, which a chunk of the new dictionary may be made of all, and that dictionary)
+        let long = long.values().map(|v| 2 * v.widest + v.stored);
+        let widest = vectors.values().copied().chain(long).max().unwrap_or(0);
         (all + widest) as f64 / rows.max(1) as f64
     }
 
@@ -8233,7 +8864,8 @@ impl Index {
         }
         let sizes = Self::merge_sizes(segs);
         let max_rows = self.merge_rows_max(segs);
-        if segs.len() <= crate::merge_policy::FORCED_SOURCES_MAX
+        if max <= 1
+            && segs.len() <= crate::merge_policy::FORCED_SOURCES_MAX
             && sizes.iter().map(|s| s.live).sum::<u64>() <= max_rows
         {
             return Some((0..segs.len()).collect());
@@ -8255,7 +8887,7 @@ impl Index {
     }
 
     /// Merge of selected shards only (in a cluster — the primary copies of this node).
-    fn force_merge_shards(&self, how: Forced, only: &dyn Fn(u32) -> bool) -> EsResult<()> {
+    fn force_merge_shards(&self, how: Forced, only: &dyn Fn(u32) -> bool, allowed: &dyn Fn() -> bool) -> EsResult<()> {
         for shard in &self.shards {
             if only(shard.id) {
                 self.refresh_shard(shard)?;
@@ -8308,10 +8940,11 @@ impl Index {
                 drop(segs);
                 let seg_id = self.seg_ids.next();
                 let merged = self.merge_segments(shard.id, seg_id, &sources)?;
-                let mut w = shard
-                    .write
-                    .lock()
-                    .map_err(|_| EsError::new(500, "exception", "shard lock"))?;
+                // (asked before the lock is taken, as in `merge_some`)
+                if !allowed() {
+                    return Ok(());
+                }
+                let mut w = shard.lock_unpublishing()?;
                 let done = self.commit_merge(shard, &mut w, &sources, merged, seg_id);
                 drop(w);
                 crate::segparts::shared_listing(|| drop(sources));
@@ -8540,10 +9173,7 @@ impl Index {
         let seg_id = self.seg_ids.next();
         let merged = self.merge_segments(shard.id, seg_id, &sources)?;
         between();
-        let mut w = shard
-            .write
-            .lock()
-            .map_err(|_| EsError::new(500, "exception", "shard lock"))?;
+        let mut w = shard.lock_unpublishing()?;
         self.commit_merge(shard, &mut w, &sources, merged, seg_id)
     }
 
@@ -8645,10 +9275,7 @@ impl Index {
             if !allowed() {
                 continue;
             }
-            let mut w = shard
-                .write
-                .lock()
-                .map_err(|_| EsError::new(500, "exception", "shard lock"))?;
+            let mut w = shard.lock_unpublishing()?;
             let done = self.commit_merge(shard, &mut w, &sources, merged, seg_id);
             drop(w);
             // (the replaced sources are deleted here, with one listing of the shard directory for all of them)
@@ -9009,6 +9636,23 @@ impl<'a> ColRows<'a> {
     }
 }
 
+thread_local! {
+    static MORE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Runs the first change of a request that changes the catalog `n` times more after it. Those changes cannot be refused
+/// any more, and each makes a copy of the catalog: [`CatalogWrite::put`] asks for their memory before the first is done.
+pub fn more_changes<T>(n: usize, f: impl FnOnce() -> T) -> T {
+    struct Back(usize);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            MORE.set(self.0);
+        }
+    }
+    let _back = Back(MORE.replace(n));
+    f()
+}
+
 /// A copy of the catalog that is changed, one request at a time; [`CatalogWrite::put`] puts it in place. Until then
 /// nothing has happened: the work on it may be ended, and an error on the way leaves the catalog as it was.
 #[must_use]
@@ -9030,6 +9674,9 @@ impl<'a> CatalogWrite<'a> {
     pub fn put(mut self) {
         self.new.changes += 1;
         let names = self.new.new_names();
+        if MORE.get() > 0 {
+            crate::memgov::reserve(MORE.get() * self.new.change_size());
+        }
         let new = Arc::new(self.new);
         crate::memgov::commit();
         let mut now = self.at.write().unwrap_or_else(|p| p.into_inner());
@@ -9074,6 +9721,30 @@ fn behind(ds: &J) -> usize {
 }
 
 impl Catalog {
+    /// About the bytes that a change takes: a copy of the catalog, another one of the aliases, which their new ones are
+    /// made from, and the names of the indices.
+    pub fn change_size(&self) -> usize {
+        // (the nodes of a map have room for eleven entries, and about half of it is used)
+        fn nodes<V>(n: usize) -> usize {
+            n.div_ceil(6) * 11 * std::mem::size_of::<(String, V)>()
+        }
+        let of = |(a, m): (&String, &BTreeMap<String, AliasMeta>)| {
+            a.len() + nodes::<AliasMeta>(m.len()) + m.keys().map(String::len).sum::<usize>()
+        };
+        let aliases =
+            nodes::<BTreeMap<String, AliasMeta>>(self.aliases.len()) + self.aliases.iter().map(of).sum::<usize>();
+        let docs = |d: &Docs| nodes::<Arc<J>>(d.len()) + d.keys().map(String::len).sum::<usize>();
+        let t = &self.templates;
+        let docs: usize = self
+            .meta
+            .values()
+            .chain([&t.index, &t.component, &t.legacy])
+            .map(docs)
+            .sum();
+        let indices = nodes::<Arc<Index>>(self.indices.len()) + self.indices.keys().map(String::len).sum::<usize>();
+        3 * aliases + docs + 2 * indices
+    }
+
     /// The indices that go by other names now, with these.
     fn new_names(&self) -> Vec<(Arc<Index>, Arc<Vec<String>>)> {
         let mut out = Vec::new();
@@ -9151,8 +9822,34 @@ impl Catalog {
     }
 
     fn through_aliases<T>(&self, expr: &str, of: impl Fn(&AliasMeta) -> Option<T>) -> BTreeMap<String, Option<Vec<T>>> {
+        let expr = if expr.is_empty() || expr == "_all" { "*" } else { expr };
+        let o = crate::ixopts::now();
+        let streams = self.meta.get("data_streams");
+        let stream = |n: &str| streams.and_then(|m| m.get(n));
+        // The names of indices, streams and aliases the parts stand for, each once; a part that begins with `-` takes
+        // away from those before it, as in `resolve_with`.
+        let mut names: crate::btree::BTreeSet<&str> = Default::default();
+        for part in expr.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+            util::name_steps(4);
+            match part.strip_prefix('-') {
+                Some(ex) if ex.contains('*') => names.retain(|n| !util::named(ex, n)),
+                Some(ex) => drop(names.remove(ex)),
+                // (a name is looked up: a caller with rights on some indices sends all of their names)
+                None if !part.contains('*') => {
+                    let there = self.indices.contains_key(part) || self.aliases.contains_key(part);
+                    if there || stream(part).is_some() {
+                        names.insert(part);
+                    }
+                }
+                None => {
+                    names.extend(self.indices_like(part, &o).map(String::as_str));
+                    names.extend(self.streams_like(part, &o).map(|(n, _)| n.as_str()));
+                    names.extend(self.aliases_like(part, &o).map(|(n, _)| n.as_str()));
+                }
+            }
+        }
         let mut out: BTreeMap<String, Option<Vec<T>>> = BTreeMap::new();
-        let reach = |index: &str, one: Option<T>, out: &mut BTreeMap<String, Option<Vec<T>>>| {
+        let mut reach = |index: &str, one: Option<T>| {
             let e = out.entry(index.to_string()).or_insert_with(|| Some(Vec::new()));
             match (e.as_mut(), one) {
                 (Some(list), Some(f)) => list.push(f),
@@ -9160,45 +9857,20 @@ impl Catalog {
                 (None, _) => {}
             }
         };
-        let expr = if expr.is_empty() || expr == "_all" { "*" } else { expr };
-        let o = crate::ixopts::now();
-        for part in expr
-            .split(',')
-            .map(str::trim)
-            .filter(|p| !p.is_empty() && !p.starts_with('-'))
-        {
-            // (a name is looked up: a caller with rights on some indices sends all of their names)
-            if !part.contains('*') {
-                if self.indices.contains_key(part) {
-                    reach(part, None, &mut out);
-                }
-                let stream = self.meta.get("data_streams").and_then(|m| m.get(part));
-                util::name_steps(4 + stream.map_or(0, |ds| behind(ds)));
-                for b in stream.and_then(|ds| ds["indices"].as_array()).into_iter().flatten() {
-                    b.as_str().into_iter().for_each(|b| reach(b, None, &mut out));
-                }
-                if let Some(members) = self.aliases.get(part) {
-                    util::name_steps(members.len());
-                    for (m, meta) in members {
-                        reach(m, of(meta), &mut out);
-                    }
-                }
-                continue;
-            }
-            for n in self.indices_like(part, &o) {
-                reach(n, None, &mut out);
+        for n in names {
+            if self.indices.contains_key(n) {
+                reach(n, None);
             }
             // (a data stream reads from its backing indices)
-            for (_, ds) in self.streams_like(part, &o) {
+            if let Some(ds) = stream(n) {
                 util::name_steps(behind(ds));
-                for b in ds["indices"].as_array().into_iter().flatten().filter_map(J::as_str) {
-                    reach(b, None, &mut out);
-                }
+                let of = ds["indices"].as_array().into_iter().flatten();
+                of.filter_map(J::as_str).for_each(|b| reach(b, None));
             }
-            for (_, members) in self.aliases_like(part, &o) {
+            if let Some(members) = self.aliases.get(n) {
                 util::name_steps(members.len());
                 for (m, meta) in members {
-                    reach(m, of(meta), &mut out);
+                    reach(m, of(meta));
                 }
             }
         }
@@ -9232,11 +9904,13 @@ impl Catalog {
         Some(serde_json::json!({"bool": {"should": per_index}}))
     }
 
-    /// Limits a search body to [`Catalog::alias_filter`] of `expr`, when any applies.
-    pub fn apply_alias_filters(&self, expr: &str, body: &mut J) {
-        if let Some(f) = self.alias_filter(expr) {
-            filter_search(body, &f);
+    /// Limits a search body to [`Catalog::alias_filter`] of `expr`, when any applies, and says whether one did.
+    pub fn apply_alias_filters(&self, expr: &str, body: &mut J) -> bool {
+        let f = self.alias_filter(expr);
+        if let Some(f) = &f {
+            filter_search(body, f);
         }
+        f.is_some()
     }
 
     /// The indices that a pattern finds by their own names.
@@ -9402,7 +10076,6 @@ impl Catalog {
     /// Elasticsearch does) and a wildcard matches names of indices only. The name of a data stream stands for its
     /// backing indices.
     pub fn resolve_own(&self, expr: &str, allow_no_indices: bool) -> EsResult<Vec<Arc<Index>>> {
-        let mut names: Vec<&str> = Vec::new();
         let expr = if expr.is_empty() || expr == "_all" { "*" } else { expr };
         let parts: Vec<&str> = expr.split(',').map(str::trim).filter(|p| !p.is_empty()).collect();
         let streams = self.meta.get("data_streams");
@@ -9416,34 +10089,39 @@ impl Catalog {
                 )));
             }
         }
-        let list = self.resolve(expr, allow_no_indices)?;
+        let mut list = self.resolve(expr, allow_no_indices)?;
         let wild: Vec<&str> = parts
             .iter()
             .copied()
             .filter(|p| !p.starts_with('-') && p.contains('*'))
             .collect();
-        names.extend(parts.iter().filter(|p| !p.contains('*')));
-        let stream_of = |i: &str| -> Vec<&String> {
-            let has = |ds: &J| ds["indices"].as_array().is_some_and(|l| l.iter().any(|x| x == i));
-            streams
-                .into_iter()
-                .flatten()
-                .filter(|(_, ds)| has(ds))
-                .map(|(n, _)| n)
-                .collect()
-        };
+        let names: std::collections::HashSet<&str> = parts.iter().copied().filter(|p| !p.contains('*')).collect();
         let o = crate::ixopts::now();
-        Ok(list
-            .into_iter()
-            .filter(|i| {
-                let of = |n: &str| names.contains(&n) || wild.iter().any(|w| util::named(w, n));
+        // (which wildcards found an index by its own name or that of its stream)
+        let mut found = vec![false; wild.len()];
+        list.retain(|i| {
+            let all = i.names();
+            let streams: Vec<&str> = all
+                .iter()
+                .map(String::as_str)
+                .filter(|n| streams.is_some_and(|d| d.contains_key(*n)))
+                .collect();
+            let mut any = names.contains(i.name.as_str()) || streams.iter().any(|n| names.contains(n));
+            for (w, found) in wild.iter().zip(&mut found) {
+                util::name_steps(1);
                 // (a pattern that finds an alias of a hidden index does not stand for that index)
-                let left = |w: &&str| util::named(w, &i.name) && !o.leaves_out(w, &i.name, i.is_hidden());
-                names.contains(&i.name.as_str())
-                    || wild.iter().any(left)
-                    || stream_of(&i.name).into_iter().any(|n| of(n))
-            })
-            .collect())
+                let own = util::named(w, &i.name) && !o.leaves_out(w, &i.name, i.is_hidden());
+                let fits = own || streams.iter().any(|n| util::named(w, n));
+                *found |= fits;
+                any |= fits;
+            }
+            any
+        });
+        // (a wildcard that finds aliases only has found nothing)
+        if let Some((w, _)) = wild.iter().zip(&found).find(|(_, f)| !**f && !o.allow_no_indices) {
+            return Err(EsError::index_not_found(w));
+        }
+        Ok(list)
     }
 
     /// Index for writing by name or alias.
@@ -9467,7 +10145,12 @@ impl Catalog {
                 let is_in = |x: &String| all.iter().any(|y| y.as_str() == Some(x));
                 all.last()?.as_str().filter(|_| m.keys().all(is_in))
             };
-            let hidden = |i: &&String| i.starts_with(".ds-");
+            // (most are of none: the streams are looked through only for an index that goes by the name of one)
+            let hidden = |i: &&String| {
+                let streams = self.meta.get("data_streams").filter(|s| !s.is_empty());
+                let names = streams.and_then(|_| Some(self.indices.get(*i)?.names()));
+                names.is_some_and(|n| n.iter().any(|n| streams.is_some_and(|s| s.contains_key(n))))
+            };
             let stream = (w.first().copied().or(m.keys().next()))
                 .filter(hidden)
                 .and_then(of_stream);
@@ -9997,6 +10680,107 @@ mod tests {
         Some(v["k"].as_str().unwrap_or_default().to_string())
     }
 
+    /// An index of one shard over local files, for tests of merges.
+    fn typed_index(name: &str, set: J, mapping: J) -> (Arc<Index>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("ryntar-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let storage: Arc<dyn Storage> = Arc::new(LocalFs::new(&dir).expect("fs"));
+        let budget = rdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, 256 << 20);
+        let cache = BlockCache::new(16 << 20, budget);
+        let mapping = Mapping::from_json(&mapping).expect("mapping");
+        let settings = Settings::parse(&set, name.to_string(), 0).expect("settings");
+        let index = Index::new(name, settings, mapping, storage, cache).expect("index");
+        (index.into_shared(), dir)
+    }
+
+    fn put_doc(index: &Index, id: String, doc: &J) {
+        let parsed = index.parse_doc(doc).expect("parse");
+        let src = Arc::from(doc.to_string().into_bytes());
+        index.index_doc(id, src, parsed, false, None).expect("index");
+    }
+
+    /// Text fields that came after a segment are indexed in one walk over its sources, however many they are, and find
+    /// what they would if each had been built alone.
+    #[test]
+    fn late_text_fields_are_built_in_one_walk_over_the_sources() {
+        const FIELDS: usize = 40;
+        for sorted in [false, true] {
+            let mut set = serde_json::json!({"index": {"number_of_shards": 1}});
+            if sorted {
+                set["index"]["sort.field"] = "n".into();
+                set["index"]["sort.order"] = "desc".into();
+            }
+            let name = format!("latetexts{sorted}");
+            let (index, dir) = typed_index(&name, set, serde_json::json!({"properties": {"n": {"type": "long"}}}));
+            let put = |id: String, doc: J| put_doc(&index, id, &doc);
+            for i in 0..600 {
+                put(
+                    format!("a{i}"),
+                    serde_json::json!({"n": i, "old": format!("word{} shared", i % 7)}),
+                );
+            }
+            index.refresh().expect("refresh");
+            let mut doc = serde_json::json!({"n": -1});
+            for f in 0..FIELDS {
+                doc[format!("t{f}")] = format!("late{f} shared").into();
+            }
+            put("b".into(), doc);
+            index.refresh().expect("refresh");
+            let mine = |l: &(String, u64)| l.0 == index.uuid;
+            TEST_SOURCES.lock().expect("lock").push((index.uuid.clone(), 0));
+            index.force_merge(1).expect("merge");
+            let read = {
+                let mut l = TEST_SOURCES.lock().expect("lock");
+                let read = l.iter().find(|x| mine(x)).expect("counted").1;
+                l.retain(|x| !mine(x));
+                read
+            };
+            assert!(read <= 2 * 601, "{read} sources read");
+            let snap = index.shards[0].snapshot();
+            assert_eq!(snap.segs.len(), 1);
+            let (seg, mapping) = (&snap.segs[0].seg, index.mapping());
+            let docs = |field: &str, term: &str| -> usize {
+                let f = mapping.get(field).expect("field");
+                assert!(seg.storage.size(&seg.text_path(f.col)).is_ok(), "{field}");
+                let t = seg.text_field(f, &index.analyzers).expect("text index");
+                t.find(term).expect("find").map_or(0, |i| t.posting(i).docs.len())
+            };
+            for f in 0..FIELDS {
+                let of = format!("t{f}");
+                assert_eq!((docs(&of, &format!("late{f}")), docs(&of, "shared")), (1, 1));
+            }
+            assert_eq!((docs("old", "shared"), docs("old", "word3")), (600, 86));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A merge is reckoned with the long values of its columns: a chunk of a dictionary holds as many of them as of
+    /// short ones.
+    #[test]
+    fn long_values_count_in_the_size_of_a_merge() {
+        let m = serde_json::json!({"properties": {"w": {"type": "wildcard"}, "k": {"type": "keyword"}}});
+        let (index, dir) = typed_index("longvalues", serde_json::json!({"index": {"number_of_shards": 1}}), m);
+        for seg in 0..2 {
+            for i in 0..1024 {
+                let doc = serde_json::json!({"w": format!("{seg}{i}{}", "x".repeat(2000)), "k": format!("k{i}")});
+                put_doc(&index, format!("{seg}-{i}"), &doc);
+            }
+            index.refresh().expect("refresh");
+        }
+        let segs = index.shards[0].snapshot().segs.clone();
+        let bytes = index.merge_bytes_per_row(&segs) * 2048.0;
+        // (twice the 2000 bytes of each value: as they are read, and in the new dictionary)
+        assert!(bytes > 2.0 * 2048.0 * 2000.0, "{bytes}");
+        index.force_merge(1).expect("merge");
+        let snap = index.shards[0].snapshot();
+        let seg = &snap.segs[0].seg;
+        let col = index.mapping().get("w").expect("w").col;
+        let meta = seg.reader.column(col).expect("column").expect("there");
+        let all = seg.reader.dict_all(&meta).expect("dictionary");
+        assert_eq!((snap.segs.len(), all.len()), (1, 2048));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Keyword columns merged from the codes of the sources are, byte for byte, those encoded from the strings:
     /// single and multi-valued fields, rows without a value, a column some sources lack, deleted rows, with and
     /// without an index sort.
@@ -10363,6 +11147,153 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Local files that take long: each `.seg` and each manifest waits at its beginning until the test lets it go on.
+    struct Waiting {
+        inner: LocalFs,
+        /// how many may go on, and how many wait
+        gate: Mutex<(usize, usize)>,
+        moved: rdb_common::sync::Condvar,
+    }
+
+    impl Waiting {
+        /// Waits until a file has come to its beginning.
+        fn reached(&self) {
+            let g = self.gate.lock().unwrap();
+            let long = std::time::Duration::from_secs(20);
+            let (g, _) = self.moved.wait_timeout_while(g, long, |g| g.1 == 0).unwrap();
+            assert_eq!(g.1, 1, "no file is being written");
+        }
+        fn go_on(&self, files: usize) {
+            let mut g = self.gate.lock().unwrap();
+            g.0 += files;
+            self.moved.notify_all();
+            drop(self.moved.wait_while(g, |g| g.1 > 0).unwrap());
+        }
+    }
+
+    impl Storage for Waiting {
+        fn read_at(&self, path: &str, offset: u64, len: usize) -> rdb_common::Result<Vec<u8>> {
+            self.inner.read_at(path, offset, len)
+        }
+        fn map(&self, path: &str) -> rdb_common::Result<Arc<dyn rdb_format::storage::Mapped>> {
+            self.inner.map(path)
+        }
+        fn size(&self, path: &str) -> rdb_common::Result<u64> {
+            self.inner.size(path)
+        }
+        fn exists(&self, path: &str) -> rdb_common::Result<bool> {
+            self.inner.exists(path)
+        }
+        fn create(&self, path: &str) -> rdb_common::Result<Box<dyn StorageWrite>> {
+            if path.ends_with(".seg") || path.contains("manifest.json") {
+                let mut g = self.gate.lock().unwrap();
+                g.1 += 1;
+                self.moved.notify_all();
+                g = self.moved.wait_while(g, |g| g.0 == 0).unwrap();
+                *g = (g.0 - 1, g.1 - 1);
+                self.moved.notify_all();
+            }
+            self.inner.create(path)
+        }
+        fn rename(&self, from: &str, to: &str) -> rdb_common::Result<()> {
+            self.inner.rename(from, to)
+        }
+        fn delete(&self, path: &str) -> rdb_common::Result<()> {
+            self.inner.delete(path)
+        }
+        fn list(&self, dir: &str) -> rdb_common::Result<Vec<String>> {
+            self.inner.list(dir)
+        }
+    }
+
+    /// While a refresh writes its files, documents are read and written; what came meanwhile is published by the next one,
+    /// and a start from the files of any moment has what the manifest says.
+    #[test]
+    fn a_refresh_holds_up_neither_reads_nor_writes() {
+        let dir = std::env::temp_dir().join(format!("ryntar-waiting-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let files = Arc::new(Waiting {
+            inner: LocalFs::new(&dir).expect("fs"),
+            gate: Mutex::new((0, 0)),
+            moved: Default::default(),
+        });
+        let budget = rdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, 256 << 20);
+        let open = |storage: Arc<dyn Storage>| {
+            let mapping =
+                Mapping::from_json(&serde_json::json!({"properties": {"k": {"type": "keyword"}}})).expect("mapping");
+            let settings = Settings::parse(&serde_json::json!({"index": {"number_of_shards": 1}}), "w".into(), 0)
+                .expect("settings");
+            let mut i = Index::new(
+                "w",
+                settings,
+                mapping,
+                storage,
+                BlockCache::new(16 << 20, budget.clone()),
+            )
+            .expect("index");
+            i.uuid = "waiting".into();
+            i.into_shared()
+        };
+        let index = open(files.clone());
+        let k = |id: &str| -> Option<String> {
+            let (src, _, _) = index.get_doc(id, None, true).expect("get")?;
+            let v: J = crate::jsonin::from_slice(&src).expect("json");
+            v["k"].as_str().map(String::from)
+        };
+        for id in ["a", "b", "c"] {
+            put_k(&index, id, "1");
+        }
+        let i2 = index.clone();
+        let refresh = rdb_common::thread::spawn(move || i2.refresh());
+        // the segment, then the manifest
+        for step in ["2", "3"] {
+            files.reached();
+            assert_eq!(k("a").as_deref(), Some(if step == "2" { "1" } else { "2" }));
+            put_k(&index, "a", step);
+            assert_eq!(k("a").as_deref(), Some(step));
+            if step == "3" {
+                index.delete_doc_cas("b", None, None).expect("delete");
+                put_k(&index, "d", "1");
+                assert_eq!(
+                    (k("b"), k("c").as_deref(), k("d").as_deref()),
+                    (None, Some("1"), Some("1"))
+                );
+                assert_eq!(index.doc_count(), 0);
+            }
+            files.go_on(1);
+        }
+        refresh.join().expect("join").expect("refresh");
+        // (as of the moment the manifest was made)
+        assert_eq!(published_k(&index, "b").as_deref(), Some("1"));
+        assert_eq!(published_k(&index, "d"), None);
+        assert_eq!(
+            (k("a").as_deref(), k("b"), k("d").as_deref()),
+            (Some("3"), None, Some("1"))
+        );
+        assert!(index.shards[0].write.lock().unwrap().dirty);
+        // (a second start from the files as they are now, which deletes none of them)
+        let copy = dir.with_extension("copy");
+        let _ = std::fs::remove_dir_all(&copy);
+        let copied = std::process::Command::new("cp").arg("-R").args([&dir, &copy]).status();
+        assert!(copied.is_ok_and(|s| s.success()));
+        let again = open(Arc::new(LocalFs::new(&copy).expect("fs")));
+        again.load_local().expect("load");
+        assert_eq!(again.doc_count(), 3);
+        drop(again);
+        files.go_on(usize::MAX / 2);
+        index.refresh().expect("refresh");
+        let now = ["a", "b", "c", "d"].map(|id| published_k(&index, id));
+        assert_eq!(
+            now.each_ref().map(Option::as_deref),
+            [Some("3"), None, Some("1"), Some("1")]
+        );
+        assert_eq!(index.doc_count(), 3);
+        assert!(!index.shards[0].write.lock().unwrap().dirty);
+        drop(index);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&copy);
+    }
+
     /// A publication while a batch is still being written out keeps back the delete of a row whose new version
     /// is in that batch: the document is found in its old version meanwhile, not missing and not twice.
     #[test]
@@ -10376,11 +11307,8 @@ mod tests {
         index.delete_doc_cas("b", None, None).expect("delete");
         let batch = Index::take_batch(shard.write.lock().unwrap());
         put_k(&index, "c", "c1");
-        {
-            let mut w = shard.write.lock().unwrap();
-            index.publish_locked(shard, &mut w).expect("publish");
-            assert!(w.dirty);
-        }
+        index.publish(shard, shard.write.lock().unwrap()).expect("publish");
+        assert!(shard.write.lock().unwrap().dirty);
         assert_eq!(published_k(&index, "a").as_deref(), Some("a1"));
         assert_eq!(published_k(&index, "b"), None, "a delete is published at once");
         assert_eq!(index.doc_count(), 1);
@@ -10388,10 +11316,7 @@ mod tests {
         // written again while its batch was written out: the row of `a2` goes when `a3` is published
         put_k(&index, "a", "a3");
         let batch = Index::take_batch(shard.write.lock().unwrap());
-        {
-            let mut w = shard.write.lock().unwrap();
-            index.publish_locked(shard, &mut w).expect("publish");
-        }
+        index.publish(shard, shard.write.lock().unwrap()).expect("publish");
         assert_eq!(published_k(&index, "a").as_deref(), Some("a2"));
         assert_eq!(index.doc_count(), 1);
         index.write_batch(shard, batch).expect("write");
@@ -10426,7 +11351,7 @@ mod tests {
 /// block cache. An entry the budget has no room for even after the other entries were evicted stays cached
 /// uncharged (it is in memory already; its user holds it).
 pub struct StructCache {
-    map: RwLock<(HashMap<StructKey, StructEntry>, usize)>,
+    map: RwLock<StructMap>,
     tick: AtomicU64,
     /// one builder of a structure at a time (no lock of `rdb_common`: a builder may be refused memory)
     building: Mutex<HashMap<StructKey, Arc<std::sync::Mutex<()>>>>,
@@ -10447,7 +11372,8 @@ struct StructEntry {
     used: AtomicU64,
 }
 
-type StructMap = (HashMap<StructKey, StructEntry>, usize);
+/// The entries, their bytes, and the keys of the entries of each file.
+type StructMap = (HashMap<StructKey, StructEntry>, usize, HashMap<u64, Vec<(u8, u32)>>);
 
 pub static STRUCTS: rdb_common::sync::LazyLock<StructCache> = rdb_common::sync::LazyLock::new(StructCache::new);
 
@@ -10459,7 +11385,7 @@ impl StructCache {
 
     fn new() -> StructCache {
         StructCache {
-            map: RwLock::new((HashMap::new(), 0)),
+            map: Default::default(),
             tick: AtomicU64::new(0),
             building: Mutex::new(HashMap::new()),
             cap: std::sync::atomic::AtomicUsize::new(1 << 30),
@@ -10492,6 +11418,7 @@ impl StructCache {
         let mut g = self.map.write().unwrap_or_else(|p| p.into_inner());
         let charged = g.0.drain().map(|(_, e)| e.charged).sum();
         g.1 = 0;
+        g.2.clear();
         self.release(charged);
         *self.budget.write().unwrap_or_else(|p| p.into_inner()) = None;
     }
@@ -10521,31 +11448,27 @@ impl StructCache {
             self.hits.fetch_add(1, Ordering::Relaxed);
             return Ok(v);
         }
-        let lock = self
-            .building
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .entry(k)
-            .or_default()
-            .clone();
-        /// However the build ends, the next request is not kept waiting for it.
-        struct Building<'a>(&'a StructCache, StructKey);
+        /// Who builds a structure, or waits for who does. The last of them takes the lock out again, however it ends.
+        struct Building<'a>(&'a StructCache, StructKey, Arc<std::sync::Mutex<()>>);
         impl Drop for Building<'_> {
             fn drop(&mut self) {
-                self.0
-                    .building
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .remove(&self.1);
+                let mut all = self.0.building.lock().unwrap_or_else(|p| p.into_inner());
+                // (one is in the map, and one is here)
+                if Arc::strong_count(&self.2) == 2 {
+                    all.remove(&self.1);
+                }
             }
         }
-        let _g = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let building = {
+            let mut all = self.building.lock().unwrap_or_else(|p| p.into_inner());
+            Building(self, k, all.entry(k).or_default().clone())
+        };
+        let _g = building.2.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(v) = self.get::<T>(k) {
             self.hits.fetch_add(1, Ordering::Relaxed);
             return Ok(v);
         }
         self.misses.fetch_add(1, Ordering::Relaxed);
-        let _building = Building(self, k);
         let (v, w) = f()?;
         let v = Arc::new(v);
         {
@@ -10558,9 +11481,12 @@ impl StructCache {
                 charged: 0,
                 used,
             };
-            if let Some(old) = g.0.insert(k, entry) {
-                g.1 -= old.w;
-                self.release(old.charged);
+            match g.0.insert(k, entry) {
+                Some(old) => {
+                    g.1 -= old.w;
+                    self.release(old.charged);
+                }
+                None => g.2.entry(k.0).or_default().push((k.1, k.2)),
             }
             let cap = self.cap.load(Ordering::Relaxed);
             self.evict(&mut g, cap, k);
@@ -10583,9 +11509,7 @@ impl StructCache {
                 .collect();
         let mut order = std::collections::BinaryHeap::from(order);
         while let Some(std::cmp::Reverse((_, victim))) = order.pop() {
-            if let Some(old) = g.0.remove(&victim) {
-                g.1 -= old.w;
-                self.release(old.charged);
+            if self.take_out(g, &victim) {
                 self.evictions.fetch_add(1, Ordering::Relaxed);
             }
             if enough(g) {
@@ -10597,8 +11521,9 @@ impl StructCache {
 
     /// Evicts the least recently used entries but `keep` while the cache holds more than `cap` bytes.
     fn evict(&self, g: &mut StructMap, cap: usize, keep: StructKey) {
-        // (looking for the oldest goes over all of them: not for each new one)
-        if g.1 > cap {
+        // (looking for the oldest goes over all of them: not for each new one. Nor for one that alone is more than that:
+        // it would be the only one left)
+        if g.1 > cap && g.0.get(&keep).is_none_or(|e| e.w <= cap - cap / 8) {
             self.evict_until(g, keep, |g| g.1 <= cap - cap / 8);
         }
     }
@@ -10611,7 +11536,24 @@ impl StructCache {
         }
         let reserve = || b.try_reserve(rdb_common::mem::Pool::Cache, bytes).is_ok();
         let least = g.1 - g.1 / 8;
-        if reserve() || self.evict_until(g, k, |g| g.1 <= least && reserve()) || reserve() {
+        if reserve() {
+            if let Some(e) = g.0.get_mut(&k) {
+                e.charged += bytes;
+            } else {
+                b.release(rdb_common::mem::Pool::Cache, bytes);
+            }
+            return;
+        }
+        // (the others are not evicted for what has no room without them either)
+        let others: usize = g.0.iter().filter(|e| *e.0 != k).map(|e| e.1.charged).sum();
+        let rest = bytes.saturating_sub(others);
+        if rest > 0 {
+            if b.try_reserve(rdb_common::mem::Pool::Cache, rest).is_err() {
+                return;
+            }
+            b.release(rdb_common::mem::Pool::Cache, rest);
+        }
+        if self.evict_until(g, k, |g| g.1 <= least && reserve()) || reserve() {
             if let Some(e) = g.0.get_mut(&k) {
                 e.charged += bytes;
             } else {
@@ -10648,20 +11590,30 @@ impl StructCache {
     /// Drops one entry (a structure replaced by another).
     pub fn remove(&self, k: (u64, u8, u32)) {
         let mut g = self.map.write().unwrap_or_else(|p| p.into_inner());
-        if let Some(old) = g.0.remove(&k) {
-            g.1 -= old.w;
-            self.release(old.charged);
-        }
+        self.take_out(&mut g, &k);
     }
 
+    /// Whether there was one.
+    fn take_out(&self, g: &mut StructMap, k: &StructKey) -> bool {
+        let Some(old) = g.0.remove(k) else { return false };
+        g.1 -= old.w;
+        self.release(old.charged);
+        if let Some(of) = g.2.get_mut(&k.0) {
+            if let Some(i) = of.iter().position(|x| *x == (k.1, k.2)) {
+                of.swap_remove(i);
+            }
+            if of.is_empty() {
+                g.2.remove(&k.0);
+            }
+        }
+        true
+    }
+
+    /// Drops the entries of a file.
     pub fn purge(&self, file: u64) {
         let mut g = self.map.write().unwrap_or_else(|p| p.into_inner());
-        let keys: Vec<_> = g.0.keys().filter(|k| k.0 == file).copied().collect();
-        for k in keys {
-            if let Some(old) = g.0.remove(&k) {
-                g.1 -= old.w;
-                self.release(old.charged);
-            }
+        for (kind, col) in g.2.remove(&file).unwrap_or_default() {
+            self.take_out(&mut g, &(file, kind, col));
         }
     }
 
@@ -10720,11 +11672,18 @@ pub struct SegFile {
     /// (file suffix, size, crc32)
     pub files: Vec<(String, u64, u32)>,
     /// deleted rows (serialized RoaringBitmap)
-    #[serde(deserialize_with = "bytes_or_text")]
+    #[serde(serialize_with = "bytes_as_text", deserialize_with = "bytes_or_text")]
     pub deletes: Option<Vec<u8>>,
 }
 
-/// Bytes as a list of numbers, as manifests have them, or as base64 (the descriptions of snapshots of some versions).
+/// Bytes as base64: a list of their numbers takes three times as much.
+fn bytes_as_text<S: serde::Serializer>(b: &Option<Vec<u8>>, s: S) -> Result<S::Ok, S::Error> {
+    use base64::Engine;
+    let text = |b| base64::engine::general_purpose::STANDARD.encode(b);
+    serde::Serialize::serialize(&b.as_ref().map(text), s)
+}
+
+/// Bytes as base64, or as a list of numbers, as versions up to 1.6 wrote them.
 fn bytes_or_text<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<u8>>, D::Error> {
     struct Bytes;
     impl<'de> serde::de::Visitor<'de> for Bytes {
@@ -10789,12 +11748,27 @@ impl Index {
     }
 
     /// Open a segment from files in local storage (after download).
+    #[cfg(test)]
     pub fn open_segment(&self, id: u64, base: &str) -> EsResult<Seg> {
-        self.open_rows(id, base, None)
+        self.open_rows(id, base, None, Sums::new())
+    }
+
+    /// The segment a manifest names, with the sums it has of the files.
+    pub(crate) fn open_listed(&self, f: &SegFile) -> EsResult<Seg> {
+        let sums = f.files.iter().filter(|x| is_final(&x.0)).cloned().collect();
+        self.open_rows(f.id, &f.base, None, sums)
+    }
+
+    /// What counts the reads of the shard the segment `{uuid}/{shard}/seg-…` is in.
+    fn tracker(&self, base: &str) -> Arc<crate::usage::Tracker> {
+        let shard = base.rsplit('/').nth(1).and_then(|s| s.parse::<usize>().ok());
+        let of = shard.and_then(|s| self.shards.get(s));
+        of.map(|s| s.usage.clone()).unwrap_or_default()
     }
 
     /// Opens a segment, or (`child`) a table of nested objects of one, with the tables of its own.
-    fn open_rows(&self, id: u64, base: &str, child: Option<ChildOf>) -> EsResult<Seg> {
+    fn open_rows(&self, id: u64, base: &str, child: Option<ChildOf>, sums: Sums) -> EsResult<Seg> {
+        let _held = child.is_none().then(|| hold_files(base));
         let file = |ext: &str| seg_file(base, child.as_ref(), ext);
         let (m, multi, vectors, dirs, routing) = read_meta(&*self.storage, file("meta"), base)?;
         let multi = open_multi(&*self.storage, &file, multi)?;
@@ -10817,7 +11791,14 @@ impl Index {
                 path: dir.path.clone(),
                 tag: dir.tag.clone(),
             };
-            let seg = Arc::new(self.open_rows(id, base, Some(of))?);
+            let seg = Arc::new(self.open_rows(id, base, Some(of), Sums::new())?);
+            if !dir.belongs(seg.rows, m.rows, &nested) {
+                return Err(EsError::new(
+                    500,
+                    "corrupt_index_exception",
+                    format!("the objects of [{}] in [{base}] are not in its documents", dir.path),
+                ));
+            }
             nested.push(NestedTable { dir, seg });
         }
         let reader = SegmentReader::open_one_zero(self.storage.clone(), &file("seg"), self.cache.clone())?;
@@ -10854,9 +11835,14 @@ impl Index {
             vix_cache: Default::default(),
             keep: self.opening.load(Ordering::SeqCst).into(),
             store_bytes: Default::default(),
+            added: Default::default(),
+            newest: Default::default(),
+            long_values: Default::default(),
+            sums,
             storage: self.storage.clone(),
             cache: self.cache.clone(),
             mapping: self.mapping.shared(),
+            usage: self.tracker(base),
         };
         drop(firm);
         crate::vectors::queue_missing(&seg, &self.mapping());
@@ -10896,6 +11882,7 @@ impl Index {
         let mut w = sh.lock_settled()?;
         // (first the manifest: if it cannot be written, the shard stays as it is)
         self.write_local_manifest(shard, &[], 0, 0)?;
+        sh.usage.reset();
         w.pending = Vec::new();
         w.base = 0;
         w.pending_bytes = 0;
@@ -10944,12 +11931,15 @@ impl Index {
             .collect();
         let mut rows = Vec::new();
         for seg in local {
-            // (of a segment that was merged away on the primary there is none: its ids are not looked at)
-            for (r, (version, seq_no)) in seg.idt.all_vers()?.into_iter().enumerate() {
+            // (of a segment that was merged away on the primary there is none)
+            if seg.newest()? < below {
+                continue;
+            }
+            for r in 0..seg.rows {
+                let (version, seq_no) = seg.idt.ver(r);
                 if seq_no < below {
                     continue;
                 }
-                let r = r as u32;
                 let id = seg.idt.id(r);
                 let live = matches!(sh.lookup(w, &id), Some(IdEntry { loc: Some(Loc::Seg(s, rr)), .. }) if s == seg.id && rr == r);
                 if live && !in_keep.contains(id.as_ref()) {
@@ -11126,21 +12116,24 @@ impl Index {
         &self,
         shard: u32,
         id: &str,
-        source: Arc<[u8]>,
+        source: impl AsRef<[u8]> + Into<Arc<[u8]>>,
         routing: Option<String>,
         seq_no: u64,
         version: u64,
     ) -> EsResult<()> {
         let sh = &self.shards[shard as usize];
         let mut doc = crate::api::guarded_reading(|| {
-            let v: J = crate::jsonin::from_slice(&source).map_err(|e| EsError::document_parsing(e.to_string()))?;
+            let v: J =
+                crate::jsonin::from_slice(source.as_ref()).map_err(|e| EsError::document_parsing(e.to_string()))?;
             self.parse_stored(&v)
         })?;
         doc.routing = routing;
         // (a copy with no room for it says so, and is made anew once there is some)
-        let bytes = PendingDoc::held(id, &source, &doc);
+        let bytes = PendingDoc::held(id, source.as_ref(), &doc);
         crate::memgov::check_room(bytes, "<bulk>")?;
         crate::memgov::granted(bytes);
+        // (what came from another node is copied only now)
+        let source = source.into();
         let mut w = sh.lock_settled()?;
         let prev = sh.lookup(&w, id);
         if prev.is_some_and(|e| e.seq_no >= seq_no) {
@@ -11201,7 +12194,7 @@ impl Index {
                 version,
                 ..
             } => {
-                self.redo(shard, id, Arc::from(&source[..]), routed.cloned(), *seq_no, *version)?;
+                self.redo(shard, id, &source[..], routed.cloned(), *seq_no, *version)?;
             }
             ReplicaOp::Delete { id, seq_no, version } => {
                 let mut w = sh.lock_settled()?;
@@ -11231,18 +12224,7 @@ impl Index {
     /// this lists the shard directory only when a segment is new or a file was added to one.
     pub fn shard_store_bytes(&self, shard: u32, snap: &ShardSnapshot) -> u64 {
         let manifest = format!("{}/{shard}/manifest.json", self.uuid);
-        let mut total = self.storage.size(&manifest).unwrap_or(0);
-        let dir = format!("{}/{shard}", self.uuid);
-        let listing = if snap.segs.iter().all(|st| st.seg.store_bytes_cached()) {
-            None
-        } else {
-            self.storage.list(&dir).ok()
-        };
-        for st in &snap.segs {
-            let here = st.seg.base.rsplit_once('/').is_some_and(|(d, _)| d == dir);
-            total += st.seg.store_bytes(listing.as_deref().filter(|_| here));
-        }
-        total
+        self.storage.size(&manifest).unwrap_or(0) + snap.store_bytes().iter().sum::<u64>()
     }
 
     /// Local shard manifest (`{uuid}/{shard}/manifest.json`): the node uses it to open segments after a restart.
@@ -11262,7 +12244,7 @@ impl Index {
             list.push(SegFile {
                 id: s.seg.id,
                 base: s.seg.base.clone(),
-                files: vec![],
+                files: s.seg.sums.clone(),
                 deletes,
             });
         }
@@ -11328,6 +12310,11 @@ impl Index {
         self.broken.get().map(String::as_str)
     }
 
+    /// Whether its journal takes nothing, and the index therefore no writes.
+    pub(crate) fn journal_failed(&self) -> bool {
+        self.journal.get().is_some_and(|j| j.has_failed())
+    }
+
     /// Whether wildcards leave the index out: `index.hidden` says so, or its name begins with a dot and the setting does
     /// not say otherwise. (Elasticsearch hides the names of its system indices, all of which begin with a dot.)
     pub fn is_hidden(&self) -> bool {
@@ -11383,7 +12370,7 @@ impl Index {
             let m: Manifest = StoredFile::json(&*self.storage, &path)?;
             let mut segs = Vec::new();
             let below = m.below();
-            for f in m.segs {
+            for f in &m.segs {
                 let del = match &f.deletes {
                     Some(b) => Some(
                         RoaringBitmap::deserialize_from(&b[..])
@@ -11391,7 +12378,7 @@ impl Index {
                     ),
                     None => None,
                 };
-                segs.push((Arc::new(self.open_segment(f.id, &f.base)?), del));
+                segs.push((Arc::new(self.open_listed(f)?), del));
             }
             self.sweep(sh, &segs);
             // (the manifest is there already: a start needs no room on the disk for it. One of an older version does not
@@ -11675,6 +12662,47 @@ pub(crate) fn make_meta_legacy(seg: &Seg) -> EsResult<()> {
     Ok(())
 }
 
+/// The refusal of a second value of a field that takes one in a document.
+fn second_value(def: &FieldDef, v: &J) -> EsError {
+    let shown = match crate::aggmetric::is(def) {
+        true => "null".to_string(),
+        false => crate::docpos::preview(v),
+    };
+    let path = &def.path;
+    let typ = def.declared.as_deref().unwrap_or_default();
+    let of_all = path.rsplit_once('.').filter(|_| def.hidden);
+    let why = match typ {
+        "histogram" => format!(
+            "Field [{path}] of type [histogram] doesn't support indexing multiple values for the same field in the same document"
+        ),
+        crate::aggmetric::TYPE => format!(
+            "Field [{path}] of type [{typ}] does not support indexing multiple values for the same field in the same document"
+        ),
+        _ if of_all.is_some() => format!(
+            "[rank_features] fields do not support indexing multiple values for the same rank feature [{path}] in the same document"
+        ),
+        _ => format!(
+            "[rank_feature] fields do not support indexing multiple values for the same field [{path}] in the same document"
+        ),
+    };
+    EsError::doc_field_shown(path, typ, v, &shown, EsError::illegal(why))
+}
+
+/// Why Lucene takes no such value for a feature.
+fn no_feature_value(x: f32, feature: &str, field: &str) -> Option<String> {
+    if x >= f32::MIN_POSITIVE && x.is_finite() {
+        return None;
+    }
+    let shown = crate::util_fmt::java_float_string(x);
+    Some(match x.is_finite() {
+        false => format!("featureValue must be finite, got: {shown} for feature {feature} on field {field}"),
+        true => format!(
+            "featureValue must be a positive normal float, got: {shown} for feature {feature} on field {field} which is \
+             less than the minimum positive normal float: 1.1754944E-38"
+        ),
+    })
+}
+
 /// A `rank_feature` value: one per document, a positive normal float (Lucene's `FeatureField`).
 fn rank_feature_check(def: &FieldDef, values: &[&J]) -> EsResult<()> {
     let fail_on = |v: &J, cause: EsError| EsError::doc_field(&def.path, "rank_feature", v, cause);
@@ -11697,12 +12725,8 @@ fn rank_feature_check(def: &FieldDef, values: &[&J]) -> EsResult<()> {
             })?,
             _ => continue,
         } as f32;
-        if !(x >= f32::MIN_POSITIVE && x.is_finite()) {
-            return Err(fail(EsError::illegal(format!(
-                "featureValue must be a positive normal float, got: {x:?} for feature {} on field _feature which is \
-                 less than the minimum positive normal float: 1.1754944E-38",
-                def.path
-            ))));
+        if let Some(why) = no_feature_value(x, &def.path, "_feature") {
+            return Err(fail(EsError::illegal(why)));
         }
     }
     Ok(())
@@ -11767,8 +12791,9 @@ fn histogram_check(def: &FieldDef, values: &[&J]) -> EsResult<()> {
                 let at = o["values"].get(i + 1).cloned().unwrap_or(J::Null);
                 return Err(fail_at(
                     parse(format!(
-                        "[values] values must be in increasing order, got [{:?}] but previous value was [{:?}]",
-                        w[1], w[0]
+                        "[values] values must be in increasing order, got [{}] but previous value was [{}]",
+                        crate::util_fmt::java_double_string(w[1]),
+                        crate::util_fmt::java_double_string(w[0])
                     )),
                     &format!("{field}.values"),
                     &at,
@@ -12012,11 +13037,11 @@ mod struct_cache_budget_tests {
         assert!(c.get::<Vec<u8>>((1, 10, 0)).is_some());
         assert_eq!(b.pool_used(Pool::Cache), 800);
         // the block cache's part of the pool is not evicted by the structure cache: an entry that cannot be
-        // charged after every other one is gone stays cached, uncharged
+        // charged if every other one were gone stays cached, uncharged
         b.try_reserve(Pool::Cache, 200).expect("other user");
         put(&c, (1, 10, 3), 900);
-        assert_eq!(c.stats().0, 1);
-        assert_eq!(b.pool_used(Pool::Cache), 200);
+        assert_eq!((c.stats().0, c.stats().4), (3, 1), "nor do the others go for it");
+        assert_eq!(b.pool_used(Pool::Cache), 1_000);
         c.purge(1);
         assert_eq!(b.pool_used(Pool::Cache), 200);
     }
@@ -12068,9 +13093,9 @@ mod pending_bound_tests {
 /// Packs the part files of a new segment (its tables' included) into `{base}.pack`, before its meta file is
 /// written: the segment is not published yet, so readers see either the files or the pack. Core files
 /// (`.seg`, `.src`, `.meta`) stay files of their own.
-fn pack_parts(st: &dyn Storage, base: &str) -> EsResult<()> {
+fn pack_parts(st: &dyn Storage, base: &str) -> EsResult<Option<Sum>> {
     if !st.packs() {
-        return Ok(());
+        return Ok(None);
     }
     let dir = base.rsplit_once('/').map_or("", |x| x.0);
     let prefix = format!("{base}.");
@@ -12088,6 +13113,5 @@ fn pack_parts(st: &dyn Storage, base: &str) -> EsResult<()> {
         })
         .collect();
     suffixes.sort();
-    rdb_format::pack::write_pack(st, base, &suffixes)?;
-    Ok(())
+    Ok(rdb_format::pack::write_pack(st, base, &suffixes)?)
 }

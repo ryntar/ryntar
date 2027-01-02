@@ -157,6 +157,15 @@ impl Credential {
             .fold(self.role, Role::max)
     }
 
+    /// Whether it has `need` on whatever the name or the pattern `expr` stands for, now and later.
+    fn role_on_all(&self, need: Role, expr: &str) -> bool {
+        // (a pattern may meet the indices that are kept apart)
+        let own = is_restricted(expr) || expr.contains(['*', '?']) && expr.starts_with(['*', '?', '.']);
+        let of = |i: &&IndexRole| i.role >= need && (i.restricted || !own);
+        let mut patterns = self.indices.iter().filter(of).flat_map(|i| &i.patterns);
+        self.role >= need || patterns.any(|p| crate::rights::covers(p, expr))
+    }
+
     /// Whether it has `need` on some index.
     pub(crate) fn grants(&self, need: Role) -> bool {
         self.role >= need || self.indices.iter().any(|i| i.role >= need)
@@ -185,6 +194,8 @@ pub(crate) struct Caller {
     pub(crate) role: Role,
     rights: Credential,
     pub(crate) key: Option<ByKey>,
+    /// A service account, and no user of that name.
+    pub(crate) service: Option<ByToken>,
     /// Its roles, as an error names them.
     roles: String,
     /// What scrolls, points in time and the results of asynchronous searches belong to.
@@ -199,6 +210,12 @@ pub(crate) struct ByKey {
     limit: Option<Credential>,
 }
 
+/// The token of a service account a request came with.
+pub(crate) struct ByToken {
+    /// Its name; empty: the account goes on with work it began, without a request.
+    pub(crate) token: String,
+}
+
 impl Caller {
     pub(crate) fn user(rights: Credential) -> Caller {
         Caller {
@@ -208,6 +225,17 @@ impl Caller {
             owner: rights.name.as_str().into(),
             rights,
             key: None,
+            service: None,
+        }
+    }
+
+    /// The service account `rights` is named after, by its token.
+    pub(crate) fn service(rights: Credential, token: &str) -> Caller {
+        Caller {
+            // (neither a user of that name nor one of its keys: see `with_key`)
+            owner: format!("{}\n/service", rights.name).into(),
+            service: Some(ByToken { token: token.into() }),
+            ..Caller::user(rights)
         }
     }
 
@@ -225,6 +253,7 @@ impl Caller {
                 name: name.to_string(),
                 limit,
             }),
+            service: None,
         }
     }
 
@@ -247,6 +276,11 @@ impl Caller {
         self.limit().map_or(own, |l| own.min(l.role_on(name)))
     }
 
+    /// Whether it has `need` on whatever the name or the pattern `expr` stands for, now and later.
+    pub(crate) fn role_on_all(&self, need: Role, expr: &str) -> bool {
+        self.rights.role_on_all(need, expr) && self.limit().is_none_or(|l| l.role_on_all(need, expr))
+    }
+
     /// Whether it may have `need` on some index (a key: each of the two sides gives it somewhere).
     pub(crate) fn grants(&self, need: Role) -> bool {
         self.rights.grants(need) && self.limit().is_none_or(|l| l.grants(need))
@@ -259,6 +293,7 @@ impl Caller {
     /// Who is refused, as Elasticsearch names it.
     pub(crate) fn described(&self) -> String {
         match &self.key {
+            None if self.service.is_some() => format!("service account [{}]", self.name),
             None => format!("user [{}] with effective roles {}", self.name, self.roles),
             Some(k) => format!("API key id [{}] of user [{}]", k.id, self.name),
         }
@@ -270,6 +305,8 @@ pub(crate) trait Accounts {
     fn user(&self, name: &[u8], secret: &[u8]) -> Option<Arc<Caller>>;
     /// The error: why the key is not taken.
     fn key(&self, id: &str, secret: &[u8]) -> Result<Arc<Caller>, String>;
+    /// The service account (`namespace/service`) whose token `token` has this secret.
+    fn service(&self, account: &str, token: &str, secret: &[u8]) -> Option<Arc<Caller>>;
 }
 
 /// The role field of the auth file: `role`, or parts separated by `;`, each a role that holds everywhere or
@@ -357,11 +394,12 @@ pub fn clients_enabled() -> bool {
 }
 
 /// Parses a credentials file: one `name:role:secret` per line (`role`: see [`parse_roles`]), `#` comments.
-/// The secret is everything after the second colon, so it may itself contain colons.
+/// The secret is everything after the second colon, so it may itself contain colons. Blanks around a name or at the end of a
+/// secret are refused: they are not seen, and nobody could sign in.
 pub fn parse_credentials(text: &str) -> Result<Vec<Credential>, String> {
     let mut out: Vec<Credential> = Vec::new();
     for (i, line) in text.lines().enumerate() {
-        let line = line.trim();
+        let line = line.trim_start();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
@@ -372,6 +410,12 @@ pub fn parse_credentials(text: &str) -> Result<Vec<Credential>, String> {
         let (role, indices) = parse_roles(role).map_err(|e| format!("line {}: {e}", i + 1))?;
         if name.is_empty() || secret.is_empty() {
             return Err(format!("line {}: empty name or secret", i + 1));
+        }
+        if name.trim() != name {
+            return Err(format!("line {}: a blank beside the name [{name}]", i + 1));
+        }
+        if secret.trim_end() != secret {
+            return Err(format!("line {}: a blank at the end of the secret of [{name}]", i + 1));
         }
         if out.iter().any(|c| c.name == name) {
             return Err(format!("line {}: duplicate name [{name}]", i + 1));
@@ -411,7 +455,12 @@ pub fn sign(r: ureq::Request) -> ureq::Request {
 
 /// A mark that `data` was issued by this cluster to the client `name`.
 pub(crate) fn seal(name: &str, data: &str) -> String {
-    let key = get().cluster_secret.as_deref().unwrap_or_default();
+    // (a node of its own needs to know only what it issued itself since it started)
+    static OWN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let key = match get().cluster_secret.as_deref() {
+        Some(k) => k,
+        None => OWN.get_or_init(crate::rights::random),
+    };
     crate::s3::hex(&crate::s3::hmac(
         key.as_bytes(),
         format!("context\0{name}\0{data}").as_bytes(),
@@ -420,7 +469,7 @@ pub(crate) fn seal(name: &str, data: &str) -> String {
 
 /// Whether `mark` is the [`seal`] of `data` for `name`.
 pub(crate) fn sealed(name: &str, data: &str, mark: &str) -> bool {
-    get().cluster_secret.is_some() && ct_eq(seal(name, data).as_bytes(), mark.as_bytes())
+    ct_eq(seal(name, data).as_bytes(), mark.as_bytes())
 }
 
 pub(crate) fn base64_encode(b: &[u8]) -> String {
@@ -512,6 +561,9 @@ fn required_role_of(method: &str, parts: &[&str], endpoint: &str) -> Role {
         "_validate",
         "_explain",
         "_termvectors",
+        "_mtermvectors",
+        "_rank_eval",
+        "_mvt",
         "_terms_enum",
         "_search_shards",
         "_query",
@@ -532,6 +584,14 @@ fn required_role_of(method: &str, parts: &[&str], endpoint: &str) -> Role {
     ];
     // (runs a pipeline the request brings along, whatever the method)
     if endpoint == "_ingest" && parts.last() == Some(&"_simulate") {
+        return Role::Admin;
+    }
+    // (the same: a script)
+    if parts == ["_scripts", "painless", "_execute"] {
+        return Role::Admin;
+    }
+    // (the work of somebody else)
+    if parts.last() == Some(&"_rethrottle") || matches!(parts, ["_reindex", _, "_cancel"]) {
         return Role::Admin;
     }
     // (the same: the pipeline of its destination)
@@ -555,6 +615,8 @@ fn required_role_of(method: &str, parts: &[&str], endpoint: &str) -> Role {
             "_pit" if parts.len() == 1 => Role::Read,
             "_async_search" if parts.len() == 2 => Role::Read,
             "_query" if parts.len() == 3 && parts[1] == "async" => Role::Read,
+            "_eql" if parts.len() == 3 && parts[1] == "search" => Role::Read,
+            "_sql" if parts.len() == 4 && parts[1] == "async" && parts[2] == "delete" => Role::Read,
             "_doc" => Role::Write,
             _ => Role::Admin,
         };
@@ -583,13 +645,18 @@ fn security_error(status: u16, reason: &str) -> Response {
     Response::json(status, error_body(status, "security_exception", reason))
 }
 
+/// What makes a browser ask for a name and a password.
+pub(crate) fn ask_for_password() -> (String, String) {
+    (
+        "WWW-Authenticate".into(),
+        "Basic realm=\"security\", charset=\"UTF-8\"".into(),
+    )
+}
+
 fn unauthorized(reason: &str, why: Option<&str>) -> Response {
     let e = refused_credentials(reason, why);
     let mut r = Response::json(401, crate::util_fmt::to_vec(&e.to_json()));
-    r.headers.push((
-        "WWW-Authenticate".into(),
-        "Basic realm=\"security\", charset=\"UTF-8\"".into(),
-    ));
+    r.headers.push(ask_for_password());
     r.headers.push(("WWW-Authenticate".into(), "ApiKey".into()));
     r
 }
@@ -702,19 +769,37 @@ pub(crate) fn api_key(text: &str) -> Option<(String, Vec<u8>)> {
     Some((String::from_utf8(id).ok()?, secret))
 }
 
-/// Who asks with `Authorization: ApiKey` or a scheme that is not known; the error: why it is not taken.
-fn by_key(req: &Request, accounts: &dyn Accounts) -> Result<Arc<Caller>, Option<String>> {
+/// Why credentials are not taken.
+enum Refused {
+    /// they are none, or of a scheme that is not known
+    Unknown,
+    /// told beside the general reason
+    Why(String),
+    /// the reason itself
+    Reason(String),
+}
+
+/// Who asks with `Authorization: ApiKey`, `Bearer` or a scheme that is not known.
+fn by_key(req: &Request, accounts: &dyn Accounts) -> Result<Arc<Caller>, Refused> {
     let (scheme, value) = req
         .header("authorization")
         .and_then(|h| h.split_once(' '))
-        .ok_or(None)?;
+        .ok_or(Refused::Unknown)?;
     if scheme.eq_ignore_ascii_case("bearer") {
-        return Err(Some("oauth2 token: invalid token".into()));
+        // (the only tokens there are)
+        let Some((account, token, secret)) = crate::service::parse(value) else {
+            return Err(Refused::Why("oauth2 token: invalid token".into()));
+        };
+        return accounts.service(&account, &token, &secret).ok_or_else(|| {
+            Refused::Reason(format!(
+                "failed to authenticate service account [{account}] with token name [{token}]"
+            ))
+        });
     }
     if !scheme.eq_ignore_ascii_case("apikey") {
-        return Err(None);
+        return Err(Refused::Unknown);
     }
-    let of = |why: String| Some(format!("API key: {why}"));
+    let of = |why: String| Refused::Why(format!("API key: {why}"));
     let (id, secret) = api_key(value).ok_or_else(|| of("invalid ApiKey value".into()))?;
     accounts.key(&id, &secret).map_err(of)
 }
@@ -742,7 +827,12 @@ pub(crate) fn check(
     };
     let cred = match client_credential(req).or_else(native) {
         Some(c) => c,
-        None => by_key(req, accounts).map_err(|why| {
+        None => by_key(req, accounts).map_err(|refused| {
+            let why = match refused {
+                Refused::Reason(r) => return unauthorized(&r, None),
+                Refused::Why(w) => Some(w),
+                Refused::Unknown => None,
+            };
             let reason = if let Some(name) = basic_name(req) {
                 format!("unable to authenticate user [{name}] for REST request [{}]", req.path)
             } else if why.is_some() {
@@ -810,6 +900,7 @@ mod tests {
     fn roles_by_endpoint() {
         assert_eq!(required_role("GET", &["i", "_search"]), Role::Read);
         for m in ["GET", "POST"] {
+            assert_eq!(required_role(m, &["_scripts", "painless", "_execute"]), Role::Admin);
             assert_eq!(required_role(m, &["_transform", "_preview"]), Role::Admin);
             assert_eq!(required_role(m, &["_transform", "t", "_preview"]), Role::Admin);
         }
@@ -888,6 +979,9 @@ mod tests {
             "a:root=a:x",
             "a:read=a b:x",
             "a:read=a;:x",
+            // (blanks nobody sees, with which nobody could sign in)
+            "a :read:x",
+            "a:read:x ",
         ] {
             assert!(parse_credentials(bad).is_err(), "{bad}");
         }

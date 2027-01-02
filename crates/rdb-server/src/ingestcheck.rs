@@ -221,7 +221,14 @@ const LISTS: [&str; 7] = [
 ];
 
 /// Values that are texts wherever they stand (a number is taken for none of them).
-const TEXTS: [&str; 39] = [
+const TEXTS: [&str; 46] = [
+    "destination",
+    "source_port",
+    "destination_port",
+    "iana_number",
+    "icmp_type",
+    "icmp_code",
+    "internal_networks_field",
     "indexed_chars_field",
     "resource_name",
     "suffix",
@@ -277,7 +284,11 @@ pub fn escape_of(media_type: Option<&str>) -> Option<crate::mustache::Escape> {
 /// Whether a date format has words in it, which are of a language.
 pub fn has_words(format: &str) -> bool {
     let mut quoted = false;
-    let named = format.contains('_') || matches!(format, "ISO8601" | "UNIX" | "UNIX_MS" | "TAI64N" | "date" | "year");
+    // (a name is written in small letters and digits with `_` between them; a pattern may have a `_` of its own)
+    let of_name = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_';
+    let named =
+        format.contains('_') && format.contains(|c: char| c.is_ascii_lowercase()) && format.chars().all(of_name)
+            || matches!(format, "ISO8601" | "UNIX" | "UNIX_MS" | "TAI64N" | "date" | "year");
     let word = |f: &str| f.contains("MMM") || f.contains("LLL");
     !named
         && (word(format)
@@ -338,7 +349,12 @@ pub fn check(kind: &str, cfg: &J) -> EsResult<()> {
             // (a list of fields, or one)
             "field" if kind == "remove" => "",
             // (a list of values, or one)
-            "type" if kind == "reroute" => "",
+            "type" | "dataset" | "namespace" if kind == "reroute" => match v.is_string() || v.is_array() {
+                true => "",
+                false => "a list",
+            },
+            "internal_networks" if !v.is_array() => "a list",
+            "fields" if kind == "fingerprint" && !v.is_array() => "a list",
             _ if FLAGS.contains(&k) && !v.is_boolean() => "a boolean",
             _ if LISTS.contains(&k) && !v.is_array() => "a list",
             _ if TEXTS.contains(&k) && !v.is_string() => "a string",
@@ -356,7 +372,7 @@ pub fn check(kind: &str, cfg: &J) -> EsResult<()> {
         }
     }
     let both = |a: &str, b: &str| o.get(a).is_some_and(|v| !v.is_null()) && o.get(b).is_some_and(|v| !v.is_null());
-    let regex = |k: &str| match text(k).map(crate::ingest::cached_regex) {
+    let regex = |k: &str| match text(k).map(crate::ingest::cached_java) {
         Some(Err(e)) => Err(wrong(k, format!("Invalid regex pattern. {e}"))),
         _ => Ok(()),
     };
@@ -389,6 +405,9 @@ pub fn check(kind: &str, cfg: &J) -> EsResult<()> {
             }
             if !o.contains_key("field") && !o.contains_key("keep") {
                 return Err(wrong("keep", "or [field] must be specified"));
+            }
+            if ["field", "keep"].iter().all(|k| o.get(*k).is_none_or(|v| v.is_null())) {
+                return Err(wrong("field", "required property is missing"));
             }
         }
         "convert" => {
@@ -502,6 +521,10 @@ pub fn check(kind: &str, cfg: &J) -> EsResult<()> {
             if let Some(z) = zone.filter(|z| kind == "date_index_name" && crate::tz::Zone::parse(z).is_none()) {
                 return Err(wrong("timezone", format!("unknown time-zone ID: {z}")));
             }
+            // (the index is found before the document is looked at)
+            if let Some(l) = text("locale").filter(|l| kind == "date_index_name" && l.contains("{{")) {
+                return Err(wrong("locale", format!("Invalid language tag specified: {l}")));
+            }
             let formats = ["formats", "date_formats"].iter().filter_map(|k| o.get(*k)?.as_array());
             let formats = formats.flatten().filter_map(|f| f.as_str());
             let written = ["output_format", "index_name_format"].iter().filter_map(|k| text(k));
@@ -533,8 +556,8 @@ pub fn check(kind: &str, cfg: &J) -> EsResult<()> {
     let mut templates: Vec<&J> = Vec::new();
     let of: &[&str] = match kind {
         "set" | "append" => &["field", "value"],
-        "remove" => &["field"],
-        "rename" | "enrich" => &["field", "target_field"],
+        "remove" => &["field", "keep"],
+        "rename" | "enrich" | "kv" => &["field", "target_field"],
         "network_direction" => &["internal_networks"],
         "fail" => &["message"],
         "pipeline" => &["name"],

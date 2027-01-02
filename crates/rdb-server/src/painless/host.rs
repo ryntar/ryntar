@@ -54,7 +54,7 @@ pub fn call(run: &mut Run, name: &str, a: &[V]) -> EsResult<V> {
         "field" => return field(run, &a[0]),
         "$" => match field(run, &a[0])? {
             V::Vals(d) if d.len() == 0 => a[1].clone(),
-            V::Vals(d) => d.at(0),
+            V::Vals(d) => d.at(0)?,
             v => {
                 let get = coll::Iter::over(run, &path_values(&v)?)?.next(run)?;
                 get.unwrap_or_else(|| a[1].clone())
@@ -88,8 +88,8 @@ pub fn call(run: &mut Run, name: &str, a: &[V]) -> EsResult<V> {
         }
         "saturation" => V::Num(num(0) / (num(1) + num(0))),
         "sigmoid" => {
-            let p = num(0).powf(num(2));
-            V::Num(p / (num(1).powf(num(2)) + p))
+            let p = crate::script::java_pow(num(0), num(2));
+            V::Num(p / (crate::script::java_pow(num(1), num(2)) + p))
         }
         "randomScore" => return random(run, a),
         "cosineSimilarity" | "dotProduct" | "l1norm" | "l2norm" | "hamming" => {
@@ -127,7 +127,7 @@ pub fn call(run: &mut Run, name: &str, a: &[V]) -> EsResult<V> {
             let from = origin(&a[0].text()?)?;
             let V::Map(at) = &a[4] else { return Err(coll::null()) };
             let at = point(&at.borrow()).ok_or_else(coll::null)?;
-            let d = crate::geo::haversine_m(from.0, from.1, at.0, at.1) - len(2)?;
+            let d = crate::geo::sloppy_m(from.0, from.1, at.0, at.1) - len(2)?;
             V::Num(decayed(name, d.max(0.0), len(1)?, num(3)))
         }
         "decayDateLinear" | "decayDateExp" | "decayDateGauss" => {
@@ -238,7 +238,7 @@ fn random(run: &mut Run, a: &[V]) -> EsResult<V> {
     let seed = crate::util::murmur3_mix(seed as u32 ^ salt);
     let h = match d.len() {
         0 => seed,
-        _ => crate::util::murmur3_x86_32(d.at(0).text()?.as_bytes(), seed) as u32,
+        _ => crate::util::murmur3_x86_32(d.at(0)?.text()?.as_bytes(), seed) as u32,
     };
     Ok(V::Num(((h & 0x00FF_FFFF) as f32 / (1u32 << 24) as f32) as f64))
 }
@@ -249,8 +249,17 @@ fn emit(run: &mut Run, a: &[V]) -> EsResult<V> {
         return Err(wrong("[emit] is only there for the scripts of runtime fields"));
     };
     let name = || FIELD.with_borrow(|f| f.0.clone());
-    let n = out.borrow().len();
     let context = Program::of(run).context().name;
+    let n = match a {
+        // (each of its fields has as many)
+        [name, _] if context == "composite_field" => {
+            let (k, out) = (name.key()?, out.borrow());
+            work_checked(out.len())?;
+            let has = |v: &&V| matches!(v, V::Map(m) if m.borrow().at(&k).is_some());
+            out.iter().filter(has).count()
+        }
+        _ => out.borrow().len(),
+    };
     let v = match a {
         [name, v] if context == "composite_field" => {
             let mut t = Table::default();
@@ -271,15 +280,20 @@ fn emit(run: &mut Run, a: &[V]) -> EsResult<V> {
     }
     if let V::Str(s) = &v {
         let there: usize = out.borrow().iter().map(V::text_len).sum();
-        if there + s.len() > MAX_CHARS && {
-            let chars = |v: &V| if let V::Str(s) = v { text::len(s) } else { 0 };
-            out.borrow().iter().map(chars).sum::<usize>() + text::len(s) > MAX_CHARS
-        } {
+        // (no text has more characters than bytes)
+        let long = match there + s.len() > MAX_CHARS {
+            true => {
+                let chars = |v: &V| if let V::Str(s) = v { text::len(s) } else { 0 };
+                out.borrow().iter().map(chars).sum::<usize>() + text::len(s)
+            }
+            false => 0,
+        };
+        if long > MAX_CHARS {
             return Err(wrong(format!(
                 "Runtime field [{}] is emitting [{}] characters while the maximum number of values allowed is \
                  [{MAX_CHARS}]",
                 name(),
-                there + s.len()
+                long
             )));
         }
     }
@@ -296,6 +310,18 @@ pub fn point_of(lat: f64, lon: f64) -> V {
     V::Map(Shared::new(t).of_kind(Kind::Point))
 }
 
+/// What `ctx` of a pipeline has besides the fields of the document.
+const TOLD: [&str; 8] = [
+    "_index",
+    "_id",
+    "_routing",
+    "_version",
+    "_version_type",
+    "_if_seq_no",
+    "_if_primary_term",
+    "_dynamic_templates",
+];
+
 /// `field('f')`
 fn field(run: &mut Run, name: &V) -> EsResult<V> {
     let name = name.text()?;
@@ -305,9 +331,10 @@ fn field(run: &mut Run, name: &V) -> EsResult<V> {
             None => Vals(d.clone(), 0, Read::Unmapped),
         })),
         V::Map(ctx) => {
-            // (the documents of a pipeline are the variable itself)
+            // (the documents of a pipeline are the variable itself, but for what is told of them)
             let context = Program::of(run).context().name;
             let doc = match context {
+                "ingest" | "processor_conditional" if TOLD.contains(&&*name) => V::map(Table::default()),
                 "ingest" | "processor_conditional" => V::Map(ctx.clone()),
                 _ => ctx.borrow().get("_source").cloned().unwrap_or(V::Null),
             };
@@ -328,7 +355,7 @@ impl Vals {
     pub fn first_vector(&self) -> EsResult<V> {
         match self.len() {
             0 => Err(no_vector()),
-            _ => Ok(self.at(0)),
+            _ => self.at(0),
         }
     }
 }
@@ -638,7 +665,12 @@ pub fn on_path(
     name: &str,
     a: &[V],
 ) -> EsResult<Option<V>> {
+    let pipeline = Program::of(run).context().name == "ingest";
+    let told = |path: &str| pipeline && TOLD.contains(&path);
     let store = |path: &str, v: V| -> EsResult<()> {
+        if told(path) {
+            return Err(wrong(format!("unexpected metadata [{path}:{}] in source", v.text()?)));
+        }
         let (m, name) = made_for(doc, path)?;
         grown(m.borrow().len(), "map")?;
         m.putting(false, [&v])?.insert(Key::from(name.as_str()), v);
@@ -710,7 +742,7 @@ pub fn on_path(
                 },
                 v => text::seq(std::slice::from_ref(v), 0)?,
             };
-            if name == "move" && !values_at(doc, &to)?.is_empty() {
+            if name == "move" && !told(&to) && !values_at(doc, &to)?.is_empty() {
                 return Err(wrong(format!("Cannot move to non-empty destination [{to}]")));
             }
             match value_at(doc, path) {
@@ -718,14 +750,19 @@ pub fn on_path(
                     drop_it()?;
                     store(&to, v)?;
                 }
-                None if name == "overwrite" => {
+                None if name == "overwrite" && !told(&to) => {
                     if let Some((m, name)) = found(doc, &to) {
                         m.changing()?.remove(&Key::from(name.as_str()));
                     }
                 }
                 None => {}
             }
-            *of.putting(false, [doc])? = Obj::Path(doc.clone(), to, true);
+            let doc = if told(&to) {
+                V::map(Table::default())
+            } else {
+                doc.clone()
+            };
+            *of.putting(false, [&doc])? = Obj::Path(doc.clone(), to, true);
             this.clone()
         }
         ("transform", [f]) => {
@@ -863,8 +900,8 @@ pub fn ctx_put(run: &Run, m: &Shared<Table<V>>, k: &Key, v: &V) -> EsResult<()> 
     checked(context, name, Some(v))
 }
 
-/// The same of what is taken away.
-pub fn ctx_remove(run: &Run, m: &Shared<Table<V>>, k: &Key) -> EsResult<()> {
+/// The same of what is taken away; `view`: from `entrySet()` and its like.
+pub fn ctx_remove(run: &Run, m: &Shared<Table<V>>, k: &Key, view: bool) -> EsResult<()> {
     let (V::Map(ctx), Key::Str(name)) = (&run.doc, k) else {
         return Ok(());
     };
@@ -872,7 +909,29 @@ pub fn ctx_remove(run: &Run, m: &Shared<Table<V>>, k: &Key) -> EsResult<()> {
         return Ok(());
     }
     let context = Program::of(run).context().name;
+    if view && &**name == "_source" && !is_document(context) {
+        return Err(thrown(
+            "unsupported_operation_exception",
+            "Cannot remove key [_source] from ctx",
+        ));
+    }
     checked(context, name, None)
+}
+
+/// The same of all that is there.
+pub fn ctx_clear(run: &Run, m: &Shared<Table<V>>) -> EsResult<()> {
+    if !matches!(&run.doc, V::Map(ctx) if ctx.same(m)) {
+        return Ok(());
+    }
+    let keys: Vec<Key> = m.borrow().keys().cloned().collect();
+    // (the document is what goes first)
+    let told = |k: &&Key| !matches!(k, Key::Str(s) if &**s == "_source");
+    keys.iter().filter(told).try_for_each(|k| ctx_remove(run, m, k, false))
+}
+
+/// Whether a new name in `ctx` is a field of the document.
+fn is_document(context: &str) -> bool {
+    context == "ingest" || context == "processor_conditional"
 }
 
 fn checked(context: &str, name: &str, v: Option<&V>) -> EsResult<()> {
@@ -883,17 +942,19 @@ fn checked(context: &str, name: &str, v: Option<&V>) -> EsResult<()> {
         Err(super::fault::thrown_in(typ, why, &frames))
     };
     let illegal = "illegal_argument_exception";
-    // (a new name in the document of a pipeline is a field)
-    let fields = context == "ingest" || context == "processor_conditional";
+    let fields = is_document(context);
+    let kept = || {
+        bad(
+            "unsupported_operation_exception",
+            format!("Cannot remove key {name} from ctx"),
+            &["CtxMap.remove(CtxMap.java:143)"],
+            &[],
+        )
+    };
     if name == "_source" && !fields {
         return match v {
             Some(V::Map(_)) => Ok(()),
-            None => bad(
-                "unsupported_operation_exception",
-                "Cannot remove key _source from ctx".into(),
-                &["CtxMap.remove(CtxMap.java:143)"],
-                &[],
-            ),
+            None => kept(),
             Some(v) => {
                 let what = match v {
                     V::Null => "[null]".into(),
@@ -939,6 +1000,7 @@ fn checked(context: &str, name: &str, v: Option<&V>) -> EsResult<()> {
                 &["CtxMap.put(CtxMap.java:103)"],
                 &PUT[1..],
             ),
+            None if !fields => kept(),
             _ => Ok(()),
         };
     };
@@ -1016,36 +1078,39 @@ fn of_script(at: &str) -> String {
 // functions of single contexts
 
 /// `Processors.json(..)` and the like.
-pub fn processor(name: &str, a: &[V]) -> EsResult<Option<V>> {
-    let run = |kind: &str, v: &V, cfg: J| -> EsResult<J> {
+pub fn processor(run: &Run, name: &str, a: &[V]) -> EsResult<Option<V>> {
+    let by = |kind: &str, v: &V, cfg: J| -> EsResult<J> {
         crate::ingest::by_script(kind, v.checked_json()?, cfg).map_err(|e| wrong(e.reason))
     };
     let none = serde_json::json!({});
     Ok(Some(match name {
-        "bytes" => V::Int(run("bytes", &a[0], none)?.as_i64().unwrap_or(0)),
+        "bytes" => V::Int(by("bytes", &a[0], none)?.as_i64().unwrap_or(0)),
         "lowercase" => V::str(text::seq(a, 0)?.to_lowercase()),
         "uppercase" => V::str(text::seq(a, 0)?.to_uppercase()),
-        "urlDecode" => V::read_json(&run("urldecode", &a[0], none)?)?,
-        "uriParts" => V::read_json(&run("uri_parts", &a[0], serde_json::json!({"keep_original": false}))?)?,
+        "urlDecode" => V::read_json(&by("urldecode", &a[0], none)?)?,
+        "uriParts" => V::read_json(&by("uri_parts", &a[0], serde_json::json!({"keep_original": false}))?)?,
         "json" | "jsonLenient" => {
             let mut cfg = serde_json::json!({"target_field": "f"});
             if name == "jsonLenient" {
                 cfg["strict_json_parsing"] = J::Bool(false);
             }
             match a {
-                [v] => V::read_json(&run("json", v, cfg)?)?,
+                [v] => V::read_json(&by("json", v, cfg)?)?,
                 [V::Map(m), f] => {
                     let f = f.text()?;
                     let Some(V::Map(new)) = m
                         .borrow()
                         .get(&f)
                         .cloned()
-                        .map(|v| run("json", &v, cfg).and_then(|j| V::read_json(&j)))
+                        .map(|v| by("json", &v, cfg).and_then(|j| V::read_json(&j)))
                         .transpose()?
                     else {
                         return Err(wrong("cannot add non-map fields to root of document"));
                     };
                     grown(m.borrow().len() + new.borrow().len(), "map")?;
+                    for (k, v) in new.borrow().all() {
+                        ctx_put(run, m, k, v)?;
+                    }
                     new.borrow().pour(&mut *m.changing()?)?;
                     V::Null
                 }

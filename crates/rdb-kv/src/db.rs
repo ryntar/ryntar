@@ -67,6 +67,38 @@ enum Bucket {
     Many(Vec<Entry>),
 }
 
+impl Bucket {
+    fn all(&self) -> &[Entry] {
+        match self {
+            Bucket::One(e) => std::slice::from_ref(e),
+            Bucket::Many(v) => v,
+        }
+    }
+}
+
+/// What a shard held before it was emptied, see [`free`].
+pub struct Old(BTreeMap<u64, Bucket>);
+
+impl Old {
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// Frees what was taken out of the store: on a thread of its own when that is `much`, as those who wait for the locks would
+/// wait for it otherwise.
+pub fn free<T: Send + 'static>(old: T, much: bool) {
+    if much {
+        // (without a thread it is freed here)
+        let _ = rdb_common::thread::Builder::new()
+            .name("kv-free".into())
+            .spawn(move || drop(old));
+    }
+}
+
 /// The entries of a shard at the moment of a [`Capture`].
 type Part = Arc<Vec<Entry>>;
 
@@ -356,18 +388,16 @@ impl Shard {
     }
     /// Entries from hash `h` on, in hash order; each bucket whole.
     pub fn from(&self, h: u64) -> impl Iterator<Item = (u64, &Entry)> {
-        self.map.range(h..).flat_map(|(&h, b)| {
-            let v: Vec<&Entry> = match b {
-                Bucket::One(e) => vec![e],
-                Bucket::Many(v) => v.iter().collect(),
-            };
-            v.into_iter().map(move |e| (h, e))
-        })
+        self.map
+            .range(h..)
+            .flat_map(|(&h, b)| b.all().iter().map(move |e| (h, e)))
     }
     pub fn all(&self) -> impl Iterator<Item = &Entry> {
         self.from(0).map(|(_, e)| e)
     }
-    pub fn clear(&mut self) {
+    /// Takes every entry out. What is given back is for [`free`].
+    #[must_use]
+    pub fn clear(&mut self) -> Old {
         self.count = 0;
         self.mem = 0;
         self.volatile = 0;
@@ -375,7 +405,6 @@ impl Shard {
         if let Some(s) = self.slots.take() {
             s.stale.store(true, Ordering::Release);
         }
-        // (a large keyspace is freed on another thread, as FLUSHALL ASYNC does)
         let old = std::mem::take(&mut self.map);
         let waiting: Vec<Arc<Left>> = self.captures.drain(..).filter_map(|w| w.upgrade()).collect();
         if let Some(g) = &mut self.gone {
@@ -395,11 +424,9 @@ impl Shard {
                 Bucket::Many(v) => v,
             });
             self.give(&waiting, Arc::new(all.collect()));
-        } else if old.len() > 10_000 {
-            let _ = rdb_common::thread::Builder::new()
-                .name("kv-free".into())
-                .spawn(move || drop(old));
+            return Old(BTreeMap::new());
         }
+        Old(old)
     }
     /// [`Shard::clear`], with each entry given to `each`: it may keep the key without a copy of it.
     pub fn clear_into(&mut self, mut each: impl FnMut(Entry)) {
@@ -445,8 +472,6 @@ pub struct Db {
     shards: Arc<[Mutex<Shard>]>,
     hasher: RandomState,
     ver: AtomicU64,
-    /// Bumped by `FLUSHDB` and `FLUSHALL`: every watched key counts as modified.
-    pub epoch: AtomicU64,
     /// Sum of the memory of the shards (also kept per shard under its lock).
     pub used: AtomicUsize,
     slots: Mutex<Option<Arc<SlotCounts>>>,
@@ -477,7 +502,6 @@ impl Db {
                 .collect(),
             hasher: RandomState::new(),
             ver: AtomicU64::new(now_us()),
-            epoch: AtomicU64::new(0),
             used: AtomicUsize::new(0),
             slots: Mutex::new(None),
         }
@@ -560,7 +584,7 @@ impl Db {
     }
     /// Locks the shards of `keys` in index order (so two commands never wait on each other in a circle).
     pub fn lock<'k>(&self, keys: impl Iterator<Item = &'k [u8]>) -> Locked<'_> {
-        let mut with = [0u64; SHARDS.div_ceil(64)];
+        let mut with = [0u64; WORDS];
         for k in keys {
             let i = Db::shard_of(self.hash(k));
             with[i / 64] |= 1 << (i % 64);
@@ -573,14 +597,22 @@ impl Db {
             }
         }
         let guards: Vec<_> = idx.iter().map(|&i| self.shard(i)).collect();
-        let start = guards.iter().map(|g| g.mem).sum();
-        Locked { idx, guards, start }
+        Locked {
+            idx,
+            guards,
+            given: [0; WORDS],
+            before: Vec::new(),
+        }
     }
     pub fn lock_all(&self) -> Locked<'_> {
         let idx: Vec<usize> = (0..SHARDS).collect();
         let guards: Vec<_> = idx.iter().map(|&i| self.shard(i)).collect();
-        let start = guards.iter().map(|g| g.mem).sum();
-        Locked { idx, guards, start }
+        Locked {
+            idx,
+            guards,
+            given: [0; WORDS],
+            before: Vec::new(),
+        }
     }
     /// All entries as they are now; `lk` has every shard.
     pub(crate) fn capture(&self, lk: &mut Locked) -> Capture {
@@ -613,22 +645,33 @@ impl Db {
     }
 }
 
+/// Words of a bit for each shard.
+const WORDS: usize = SHARDS.div_ceil(64);
+
 /// The shards a command holds.
 pub struct Locked<'a> {
     idx: Vec<usize>,
     guards: Vec<MutexGuard<'a, Shard>>,
-    /// Memory of the locked shards when they were locked.
-    start: usize,
+    /// A bit for each of them that is in `before`.
+    given: [u64; WORDS],
+    /// Those given to the command since the last [`Locked::settle`], with the memory they had: the others did not change. (A
+    /// transaction or a script holds all of them, and each of its commands is settled.)
+    before: Vec<(usize, usize)>,
 }
 
 impl<'a> Locked<'a> {
     /// Applies the change of memory of the locked shards to `used`.
     pub fn settle(&mut self, used: &AtomicUsize) {
-        let now: usize = self.guards.iter().map(|g| g.mem).sum();
-        if now >= self.start {
-            used.fetch_add(now - self.start, Ordering::Relaxed);
-        } else {
-            let d = self.start - now;
+        let (mut start, mut now) = (0, 0);
+        for (i, mem) in self.before.drain(..) {
+            start += mem;
+            now += self.guards[i].mem;
+            self.given[i / 64] &= !(1 << (i % 64));
+        }
+        if now > start {
+            used.fetch_add(now - start, Ordering::Relaxed);
+        } else if now < start {
+            let d = start - now;
             let mut cur = used.load(Ordering::Relaxed);
             while let Err(x) =
                 used.compare_exchange_weak(cur, cur.saturating_sub(d), Ordering::Relaxed, Ordering::Relaxed)
@@ -636,7 +679,14 @@ impl<'a> Locked<'a> {
                 cur = x;
             }
         }
-        self.start = now;
+    }
+    /// Notes the memory of a shard before the command gets it.
+    fn give(&mut self, i: usize) {
+        let (word, bit) = (i / 64, 1 << (i % 64));
+        if self.given[word] & bit == 0 {
+            self.given[word] |= bit;
+            self.before.push((i, self.guards[i].mem));
+        }
     }
     /// The shard of hash `h`; it must be among the locked ones.
     pub fn shard(&mut self, h: u64) -> &mut Shard {
@@ -650,9 +700,11 @@ impl<'a> Locked<'a> {
                 Err(_) => panic!("kv: shard {s} is not locked"),
             }
         };
+        self.give(i);
         &mut self.guards[i]
     }
     pub fn shards(&mut self) -> impl Iterator<Item = &mut MutexGuard<'a, Shard>> {
+        (0..self.guards.len()).for_each(|i| self.give(i));
         self.guards.iter_mut()
     }
     pub fn all(&self) -> bool {
@@ -684,6 +736,31 @@ mod tests {
         out
     }
 
+    /// The memory of the changed shards is counted, and nothing else is looked at.
+    #[test]
+    fn only_what_was_given_is_settled() {
+        let db = Db::new();
+        put(&db, "a", "1");
+        db.recount();
+        let (h, used) = (db.hash(b"b"), &db.used);
+        let mut lk = db.lock_all();
+        let start = used.load(Ordering::Relaxed);
+        lk.settle(used);
+        assert_eq!(used.load(Ordering::Relaxed), start);
+        let e = Entry::new(b"b".to_vec(), Value::Str(vec![b'x'; 1000]), 0, 1, 0);
+        let mem = e.mem;
+        lk.shard(h).insert(h, e);
+        lk.shard(h);
+        assert_eq!(lk.before.len(), 1);
+        lk.settle(used);
+        assert_eq!(used.load(Ordering::Relaxed), start + mem);
+        assert!(lk.before.is_empty());
+        lk.shard(h).remove(h, b"b");
+        lk.settle(used);
+        lk.settle(used);
+        assert_eq!(used.load(Ordering::Relaxed), start);
+    }
+
     /// A capture has the keys of its moment, whatever happens to them before they are read.
     #[test]
     fn a_capture_has_the_keys_of_its_moment() {
@@ -712,7 +789,7 @@ mod tests {
         // (one that nobody reads is no burden)
         drop(db.capture(&mut db.lock_all()));
         let second = db.capture(&mut db.lock_all());
-        db.lock_all().shards().for_each(|g| g.clear());
+        db.lock_all().shards().for_each(|g| free(g.clear(), false));
         put(&db, "last", "4");
         let old: Vec<_> = (0..3000).map(|i| (name(i), "1".to_string())).collect();
         assert_eq!(read(&first), old);

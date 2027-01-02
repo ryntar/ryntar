@@ -4,14 +4,25 @@ use crate::ctx::{note, Ctx};
 use crate::resp::Reply;
 use crate::types::Bytes;
 
+/// The memory of a value that takes long to free.
+pub(super) const LONG: usize = 1 << 20;
+
+/// `DEL`, and `UNLINK`: it has the large values freed by a thread.
 pub fn del(c: &mut Ctx, a: &[Bytes]) -> Reply {
-    let mut n = 0;
+    let later = eq(&a[0], "unlink");
+    let (mut n, mut long) = (0, Vec::new());
     for k in &a[1..] {
+        if later {
+            // (shared with this list, the value outlives its key)
+            long.extend(c.peek(k).filter(|e| e.mem > LONG).map(|e| e.val.clone()));
+        }
         if c.del(k) {
             n += 1;
             c.notify(note::GENERIC, "del", k);
         }
     }
+    let much = !long.is_empty();
+    crate::db::free(long, much);
     Reply::Int(n)
 }
 
@@ -236,9 +247,13 @@ pub fn object(c: &mut Ctx, a: &[Bytes]) -> Reply {
             .collect(),
         );
     }
-    if a.len() != 3 || !matches!(sub.as_str(), "encoding" | "refcount" | "idletime" | "freq") {
+    let known = matches!(sub.as_str(), "encoding" | "refcount" | "idletime" | "freq");
+    if known && a.len() != 3 {
+        return super::wrong_args(&format!("object|{sub}"));
+    }
+    if !known {
         return Reply::err(format!(
-            "ERR unknown subcommand or wrong number of arguments for '{}'. Try OBJECT HELP.",
+            "ERR unknown subcommand '{}'. Try OBJECT HELP.",
             String::from_utf8_lossy(&a[1])
         ));
     }
@@ -335,7 +350,6 @@ pub fn swapdb(c: &mut Ctx, a: &[Bytes]) -> Reply {
         let nk = crate::dbs::key(if d == x { y } else { x }, name);
         c.put_entry(&nk, e);
     }
-    c.kv.db.epoch.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     c.fx.wake = true;
     c.fx.flushed = true;
     Reply::Ok

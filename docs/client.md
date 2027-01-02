@@ -120,6 +120,8 @@ let resp = ryntar.search("orders", &request).await?;
   searches of their own, an alias with a filter and an account that may read only the alias are the safer way
   ([security](security.md)).
 - **`after`** reads the response as received (log, counters, audit) and may refuse it. It does not change it.
+- **`on_error`** is told of every search that fails: refused by a function, without an answer, answered with an error, or
+  a page of a `scan` that lacks shards. `after` sees none of them, so a log of every search needs both.
 - **Changing rows** is an ordinary function over `Page<T>`, called where the rows are read:
   `page.hits.retain(|h| ...)`, or a loop that fills a computed field.
 - The functions run on `search` and `scan` (for `scan`, `before` runs once and `after` on every page). They do
@@ -127,7 +129,8 @@ let resp = ryntar.search("orders", &request).await?;
 - A rule that needs a user should refuse when there is none, as above: a page that forgot `with(user)` then
   fails instead of showing everything.
 
-`examples/site.rs` has three such functions: countries allowed per user, a cap on `size`, a log line.
+`examples/site.rs` has such functions: countries allowed per user, a cap on `size`, a log line for a search that was
+answered and one for a search that failed.
 
 ## Totals
 
@@ -169,6 +172,11 @@ while let Some(resp) = pages.next().await? {
 The request needs a `sort` that ends with a field unique per document (an order number, a numeric id).
 Sorting by `_id` is refused by the server, as in Elasticsearch.
 
+Every page of `scan` sees the index as it is at that moment: a document whose sort values change between two pages may be
+missed or come twice. `scan_frozen("orders", request, 1000, "1m").await?` reads all pages at one point in time instead.
+The server keeps that state for the time given after each page and lets it go after the last; call `close()` when you stop
+before the end.
+
 ## Four rules that keep a page fast
 
 1. **Ask for a sensible `size`.** A list of fields in `_source` makes the response smaller, but the server then
@@ -184,7 +192,7 @@ Sorting by `_id` is refused by the server, as in Elasticsearch.
 ## Strings: `Cow<'a, str>`, not `&'a str`
 
 `Cow<'a, str>` with `#[serde(borrow)]` points into the response when the JSON string has no escape sequences
-and copies it only when it has (`\"`, `\n`, `é`). A plain `&'a str` fails on such a string.
+and copies it only when it has (`\"`, `\n`, `\u00e9`). A plain `&'a str` fails on such a string.
 
 ## Errors
 
@@ -195,6 +203,7 @@ and copies it only when it has (`\"`, `\n`, `é`). A plain `&'a str` fails on su
 | `Parse` | the response does not match your struct (a field is missing or has another type) |
 | `Usage` | the call cannot work as written, e.g. `scan` without a `sort` |
 | `Rejected` | a `before` or `after` function refused the request |
+| `TooLarge` | the response is larger than the limit (512 MiB, or what `max_response` says) |
 
 Mark a field that may be absent in a document as `Option<T>` or `#[serde(default)]`.
 
@@ -207,13 +216,19 @@ the same of the hits of a search. An empty index expression, `.` and
 ## What the client does not do
 
 - It does not embed the database and does not read its files: every call is an HTTP request.
+- It makes no users and keys: give it a name and a secret (`basic_auth`) or an API key of the server (`api_key`).
 - It has typed helpers only for search. Everything else (`_bulk`, index creation, `_count`) goes through
-  `Client::send(method, path, body, content_type)`, which returns the response bytes; `seed_demo.rs` shows it.
+  `Client::send(method, path, body, content_type)`, which returns the response bytes; `seed_demo.rs` shows it. What comes from outside goes into the path through
+  `path_part`: `format!("/orders/_doc/{}", path_part(id)?)`. Without it an `id` of `../../other/_doc/1` names a document
+  of another index.
 - It does not ask for gzip. On the network between a site and its database compression costs more server
   time than it saves; put the site and the database in one network.
 - HTTPS needs the `tls` feature of the crate.
 
 ## Trying it on a local Kubernetes
+
+The chart is a file of each release as well, `ryntar-VERSION.tgz`: give its path or address to `helm install` in place of
+`deploy/helm/ryntar`, and no copy of the repository is needed.
 
 A one-node cluster (OrbStack, Docker Desktop) runs the chart with one master, because the chart never puts two
 masters on one Kubernetes node:

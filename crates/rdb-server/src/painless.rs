@@ -15,7 +15,7 @@ mod exact;
 pub mod execute;
 mod fault;
 mod format;
-mod frozen;
+pub(crate) mod frozen;
 mod held;
 #[cfg(test)]
 mod hold;
@@ -26,6 +26,7 @@ mod lib;
 
 mod misc;
 mod num;
+mod numerals;
 mod parse;
 mod place;
 pub mod plan;
@@ -58,6 +59,14 @@ pub use time::Time;
 
 /// Statements a script may execute (the loop counter of Painless, applied to the whole script).
 const MAX_STEPS: u64 = 1_000_000;
+/// How the error of a script that reached it begins.
+const ENDLESS: &str = "The maximum number of statements that can be executed in a loop has been reached.";
+
+/// Whether a script failed because it went on for too long.
+pub fn is_endless(e: &EsError) -> bool {
+    e.reason.contains(ENDLESS) || e.extra.iter().any(|(_, v)| v.to_string().contains(ENDLESS))
+}
+
 const MAX_DEPTH: usize = 200;
 /// The most operators of chains (`a + b + c`, `a.b.c`) in one statement.
 const MAX_CHAINED: usize = 1_000;
@@ -125,11 +134,38 @@ pub struct Pair {
     pub key: V,
     pub value: V,
     of: Option<Known<Table<V>>>,
+    /// it takes no other value
+    fixed: bool,
 }
 
 impl Pair {
     pub fn alone(key: V, value: V) -> V {
-        V::Entry(Shared::new(Pair { key, value, of: None }))
+        V::Entry(Shared::new(Pair {
+            key,
+            value,
+            ..Pair::default()
+        }))
+    }
+
+    /// One that only tells what was in a map (`firstEntry()`).
+    pub fn told(key: V, value: V) -> V {
+        V::Entry(Shared::new(Pair {
+            key,
+            value,
+            fixed: true,
+            ..Pair::default()
+        }))
+    }
+
+    /// Its value: that of the map, as long as the key is there.
+    pub fn now(&self) -> V {
+        let map = self.of.as_ref().and_then(Known::there);
+        let there = map.and_then(|m| {
+            let k = self.key.key().ok()?;
+            let m = m.try_borrow()?;
+            m.at(&k).cloned()
+        });
+        there.unwrap_or_else(|| self.value.clone())
     }
 
     fn of(map: &Shared<Table<V>>, key: V, value: V) -> V {
@@ -137,6 +173,7 @@ impl Pair {
             key,
             value,
             of: Some(map.known()),
+            fixed: false,
         }))
     }
 }
@@ -225,7 +262,13 @@ impl Vals {
             _ => self.0 .0.len(self.1),
         }
     }
-    fn at(&self, i: usize) -> V {
+    /// The value at a place there is.
+    fn at(&self, i: usize) -> EsResult<V> {
+        self.0 .0.check(self.1)?;
+        Ok(self.looked_at(i))
+    }
+    /// The same after [`Row::check`].
+    fn looked_at(&self, i: usize) -> V {
         let v = self.0 .0.value(self.1, i);
         if self.2 != Read::Field {
             return v;
@@ -239,16 +282,20 @@ impl Vals {
             (_, v) => v,
         }
     }
-    pub fn list(&self) -> Vec<V> {
-        (0..self.len()).map(|i| self.at(i)).collect()
+    pub fn list(&self) -> EsResult<Vec<V>> {
+        if self.len() > 0 {
+            self.0 .0.check(self.1)?;
+        }
+        Ok(self.all())
+    }
+    /// [`Vals::list`] of values that were looked at.
+    fn all(&self) -> Vec<V> {
+        (0..self.len()).map(|i| self.looked_at(i)).collect()
     }
     fn first(&self) -> EsResult<V> {
         match self.len() {
             0 => Err(no_value()),
-            _ => {
-                self.0 .0.check(self.1)?;
-                Ok(self.at(0))
-            }
+            _ => self.at(0),
         }
     }
 }
@@ -460,6 +507,23 @@ impl V {
         })
     }
 
+    /// What a map has for a name.
+    pub fn entry(&self, name: &str) -> Option<V> {
+        match self {
+            V::Map(m) => m.borrow().get(name).cloned(),
+            _ => None,
+        }
+    }
+
+    /// Gives a map, which no script works on now, what it has for a name.
+    pub fn set_entry(&self, name: &str, v: Option<V>) {
+        let V::Map(m) = self else { return };
+        match v {
+            Some(v) => drop(m.inside().map(|mut m| m.insert(name, v))),
+            None => drop(m.inside().map(|mut m| m.remove(&name.into()))),
+        }
+    }
+
     /// The parameters of a script: their maps have no order but that of Java.
     pub fn params(j: &J) -> V {
         match j {
@@ -558,11 +622,11 @@ impl V {
                 left.spend(20, 4 * NODE)?;
                 let e = e.borrow();
                 e.key.check_in(within, left)?;
-                e.value.check_in(within, left)
+                e.now().check_in(within, left)
             }
             V::Vals(d) if left.json || d.2 == Read::Doc => {
                 left.spend(d.len() + 2, d.len() * NODE)?;
-                (0..d.len()).try_for_each(|i| d.at(i).check_in(within, left))
+                (0..d.len()).try_for_each(|i| d.at(i)?.check_in(within, left))
             }
             V::Obj(o) if !left.json || o.borrow().printable() => {
                 let o = o.borrow();
@@ -615,9 +679,9 @@ impl V {
             V::Set(s) => J::Array(s.borrow().keys().map(|k| V::from_key(k).json()).collect()),
             V::Entry(e) => J::Object(Map::from_iter([(
                 e.borrow().key.text().unwrap_or_default(),
-                e.borrow().value.json(),
+                e.borrow().now().json(),
             )])),
-            V::Vals(d) => J::Array(d.list().iter().map(V::json).collect()),
+            V::Vals(d) => J::Array(d.all().iter().map(V::json).collect()),
             V::Time(t) => J::String(t.printed()),
         }
     }
@@ -657,6 +721,10 @@ impl V {
                 }
                 V::set(t)
             }
+            Key::Entry(e) => {
+                k.opened(2);
+                Pair::alone(V::from_key(&e[0]), V::from_key(&e[1]))
+            }
             Key::Obj(o) => V::Obj(o.clone()),
             Key::Big(u) => V::Big(*u),
             Key::Num(x) => V::Num(f64::from_bits(*x)),
@@ -694,7 +762,7 @@ impl V {
             }
             V::Time(t) => Key::Time(t.clone()),
             V::List(l) => all(&l.borrow())?,
-            V::Vals(d) => all(&d.list())?,
+            V::Vals(d) => all(&d.list()?)?,
             V::Map(m) => {
                 stack()?;
                 copied_map(&m.borrow())?;
@@ -709,7 +777,11 @@ impl V {
             V::Obj(o) if o.borrow().is_value() => Key::Obj(o.clone()),
             V::Entry(e) => {
                 let e = e.borrow();
-                all(&[e.key.clone(), e.value.clone()])?
+                {
+                    stack()?;
+                    copied(2)?;
+                    Key::entry(e.key.key()?, e.now().key()?).fits()?
+                }
             }
             _ => {
                 return Err(EsError::unsupported(format!(
@@ -757,7 +829,7 @@ impl V {
             }
             V::Vals(d) => {
                 work_checked(d.len())?;
-                d.list()
+                d.list()?
             }
             V::Obj(o) => match &*o.borrow() {
                 misc::Obj::Vector(v, _) => v.iter().map(|x| V::F32(*x)).collect(),
@@ -765,6 +837,17 @@ impl V {
             },
             _ => return Ok(None),
         }))
+    }
+
+    /// How many are in one that is a collection or an array.
+    fn count(&self) -> usize {
+        match self {
+            V::List(l) | V::Arr(l, _) => l.borrow().len(),
+            V::Set(s) => s.borrow().len(),
+            V::View(m, _) => m.borrow().len(),
+            V::Vals(d) => d.len(),
+            _ => 0,
+        }
     }
 
     /// What a [`V::View`] shows.
@@ -964,19 +1047,19 @@ impl V {
                 (Kind::Hashtable, _) => "java.util.Hashtable",
                 (Kind::IdentityMap, _) => "java.util.IdentityHashMap",
                 (_, Order::Hash(_)) => "java.util.HashMap",
-                (_, Order::Sorted) => "java.util.TreeMap",
+                (_, Order::Sorted | Order::Reversed) => "java.util.TreeMap",
                 (_, Order::Put) => "java.util.LinkedHashMap",
             },
             V::Set(m) => match (m.kind(), m.borrow().order()) {
                 (Kind::Fixed, _) => "java.util.Collections$UnmodifiableSet",
                 (_, Order::Hash(_)) => "java.util.HashSet",
-                (_, Order::Sorted) => "java.util.TreeSet",
+                (_, Order::Sorted | Order::Reversed) => "java.util.TreeSet",
                 (_, Order::Put) => "java.util.LinkedHashSet",
             },
             V::View(m, part) => match (m.borrow().order(), part) {
-                (Order::Sorted, Part::Keys) => "java.util.TreeMap$KeySet",
-                (Order::Sorted, Part::Values) => "java.util.TreeMap$Values",
-                (Order::Sorted, Part::Entries) => "java.util.TreeMap$EntrySet",
+                (Order::Sorted | Order::Reversed, Part::Keys) => "java.util.TreeMap$KeySet",
+                (Order::Sorted | Order::Reversed, Part::Values) => "java.util.TreeMap$Values",
+                (Order::Sorted | Order::Reversed, Part::Entries) => "java.util.TreeMap$EntrySet",
                 (Order::Put, Part::Keys) => "java.util.LinkedHashMap$LinkedKeySet",
                 (Order::Put, Part::Values) => "java.util.LinkedHashMap$LinkedValues",
                 (Order::Put, Part::Entries) => "java.util.LinkedHashMap$LinkedEntrySet",
@@ -1051,7 +1134,7 @@ impl V {
         match self {
             V::List(l) => list(&l.borrow(), out),
             V::View(..) => list(&self.viewed(), out),
-            V::Vals(d) if d.2 == Read::Doc => list(&d.list(), out),
+            V::Vals(d) if d.2 == Read::Doc => list(&d.all(), out),
             V::Obj(o) => match &*o.borrow() {
                 misc::Obj::Optional(_, Some(v)) => {
                     out.push_str(self.class_name().rsplit('.').next().unwrap_or_default());
@@ -1091,7 +1174,7 @@ impl V {
             V::Entry(e) => {
                 e.borrow().key.say(out);
                 out.push('=');
-                e.borrow().value.say(out);
+                e.borrow().now().say(out);
             }
             V::Str(s) => out.push_str(s),
             v => out.push_str(&must(v.text())),
@@ -1329,7 +1412,19 @@ fn equal(a: &V, b: &V) -> EsResult<bool> {
         (V::I32(x), V::I32(y)) => return Ok(x == y),
         (V::Null, V::Null) => return Ok(true),
         (V::Null, _) | (_, V::Null) => return Ok(false),
+        // (the type both are brought to)
+        (V::Big(_) | V::Int(_) | V::I32(_) | V::I16(_) | V::I8(_) | V::Char(_), V::F32(_))
+        | (V::F32(_), V::Big(_) | V::Int(_) | V::I32(_) | V::I16(_) | V::I8(_) | V::Char(_)) => {
+            return num::related(ir::Rel::Eq, ir::N::Float, a, b)
+        }
+        (V::Big(_), V::Num(_)) | (V::Num(_), V::Big(_)) => return Ok(as_f64(a) == as_f64(b)),
         (V::Big(_), _) | (_, V::Big(_)) => {}
+        // (two of one class by `equals`)
+        (V::Obj(_), _) | (_, V::Obj(_)) if a.java_name() != b.java_name() => {
+            if let Some((a, b)) = num::brought(a, b)? {
+                return equal(&a, &b);
+            }
+        }
         _ => match (num::int(a), num::int(b)) {
             (Some(x), Some(y)) => return Ok(x == y),
             _ => {
@@ -1401,7 +1496,7 @@ fn same(a: &V, b: &V) -> EsResult<bool> {
         (V::Time(x), V::Time(y)) => x == y,
         (V::Entry(x), V::Entry(y)) => {
             let (x, y) = (x.borrow(), y.borrow());
-            same(&x.key, &y.key)? && same(&x.value, &y.value)?
+            same(&x.key, &y.key)? && same(&x.now(), &y.now())?
         }
         (V::Set(x), V::Set(y)) => {
             let (x, y) = (x.borrow(), y.borrow());
@@ -1410,12 +1505,27 @@ fn same(a: &V, b: &V) -> EsResult<bool> {
         }
         // (the keys of a map are a set)
         (V::View(x, Part::Keys), V::Set(y)) | (V::Set(y), V::View(x, Part::Keys)) => keys(&x.borrow(), &y.borrow()),
+        // (and its entries one of them)
+        (V::View(x, Part::Entries), V::Set(y)) | (V::Set(y), V::View(x, Part::Entries)) => {
+            let (x, y) = (x.borrow(), y.borrow());
+            if x.len() != y.len() {
+                return Ok(false);
+            }
+            for (k, v) in x.all() {
+                work_checked(1)?;
+                if y.at(&Key::entry(k.clone(), v.key()?)).is_none() {
+                    return Ok(false);
+                }
+            }
+            true
+        }
+        (V::View(x, p), V::View(y, q)) if p == q && x.same(y) => true,
         (V::View(x, p), V::View(y, q)) if p == q => {
             *p != Part::Values && maps(&x.borrow(), &y.borrow(), *p == Part::Entries)?
         }
-        (V::Vals(x), V::Vals(y)) => lists(&x.list(), &y.list())?,
-        (V::Vals(x), V::List(y)) => lists(&x.list(), &y.borrow())?,
-        (V::List(x), V::Vals(y)) => lists(&x.borrow(), &y.list())?,
+        (V::Vals(x), V::Vals(y)) => lists(&x.list()?, &y.list()?)?,
+        (V::Vals(x), V::List(y)) => lists(&x.list()?, &y.borrow())?,
+        (V::List(x), V::Vals(y)) => lists(&x.borrow(), &y.list()?)?,
         (V::List(x), V::List(y)) => {
             let queues = |l: &Shared<Vec<V>>| matches!(l.kind(), Kind::ArrayDeque | Kind::Heap);
             !queues(x) && !queues(y) && lists(&x.borrow(), &y.borrow())?
@@ -1583,6 +1693,15 @@ fn made(bytes: usize) {
     });
 }
 
+/// What is made for the work itself and goes with it: nothing the script has.
+fn made_for_now(bytes: usize) -> EsResult<()> {
+    MADE.with(|m| {
+        let (large, all) = m.get();
+        m.set((large, all.saturating_add(bytes)));
+    });
+    check_made()
+}
+
 /// A copy the interpreter made for itself (the snapshot a loop goes over) is gone again.
 fn dropped(n: usize) {
     let bytes = n.saturating_mul(std::mem::size_of::<V>()).saturating_add(64);
@@ -1666,6 +1785,14 @@ fn grown(len: usize, what: &str) -> EsResult<()> {
     Ok(())
 }
 
+/// [`grown`] for what may replace one that is there: a full one still takes that.
+fn grown_unless(len: usize, what: &str, there: impl FnOnce() -> bool) -> EsResult<()> {
+    match len >= limits().len && there() {
+        true => Ok(()),
+        false => grown(len, what),
+    }
+}
+
 /// A text of `n` bytes about to be written by what cannot fail.
 fn wrote(n: usize) {
     must(work_checked(1 + n / PIECE));
@@ -1692,10 +1819,7 @@ fn work(n: usize) {
 fn work_checked(n: usize) -> EsResult<()> {
     work(n);
     if WORK.with(|w| w.get()) / WORK_PER_STEP > limits().steps && RUNS.get() > 0 {
-        return Err(thrown(
-            "painless_error",
-            "The maximum number of statements that can be executed in a loop has been reached.",
-        ));
+        return Err(thrown("painless_error", ENDLESS));
     }
     Ok(())
 }
@@ -1713,6 +1837,7 @@ fn sorted(mut items: Vec<V>, mut cmp: impl FnMut(&V, &V) -> EsResult<std::cmp::O
                 break;
             }
             while let (Some(x), Some(y)) = (a.peek(), b.peek()) {
+                work_checked(1)?;
                 out.extend(if cmp(x, y)?.is_gt() { b.next() } else { a.next() });
             }
             out.extend(a);
@@ -1902,17 +2027,32 @@ pub fn of_the_index(filter: &J) -> J {
     filter
 }
 
+/// Whether the `params` of `o` are values for a script: `o` is one, or the body of a `scripted_metric`. (A field, an
+/// aggregation or a sort may have that name too.)
+pub fn has_params(o: &serde_json::Map<String, J>) -> bool {
+    ["source", "inline", "id", "stored"]
+        .iter()
+        .any(|k| o.get(*k).is_some_and(J::is_string))
+        || ["init_script", "map_script", "combine_script", "reduce_script"]
+            .iter()
+            .any(|k| o.contains_key(*k))
+}
+
 /// Refuses what only [`crate::api::Server::script_def`] says of a script, wherever in the part `v` of a request of a client
 /// one is. (What is a script otherwise is looked at where it is read.)
+/// (Nor are the queries the server makes for itself taken from one.)
 pub fn from_client(v: &J) -> EsResult<()> {
     match v {
         J::Object(o) => o.iter().try_for_each(|(k, v)| {
-            if k == "params" {
+            if k == "params" && has_params(o) {
                 return Ok(());
             }
             let script = k == "script" || k.ends_with("_script");
             if script && (v.get(STORED).is_some() || v.get(OWN).is_some()) {
                 shape(v)?;
+            }
+            if k.starts_with('_') {
+                crate::query::not_own(k, v)?;
             }
             from_client(v)
         }),
@@ -1989,11 +2129,13 @@ pub fn shape(def: &J) -> EsResult<()> {
     Err(e)
 }
 
-/// [`shape`] where Elasticsearch has read the request into a map before (`Script.parse(Object)`).
-pub fn shape_in_map(def: &J) -> EsResult<()> {
+/// [`shape`] where Elasticsearch has read the request into a map before (`Script.parse(Object)`). `marked`: the script may
+/// have [`STORED`] and [`OWN`], as what a client wrote was looked at before.
+pub fn shape_in_map(def: &J, marked: bool) -> EsResult<()> {
+    let mark = |k: &str| marked && (k == STORED || k == OWN);
     const KNOWN: [&str; 7] = ["source", "inline", "id", "stored", "lang", "params", "options"];
     let mut keys = def.as_object().into_iter().flat_map(|o| o.keys());
-    match keys.find(|k| !KNOWN.contains(&k.as_str()) && *k != STORED && *k != OWN) {
+    match keys.find(|k| !KNOWN.contains(&k.as_str()) && !mark(k)) {
         Some(k) => Err(EsError::new(400, "parse_exception", format!("Unsupported field [{k}]"))),
         None => Ok(()),
     }
@@ -2004,10 +2146,15 @@ pub fn parsed_for(def: &J, context: &'static Context) -> EsResult<(Rc<Program>, 
     known(def, context, def.get(STORED).is_some())
 }
 
+/// [`parsed_for`] without the parameters, which may be many.
+pub fn program_for(def: &J, context: &'static Context) -> EsResult<Rc<Program>> {
+    program(source_of(def)?.0, context, def.get(STORED).is_some())
+}
+
 /// `{"source": "...", "params": {...}}` or a bare string: the program and its `params` map.
 pub fn parse(def: &J, context: &'static Context) -> EsResult<(Program, J)> {
     let (src, params) = source_of(def)?;
-    Ok((compile(src, context)?, params))
+    Ok((compile(src, context)?, given(params)))
 }
 
 /// As [`parse`], of a script that is stored: see [`compile_kept`]. The program is kept for the next time this thread
@@ -2017,13 +2164,22 @@ pub fn parsed_kept(def: &J, context: &'static Context) -> EsResult<(Rc<Program>,
 }
 
 fn known(def: &J, context: &'static Context, kept: bool) -> EsResult<(Rc<Program>, J)> {
+    let (src, params) = source_of(def)?;
+    Ok((program(src, context, kept)?, given(params)))
+}
+
+fn given(params: Option<&J>) -> J {
+    params.cloned().unwrap_or_else(|| J::Object(Map::new()))
+}
+
+/// The program of a text: one this thread has, or a new one.
+fn program(src: &str, context: &'static Context, kept: bool) -> EsResult<Rc<Program>> {
     /// The most bytes of scripts a thread keeps, and of one of them (a program takes some ten times as much).
     const KEPT: usize = 192 << 10;
     const ONE: usize = 64 << 10;
-    let (src, params) = source_of(def)?;
     let there = run::KNOWN.with_borrow(|k| k.iter().find(|p| p.is(src, context, kept)).cloned());
     if let Some(p) = there {
-        return Ok((p, params));
+        return Ok(p);
     }
     let program = Rc::new(match kept {
         true => compile_kept(src, context)?,
@@ -2037,12 +2193,12 @@ fn known(def: &J, context: &'static Context, kept: bool) -> EsResult<(Rc<Program
             }
         });
     }
-    Ok((program, params))
+    Ok(program)
 }
 
-fn source_of(def: &J) -> EsResult<(&str, J)> {
+fn source_of(def: &J) -> EsResult<(&str, Option<&J>)> {
     Ok(match def {
-        J::String(s) => (s.as_str(), J::Object(Map::new())),
+        J::String(s) => (s.as_str(), None),
         J::Object(o) => {
             if !o.contains_key(STORED) {
                 shape(def)?;
@@ -2061,7 +2217,7 @@ fn source_of(def: &J) -> EsResult<(&str, J)> {
                             "must specify either [source] for an inline script or [id] for a stored script",
                         )
                     })?,
-                o.get("params").cloned().unwrap_or(J::Object(Map::new())),
+                o.get("params"),
             )
         }
         J::Array(_) | J::Null => {
@@ -2209,17 +2365,25 @@ mod tests {
     fn what_stays_keeps_its_order() {
         for (class, wanted) in [
             ("LinkedHashMap", "{q=1, b=2, x=4, a=5, c=9, q2=7}"),
-            ("HashMap", "{q=1, a=5, q2=7, b=2, c=9, x=4}"),
+            // (a copy has a table of its own size)
+            (
+                "HashMap",
+                "{q=1, a=5, q2=7, b=2, c=9, x=4}{x=4, q=1, a=5, q2=7, b=2, c=9}",
+            ),
             ("TreeMap", "{a=5, b=2, c=9, q=1, q2=7, x=4}"),
         ] {
             let src = format!(
                 "def m = new {class}(); m.put('q', 1); m.put('z', 0); m.put('b', 2); m.put('c', 3); m.put('x', 4); \
                  m.put('a', 5); m.remove('z'); m.remove('c'); m.put('c', 9); m.put('q2', 7); m.remove('none'); \
                  def n = new {class}(m); n.keySet().removeIf(k -> k == 'q9'); \
-                 if (m.toString() != n.toString() || !m.equals(n) || m.hashCode() != n.hashCode()) {{ return 'copy' }} \
-                 return m.toString()"
+                 if (!m.equals(n) || m.hashCode() != n.hashCode()) {{ return 'copy' }} \
+                 return m.toString() + n"
             );
             let src = src.replace("new TreeMap(m)", "new TreeMap(); n.putAll(m)");
+            let wanted = match class {
+                "HashMap" => wanted.to_string(),
+                _ => wanted.repeat(2),
+            };
             assert_eq!(value(&src), json!(wanted), "{class}");
         }
         // (against one that moves all that stays: any order of puts and removals)

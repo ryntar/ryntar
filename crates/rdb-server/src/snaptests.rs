@@ -58,7 +58,7 @@ pub(crate) fn server(dir: &Path) -> Arc<Server> {
     server_with(dir, 256 << 20)
 }
 
-fn call(s: &Server, method: &str, path_q: &str, body: J) -> (u16, J) {
+pub(crate) fn call(s: &Server, method: &str, path_q: &str, body: J) -> (u16, J) {
     let (path, q) = path_q.split_once('?').unwrap_or((path_q, ""));
     let query = q
         .split('&')
@@ -91,7 +91,7 @@ pub(crate) fn good(s: &Server, method: &str, path_q: &str, body: J) -> J {
 }
 
 #[track_caller]
-fn bad(s: &Server, method: &str, path_q: &str, body: J) -> (u16, String, String) {
+pub(crate) fn bad(s: &Server, method: &str, path_q: &str, body: J) -> (u16, String, String) {
     let (st, v) = call(s, method, path_q, body);
     assert!(st >= 400, "{method} {path_q}: {st} {v}");
     (
@@ -114,7 +114,7 @@ pub(crate) fn bulk(s: &Server, index: &str, ids: std::ops::Range<usize>, v: &str
 }
 
 /// id → source of every document of an index.
-fn contents(s: &Server, index: &str) -> BTreeMap<String, J> {
+pub(crate) fn contents(s: &Server, index: &str) -> BTreeMap<String, J> {
     good(s, "POST", &format!("/{index}/_refresh"), J::Null);
     let r = good(s, "POST", &format!("/{index}/_search"), json!({"size": 10000}));
     r["hits"]["hits"]
@@ -149,8 +149,8 @@ pub(crate) fn fs(dir: &Path) -> Arc<dyn ObjectStore> {
 
 /// A store whose process is killed at the n-th operation: that one is not done (or done, without an answer), and
 /// nothing after it, clean-up included.
-struct Dying {
-    inner: Arc<dyn ObjectStore>,
+pub(crate) struct Dying {
+    pub(crate) inner: Arc<dyn ObjectStore>,
     ops: AtomicU64,
     die_at: AtomicU64,
     /// the last operation is still carried out
@@ -158,7 +158,7 @@ struct Dying {
 }
 
 impl Dying {
-    fn new(inner: Arc<dyn ObjectStore>) -> Arc<Dying> {
+    pub(crate) fn new(inner: Arc<dyn ObjectStore>) -> Arc<Dying> {
         Arc::new(Dying {
             inner,
             ops: AtomicU64::new(0),
@@ -166,12 +166,12 @@ impl Dying {
             applied: AtomicBool::new(false),
         })
     }
-    fn arm(&self, n: u64, applied: bool) {
+    pub(crate) fn arm(&self, n: u64, applied: bool) {
         self.ops.store(0, Ordering::SeqCst);
         self.applied.store(applied, Ordering::SeqCst);
         self.die_at.store(n, Ordering::SeqCst);
     }
-    fn dead(&self) -> bool {
+    pub(crate) fn dead(&self) -> bool {
         self.ops.load(Ordering::SeqCst) > self.die_at.load(Ordering::SeqCst)
     }
     fn run<T>(&self, f: impl FnOnce() -> EsResult<T>) -> EsResult<T> {
@@ -221,9 +221,9 @@ impl ObjectStore for Dying {
 }
 
 /// A store that calls `before` with the name of every object that is about to be written.
-struct Watched {
-    inner: Arc<dyn ObjectStore>,
-    before: Box<dyn Fn(&str) + Send + Sync>,
+pub(crate) struct Watched {
+    pub(crate) inner: Arc<dyn ObjectStore>,
+    pub(crate) before: Box<dyn Fn(&str) + Send + Sync>,
 }
 
 impl ObjectStore for Watched {
@@ -271,7 +271,7 @@ fn gated(inner: Arc<dyn ObjectStore>) -> (Arc<dyn ObjectStore>, Arc<AtomicBool>)
 }
 
 /// Makes every marker and lock of a repository look old, as after a quarter of an hour.
-fn age(st: &dyn ObjectStore) {
+pub(crate) fn age(st: &dyn ObjectStore) {
     for n in st.list("").unwrap() {
         if n.starts_with("snap-") || n == snaprepo::GC_LOCK || n.starts_with("takeover-") {
             let mut v: J = crate::jsonin::from_slice(&st.get(&n).unwrap().unwrap()).unwrap();
@@ -285,7 +285,7 @@ fn age(st: &dyn ObjectStore) {
 
 /// Every blob of the repository is named by a snapshot, and the other way round.
 #[track_caller]
-fn no_garbage(st: &dyn ObjectStore) {
+pub(crate) fn no_garbage(st: &dyn ObjectStore) {
     let mut used = HashSet::new();
     for n in st.list("snap-").unwrap() {
         let v = snaprepo::Doc::new(st.get(&n).unwrap().unwrap()).unwrap();
@@ -319,7 +319,7 @@ fn states(s: &Server, repo: &str) -> BTreeMap<String, String> {
 
 /// Restores `index` of a snapshot under another name, returns its contents and deletes it again.
 #[track_caller]
-fn restored(s: &Server, repo: &str, snap: &str, index: &str) -> BTreeMap<String, J> {
+pub(crate) fn restored(s: &Server, repo: &str, snap: &str, index: &str) -> BTreeMap<String, J> {
     let r = good(
         s,
         "POST",
@@ -568,11 +568,8 @@ fn snapshot_api_on_a_single_node() {
         (400, "illegal_argument_exception".into())
     );
     for (m, p) in [
-        ("POST", "/_snapshot/r/_analyze"),
-        ("POST", "/_snapshot/r/_verify_integrity"),
-        ("PUT", "/_snapshot/r/one/_clone/two"),
+        ("POST", "/_snapshot/r/_analyze?register_operation_count=100001"),
         ("POST", "/_snapshot/r/one/_mount"),
-        ("GET", "/_slm/policy"),
     ] {
         assert!(bad(&s, m, p, J::Null).2.contains("not supported by this server"), "{p}");
     }
@@ -1372,6 +1369,88 @@ fn a_shard_that_cannot_be_read_makes_the_snapshot_partial() {
     assert!(contents(&s, "ra").is_empty());
 }
 
+fn packed_server(dir: &Path) -> Arc<Server> {
+    let fs = rdb_format::storage::LocalFs::with_options(dir, false, false).unwrap();
+    server_on(Arc::new(rdb_format::pack::PackFs::new(fs)), 256 << 20)
+}
+
+fn flip_a_byte(file: &Path) {
+    let mut b = std::fs::read(file).unwrap();
+    let at = b.len() / 2;
+    b[at] ^= 1;
+    std::fs::write(file, b).unwrap();
+}
+
+#[test]
+fn a_file_changed_on_the_disk_does_not_get_into_a_good_snapshot() {
+    let (d, rd) = (Dir::new("rot"), Dir::new("repo"));
+    let reg = Reg::new(fs(&rd.0));
+    let mut s = packed_server(&d.0);
+    good(&s, "PUT", "/_snapshot/r", reg.def());
+    for ext in ["seg", "src", "meta", "pack"] {
+        bulk(&s, ext, 0..50, "one");
+    }
+    good(&s, "POST", "/_refresh", J::Null);
+    // (of the files of a segment that was opened again the sums are known too)
+    for again in [false, true] {
+        if again {
+            drop(s);
+            s = packed_server(&d.0);
+        }
+        for ext in ["seg", "src", "meta", "pack"] {
+            let base = s.cat().indices[ext].shard_segments(0)[0].0.base.clone();
+            let file = d.0.join(format!("{base}.{ext}"));
+            flip_a_byte(&file);
+            let path = format!("/_snapshot/r/{ext}-{again}?wait_for_completion=true");
+            let r = good(&s, "PUT", &path, J::Null)["snapshot"].clone();
+            flip_a_byte(&file);
+            assert_eq!(r["state"], "PARTIAL", "{ext}: {r}");
+            assert_eq!(r["failures"][0]["index"], ext);
+            let why = r["failures"][0]["reason"].as_str().unwrap();
+            assert!(why.contains("checksum mismatch"), "{why}");
+            good(&s, "DELETE", &format!("/_snapshot/r/{ext}-{again}"), J::Null);
+        }
+    }
+    let r = good(&s, "PUT", "/_snapshot/r/whole?wait_for_completion=true", J::Null);
+    assert_eq!(r["snapshot"]["state"], "SUCCESS", "{r}");
+}
+
+/// An index restored by a version that notes no sums: its files are compared once, not at every snapshot.
+#[test]
+fn a_restored_index_is_compared_with_the_repository_once() {
+    let (d, rd) = (Dir::new("once"), Dir::new("repo"));
+    let st = fs(&rd.0);
+    let reg = Reg::new(st.clone());
+    let uuid = {
+        let s = packed_server(&d.0);
+        good(&s, "PUT", "/_snapshot/r", reg.def());
+        bulk(&s, "a", 0..50, "one");
+        good(&s, "PUT", "/_snapshot/r/s1?wait_for_completion=true", J::Null);
+        good(&s, "DELETE", "/a", J::Null);
+        good(&s, "POST", "/_snapshot/r/s1/_restore?wait_for_completion=true", J::Null);
+        let uuid = s.cat().indices["a"].uuid.clone();
+        uuid
+    };
+    let path = d.0.join(format!("{uuid}/0/manifest.json"));
+    let mut m: J = crate::jsonin::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    for f in m["segs"].as_array_mut().unwrap() {
+        f["files"] = json!([]);
+    }
+    std::fs::write(&path, m.to_string()).unwrap();
+    let s = packed_server(&d.0);
+    let copied = |snap: &str| {
+        let path = format!("/_snapshot/r/{snap}?wait_for_completion=true");
+        good(&s, "PUT", &path, J::Null);
+        let v: J = crate::jsonin::from_slice(&st.get(&snaprepo::snap_key(snap)).unwrap().unwrap()).unwrap();
+        v["stats"]["files_copied"].as_u64().unwrap()
+    };
+    assert_eq!(copied("s2"), 0);
+    // (were the files read, they would be found to differ and copied)
+    let base = s.cat().indices["a"].shard_segments(0)[0].0.base.clone();
+    flip_a_byte(&d.0.join(format!("{base}.src")));
+    assert_eq!(copied("s3"), 0);
+}
+
 #[test]
 fn an_index_that_cannot_be_opened_is_not_a_good_snapshot() {
     let (d, rd) = (Dir::new("shut"), Dir::new("repo"));
@@ -1529,26 +1608,30 @@ fn copy_buffers_are_part_of_the_memory_budget() {
 
 // ------------------------------------------------------------------ S3
 
-const BUCKET: &str = "snaps";
+pub(crate) const BUCKET: &str = "snaps";
 
 #[derive(Default)]
-struct FakeS3 {
+pub(crate) struct FakeS3 {
     objects: Mutex<BTreeMap<String, Vec<u8>>>,
     uploads: Mutex<BTreeMap<String, (String, BTreeMap<u32, Vec<u8>>)>>,
     requests: AtomicU64,
     refused: AtomicU64,
     /// every n-th request is answered with `SlowDown` (0 — none)
-    throttle: AtomicU64,
+    pub(crate) throttle: AtomicU64,
     /// so many downloads are cut in the middle
     cut: AtomicU64,
     /// so many writes are done, but the connection closes without an answer
     lose: AtomicU64,
+    /// so many completions are done, but the connection closes without an answer
+    lose_complete: AtomicU64,
+    /// so many requests were answered with `SlowDown`
+    throttled: AtomicU64,
     /// so many completions fail inside a 200 answer
     fail_complete: AtomicU64,
     /// so many requests are refused as signed with a key that is not known (any more)
     stale_keys: AtomicU64,
     /// `If-None-Match` is ignored
-    unconditional: AtomicBool,
+    pub(crate) unconditional: AtomicBool,
     log: Mutex<Vec<String>>,
 }
 
@@ -1632,6 +1715,11 @@ fn take(n: &AtomicU64) -> bool {
 }
 
 impl FakeS3 {
+    /// Whether it holds neither an object nor a part of one.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.objects.lock().unwrap().is_empty() && self.uploads.lock().unwrap().is_empty()
+    }
+
     fn start(secret: &str) -> (Arc<FakeS3>, String) {
         let me = Arc::new(FakeS3::default());
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1706,6 +1794,7 @@ impl FakeS3 {
         }
         let every = self.throttle.load(Ordering::SeqCst);
         if every > 0 && n.is_multiple_of(every) {
+            self.throttled.fetch_add(1, Ordering::SeqCst);
             return answer("503 Slow Down", "", &error("SlowDown"), all);
         }
 
@@ -1782,10 +1871,14 @@ impl FakeS3 {
                 if headers.get("if-match").is_some_and(|m| *m != etag(b)) {
                     return answer("412 Precondition Failed", "", &error("PreconditionFailed"), all);
                 }
-                let from = headers
+                let range = headers
                     .get("range")
-                    .and_then(|r| r.strip_prefix("bytes=")?.strip_suffix('-')?.parse::<usize>().ok());
-                let part = &b[from.unwrap_or(0)..];
+                    .and_then(|r| r.strip_prefix("bytes=")?.split_once('-'));
+                let from = range.and_then(|r| r.0.parse::<usize>().ok());
+                let end = range
+                    .and_then(|r| r.1.parse::<usize>().ok())
+                    .map_or(b.len(), |e| b.len().min(e + 1));
+                let part = &b[from.unwrap_or(0)..end];
                 let sent = if method == "GET" && part.len() > 1 && take(&self.cut) {
                     part.len() / 2
                 } else {
@@ -1847,7 +1940,7 @@ impl FakeS3 {
                     return answer("400 Bad Request", "", &error("InvalidPart"), all);
                 }
                 objects.insert(key, parts.into_values().flatten().collect());
-                if lost(true) {
+                if take(&self.lose_complete) {
                     return drop_connection();
                 }
                 answer(
@@ -1870,7 +1963,7 @@ impl FakeS3 {
 }
 
 /// A fake service with a client configured for it, and a store in its bucket.
-fn s3() -> (Arc<FakeS3>, String, crate::s3::S3Store) {
+pub(crate) fn s3() -> (Arc<FakeS3>, String, crate::s3::S3Store) {
     let secret = util::new_id();
     let (fake, endpoint) = FakeS3::start(&secret);
     let client = util::uuid().to_lowercase();
@@ -1975,10 +2068,20 @@ fn s3_store_survives_a_bad_service() {
     assert!(!st.put_if_absent("lock", b"yours").unwrap());
     fake.fail_complete.store(1, Ordering::SeqCst);
     st.put_stream("big2", &mut &big[..], big.len() as u64).unwrap();
-    // the answer to the completion is lost (the third write: two parts before it)
-    fake.lose.store(3, Ordering::SeqCst);
+    // the answers to two parts are lost, then the one to the completion: it is asked for again, and is done already
+    fake.lose.store(2, Ordering::SeqCst);
+    fake.lose_complete.store(1, Ordering::SeqCst);
+    fake.log.lock().unwrap().clear();
     st.put_stream("big3", &mut &big[..], big.len() as u64).unwrap();
     assert!(st.get("big3").unwrap().unwrap() == big);
+    let log = fake.log.lock().unwrap().clone();
+    let asked = |what: &str| {
+        log.iter()
+            .filter(|l| l.starts_with(what) && l.contains("uploadId="))
+            .count()
+    };
+    assert_eq!((asked("PUT "), asked("POST ")), (4, 2), "{log:?}");
+    assert_eq!(fake.lose_complete.load(Ordering::SeqCst), 0);
     // the pair of keys is refused once: they are read again
     fake.stale_keys.store(1, Ordering::SeqCst);
     assert_eq!(st.head("lock").unwrap(), Some(4));
@@ -2020,6 +2123,11 @@ fn snapshots_in_s3() {
     let two = contents(&s, "a");
     fake.cut.store(5, Ordering::SeqCst);
     assert_eq!(restored(&s, "r", "s1", "a"), one);
+    assert_eq!(fake.cut.load(Ordering::SeqCst), 0, "the downloads were not cut");
+    assert!(
+        fake.throttled.load(Ordering::SeqCst) > 0,
+        "no request was told to slow down"
+    );
     good(&s, "DELETE", "/_snapshot/r/s1", J::Null);
     assert_eq!(restored(&s, "r", "s2", "a"), two);
     good(&s, "DELETE", "/_snapshot/r/s2", J::Null);
@@ -2039,12 +2147,14 @@ fn snapshots_in_s3() {
 
 /// The calls of the JSON API of Google Cloud Storage that `GcsStore` makes, with the same kinds of trouble.
 #[derive(Default)]
-struct FakeGcs {
-    objects: Mutex<BTreeMap<String, Vec<u8>>>,
+pub(crate) struct FakeGcs {
+    pub(crate) objects: Mutex<BTreeMap<String, Vec<u8>>>,
     requests: AtomicU64,
     /// every n-th request is answered with 503 (0 — none)
-    throttle: AtomicU64,
+    pub(crate) throttle: AtomicU64,
     throttled: AtomicU64,
+    /// how often in a row, for each that was answered so last
+    refused: Mutex<BTreeMap<String, u32>>,
     /// so many downloads are cut in the middle
     cut: AtomicU64,
     /// so many uploads are done, but the connection closes without an answer
@@ -2053,7 +2163,7 @@ struct FakeGcs {
 }
 
 impl FakeGcs {
-    fn start() -> (Arc<FakeGcs>, String) {
+    pub(crate) fn start() -> (Arc<FakeGcs>, String) {
         let me = Arc::new(FakeGcs::default());
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap().to_string();
@@ -2068,7 +2178,7 @@ impl FakeGcs {
     }
 
     fn serve(&self, c: &std::net::TcpStream) -> Option<()> {
-        let (method, target, _, body) = read_request(c)?;
+        let (method, target, headers, body) = read_request(c)?;
         let mut w = c;
         let mut answer = |status: &str, body: &[u8], sent: usize| -> Option<()> {
             let head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n", body.len());
@@ -2083,10 +2193,14 @@ impl FakeGcs {
         let all = usize::MAX;
         let n = self.requests.fetch_add(1, Ordering::SeqCst) + 1;
         let every = self.throttle.load(Ordering::SeqCst);
-        if every > 0 && n.is_multiple_of(every) {
+        // (the requests of several threads come in any order: one that fails time after time is a service that is down)
+        let again = self.refused.lock().unwrap().get(&target).copied().unwrap_or(0);
+        if every > 0 && n.is_multiple_of(every) && (every == 1 || again < 3) {
+            self.refused.lock().unwrap().insert(target, again + 1);
             self.throttled.fetch_add(1, Ordering::SeqCst);
             return answer("503 Service Unavailable", b"{}", all);
         }
+        self.refused.lock().unwrap().remove(&target);
         let (path, query) = target.split_once('?').unwrap_or((&target, ""));
         let q = parse_query(query);
         let mut objects = self.objects.lock().unwrap();
@@ -2148,7 +2262,13 @@ impl FakeGcs {
                 } else {
                     all
                 };
-                answer("200 OK", b, sent)
+                let range = headers
+                    .get("range")
+                    .and_then(|r| r.strip_prefix("bytes=")?.split_once('-'));
+                match range.and_then(|r| Some((r.0.parse::<usize>().ok()?, r.1.parse::<usize>().ok()?))) {
+                    Some((from, to)) => answer("206 Partial Content", &b[from..b.len().min(to + 1)], all),
+                    None => answer("200 OK", b, sent),
+                }
             }
             "GET" => answer(
                 "200 OK",
@@ -2233,6 +2353,61 @@ fn ordered(text: &str, all: bool) -> String {
         }
     }
     crate::jsonin::from_str::<J>(text).map_or_else(|_| text.into(), |v| walk(&v, all).to_string())
+}
+
+/// Sets of synonyms are in the global state of a snapshot, and an index that uses one searches by it when both are back.
+#[test]
+fn sets_of_synonyms_are_in_the_global_state() {
+    let (d, d2, rd) = (Dir::new("syn"), Dir::new("syn2"), Dir::new("syn-repo"));
+    let reg = Reg::new(fs(&rd.0));
+    let s = server(&d.0);
+    good(&s, "PUT", "/_snapshot/r", reg.def());
+    let set = json!({"synonyms_set": [{"id": "1", "synonyms": "hello, hi"}]});
+    good(&s, "PUT", "/_synonyms/a", set.clone());
+    good(
+        &s,
+        "PUT",
+        "/w",
+        json!({"settings": {"analysis": {
+                   "filter": {"syn": {"type": "synonym_graph", "synonyms_set": "a", "updateable": true}},
+                   "analyzer": {"a": {"type": "custom", "tokenizer": "standard", "filter": ["syn"]}}}},
+               "mappings": {"properties": {"t": {"type": "text", "analyzer": "standard", "search_analyzer": "a"}}}}),
+    );
+    good(&s, "PUT", "/w/_doc/1?refresh=true", json!({"t": "hi"}));
+    good(&s, "PUT", "/_snapshot/r/one?wait_for_completion=true", J::Null);
+    let restore = "/_snapshot/r/one/_restore?wait_for_completion=true";
+    // the rules are those of the set there is, not of the one there was
+    good(&s, "PUT", "/_synonyms/a/1", json!({"synonyms": "moin, hi"}));
+    good(
+        &s,
+        "POST",
+        restore,
+        json!({"rename_pattern": "w", "rename_replacement": "w2"}),
+    );
+    good(&s, "PUT", "/w/_settings", json!({"index.blocks.write": true}));
+    good(&s, "PUT", "/w/_clone/w3", json!({}));
+    for index in ["w", "w2", "w3"] {
+        let found = |word: &str| {
+            let body = json!({"query": {"match": {"t": word}}});
+            good(&s, "POST", &format!("/{index}/_count"), body)["count"].clone()
+        };
+        assert_eq!((found("hello"), found("moin")), (json!(0), json!(1)), "{index}");
+    }
+
+    let t = server(&d2.0);
+    good(&t, "PUT", "/_snapshot/r", reg.def());
+    good(&t, "POST", restore, json!({"include_global_state": true}));
+    assert_eq!(
+        good(&t, "GET", "/_synonyms/a", J::Null)["synonyms_set"],
+        set["synonyms_set"]
+    );
+    let found = |word: &str| {
+        let r = good(&t, "POST", "/w/_count", json!({"query": {"match": {"t": word}}}));
+        r["count"].clone()
+    };
+    assert_eq!(found("hello"), 1);
+    good(&t, "PUT", "/_synonyms/a/1", json!({"synonyms": "hey, hi"}));
+    assert_eq!((found("hello"), found("hey")), (json!(0), json!(1)));
 }
 
 /// The words of files go with the index into a snapshot and come back with it: the repository's reader needs no
@@ -2479,7 +2654,7 @@ fn a_snapshot_made_again_under_a_name_is_not_deleted_for_the_old_one() {
     good(&s, "PUT", "/_snapshot/r", reg.def());
     good(&s, "PUT", "/_snapshot/r/s?wait_for_completion=true", J::Null);
     let old = [("s".to_string(), Some("another".to_string()))];
-    snaprepo::delete_snapshots(&st, "r", &old, &Default::default(), &|_| Ok(false)).unwrap();
+    snaprepo::delete_snapshots(&st, "r", &old, &Default::default(), &|_| Ok(HashSet::new())).unwrap();
     assert_eq!(restored(&s, "r", "s", "a").len(), 5);
     good(&s, "DELETE", "/_snapshot/r/s", J::Null);
     assert_eq!(bad(&s, "GET", "/_snapshot/r/s", J::Null).0, 404);
@@ -2507,15 +2682,155 @@ fn a_snapshot_being_restored_stays() {
     let doc = snaprepo::read_doc(&*st, "s").unwrap().unwrap().unwrap();
     let snaps = [("s".to_string(), doc.head["uuid"].as_str().map(String::from))];
     let files = st.list("").unwrap();
-    let c = snaprepo::delete_snapshots(&st, "r", &snaps, &Default::default(), &|_| Ok(true));
+    let all = |l: &[&str]| Ok(l.iter().map(|s| s.to_string()).collect());
+    let c = snaprepo::delete_snapshots(&st, "r", &snaps, &Default::default(), &all);
     assert!(c.is_ok());
     let c = snaprepo::delete_snapshots(&st, "r", &snaps, &Default::default(), &|_| {
         Err(crate::error::EsError::illegal("the notes cannot be read"))
     });
     assert!(c.is_err());
     assert_eq!(st.list("").unwrap(), files);
+    // the same repository by another name
+    let mut r = crate::snaprestore::Restoring::for_test("q", "s");
+    r.repo_uuid = snaprepo::repo_uuid(&*st).unwrap();
+    *s.snaps.restores.lock().unwrap() = vec![r];
+    assert!(bad(&s, "DELETE", "/_snapshot/r/s", J::Null)
+        .2
+        .contains("during a restore"));
     s.snaps.restores.lock().unwrap().clear();
     good(&s, "DELETE", "/_snapshot/r/s", J::Null);
+}
+
+#[test]
+fn what_is_told_of_several_repositories() {
+    let (d, one, two) = (Dir::new("cat"), Dir::new("cat-1"), Dir::new("cat-2"));
+    let s = server(&d.0);
+    bulk(&s, "a", 0..5, "x");
+    good(
+        &s,
+        "PUT",
+        "/hid",
+        json!({"aliases": {"secret": {"is_hidden": true}, "seen": {}}}),
+    );
+    let (z, a) = (Reg::new(fs(&one.0)), Reg::new(fs(&two.0)));
+    good(&s, "PUT", "/_snapshot/z", z.def());
+    good(&s, "PUT", "/_snapshot/a", a.def());
+    // an empty value is no value
+    for k in ["readonly", "compress"] {
+        let mut def = a.def();
+        def["settings"][k] = "".into();
+        let (st, r) = call(&s, "PUT", "/_snapshot/x", def);
+        let why = r["error"]["caused_by"]["reason"].as_str().unwrap_or("");
+        assert_eq!((st, why.contains("only [true] or [false]")), (500, true), "{r}");
+    }
+    let make = |to: &str, body: J| {
+        let r = good(&s, "PUT", &format!("/_snapshot/{to}?wait_for_completion=true"), body);
+        std::thread::sleep(Duration::from_millis(3));
+        r["snapshot"]["indices"].clone()
+    };
+    // a pattern finds a hidden alias only if it may
+    let open = |p: &str| json!({"indices": p, "expand_wildcards": "open"});
+    assert_eq!(make("z/s1", open("secre*,a")), json!(["a"]));
+    assert_eq!(make("a/s2", open("see*")), json!(["hid"]));
+    assert_eq!(make("z/s3", json!({"indices": "secre*"})), json!(["hid"]));
+    // (by their time, not by repository)
+    let rows = |q: &str| -> Vec<String> {
+        let t = good(&s, "GET", &format!("/_cat/snapshots?format=json{q}"), J::Null);
+        t.as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(rows(""), ["s1", "s2", "s3"]);
+    drop(a);
+    bad(&s, "GET", "/_cat/snapshots?format=json", J::Null);
+    assert_eq!(rows("&ignore_unavailable=true"), ["s1", "s3"]);
+}
+
+/// A part of a description that is not what a server writes is an error, and not a snapshot of nothing.
+#[test]
+fn a_description_with_a_damaged_part_is_told() {
+    let (d, rd) = (Dir::new("torn"), Dir::new("torn-repo"));
+    let s = server(&d.0);
+    bulk(&s, "a", 0..5, "x");
+    let st = fs(&rd.0);
+    let reg = Reg::new(st.clone());
+    good(&s, "PUT", "/_snapshot/r", reg.def());
+    good(&s, "PUT", "/_snapshot/r/s?wait_for_completion=true", J::Null);
+    let whole: J = crate::jsonin::from_slice(&st.get("snap-s.json").unwrap().unwrap()).unwrap();
+    let put = |v: &J| st.put("snap-s.json", v.to_string().as_bytes()).unwrap();
+    let mut torn = whole.clone();
+    assert!(torn["payload"]["a"]["shards"].is_array());
+    torn["payload"]["a"]["shards"] = "x".into();
+    put(&torn);
+    for path in ["/_snapshot/r/s?index_details=true", "/_snapshot/r/s/_status"] {
+        let (st, typ, why) = bad(&s, "GET", path, J::Null);
+        assert_eq!((st, typ.as_str()), (500, "snapshot_exception"), "{path}: {why}");
+    }
+    // files of a version to come are refused before they are copied
+    let mut newer = whole.clone();
+    assert!(newer["segment_format"].is_u64());
+    newer["segment_format"] = 1_000_000.into();
+    put(&newer);
+    let body = json!({"rename_pattern": "a", "rename_replacement": "b"});
+    let (_, typ, why) = bad(&s, "POST", "/_snapshot/r/s/_restore", body);
+    assert_eq!(
+        (typ.as_str(), why.contains("newer version")),
+        ("snapshot_restore_exception", true),
+        "{why}"
+    );
+    put(&whole);
+    assert_eq!(restored(&s, "r", "s", "a").len(), 5);
+}
+
+/// What cannot be captured of one index is no reason to have nothing of the others, if the request says so.
+#[test]
+fn a_partial_snapshot_goes_on_after_an_index_that_cannot_be_written() {
+    let (d, rd) = (Dir::new("part2"), Dir::new("part2-repo"));
+    let fs2: Arc<dyn rdb_format::Storage> = Arc::new(rdb_format::LocalFs::with_options(&d.0, false, false).unwrap());
+    let faulty = Arc::new(rdb_format::FaultyStorage::new(fs2, i64::MAX));
+    let s = server_on(faulty.clone(), 256 << 20);
+    let reg = Reg::new(fs(&rd.0));
+    good(&s, "PUT", "/_snapshot/r", reg.def());
+    good(&s, "PUT", "/a", json!({"settings": {"index.refresh_interval": "-1"}}));
+    bulk(&s, "b", 0..5, "x");
+    good(&s, "POST", "/b/_refresh", J::Null);
+    bulk(&s, "a", 0..5, "x");
+    faulty.set_disk_full_mode(true, 0);
+    let (_, whole) = call(&s, "PUT", "/_snapshot/r/s1?wait_for_completion=true", J::Null);
+    assert!(whole["error"].is_object(), "{whole}");
+    let body = json!({"partial": true});
+    // (the catalog cannot be written either, which the answer says: the snapshot is looked at later)
+    call(&s, "PUT", "/_snapshot/r/s2?wait_for_completion=true", body);
+    faulty.set_disk_full_mode(false, i64::MAX);
+    let r = good(&s, "GET", "/_snapshot/r/s2", J::Null)["snapshots"][0].clone();
+    assert_eq!(
+        (&r["state"], &r["shards"]["failed"]),
+        (&json!("PARTIAL"), &json!(1)),
+        "{r}"
+    );
+    assert_eq!(r["failures"][0]["index"], "a");
+    assert_eq!(restored(&s, "r", "s2", "b").len(), 5);
+}
+
+/// The id of a server that cannot be read now may be read after the next start: it is not written over.
+#[test]
+fn an_id_that_cannot_be_read_stays() {
+    let d = Dir::new("id");
+    let id = {
+        let s = server(&d.0);
+        crate::snapshot::identity(&s).server
+    };
+    let fs2: Arc<dyn rdb_format::Storage> = Arc::new(rdb_format::LocalFs::with_options(&d.0, false, false).unwrap());
+    let faulty = Arc::new(rdb_format::FaultyStorage::new(fs2, i64::MAX));
+    let s = server_on(faulty.clone(), 256 << 20);
+    faulty.fail_reads_after(0);
+    let other = crate::snapshot::identity(&s).server;
+    faulty.fail_reads_after(-1);
+    assert!(other != id && other == crate::snapshot::identity(&s).server);
+    drop(s);
+    assert_eq!(crate::snapshot::identity(&server(&d.0)).server, id);
 }
 
 /// A deletion that did not see the restore removes the snapshot while the restore waits for its lock.

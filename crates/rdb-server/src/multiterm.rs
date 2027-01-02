@@ -13,8 +13,11 @@ use crate::error::{EsError, EsResult};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-/// `index.max_regex_length`.
-pub const MAX_REGEX_LENGTH: usize = 1000;
+/// The characters a regular expression may have whatever `index.max_regex_length` says (1000 when it says nothing), which
+/// is looked at where the query meets an index.
+pub const MAX_REGEX_LENGTH: usize = 10_000;
+/// The groups and repetitions of repetitions in a regular expression: each may stand in the one before.
+const MAX_DEPTH: usize = 1000;
 /// Compiled size of a regular expression (states of the automaton, bytes). A pattern over the limit is the
 /// analogue of Lucene's `too_complex_to_determinize_exception`.
 const REGEX_SIZE_LIMIT: usize = 8 << 20;
@@ -49,6 +52,8 @@ pub struct Source {
     kind: Syntax,
     text: std::sync::Arc<str>,
     case_insensitive: bool,
+    /// `max_determinized_states`
+    effort: i64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -87,12 +92,17 @@ impl Source {
         self.text.len()
     }
 
+    /// The characters of a regular expression, as Java counts them.
+    pub fn regexp_len(&self) -> Option<usize> {
+        matches!(self.kind, Syntax::Regexp).then(|| self.text.encode_utf16().count())
+    }
+
     pub fn matcher(&self) -> EsResult<TermMatcher> {
         let ci = self.case_insensitive;
         Ok(match self.kind {
             Syntax::Prefix => TermMatcher::prefix(&self.text, ci),
             Syntax::Wildcard => TermMatcher::wildcard(&self.text, ci),
-            Syntax::Regexp => TermMatcher::regexp(&self.text, ci)?,
+            Syntax::Regexp => TermMatcher::regexp_within(&self.text, ci, self.effort)?,
         })
     }
 
@@ -357,6 +367,7 @@ impl TermMatcher {
             kind: Syntax::Prefix,
             text: value.into(),
             case_insensitive,
+            effort: EFFORT,
         };
         if case_insensitive {
             let mut toks = vec![lit(value.to_ascii_lowercase().into_bytes())];
@@ -384,6 +395,7 @@ impl TermMatcher {
             kind: Syntax::Wildcard,
             text: pattern.into(),
             case_insensitive,
+            effort: EFFORT,
         };
         let pattern = if case_insensitive {
             pattern.to_ascii_lowercase()
@@ -450,11 +462,12 @@ impl TermMatcher {
             kind: Syntax::Regexp,
             text: pattern.into(),
             case_insensitive,
+            effort,
         };
         let len = pattern.encode_utf16().count();
         if len > MAX_REGEX_LENGTH {
             return Err(EsError::illegal(format!(
-                "The length of regex [{}] used in the Regexp Query request has exceeded the allowed maximum of [{MAX_REGEX_LENGTH}]. This maximum can be set by changing the [index.max_regex_length] index level setting.",
+                "The length of regex [{}] used in the Regexp Query request has exceeded the allowed maximum of [{MAX_REGEX_LENGTH}].",
                 len
             )));
         }
@@ -850,6 +863,7 @@ impl LetterSets {
     pub fn of<'a>(terms: impl Iterator<Item = &'a str>, n: usize) -> LetterSets {
         let (mut held, mut twice) = (Vec::with_capacity(n), Vec::with_capacity(n));
         for t in terms {
+            crate::util::paced(1);
             let s = letters(t);
             held.push(s as u32);
             twice.push((s >> 32) as u32);
@@ -1269,6 +1283,8 @@ struct Parser<'a> {
     pos: usize,
     /// a letter stands for both of its cases
     fold: bool,
+    /// see [`Parser::deeper`]
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -1300,6 +1316,7 @@ impl<'a> Parser<'a> {
             chars: src.chars().collect(),
             pos: 0,
             fold: false,
+            depth: 0,
         }
     }
 
@@ -1402,15 +1419,36 @@ impl<'a> Parser<'a> {
                     if !self.eat('}') {
                         return Err(self.err("expected '}'"));
                     }
-                    if max.is_some_and(|m| m < min) || min > 1000 || max.is_some_and(|m| m > 1000) {
-                        return Err(self.err("illegal repetition range"));
+                    if let Some(max) = max.filter(|m| *m < min) {
+                        return Err(self.err(&format!("invalid repetition range(out of order): {min}..{max}")));
                     }
                     n = Node::Repeat(Box::new(n), min, max);
+                    self.deeper()?;
                     continue;
                 }
                 _ => return Ok(n),
             };
             self.pos += 1;
+            self.deeper()?;
+        }
+    }
+
+    /// Counts a part that others are in.
+    fn deeper(&mut self) -> EsResult<()> {
+        self.depth += 1;
+        match self.depth > MAX_DEPTH {
+            true => Err(EsError::unsupported(format!(
+                "a regexp of more than {MAX_DEPTH} groups and repetitions"
+            ))),
+            false => Ok(()),
+        }
+    }
+
+    /// The character after a backslash as itself: a letter has to be one of the classes.
+    fn escaped(&self, c: char) -> EsResult<char> {
+        match c.is_ascii_alphabetic() {
+            true => Err(self.err(&format!("invalid character class \\{}", c as u32))),
+            false => Ok(c),
         }
     }
 
@@ -1459,7 +1497,7 @@ impl<'a> Parser<'a> {
                     any = true;
                     continue;
                 }
-                e
+                self.escaped(e)?
             } else {
                 c
             };
@@ -1501,6 +1539,7 @@ impl<'a> Parser<'a> {
                 if self.eat(')') {
                     Node::Lit(String::new())
                 } else {
+                    self.deeper()?;
                     let n = self.union()?;
                     if !self.eat(')') {
                         return Err(self.err("expected ')'"));
@@ -1524,7 +1563,7 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
                 match Self::predefined(e) {
                     Some(p) => Node::Class(p.to_string()),
-                    None => self.lit(e.to_string()),
+                    None => self.lit(self.escaped(e)?.to_string()),
                 }
             }
             '~' => {
@@ -1893,7 +1932,7 @@ mod tests {
 
     #[test]
     fn regexp_errors() {
-        for bad in ["(", "a)", "[a", "a{2", "a{3,1}", r"a\"] {
+        for bad in ["(", "a)", "[a", "a{2", "a{3,1}", r"a\", r"\bfoo", r"a\tb", r"[\n]"] {
             assert_eq!(
                 TermMatcher::regexp(bad, false).err().map(|e| e.status),
                 Some(400),
@@ -1906,6 +1945,19 @@ mod tests {
             assert!(e.reason.starts_with("not supported"), "{unsupported}: {}", e.reason);
         }
         assert!(TermMatcher::regexp(&"a".repeat(MAX_REGEX_LENGTH + 1), false).is_err());
+        let many = TermMatcher::regexp("a{1001}", false).unwrap();
+        assert!(many.is_match(&"a".repeat(1001)) && !many.is_match(&"a".repeat(1000)));
+        // (neither depth nor length ends the process)
+        for deep in [
+            "(".repeat(5000) + &")".repeat(5000),
+            "a".to_string() + &"*".repeat(9000),
+        ] {
+            assert_eq!(TermMatcher::regexp(&deep, false).err().map(|e| e.status), Some(400));
+        }
+        for huge in ["a{4294967295}", "((a{65535}){65535}){65535}", "(a|b{0,4000000000})*"] {
+            let e = TermMatcher::regexp(huge, false).unwrap_err();
+            assert!(e.reason.contains("effort"), "{huge}: {}", e.reason);
+        }
         // a pattern whose automaton would be huge is refused, not compiled
         let e = TermMatcher::regexp("((a|b|c|d){1000}){1000}", false).unwrap_err();
         assert!(e.reason.contains("effort"), "{}", e.reason);

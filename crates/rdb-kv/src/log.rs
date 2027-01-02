@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::fs::File;
 use std::io::{self, Write};
 use std::ops::{Bound, RangeBounds};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
 
@@ -28,7 +28,7 @@ impl Spill {
     /// Spills into `dir`, which is made and emptied of the files of an earlier run.
     pub fn new(dir: Option<PathBuf>, hot_max: usize) -> io::Result<Spill> {
         if let Some(d) = &dir {
-            std::fs::create_dir_all(d)?;
+            crate::aof::private_dir(d)?;
             for e in std::fs::read_dir(d)? {
                 let e = e?;
                 if e.file_name().to_string_lossy().ends_with(".seg") {
@@ -67,32 +67,51 @@ pub fn read_failed() -> bool {
 }
 
 impl SegFile {
+    /// A new one in `dir`.
+    fn new(dir: &Path) -> io::Result<SegFile> {
+        let path = dir.join(format!("{:016x}.seg", NEXT.fetch_add(1, Relaxed)));
+        let file = crate::aof::private()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        Ok(SegFile { file, path })
+    }
+
+    #[cfg(unix)]
+    fn read_at(&self, b: &mut [u8], at: u64) -> io::Result<()> {
+        std::os::unix::fs::FileExt::read_exact_at(&self.file, b, at)
+    }
+
+    #[cfg(windows)]
+    fn read_at(&self, b: &mut [u8], at: u64) -> io::Result<()> {
+        let mut done = 0;
+        while done < b.len() {
+            match std::os::windows::fs::FileExt::seek_read(&self.file, &mut b[done..], at + done as u64)? {
+                0 => return Err(io::ErrorKind::UnexpectedEof.into()),
+                n => done += n,
+            }
+        }
+        Ok(())
+    }
+
+    /// An entry, which has its checksum after it: nothing that a disk gives back changed is taken for its fields.
     fn read(&self, at: u64, len: u32) -> Fields {
         let mut b = vec![0u8; len as usize];
-        #[cfg(unix)]
-        let r = std::os::unix::fs::FileExt::read_exact_at(&self.file, &mut b, at);
-        #[cfg(windows)]
-        let r = {
-            let mut done = 0;
-            let mut r = Ok(());
-            while done < b.len() {
-                match std::os::windows::fs::FileExt::seek_read(&self.file, &mut b[done..], at + done as u64) {
-                    Ok(0) => {
-                        r = Err(io::ErrorKind::UnexpectedEof.into());
-                        break;
-                    }
-                    Ok(n) => done += n,
-                    Err(e) => {
-                        r = Err(e);
-                        break;
-                    }
-                }
+        let whole = self.read_at(&mut b, at).and_then(|()| {
+            let fields = b.len().saturating_sub(SUM);
+            if b.len() < SUM || crc32fast::hash(&b[..fields]).to_le_bytes() != b[fields..] {
+                return Err(io::Error::other("the checksum of an entry is wrong"));
             }
-            r
-        };
-        if let Err(e) = r {
+            b.truncate(fields);
+            Ok(())
+        });
+        if let Err(e) = whole {
             // (the file is ours and was written whole; a read error leaves the entry without fields)
-            eprintln!("kv: reading a stream segment {} failed: {e}", self.path.display());
+            crate::rdb_log(&format!(
+                "kv: reading a stream segment {} failed: {e}",
+                self.path.display()
+            ));
             b.clear();
             FAILED.set(true);
         }
@@ -100,13 +119,21 @@ impl SegFile {
     }
 }
 
+/// The bytes of the checksum behind each entry in a file.
+const SUM: usize = 4;
+
 /// Entries in a file: the live ones, in id order.
 #[derive(Clone, Debug)]
 struct Seg {
     file: Arc<SegFile>,
     ids: Trimmed<Sid>,
     at: Trimmed<u64>,
+    /// (with the checksum)
     len: Trimmed<u32>,
+    /// Bytes of the live entries in the file.
+    live: u64,
+    /// The file is written anew once fewer are live.
+    least: u64,
 }
 
 /// A vector whose first values go one by one without moving the others (streams are trimmed at their start).
@@ -130,6 +157,13 @@ impl<T> std::ops::Deref for Trimmed<T> {
 }
 
 impl<T: Copy> Trimmed<T> {
+    /// Gives the room back that most of its values have left.
+    fn fit(&mut self) {
+        if crate::types::roomy(self.len(), self.v.capacity()) {
+            *self = self.to_vec().into();
+        }
+    }
+
     fn remove(&mut self, k: usize) {
         // (what is fewer moves: those behind it, or those before it)
         if k > self.len() / 2 {
@@ -172,6 +206,81 @@ impl Seg {
 
     fn fields(&self, k: usize) -> Fields {
         self.file.read(self.at[k], self.len[k])
+    }
+
+    fn new(file: SegFile, ids: Vec<Sid>, at: Vec<u64>, len: Vec<u32>, live: u64) -> Seg {
+        Seg {
+            file: Arc::new(file),
+            ids: ids.into(),
+            at: at.into(),
+            len: len.into(),
+            live,
+            // (to write a quarter anew each time adds a third to all that is written. Less than some pages is not worth it)
+            least: if live < 1 << 14 { 0 } else { live / 4 },
+        }
+    }
+
+    /// What it takes in memory.
+    fn mem(&self) -> usize {
+        self.ids.v.capacity() * 16 + self.at.v.capacity() * 8 + self.len.v.capacity() * 4 + 96
+    }
+
+    /// Takes the entries at `out` out, which are in order.
+    fn remove(&mut self, out: &[usize]) {
+        self.live -= out.iter().map(|k| self.len[*k] as u64).sum::<u64>();
+        if let [k] = *out {
+            self.ids.remove(k);
+            self.at.remove(k);
+            self.len.remove(k);
+        } else {
+            self.ids.remove_all(out);
+            self.at.remove_all(out);
+            self.len.remove_all(out);
+        }
+    }
+
+    /// Takes the first `n` entries out.
+    fn cut(&mut self, n: usize) {
+        self.live -= self.len[..n].iter().map(|l| *l as u64).sum::<u64>();
+        self.ids.cut(n);
+        self.at.cut(n);
+        self.len.cut(n);
+    }
+
+    /// The entries of these, which follow each other, in a file of their own. Nothing of them is lost where that fails.
+    fn join(of: &[Arc<Seg>]) -> io::Result<Seg> {
+        /// Read at once, with the dead entries between the live ones.
+        const PIECE: u64 = 1 << 20;
+        let dir = of.first().and_then(|s| s.file.path.parent()).unwrap_or(Path::new(""));
+        let file = SegFile::new(dir)?;
+        let n = of.iter().map(|s| s.ids.len()).sum();
+        let (mut ids, mut at, mut len) = (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
+        let (mut w, mut pos, mut b) = (io::BufWriter::with_capacity(1 << 20, &file.file), 0u64, Vec::new());
+        for s in of {
+            let end = |k: usize| s.at[k] + s.len[k] as u64;
+            let mut k = 0;
+            while k < s.ids.len() {
+                let from = s.at[k];
+                let mut to = k + 1;
+                while to < s.ids.len() && end(to) - from <= PIECE {
+                    to += 1;
+                }
+                b.resize((end(to - 1) - from) as usize, 0);
+                s.file.read_at(&mut b, from)?;
+                for k in k..to {
+                    let a = (s.at[k] - from) as usize;
+                    w.write_all(&b[a..a + s.len[k] as usize])?;
+                    ids.push(s.ids[k]);
+                    at.push(pos);
+                    len.push(s.len[k]);
+                    pos += s.len[k] as u64;
+                }
+                k = to;
+            }
+        }
+        w.flush()?;
+        drop(w);
+        Ok(Seg::new(file, ids, at, len, pos))
     }
 }
 
@@ -451,6 +560,9 @@ fn bounds(ids: &[Sid], lo: Bound<&Sid>, hi: Bound<&Sid>) -> std::ops::Range<usiz
 pub(crate) const ENTRY: usize = 24;
 /// What an entry on disk takes in memory.
 pub(crate) const COLD: usize = 28;
+/// A file with fewer bytes of live entries is joined with the one beside it when that is written anew: many files that have
+/// an entry or two left would each stay open.
+const FEW: u64 = 1 << 20;
 
 #[derive(Clone, Debug, Default)]
 pub struct Log {
@@ -458,6 +570,8 @@ pub struct Log {
     /// (shared with a snapshot: only a segment that changes is copied)
     cold: Vec<Arc<Seg>>,
     cold_len: usize,
+    /// Memory of the tables of `cold`.
+    cold_mem: usize,
     /// Shared between copies of the stream (a snapshot holds one while writes go on): a write copies only the
     /// block it changes, not the whole stream.
     hot: Vec<Arc<Block>>,
@@ -606,15 +720,45 @@ impl Log {
         let Some((s, k)) = self.seg_of(id) else {
             return false;
         };
-        let seg = Arc::make_mut(&mut self.cold[s]);
-        seg.ids.remove(k);
-        seg.at.remove(k);
-        seg.len.remove(k);
-        if seg.ids.is_empty() {
-            self.cold.remove(s);
-        }
-        self.cold_len -= 1;
+        self.thin(s, |seg| seg.remove(&[k]));
         true
+    }
+
+    /// Takes entries out of a file. Where most of its bytes are of none any more, what is left is written anew.
+    fn thin(&mut self, s: usize, f: impl FnOnce(&mut Seg)) {
+        let (n, was) = (self.cold[s].ids.len(), self.cold[s].mem());
+        let seg = Arc::make_mut(&mut self.cold[s]);
+        f(seg);
+        seg.ids.fit();
+        seg.at.fit();
+        seg.len.fit();
+        self.cold_len -= n - seg.ids.len();
+        self.cold_mem = self.cold_mem - was + seg.mem();
+        if seg.ids.is_empty() {
+            self.cold_mem -= seg.mem();
+            self.cold.remove(s);
+            return;
+        }
+        if seg.live >= seg.least {
+            return;
+        }
+        let few = |s: usize| self.cold.get(s).is_some_and(|x| x.live < FEW);
+        let from = if s > 0 && few(s - 1) { s - 1 } else { s };
+        let to = if few(s + 1) { s + 2 } else { s + 1 };
+        match Seg::join(&self.cold[from..to]) {
+            Ok(new) => {
+                self.cold_mem += new.mem();
+                for old in self.cold.splice(from..to, [Arc::new(new)]) {
+                    self.cold_mem -= old.mem();
+                }
+            }
+            Err(e) => {
+                crate::rdb_log(&format!("kv: a stream segment could not be written anew: {e}"));
+                // (it is not tried again for every entry)
+                let seg = Arc::make_mut(&mut self.cold[s]);
+                seg.least = seg.live / 2;
+            }
+        }
     }
 
     /// Removes these entries, which are in order; `each` is told of those that were there. Those in one file go at once: to
@@ -641,20 +785,7 @@ impl Log {
                 }
                 at += 1;
             }
-            let seg = Arc::make_mut(&mut self.cold[s]);
-            if let [k] = out[..] {
-                seg.ids.remove(k);
-                seg.at.remove(k);
-                seg.len.remove(k);
-            } else {
-                seg.ids.remove_all(&out);
-                seg.at.remove_all(&out);
-                seg.len.remove_all(&out);
-            }
-            if seg.ids.is_empty() {
-                self.cold.remove(s);
-            }
-            self.cold_len -= out.len();
+            self.thin(s, |seg| seg.remove(&out));
         }
     }
 
@@ -664,14 +795,12 @@ impl Log {
         let whole = self.cold.partition_point(|s| done(&s.ids));
         for s in self.cold.drain(..whole) {
             self.cold_len -= s.ids.len();
+            self.cold_mem -= s.mem();
         }
         let n = self.cold.first().map_or(0, |s| s.ids.partition_point(|i| *i <= last));
         // (one that a snapshot has too is copied only when it changes)
-        if let Some(s) = self.cold.first_mut().filter(|_| n > 0).map(Arc::make_mut) {
-            s.ids.cut(n);
-            s.at.cut(n);
-            s.len.cut(n);
-            self.cold_len -= n;
+        if n > 0 {
+            self.thin(0, |s| s.cut(n));
         }
         let whole = self.hot.partition_point(|b| done(&b.ids));
         let blocks = self.hot.len();
@@ -706,7 +835,9 @@ impl Log {
             if let Some((bi, Ok(_))) = self.hot_at(id) {
                 Arc::make_mut(&mut self.hot[bi]);
             } else if let Some((s, _)) = self.seg_of(id) {
-                Arc::make_mut(&mut self.cold[s]);
+                let was = self.cold[s].mem();
+                let own = Arc::make_mut(&mut self.cold[s]);
+                self.cold_mem = self.cold_mem - was + own.mem();
             }
         }
     }
@@ -796,7 +927,7 @@ impl Log {
 
     /// Memory of the entries in memory, and what files cost in memory.
     pub fn mem(&self) -> usize {
-        self.hot_mem + self.hot.last().map_or(0, |b| b.mem()) + self.cold_len * COLD + self.cold.len() * 96
+        self.hot_mem + self.hot.last().map_or(0, |b| b.mem()) + self.cold_mem
     }
 
     /// Moves the oldest half of the entries in memory to a file when they take more than the set size.
@@ -819,15 +950,16 @@ impl Log {
             }
             self.hot.push(Arc::default());
         }
-        let path = dir.join(format!("{:016x}.seg", NEXT.fetch_add(1, Relaxed)));
-        let file = match File::options().read(true).write(true).create_new(true).open(&path) {
+        let file = match SegFile::new(dir) {
             Ok(f) => f,
             Err(e) => {
-                eprintln!("kv: a stream segment cannot be made in {}: {e}", dir.display());
+                crate::rdb_log(&format!(
+                    "kv: a stream segment cannot be made in {}: {e}",
+                    dir.display()
+                ));
                 return;
             }
         };
-        let file = SegFile { file, path };
         // (whole blocks, the oldest first; the last one, still growing, stays)
         let (mut blocks, mut n, mut moved) = (0usize, 0usize, 0usize);
         for b in &self.hot[..self.hot.len() - 1] {
@@ -845,18 +977,19 @@ impl Log {
         for b in &self.hot[..blocks] {
             for k in 0..b.ids.len() {
                 let f = b.fields(k);
-                if let Err(e) = w.write_all(f) {
-                    eprintln!("kv: writing a stream segment failed: {e}");
+                let sum = crc32fast::hash(f).to_le_bytes();
+                if let Err(e) = w.write_all(f).and_then(|()| w.write_all(&sum)) {
+                    crate::rdb_log(&format!("kv: writing a stream segment failed: {e}"));
                     return;
                 }
                 ids.push(b.ids[k]);
                 at.push(pos);
-                len.push(f.len() as u32);
-                pos += f.len() as u64;
+                len.push((f.len() + SUM) as u32);
+                pos += (f.len() + SUM) as u64;
             }
         }
         if let Err(e) = w.flush() {
-            eprintln!("kv: writing a stream segment failed: {e}");
+            crate::rdb_log(&format!("kv: writing a stream segment failed: {e}"));
             return;
         }
         drop(w);
@@ -870,12 +1003,9 @@ impl Log {
         self.hot_len -= ids.len();
         self.hot_bytes -= moved;
         self.cold_len += ids.len();
-        self.cold.push(Arc::new(Seg {
-            file: Arc::new(file),
-            ids: ids.into(),
-            at: at.into(),
-            len: len.into(),
-        }));
+        let seg = Seg::new(file, ids, at, len, pos);
+        self.cold_mem += seg.mem();
+        self.cold.push(Arc::new(seg));
     }
 }
 
@@ -886,6 +1016,33 @@ mod tests {
     thread_local! {
         /// The bytes this thread has taken for blocks and not given back.
         pub(super) static HELD: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Bytes that the disk gives back changed are an entry that could not be read, not other fields and no panic.
+    #[test]
+    fn an_entry_that_changed_on_the_disk_is_not_read() {
+        let dir = std::env::temp_dir().join(format!("kv-log-{}", std::process::id()));
+        let sp = Spill::new(Some(dir.clone()), 4 << 10).unwrap();
+        let mut l = Log::default();
+        for i in 1..=200 {
+            l.insert(Sid::new(i, 0), Fields::of(&[b"field".to_vec(), vec![b'x'; 100]]));
+            l.spill(&sp);
+        }
+        let first = Sid::new(1, 0);
+        assert!(l.cold_len() > 0 && l.get(&first).unwrap().len() > 100);
+        assert!(!read_failed());
+        let seg = l.cold[0].clone();
+        for at in [0, 1, 7, 50, seg.len[0] as u64 - 1] {
+            let mut was = [0];
+            seg.file.read_at(&mut was, at).unwrap();
+            let put = |b: u8| std::os::unix::fs::FileExt::write_all_at(&seg.file.file, &[b], at).unwrap();
+            put(was[0] ^ 0xff);
+            assert!(l.get(&first).is_none_or(|f| f.is_empty()), "{at}");
+            assert!(read_failed(), "{at}");
+            put(was[0]);
+            assert!(l.get(&first).unwrap().len() > 100 && !read_failed());
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -967,6 +1124,74 @@ mod tests {
             assert_eq!(*t, *want);
         }
         drop(l);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A file goes when few of its entries are left, and so do the tables of them.
+    #[test]
+    fn what_is_left_of_files_takes_little() {
+        let dir = std::env::temp_dir().join(format!("kv-thin-{}", std::process::id()));
+        let sp = Spill::new(Some(dir.clone()), 1 << 20).unwrap();
+        let on_disk = || {
+            let files = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().metadata().unwrap().len());
+            files.fold((0, 0), |n, len| (n.0 + 1, n.1 + len))
+        };
+        let mut l = Log::default();
+        for i in 1..=200_000u64 {
+            l.insert(Sid::new(i, 0), f(i));
+            l.spill(&sp);
+        }
+        let (files, bytes) = on_disk();
+        assert!(files > 10 && bytes > 5 << 20, "{files} {bytes}");
+        let (mem, before) = (l.mem(), l.clone());
+        let check = |l: &Log| {
+            assert_eq!(l.cold_mem, l.cold.iter().map(|s| s.mem()).sum::<usize>());
+            assert_eq!(l.cold_len, l.cold.iter().map(|s| s.ids.len()).sum::<usize>());
+            for s in &l.cold {
+                assert_eq!(s.live, s.len.iter().map(|n| *n as u64).sum::<u64>());
+            }
+        };
+        // (a part of each file one by one, and the rest at once; one stays of every few thousand)
+        let stays = |i: u64| i.is_multiple_of(5000);
+        for i in (1..=150_000).filter(|i| !stays(*i) && i % 50 == 0) {
+            assert!(l.remove(&Sid::new(i, 0)));
+        }
+        check(&l);
+        let rest: Vec<Sid> = (1..=150_000).filter(|i| !stays(*i)).map(|i| Sid::new(i, 0)).collect();
+        for some in rest.chunks(1000) {
+            l.remove_all(some, |_| {});
+        }
+        check(&l);
+        // (the copy has its own still)
+        assert!(before.range(..).map(|(i, _)| i.ms).eq(1..=200_000));
+        assert_eq!(before.get(&Sid::new(77, 0)).unwrap(), &*f(77).into_raw());
+        drop(before);
+        let (few, left) = on_disk();
+        assert!(
+            few < files / 2 && left < bytes / 2,
+            "{few} of {files}, {left} of {bytes}"
+        );
+        assert!(l.mem() < mem * 2 / 3, "{} of {mem}", l.mem());
+        let want = (1..=200_000).filter(|i| *i > 150_000 || stays(*i));
+        assert!(l
+            .range(..)
+            .map(|(i, x)| (i.ms, x.into_owned()))
+            .eq(want.map(|i| (i, f(i).into_raw()))));
+        // (where no file can be made the old one stays)
+        let mut b = l.clone();
+        let whole = b.cold.iter().position(|s| s.ids.len() > 5000).unwrap();
+        let ids: Vec<Sid> = b.cold[whole].ids.to_vec();
+        std::fs::rename(&dir, dir.with_extension("away")).unwrap();
+        b.remove_all(&ids[1..], |_| {});
+        check(&b);
+        assert!(b.get(&ids[0]).is_some_and(|x| !x.is_empty()));
+        std::fs::rename(dir.with_extension("away"), &dir).unwrap();
+        l.cut(Sid::new(190_000, 0));
+        check(&l);
+        drop((b, l));
+        assert_eq!(on_disk().0, 0);
         let _ = std::fs::remove_dir_all(dir);
     }
 

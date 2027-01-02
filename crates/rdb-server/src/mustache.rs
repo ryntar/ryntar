@@ -41,6 +41,22 @@ fn invalid(why: String) -> EsError {
     e
 }
 
+/// The parts of a whole template; an error names it.
+fn parts_of(template: &str) -> EsResult<Vec<Part<'_>>> {
+    let (parts, _) = parse(template, None, 0).map_err(|mut e| {
+        if e.typ == "script_exception" {
+            let of = [
+                ("script_stack", json!([])),
+                ("script", crate::util::shortened(template).into()),
+                ("lang", json!("mustache")),
+            ];
+            e.extra.splice(0..0, of.map(|(k, v)| (k.to_string(), v)));
+        }
+        e
+    })?;
+    Ok(parts)
+}
+
 /// Parses up to the end of the section `open` (or of the text) and returns the rest.
 fn parse<'t>(mut text: &'t str, open: Option<&str>, depth: usize) -> EsResult<(Vec<Part<'t>>, &'t str)> {
     if depth > MAX_DEPTH {
@@ -110,9 +126,11 @@ fn parse<'t>(mut text: &'t str, open: Option<&str>, depth: usize) -> EsResult<(V
 }
 
 /// The value a name stands for: the innermost scope that has it as it is written, or all of its parts but the last.
-fn lookup<'v>(scopes: &[&'v J], name: &str, left: &mut Budget) -> EsResult<Option<&'v J>> {
+/// A list has its `size` beside its values.
+fn lookup<'v>(scopes: &[&'v J], name: &str, left: &mut Budget) -> EsResult<Option<std::borrow::Cow<'v, J>>> {
+    use std::borrow::Cow;
     if name == "." {
-        return Ok(scopes.last().copied());
+        return Ok(scopes.last().copied().map(Cow::Borrowed));
     }
     // (each may be asked)
     left.steps(scopes.len())?;
@@ -125,19 +143,23 @@ fn lookup<'v>(scopes: &[&'v J], name: &str, left: &mut Budget) -> EsResult<Optio
         Some((path, last)) => (Some(path), last),
         None => (None, name),
     };
+    let end = |v: &'v J, part: &str| match v {
+        J::Array(a) if part == "size" => Some(Cow::Owned(J::from(a.len()))),
+        v => step(v, part).map(Cow::Borrowed),
+    };
     for s in scopes.iter().rev() {
         if let Some(v) = s.as_object().and_then(|o| o.get(name)) {
-            return Ok(Some(v));
+            return Ok(Some(Cow::Borrowed(v)));
         }
         match path {
             None => {
-                if let Some(v) = step(s, last) {
+                if let Some(v) = end(s, last) {
                     return Ok(Some(v));
                 }
             }
             Some(path) => {
                 if let Some(v) = path.split('.').try_fold(*s, step) {
-                    return Ok(step(v, last));
+                    return Ok(end(v, last));
                 }
             }
         }
@@ -300,16 +322,7 @@ fn run(parts: &[Part], scopes: &mut Vec<&J>, out: &mut String, left: &mut Budget
             }
             Part::Value { name, escape } => {
                 left.steps(name.len() / 64)?;
-                let list = match name.strip_suffix(".size") {
-                    Some(n) => lookup(scopes, n, left)?.and_then(J::as_array),
-                    None => None,
-                };
-                let size = list.map(|a| J::from(a.len()));
-                let v = match &size {
-                    Some(n) => Some(n),
-                    None => lookup(scopes, name, left)?,
-                };
-                if let Some(v) = v {
+                if let Some(v) = lookup(scopes, name, left)?.as_deref() {
                     left.value(v)?;
                     let text = variable(v);
                     match left.escape {
@@ -331,7 +344,20 @@ fn run(parts: &[Part], scopes: &mut Vec<&J>, out: &mut String, left: &mut Budget
                     call(function, words.next().unwrap_or("").trim(), body, scopes, out, left)?;
                     continue;
                 }
-                let v = lookup(scopes, name, left)?;
+                let v = match lookup(scopes, name, left)? {
+                    Some(std::borrow::Cow::Borrowed(v)) => Some(v),
+                    // (the size of a list)
+                    Some(std::borrow::Cow::Owned(n)) => {
+                        if !*inverted {
+                            left.steps(scopes.len())?;
+                            let mut inside = scopes.clone();
+                            inside.push(&n);
+                            run(body, &mut inside, out, left)?;
+                        }
+                        continue;
+                    }
+                    None => None,
+                };
                 if *inverted {
                     if !truthy(v) {
                         run(body, scopes, out, left)?;
@@ -387,7 +413,7 @@ fn call(
     let name = match body {
         [Part::Text(t)] => {
             left.steps(t.len() / 64)?;
-            t.trim()
+            *t
         }
         _ => {
             return Err(invalid(format!(
@@ -396,6 +422,7 @@ fn call(
         }
     };
     let v = lookup(scopes, name, left)?;
+    let v = v.as_deref();
     if let Some(v) = v {
         left.value(v)?;
     }
@@ -421,17 +448,19 @@ fn call(
             .and_then(|d| d.strip_suffix('\''))
             .ok_or_else(|| invalid(format!("Mustache function [join] has unknown options [{o}]")))?,
     };
-    if let Some(v) = v {
-        let text = match v {
-            J::Array(a) => {
-                left.text(delimiter.len().saturating_mul(a.len()))?;
-                a.iter().map(text_of).collect::<Vec<_>>().join(delimiter)
-            }
-            other => text_of(other),
-        };
-        json_escape(out, &text, left)?;
+    match v {
+        Some(J::Array(a)) => {
+            left.text(delimiter.len().saturating_mul(a.len()))?;
+            let text = a.iter().map(text_of).collect::<Vec<_>>().join(delimiter);
+            json_escape(out, &text, left)
+        }
+        // (what is no list stays as it is written)
+        _ => {
+            left.text(name.len())?;
+            out.push_str(name);
+            Ok(())
+        }
     }
-    Ok(())
 }
 
 /// `script.max_size_in_bytes`: a tag of four bytes makes a part of fifty.
@@ -450,13 +479,13 @@ fn fits(template: &str, kind: &str) -> EsResult<()> {
 /// Whether the text is a template.
 pub fn check(template: &str) -> EsResult<()> {
     fits(template, "stored")?;
-    parse(template, None, 0).map(|_| ())
+    parts_of(template).map(|_| ())
 }
 
 /// As [`check`], for a template that is not stored on its own.
 pub fn check_inline(template: &str) -> EsResult<()> {
     fits(template, "inline")?;
-    parse(template, None, 0).map(|_| ())
+    parts_of(template).map(|_| ())
 }
 
 /// The text a template gives with these parameters.
@@ -467,7 +496,7 @@ pub fn render(template: &str, params: &J) -> EsResult<String> {
 /// The text of a template, of at most `most` bytes. A name is looked for in the last of `scopes` first.
 pub fn render_in(template: &str, mut scopes: Vec<&J>, escape: Escape, most: usize) -> EsResult<String> {
     fits(template, "inline")?;
-    let (parts, _) = parse(template, None, 0)?;
+    let parts = parts_of(template)?;
     let mut out = String::with_capacity(template.len());
     let mut left = Budget {
         steps: MAX_STEPS,
@@ -483,13 +512,30 @@ pub fn render_in(template: &str, mut scopes: Vec<&J>, escape: Escape, most: usiz
     Ok(out)
 }
 
-/// The search body a template (a string, or the body itself with tags in its strings) gives.
-pub fn render_body(source: &J, params: &J) -> EsResult<J> {
-    let text = match source {
+/// A template is a string, or an object with tags in its strings.
+pub(crate) fn text_of_source(source: &J) -> String {
+    match source {
         J::String(s) => s.clone(),
         other => other.to_string(),
-    };
-    let text = render(&text, params)?;
+    }
+}
+
+/// The source of a stored template.
+pub(crate) fn stored(srv: &Server, id: &str) -> EsResult<J> {
+    let script = srv.meta_doc("scripts", id);
+    let source = script
+        .as_ref()
+        .filter(|s| s["lang"] == "mustache")
+        .and_then(|s| s.get("source"));
+    source.cloned().ok_or_else(|| {
+        let why = format!("unable to find script [{id}] in cluster state");
+        EsError::new(404, "resource_not_found_exception", why)
+    })
+}
+
+/// The search body a template (a string, or the body itself with tags in its strings) gives.
+pub fn render_body(source: &J, params: &J) -> EsResult<J> {
+    let text = render(&text_of_source(source), params)?;
     // (as the body of any other search is read: with the memory it takes, whatever the text is)
     crate::memgov::stoppable(|| crate::jsonin::from_str(&text)).map_err(|e| {
         EsError::x_content(format!(
@@ -513,37 +559,97 @@ fn body_of(srv: &Server, body: &J, id: Option<&str>) -> EsResult<J> {
     }
     let none = J::Object(Map::new());
     let params = o.get("params").unwrap_or(&none);
-    let mut out = match (id.or_else(|| o.get("id").and_then(|i| i.as_str())), o.get("source")) {
-        (Some(id), _) => {
-            let scripts = srv.meta("scripts");
-            let source = scripts
-                .get(id)
-                .filter(|s| s["lang"] == "mustache")
-                .and_then(|s| s.get("source"))
-                .ok_or_else(|| {
-                    EsError::new(
-                        404,
-                        "resource_not_found_exception",
-                        format!("unable to find script [{id}] in cluster state"),
-                    )
-                })?;
-            render_body(source, params)?
-        }
-        (None, Some(source)) => render_body(source, params)?,
-        (None, None) => {
-            return Err(EsError::new(
-                400,
-                "action_request_validation_exception",
-                "Validation Failed: 1: template is missing;2: template's script type is missing;",
-            ))
-        }
-    };
+    if !params.is_object() {
+        let token = crate::query::token_name(params);
+        let why = format!("[{{pos}}] [search_template] params doesn't support values of type: {token}");
+        return Err(EsError::x_content(why).at_value("params"));
+    }
     for k in ["explain", "profile"] {
-        if let (Some(v), Some(b)) = (o.get(k), out.as_object_mut()) {
-            b.insert(k.into(), v.clone());
+        let flag = |v: &J| v.is_boolean() || matches!(v.as_str(), Some("true" | "false"));
+        if let Some(v) = o.get(k).filter(|v| !flag(v)) {
+            let why = match v {
+                J::String(_) => format!("[{{pos}}] [search_template] failed to parse field [{k}]"),
+                v => format!(
+                    "[{{pos}}] [search_template] {k} doesn't support values of type: {}",
+                    crate::query::token_name(v)
+                ),
+            };
+            return Err(EsError::x_content(why).at_value(k));
         }
     }
-    Ok(out)
+    match (id.or_else(|| o.get("id").and_then(|i| i.as_str())), o.get("source")) {
+        (Some(id), _) => render_body(&stored(srv, id)?, params),
+        (None, Some(source)) => render_body(source, params),
+        (None, None) => Err(EsError::new(
+            400,
+            "action_request_validation_exception",
+            "Validation Failed: 1: template is missing;2: template's script type is missing;",
+        )),
+    }
+}
+
+/// Refuses a body of `_msearch/template` that is none.
+pub(crate) fn check_request(body: &[u8]) -> EsResult<()> {
+    use crate::bodyin::{token, Body, Fault};
+    const NAME: &str = "search_template";
+    let text = String::from_utf8_lossy(body);
+    let b = Body(&text);
+    let whole = b.object(NAME).map_err(crate::bodyin::refused)?;
+    let (mut named, mut empty) = (false, false);
+    let read = b.each(NAME, whole, |k, v| match (k, token(v)) {
+        ("id", "VALUE_STRING") => {
+            named = true;
+            Ok(())
+        }
+        ("source", "VALUE_STRING" | "START_OBJECT") => {
+            named = true;
+            empty = v == "\"\"";
+            Ok(())
+        }
+        ("params", "START_OBJECT") | ("explain" | "profile", "VALUE_BOOLEAN") => Ok(()),
+        ("explain" | "profile", "VALUE_STRING") => b.flag(v).map(|_| ()),
+        ("id" | "source" | "params" | "explain" | "profile", _) => Err(Fault::Type),
+        _ => Err(Fault::Unknown),
+    });
+    read.map_err(|e| crate::bodyin::refused(e.1))?;
+    if !named {
+        return Err(EsError::illegal("Malformed search template"));
+    }
+    if empty {
+        return Err(EsError::new(
+            400,
+            "action_request_validation_exception",
+            "Validation Failed: 1: template is missing;",
+        ));
+    }
+    Ok(())
+}
+
+/// The search that a body of `_msearch/template` stands for.
+pub(crate) fn search_text(srv: &Server, body: &[u8]) -> EsResult<Vec<u8>> {
+    let body: J = crate::jsonin::from_slice(body).map_err(|e| EsError::x_content(e.to_string()))?;
+    let none = J::Object(Map::new());
+    let params = body.get("params").unwrap_or(&none);
+    let source = match (body.get("id").and_then(J::as_str), body.get("source")) {
+        (Some(id), _) => stored(srv, id)?,
+        (None, source) => source.cloned().unwrap_or(J::Null),
+    };
+    let mut text = render(&text_of_source(&source), params)?;
+    let more: Vec<(&str, &J)> = ["explain", "profile"]
+        .into_iter()
+        .filter_map(|k| Some((k, body.get(k)?)))
+        .collect();
+    if !more.is_empty() {
+        // (a rendered text that is no object is refused as the body of a search)
+        if let Ok(J::Object(mut o)) = crate::memgov::stoppable(|| crate::jsonin::from_str(&text)) {
+            o.extend(more.iter().map(|(k, v)| (k.to_string(), (*v).clone())));
+            text = J::Object(o).to_string();
+        }
+    }
+    if text.is_empty() {
+        text.push(' ');
+    }
+    Ok(text.into_bytes())
 }
 
 /// `POST /_render/template[/{id}]`.
@@ -554,7 +660,15 @@ pub fn render_api(srv: &Server, req: &Request, id: Option<&str>) -> EsResult<J> 
 /// The search a `_search/template` request stands for.
 pub fn search_request(srv: &Server, req: &Request) -> EsResult<Request> {
     let mut r = req.clone();
-    r.body = body_of(srv, &body_json(req)?, None)?.to_string().into_bytes();
+    let given = body_json(req)?;
+    let mut made = body_of(srv, &given, None)?;
+    // (options of the request, which the template does not have)
+    for k in ["explain", "profile"] {
+        if let (Some(v), Some(b)) = (given.get(k), made.as_object_mut()) {
+            b.insert(k.into(), v.clone());
+        }
+    }
+    r.body = made.to_string().into_bytes();
     // (from the segments, as the router reads them: a path that kept its `template` would be rendered again, without end)
     let mut segments = req.segments();
     if segments.pop().as_deref() != Some("template") {

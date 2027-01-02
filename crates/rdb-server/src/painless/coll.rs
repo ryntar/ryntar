@@ -15,8 +15,8 @@ use super::*;
 pub enum Iter {
     /// the list, the place, its length, the element it gave last; whether it is a `ListIterator`
     List(Shared<Vec<V>>, usize, usize, Option<usize>, bool),
-    /// the same back to front
-    Back(Vec<V>),
+    /// the same back to front: how many are left, its length, the element it gave last
+    Back(Shared<Vec<V>>, usize, usize, Option<usize>),
     Items(std::vec::IntoIter<V>, &'static str),
     Vals(Vals, usize),
     /// a map: what is shown of it, its keys, the place, how many it had, the key it gave last
@@ -84,8 +84,7 @@ impl Iter {
 
     pub fn inner(&self, f: &mut dyn FnMut(&V)) {
         match self {
-            Iter::List(l, ..) => f(&V::List(l.clone())),
-            Iter::Back(l) => l.iter().for_each(f),
+            Iter::List(l, ..) | Iter::Back(l, ..) => f(&V::List(l.clone())),
             Iter::Items(l, _) => l.as_slice().iter().for_each(f),
             Iter::Map(m, ..) => f(&V::Map(m.clone())),
             Iter::Stream(s) => s.inner(f),
@@ -96,7 +95,7 @@ impl Iter {
     pub fn has_next(&mut self, run: &mut Run) -> EsResult<bool> {
         Ok(match self {
             Iter::List(l, i, ..) => *i != l.borrow().len(),
-            Iter::Back(l) => !l.is_empty(),
+            Iter::Back(_, i, ..) => *i > 0,
             Iter::Items(l, _) => l.len() > 0,
             Iter::Vals(d, i) => *i < d.len(),
             Iter::Map(_, _, keys, i, ..) => *i < keys.len(),
@@ -120,11 +119,25 @@ impl Iter {
                 *i += 1;
                 Some(l[*i - 1].clone())
             }
-            Iter::Back(l) => l.pop(),
+            Iter::Back(l, i, n, last) => {
+                let l = l.borrow();
+                if *i == 0 {
+                    return Ok(None);
+                }
+                if l.len() != *n {
+                    return Err(changed());
+                }
+                *i -= 1;
+                *last = Some(*i);
+                Some(l[*i].clone())
+            }
             Iter::Items(l, _) => l.next(),
             Iter::Vals(d, i) => {
                 *i += 1;
-                (*i <= d.len()).then(|| d.at(*i - 1))
+                match *i <= d.len() {
+                    true => Some(d.at(*i - 1)?),
+                    false => None,
+                }
             }
             Iter::Map(m, part, keys, i, n, last) => {
                 let Some(k) = keys.get(*i) else { return Ok(None) };
@@ -155,7 +168,7 @@ impl Iter {
         })
     }
 
-    fn remove(&mut self) -> EsResult<()> {
+    fn remove(&mut self, run: &Run) -> EsResult<()> {
         let none = || thrown("illegal_state_exception", NO_REASON);
         match self {
             Iter::List(l, i, n, last, _) => {
@@ -171,9 +184,20 @@ impl Iter {
                     *i -= 1;
                 }
             }
+            Iter::Back(l, _, n, last) => {
+                l.open()?;
+                let at = last.take().ok_or_else(none)?;
+                if l.borrow().len() != *n {
+                    return Err(changed());
+                }
+                work_checked((*n - at) / PIECE)?;
+                l.changing()?.remove(at);
+                *n -= 1;
+            }
             Iter::Map(m, _, _, _, n, last) => {
                 m.open()?;
                 let k = last.take().ok_or_else(none)?;
+                host::ctx_remove(run, m, &k, true)?;
                 m.changing()?.remove(&k);
                 *n -= 1;
             }
@@ -255,7 +279,7 @@ fn on_taken(run: &mut Run, it: &mut Iter, name: &str, a: &[V]) -> EsResult<Optio
         "hasNext" | "hasMoreElements" => V::Bool(it.has_next(run)?),
         "next" | "nextElement" | "nextInt" | "nextLong" | "nextDouble" => it.next(run)?.ok_or_else(no_more)?,
         "remove" => {
-            it.remove()?;
+            it.remove(run)?;
             V::Null
         }
         "forEachRemaining" => {
@@ -296,7 +320,7 @@ pub fn doc_value(d: &Vals, i: i64) -> EsResult<V> {
         return Err(no_value());
     }
     match usize::try_from(i).ok().filter(|i| *i < d.len()) {
-        Some(i) => Ok(d.at(i)),
+        Some(i) => d.at(i),
         None if i < 0 => Err(call::outside(i, d.len(), true)),
         None => Err(thrown(
             "index_out_of_bounds_exception",
@@ -451,13 +475,9 @@ fn shared(run: &mut Run, this: &V, name: &str, a: &[V]) -> EsResult<Option<V>> {
             joined(this.items()?.unwrap_or_default().iter(), &sep)?
         }
         "containsAll" => {
-            let there = this.items()?.unwrap_or_default();
+            let there = Among::of(this)?;
             for x in given(a, 0)? {
-                let one = match this {
-                    V::Set(s) => s.borrow().at(&asked(s, &x)?).is_some(),
-                    _ => place(there.iter(), &x)?.is_some(),
-                };
-                if !one {
+                if !there.has(&x)? {
                     return Ok(Some(V::Bool(false)));
                 }
             }
@@ -466,6 +486,31 @@ fn shared(run: &mut Run, this: &V, name: &str, a: &[V]) -> EsResult<Option<V>> {
         "getByPath" => return by_path(run, this, &text::seq(a, 0)?, a.get(1)).map(Some),
         _ => return Ok(None),
     }))
+}
+
+/// The elements of a collection, to look many up among them: by their keys where it has them so.
+enum Among<'v> {
+    Set(&'v Shared<Table<()>>),
+    Keys(&'v Shared<Table<V>>),
+    All(Vec<V>),
+}
+
+impl Among<'_> {
+    fn of(v: &V) -> EsResult<Among<'_>> {
+        Ok(match v {
+            V::Set(s) => Among::Set(s),
+            V::View(m, Part::Keys) => Among::Keys(m),
+            v => Among::All(v.items()?.ok_or_else(null)?),
+        })
+    }
+
+    fn has(&self, x: &V) -> EsResult<bool> {
+        Ok(match self {
+            Among::Set(s) => s.borrow().at(&asked(s, x)?).is_some(),
+            Among::Keys(m) => m.borrow().at(&asked(m, x)?).is_some(),
+            Among::All(l) => place(l.iter(), x)?.is_some(),
+        })
+    }
 }
 
 /// The key a map or set is asked for.
@@ -489,50 +534,66 @@ fn push_group(groups: &mut Table<V>, k: Key, v: V) -> EsResult<()> {
     Ok(())
 }
 
-/// `getByPath('a.0.b')`
+/// `getByPath('a.0.b')`: what stands for a value that is not there is given for the last name only.
 fn by_path(run: &mut Run, this: &V, path: &str, or: Option<&V>) -> EsResult<V> {
+    let bad = |why: String| thrown("illegal_argument_exception", why);
     if path.is_empty() {
-        return Err(thrown("illegal_argument_exception", "Missing path"));
+        return Err(bad("Missing path".into()));
+    }
+    work_checked(1 + path.len() / PIECE)?;
+    let last = path.matches('.').count();
+    if let Some(i) = path.split('.').position(str::is_empty) {
+        return Err(bad(match i == last {
+            true => format!("Trailing '.' in path [{path}]"),
+            false => format!("Extra '.' in path [{path}] at index [{i}]"),
+        }));
     }
     let mut at = this.clone();
     for (i, p) in path.split('.').enumerate() {
         run.tick()?;
         let next = match &at {
             V::Map(m) => m.borrow().get(p).cloned(),
-            V::List(l) => match p.parse::<i64>() {
-                Ok(n) => {
-                    let l = l.borrow();
-                    match usize::try_from(n).ok().filter(|n| *n < l.len()) {
-                        Some(n) => Some(l[n].clone()),
-                        None if or.is_some() => None,
-                        None => return Err(call::outside(n, l.len(), false)),
-                    }
+            V::List(_) | V::Vals(_) => {
+                let Ok(n) = p.parse::<i32>() else {
+                    let mut e = bad(format!(
+                        "Could not parse [{p}] as a int index into list at path [{path}] and index [{i}]"
+                    ));
+                    let why = format!("For input string: \"{p}\"");
+                    let cause = serde_json::json!({"type": "number_format_exception", "reason": why});
+                    e.extra.push(("caused_by".into(), cause));
+                    return Err(e);
+                };
+                let len = at.count();
+                match usize::try_from(n) {
+                    Err(_) => return Err(call::outside(n as i64, len, false)),
+                    Ok(n) if n >= len => None,
+                    Ok(n) => match &at {
+                        V::List(l) => l.borrow().get(n).cloned(),
+                        V::Vals(d) => Some(d.at(n)?),
+                        _ => None,
+                    },
                 }
-                Err(_) => {
-                    return Err(thrown(
-                        "illegal_argument_exception",
-                        format!("Could not parse [{p}] as a int index into list at path [{path}] and index [{i}]"),
-                    ))
-                }
-            },
+            }
+            V::Null => {
+                let why = "Cannot invoke \"Object.getClass()\" because \"obj\" is null";
+                return Err(thrown("null_pointer_exception", why));
+            }
             v => {
-                let what = match v {
-                    V::Null => "null".to_string(),
-                    v => v.type_name(),
-                };
-                return match or {
-                    Some(or) => Ok(or.clone()),
-                    None => Err(thrown(
-                        "illegal_argument_exception",
-                        format!("Non-container [{what}] at [{p}], index [{i}] in path [{path}]"),
-                    )),
-                };
+                return Err(bad(format!(
+                    "Non-container [{}] at [{p}], index [{i}] in path [{path}]",
+                    v.type_name()
+                )))
             }
         };
         at = match (next, or) {
             (Some(v), _) => v,
+            (None, _) if i < last => {
+                return Err(bad(format!(
+                    "Container does not have [{p}], for non-terminal index [{i}] in path [{path}]"
+                )))
+            }
             (None, Some(or)) => return Ok(or.clone()),
-            (None, None) => return Ok(V::Null),
+            (None, None) => return Err(bad(format!("Could not find value at path [{path}]"))),
         };
     }
     Ok(at)
@@ -558,8 +619,8 @@ fn add_to(run: &mut Run, to: &V, v: V, alone: bool) -> EsResult<bool> {
         }
         V::Set(s) => {
             s.open()?;
-            grown(s.borrow().len(), "set")?;
             let k = v.key()?;
+            grown_unless(s.borrow().len(), "set", || s.borrow().at(&k).is_some())?;
             s.borrow().takes(&k, true)?;
             Ok(s.putting(alone, [&v])?.insert(k, ()).is_none())
         }
@@ -597,7 +658,7 @@ pub fn method(run: &mut Run, this: &V, name: &str, a: &[V], var: bool) -> EsResu
         V::Map(m) => return on_map(run, this, m, name, a, var),
         V::View(m, part) => on_view(run, this, m, *part, name, a)?,
         V::Vals(d) => on_vals(run, this, d, name, a)?,
-        V::Entry(e) => return on_entry(e, name, a),
+        V::Entry(e) => return on_entry(run, e, name, a),
         _ => None,
     };
     match out {
@@ -691,6 +752,7 @@ fn on_list(run: &mut Run, this: &V, l: &Shared<Vec<V>>, name: &str, a: &[V], var
         }
         ("addAll", _) => {
             let items = given(a, a.len() - 1)?;
+            items.iter().try_for_each(no_null)?;
             if !items.is_empty() {
                 grown(n + items.len() - 1, "list")?;
             }
@@ -744,10 +806,10 @@ fn on_list(run: &mut Run, this: &V, l: &Shared<Vec<V>>, name: &str, a: &[V], var
             V::Bool(at.is_some())
         }
         ("removeAll" | "retainAll", _) => {
-            let of = given(a, 0)?;
+            let of = Among::of(&a[0])?;
             let mut keep = Vec::new();
             for x in this.items()?.unwrap_or_default() {
-                if place(of.iter(), &x)?.is_some() == (name == "retainAll") {
+                if of.has(&x)? == (name == "retainAll") {
                     keep.push(x);
                 }
             }
@@ -866,10 +928,7 @@ fn on_list(run: &mut Run, this: &V, l: &Shared<Vec<V>>, name: &str, a: &[V], var
         ("removeLast", []) => take(false)?.ok_or_else(no_more)?,
         ("poll" | "pollFirst", []) => take(true)?.unwrap_or(V::Null),
         ("pollLast", []) => take(false)?.unwrap_or(V::Null),
-        ("descendingIterator", []) => {
-            copied(n)?;
-            iter(Iter::Back(l.borrow().clone()))
-        }
+        ("descendingIterator", []) => iter(Iter::Back(l.clone(), n, n, None)),
         // `Vector`
         ("elementAt", [_]) => return on_list(run, this, l, "get", a, var),
         ("elements", []) => iter(Iter::Items(
@@ -930,8 +989,6 @@ fn comparable(run: &mut Run, by: Option<&V>, l: &[V]) -> EsResult<()> {
 fn sort(run: &mut Run, l: &Shared<Vec<V>>, by: Option<&V>) -> EsResult<()> {
     l.open()?;
     let n = l.borrow().len();
-    let bytes: usize = l.borrow().iter().map(|v| v.text_len() / PIECE).sum();
-    work_checked((n + bytes).saturating_mul(n.max(2).ilog2() as usize))?;
     copied(n)?;
     let own = match by {
         None | Some(V::Null) => true,
@@ -959,7 +1016,7 @@ fn on_vals(run: &mut Run, this: &V, d: &Vals, name: &str, a: &[V]) -> EsResult<O
         "get" | "asString" | "asDouble" | "asBigInteger" | "getValue" if d.2 != Read::Doc => {
             let i = if a.len() > 1 { int(a, 0) } else { 0 };
             let v = match usize::try_from(i).ok().filter(|i| *i < d.len()) {
-                Some(i) => d.at(i),
+                Some(i) => d.at(i)?,
                 None => return Ok(a.last().cloned()),
             };
             match (name, v) {
@@ -972,7 +1029,7 @@ fn on_vals(run: &mut Run, this: &V, d: &Vals, name: &str, a: &[V]) -> EsResult<O
         }
         "asStrings" | "asDoubles" | "asBigIntegers" | "getValues" if d.2 != Read::Doc => {
             copied(d.len())?;
-            let l = d.list().into_iter().map(|v| {
+            let l = d.list()?.into_iter().map(|v| {
                 Ok(match name {
                     "asStrings" => V::str(v.text()?),
                     "asDoubles" => V::Num(as_f64(&v).unwrap_or(f64::NAN)),
@@ -994,7 +1051,7 @@ fn on_vals(run: &mut Run, this: &V, d: &Vals, name: &str, a: &[V]) -> EsResult<O
         },
         "getLats" | "getLons" => {
             let of = if name == "getLats" { "lat" } else { "lon" };
-            let all = d.list();
+            let all = d.list()?;
             let l = all.iter().filter_map(|v| match v {
                 V::Map(m) => m.borrow().get(of).cloned(),
                 _ => None,
@@ -1008,7 +1065,7 @@ fn on_vals(run: &mut Run, this: &V, d: &Vals, name: &str, a: &[V]) -> EsResult<O
         | "planeDistanceWithDefault"
         | "geohashDistanceWithDefault" => return host::distance(d, name, a).map(Some),
         "getCentroid" | "getLabelPosition" if a.is_empty() => {
-            let all = d.list();
+            let all = d.list()?;
             let at = |v: &V| match v {
                 V::Map(m) => {
                     let m = m.borrow();
@@ -1044,7 +1101,7 @@ fn on_vals(run: &mut Run, this: &V, d: &Vals, name: &str, a: &[V]) -> EsResult<O
         }
         "contains" | "indexOf" | "lastIndexOf" | "subList" | "listIterator" => {
             copied(d.len())?;
-            let l = Shared::new(d.list());
+            let l = Shared::new(d.list()?);
             return on_list(run, &V::List(l.clone()), &l, name, a, false);
         }
         "add" | "addAll" | "set" | "remove" | "removeAll" | "retainAll" | "removeIf" | "replaceAll" | "sort"
@@ -1157,7 +1214,7 @@ fn on_set(run: &mut Run, this: &V, s: &Shared<Table<()>>, name: &str, a: &[V]) -
             let t = s.borrow();
             let one = |k: Option<&Key>| k.map_or(V::Null, V::from_key);
             match name {
-                "comparator" => V::Null,
+                "comparator" => comparator(&t),
                 "first" | "last" => one(Some(t.end(name == "first").ok_or_else(no_more)?)),
                 "pollFirst" | "pollLast" => {
                     let k = t.end(name == "pollFirst").cloned();
@@ -1169,15 +1226,13 @@ fn on_set(run: &mut Run, this: &V, s: &Shared<Table<()>>, name: &str, a: &[V]) -
                 }
                 "descendingIterator" => {
                     copied_map(&t)?;
-                    iter(Iter::Back(t.keys().map(V::from_key).collect()))
-                }
-                "descendingSet" => {
-                    copied_map(&t)?;
                     let mut keys: Vec<Key> = t.keys().cloned().collect();
                     keys.reverse();
-                    V::set(keys.into_iter().map(|k| (k, ())).collect())
+                    let n = keys.len();
+                    iter(Iter::Set(s.clone(), keys.into(), 0, n, None))
                 }
-                "headSet" | "tailSet" | "subSet" => V::set(within(name, &t, a)?),
+                "descendingSet" => part_set(turned(&t, |_| ())?),
+                "headSet" | "tailSet" | "subSet" => part_set(within(name, &t, a)?),
                 _ => one(nearest(name, &t, &a[0])?.as_ref()),
             }
         }
@@ -1200,6 +1255,34 @@ fn nearest<T>(name: &str, t: &Table<T>, k: &V) -> EsResult<Option<Key>> {
     })
 }
 
+/// A part of a map or a set, or the whole the other way round. (It is a copy, and refuses to be changed: in Java that
+/// changes the map it is of.)
+fn part_map(t: Table<V>) -> V {
+    V::Map(Shared::new(t).of_kind(Kind::Fixed))
+}
+
+fn part_set(t: Table<()>) -> V {
+    V::Set(Shared::new(t).of_kind(Kind::Fixed))
+}
+
+/// The same the other way round, with these values.
+fn turned<T, U>(t: &Table<T>, value: impl Fn(&T) -> U) -> EsResult<Table<U>> {
+    copied_map(t)?;
+    let mut out = Table::new(t.order().turned());
+    for (k, v) in t.all() {
+        out.insert(k.clone(), value(v));
+    }
+    Ok(out)
+}
+
+/// The order a map or a set was told of: none, which is that of its keys, but for one that goes the other way.
+fn comparator<T>(t: &Table<T>) -> V {
+    match t.order() {
+        Order::Reversed => V::Fn(Shared::new(Fun::Natural(true))),
+        _ => V::Null,
+    }
+}
+
 /// Those of `headMap(to)`, `tailMap(from)`, `subMap(from, to)`, with or without the ends told of.
 fn within<T: Clone>(name: &str, t: &Table<T>, a: &[V]) -> EsResult<Table<T>> {
     let yes = |i: usize, or: bool| match a.get(i) {
@@ -1217,12 +1300,14 @@ fn within<T: Clone>(name: &str, t: &Table<T>, a: &[V]) -> EsResult<Table<T>> {
         (_, 2) => (Some((key(0)?, true)), Some((key(1)?, false))),
         _ => (Some((key(0)?, yes(1, true))), Some((key(2)?, yes(3, false)))),
     };
+    let order = t.order();
     if let (Some(f), Some(t)) = (&from, &to) {
-        if f.0.natural(&t.0).is_gt() {
+        let (first, last) = if order == Order::Reversed { (t, f) } else { (f, t) };
+        if first.0.natural(&last.0).is_gt() {
             return Err(thrown("illegal_argument_exception", "fromKey > toKey"));
         }
     }
-    let mut out = Table::new(Order::Sorted);
+    let mut out = Table::new(order);
     for k in t.between(from, to) {
         copied(1 + k.text_len() / PIECE)?;
         if let Some(v) = t.at(k) {
@@ -1261,20 +1346,27 @@ fn on_view(run: &mut Run, this: &V, m: &Shared<Table<V>>, part: Part, name: &str
         ("contains", [v]) => V::Bool(there(v)?.is_some()),
         ("add" | "addAll", _) => return Err(thrown("unsupported_operation_exception", NO_REASON)),
         ("clear", []) => {
+            if part == Part::Entries {
+                for k in m.borrow().keys() {
+                    host::ctx_remove(run, m, k, true)?;
+                }
+            }
+            host::ctx_clear(run, m)?;
             m.changing()?.clear();
             V::Null
         }
         ("remove", [v]) => {
             let k = there(v)?;
             if let Some(k) = &k {
+                host::ctx_remove(run, m, k, true)?;
                 m.changing()?.remove(k);
             }
             V::Bool(k.is_some())
         }
         ("removeAll" | "retainAll" | "removeIf", [f]) => {
             let of = match name {
-                "removeIf" => Vec::new(),
-                _ => given(a, 0)?,
+                "removeIf" => Among::All(Vec::new()),
+                _ => Among::of(f)?,
             };
             let keys: Vec<Key> = m.borrow().keys().cloned().collect();
             let mut gone = Vec::new();
@@ -1282,16 +1374,26 @@ fn on_view(run: &mut Run, this: &V, m: &Shared<Table<V>>, part: Part, name: &str
                 run.tick()?;
                 if match name {
                     "removeIf" => run.test(f, &[x])?,
-                    "removeAll" => place(of.iter(), &x)?.is_some(),
-                    _ => place(of.iter(), &x)?.is_none(),
+                    "removeAll" => of.has(&x)?,
+                    _ => !of.has(&x)?,
                 } {
                     gone.push(k);
                 }
             }
             for k in &gone {
+                host::ctx_remove(run, m, k, true)?;
                 m.changing()?.remove(k);
             }
             V::Bool(!gone.is_empty())
+        }
+        ("comparator", []) => comparator(&m.borrow()),
+        ("pollFirst" | "pollLast", []) => {
+            m.open()?;
+            let k = m.borrow().end(name == "pollFirst").cloned();
+            if let Some(k) = &k {
+                m.changing()?.remove(k);
+            }
+            k.map_or(V::Null, |k| V::from_key(&k))
         }
         (
             "first" | "last" | "ceiling" | "floor" | "higher" | "lower" | "headSet" | "tailSet" | "subSet"
@@ -1310,17 +1412,27 @@ fn on_view(run: &mut Run, this: &V, m: &Shared<Table<V>>, part: Part, name: &str
     }))
 }
 
-fn on_entry(e: &Shared<Pair>, name: &str, a: &[V]) -> EsResult<Option<V>> {
+fn on_entry(run: &Run, e: &Shared<Pair>, name: &str, a: &[V]) -> EsResult<Option<V>> {
     Ok(Some(match (name, a) {
         ("getKey", []) => e.borrow().key.clone(),
-        ("getValue", []) => e.borrow().value.clone(),
+        ("getValue", []) => e.borrow().now(),
+        ("setValue", [_]) if e.borrow().fixed => return Err(thrown("unsupported_operation_exception", NO_REASON)),
         ("setValue", [v]) => {
+            let old = e.borrow().now();
             let map = e.borrow().of.as_ref().and_then(Known::there);
             if let Some(m) = map {
                 let k = e.borrow().key.key()?;
-                m.putting(false, a)?.insert(k, v.clone());
+                // (one that is gone from the map keeps what it is given for itself)
+                if m.kind() == Kind::Hashtable && matches!(v, V::Null) {
+                    return Err(null());
+                }
+                if m.borrow().at(&k).is_some() {
+                    host::ctx_put(run, &m, &k, v)?;
+                    m.putting(false, a)?.insert(k, v.clone());
+                }
             }
-            std::mem::replace(&mut e.putting(false, a)?.value, v.clone())
+            e.putting(false, a)?.value = v.clone();
+            old
         }
         _ => return Ok(None),
     }))
@@ -1363,6 +1475,9 @@ fn on_map(run: &mut Run, this: &V, m: &Shared<Table<V>>, name: &str, a: &[V], va
         m.open()?;
     }
     let given_key = |k: &V| -> EsResult<Key> {
+        if m.kind() == Kind::Hashtable && matches!(k, V::Null) {
+            return Err(no_key());
+        }
         let k = k.key()?;
         m.borrow().takes(&k, true)?;
         Ok(k)
@@ -1372,7 +1487,7 @@ fn on_map(run: &mut Run, this: &V, m: &Shared<Table<V>>, name: &str, a: &[V], va
         if m.kind() == Kind::Hashtable && matches!(v, V::Null) {
             return Err(null());
         }
-        grown(m.borrow().len(), "map")?;
+        grown_unless(m.borrow().len(), "map", || m.borrow().at(&k).is_some())?;
         host::ctx_put(run, m, &k, &v)?;
         let mut m = m.putting(alone, [&v])?;
         Ok(m.insert(k, v).unwrap_or(V::Null))
@@ -1399,10 +1514,12 @@ fn on_map(run: &mut Run, this: &V, m: &Shared<Table<V>>, name: &str, a: &[V], va
         let f = a.last().unwrap_or(&V::Null);
         let mut n = 0;
         let mut out = Vec::new();
-        let mut kept: Table<V> = match m.borrow().order() {
-            Order::Sorted => Table::new(Order::Sorted),
-            _ => Table::hashed(),
+        // (as they come, where they have no order of their own)
+        let of = match m.borrow().order() {
+            o if o.is_sorted() => o,
+            _ => Order::Put,
         };
+        let mut kept: Table<V> = Table::new(if name == "groupBy" { Order::Put } else { of });
         for (k, v) in all {
             run.tick()?;
             if m.borrow().len() != size {
@@ -1412,6 +1529,10 @@ fn on_map(run: &mut Run, this: &V, m: &Shared<Table<V>>, name: &str, a: &[V], va
             match name {
                 "forEach" | "each" => {}
                 "replaceAll" => {
+                    if m.kind() == Kind::Hashtable && matches!(r, V::Null) {
+                        return Err(null());
+                    }
+                    host::ctx_put(run, m, &k, &r)?;
                     m.putting(alone, [&r])?.insert(k, r);
                 }
                 "any" if run.truth_of(&r)? => return Ok(Some(V::Bool(true))),
@@ -1444,7 +1565,7 @@ fn on_map(run: &mut Run, this: &V, m: &Shared<Table<V>>, name: &str, a: &[V], va
                         g.changing()?.insert(k, v);
                         continue;
                     }
-                    let mut g = Table::hashed();
+                    let mut g = Table::new(of);
                     g.insert(k, v);
                     kept.insert(r, V::map(g));
                 }
@@ -1490,6 +1611,9 @@ fn on_map(run: &mut Run, this: &V, m: &Shared<Table<V>>, name: &str, a: &[V], va
             V::Map(o) => {
                 copied_map(&o.borrow())?;
                 grown(m.borrow().len() + o.borrow().len(), "map")?;
+                if m.kind() == Kind::Hashtable {
+                    no_nulls(&o.borrow())?;
+                }
                 for (k, v) in o.borrow().all() {
                     host::ctx_put(run, m, k, v)?;
                 }
@@ -1502,7 +1626,7 @@ fn on_map(run: &mut Run, this: &V, m: &Shared<Table<V>>, name: &str, a: &[V], va
         },
         ("remove", [k]) => {
             let k = asked(m, k)?;
-            host::ctx_remove(run, m, &k)?;
+            host::ctx_remove(run, m, &k, false)?;
             let old = m.changing()?.remove(&k);
             old.unwrap_or(V::Null)
         }
@@ -1513,6 +1637,7 @@ fn on_map(run: &mut Run, this: &V, m: &Shared<Table<V>>, name: &str, a: &[V], va
                 None => false,
             };
             if there {
+                host::ctx_remove(run, m, &k, false)?;
                 m.changing()?.remove(&k);
             }
             V::Bool(there)
@@ -1538,6 +1663,7 @@ fn on_map(run: &mut Run, this: &V, m: &Shared<Table<V>>, name: &str, a: &[V], va
             V::Bool(there)
         }
         ("clear", []) => {
+            host::ctx_clear(run, m)?;
             m.changing()?.clear();
             V::Null
         }
@@ -1574,7 +1700,10 @@ fn on_map(run: &mut Run, this: &V, m: &Shared<Table<V>>, name: &str, a: &[V], va
             }
             match new {
                 V::Null => {
-                    m.changing()?.remove(&key);
+                    if m.borrow().at(&key).is_some() {
+                        host::ctx_remove(run, m, &key, false)?;
+                        m.changing()?.remove(&key);
+                    }
                     V::Null
                 }
                 v => {
@@ -1588,7 +1717,7 @@ fn on_map(run: &mut Run, this: &V, m: &Shared<Table<V>>, name: &str, a: &[V], va
             V::Map(Shared::new(m.borrow().clone()).of_kind(m.kind()))
         }
         ("getByPath", _) => return by_path(run, this, &text::seq(a, 0)?, a.get(1)).map(Some),
-        ("comparator", []) => V::Null,
+        ("comparator", []) => comparator(&m.borrow()),
         (
             "firstKey" | "lastKey" | "firstEntry" | "lastEntry" | "pollFirstEntry" | "pollLastEntry" | "ceilingKey"
             | "ceilingEntry" | "floorKey" | "floorEntry" | "higherKey" | "higherEntry" | "lowerKey" | "lowerEntry"
@@ -1597,7 +1726,7 @@ fn on_map(run: &mut Run, this: &V, m: &Shared<Table<V>>, name: &str, a: &[V], va
         ) => {
             let t = m.borrow();
             let entry = |k: Option<&Key>| match k {
-                Some(k) => Pair::alone(V::from_key(k), get(k)),
+                Some(k) => Pair::told(V::from_key(k), get(k)),
                 None => V::Null,
             };
             let key = |k: Option<&Key>| k.map_or(V::Null, V::from_key);
@@ -1613,19 +1742,9 @@ fn on_map(run: &mut Run, this: &V, m: &Shared<Table<V>>, name: &str, a: &[V], va
                     }
                     e
                 }
-                "headMap" | "tailMap" | "subMap" => V::map(within(name, &t, a)?),
-                "descendingMap" => {
-                    copied_map(&t)?;
-                    let mut all: Vec<(Key, V)> = t.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-                    all.reverse();
-                    V::map(all.into_iter().collect())
-                }
-                "descendingKeySet" => {
-                    copied_map(&t)?;
-                    let mut keys: Vec<Key> = t.keys().cloned().collect();
-                    keys.reverse();
-                    V::set(keys.into_iter().map(|k| (k, ())).collect())
-                }
+                "headMap" | "tailMap" | "subMap" => part_map(within(name, &t, a)?),
+                "descendingMap" => part_map(turned(&t, V::clone)?),
+                "descendingKeySet" => part_set(turned(&t, |_| ())?),
                 _ => {
                     let k = nearest(name, &t, &a[0])?;
                     match name.ends_with("Entry") {
@@ -1639,6 +1758,25 @@ fn on_map(run: &mut Run, this: &V, m: &Shared<Table<V>>, name: &str, a: &[V], va
     }))
 }
 
+fn no_key() -> EsError {
+    thrown(
+        "null_pointer_exception",
+        "Cannot invoke \"Object.hashCode()\" because \"key\" is null",
+    )
+}
+
+/// Before the entries of a map go to a `Hashtable`.
+fn no_nulls(t: &Table<V>) -> EsResult<()> {
+    for (k, v) in t.all() {
+        match (k, v) {
+            (_, V::Null) => return Err(null()),
+            (Key::Null, _) => return Err(no_key()),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// `new ArrayList(..)` and the like.
 pub fn made_of(class: &str, a: &[V]) -> EsResult<Option<V>> {
     let list = |kind: Kind| -> EsResult<V> {
@@ -1646,6 +1784,9 @@ pub fn made_of(class: &str, a: &[V]) -> EsResult<Option<V>> {
             [] => Vec::new(),
             _ => given(a, 0)?,
         };
+        if kind == Kind::ArrayDeque && l.iter().any(|v| matches!(v, V::Null)) {
+            return Err(null());
+        }
         Ok(V::List(Shared::new(l).of_kind(kind)))
     };
     let of_map = |mut t: Table<V>, kind: Kind| -> EsResult<V> {
@@ -1653,6 +1794,9 @@ pub fn made_of(class: &str, a: &[V]) -> EsResult<Option<V>> {
             None => {}
             Some(V::Map(m)) => {
                 copied_map(&m.borrow())?;
+                if kind == Kind::Hashtable {
+                    no_nulls(&m.borrow())?;
+                }
                 m.borrow().pour(&mut t)?;
             }
             Some(V::Null) => return Err(null()),
@@ -1681,6 +1825,10 @@ pub fn made_of(class: &str, a: &[V]) -> EsResult<Option<V>> {
         Some(V::Fn(f)) if matches!(&*f.borrow(), call::Fun::Natural(false)) => Ok(()),
         Some(V::Fn(_)) => Err(EsError::unsupported(format!("[{class}] with a comparator in a script"))),
         Some(v) => Err(call::class_cast(v, "java.util.Comparator")),
+    };
+    let simple = |k: V, v: V| match class.contains("Immutable") {
+        true => Pair::told(k, v),
+        false => Pair::alone(k, v),
     };
     Ok(Some(match class {
         "java.util.ArrayList" => list(Kind::Usual)?,
@@ -1711,8 +1859,8 @@ pub fn made_of(class: &str, a: &[V]) -> EsResult<Option<V>> {
         "java.util.HashSet" => of_set(true)?,
         "java.util.LinkedHashSet" => of_set(false)?,
         "java.util.AbstractMap$SimpleEntry" | "java.util.AbstractMap$SimpleImmutableEntry" => match a {
-            [k, v] => Pair::alone(k.clone(), v.clone()),
-            [V::Entry(e)] => Pair::alone(e.borrow().key.clone(), e.borrow().value.clone()),
+            [k, v] => simple(k.clone(), v.clone()),
+            [V::Entry(e)] => simple(e.borrow().key.clone(), e.borrow().now()),
             _ => return Err(null()),
         },
         _ => return Ok(None),
@@ -1721,6 +1869,16 @@ pub fn made_of(class: &str, a: &[V]) -> EsResult<Option<V>> {
 
 fn fixed_list(l: Vec<V>) -> V {
     V::List(Shared::new(l).of_kind(Kind::Fixed))
+}
+
+/// `Collections.EMPTY_LIST` and the like.
+pub fn empty(name: &str) -> Option<V> {
+    Some(match name {
+        "EMPTY_LIST" => fixed_list(Vec::new()),
+        "EMPTY_MAP" => part_map(Table::new(Order::Put)),
+        "EMPTY_SET" => part_set(Table::new(Order::Put)),
+        _ => return None,
+    })
 }
 
 /// The functions of `Collections`, `Arrays` and `Objects`.
@@ -1741,7 +1899,9 @@ pub fn fixed(run: &mut Run, class: &str, name: &str, a: &[V]) -> EsResult<Option
                 let order = if name == "emptySet" { Order::Put } else { Order::Sorted };
                 V::Set(Shared::new(Table::new(order)).of_kind(Kind::Fixed))
             }
-            "emptyIterator" | "emptyListIterator" | "emptyEnumeration" => iter(Iter::Back(Vec::new())),
+            "emptyListIterator" => iter(Iter::List(Shared::new(Vec::new()), 0, 0, None, true)),
+            "emptyEnumeration" => iter(Iter::Items(Vec::new().into_iter(), "java.util.Enumeration")),
+            "emptyIterator" => iter(Iter::List(Shared::new(Vec::new()), 0, 0, None, false)),
             "singletonList" => fixed_list(a.to_vec()),
             "singleton" => {
                 let mut t = Table::default();
@@ -1786,7 +1946,14 @@ pub fn fixed(run: &mut Run, class: &str, name: &str, a: &[V]) -> EsResult<Option
                 }
                 _ => return Err(null()),
             },
-            "newSetFromMap" => V::set(Table::hashed()),
+            "newSetFromMap" => match &a[0] {
+                V::Map(m) if m.borrow().is_empty() => V::set(Table::new(m.borrow().order())),
+                V::Null => {
+                    let why = "Cannot invoke \"java.util.Map.isEmpty()\" because \"map\" is null";
+                    return Err(thrown("null_pointer_exception", why));
+                }
+                _ => return Err(thrown("illegal_argument_exception", "Map is non-empty")),
+            },
             "asLifoQueue" => return Err(EsError::unsupported("[Collections.asLifoQueue] in a script")),
             "reverseOrder" => match a.first() {
                 None | Some(V::Null) => V::fun(call::Fun::Natural(true)),
@@ -1889,9 +2056,9 @@ pub fn fixed(run: &mut Run, class: &str, name: &str, a: &[V]) -> EsResult<Option
                 V::I32(n)
             }
             "disjoint" => {
-                let (x, y) = (given(a, 0)?, given(a, 1)?);
+                let (x, y) = (given(a, 0)?, Among::of(&a[1])?);
                 for v in &x {
-                    if place(y.iter(), v)?.is_some() {
+                    if y.has(v)? {
                         return Ok(Some(V::Bool(false)));
                     }
                 }
@@ -2045,15 +2212,4 @@ fn said(v: &V, out: &mut String, depth: usize) -> EsResult<()> {
         v => out.push_str(&v.text()?),
     }
     Ok(())
-}
-
-/// The methods of an array itself.
-pub fn on_array(l: &Shared<Vec<V>>, ty: types::Ty, name: &str) -> EsResult<Option<V>> {
-    Ok(Some(match name {
-        "clone" => {
-            copied(l.borrow().len())?;
-            V::arr(l.borrow().clone(), ty)
-        }
-        _ => return Ok(None),
-    }))
 }

@@ -31,7 +31,14 @@ use std::time::{Duration, Instant};
 
 /// Sections of the cluster-wide documents that `include_global_state` covers, besides the index templates and
 /// the persistent cluster settings.
-pub(crate) const GLOBAL_SECTIONS: [&str; 4] = ["pipelines", "ilm_policies", "scripts", crate::enrich::SECTION];
+pub(crate) const GLOBAL_SECTIONS: [&str; 6] = [
+    "pipelines",
+    "ilm_policies",
+    "scripts",
+    crate::enrich::SECTION,
+    crate::slm::POLICIES,
+    crate::synsets::SECTION,
+];
 /// Directory of the notes about restores under way.
 const NOTES: &str = "restoring";
 /// Bounds for metadata read from a repository (it is external data and may be corrupt or forged).
@@ -50,13 +57,13 @@ fn about(mut e: EsError, index: &str) -> EsError {
     e
 }
 
-fn invalid_name(n: &str, why: &str) -> EsError {
+pub(crate) fn invalid_name(n: &str, why: &str) -> EsError {
     let reason = format!("Invalid index name [{n}], {why}");
     about(EsError::new(400, "invalid_index_name_exception", reason), n)
 }
 
 /// The rules of Elasticsearch for the name of a new index.
-fn check_name(n: &str) -> EsResult<()> {
+pub(crate) fn check_name(n: &str) -> EsResult<()> {
     let why = if n.is_empty() {
         "must not be empty".into()
     } else if n.contains(INVALID_FILENAME_CHARS) {
@@ -247,7 +254,38 @@ fn compile(p: &str) -> EsResult<crate::util::Groups> {
     if possessive(&chars) {
         return Err(refused());
     }
-    crate::util::Groups::new(p).map_err(|_| refused())
+    crate::util::Groups::new(&ascii(&chars)).map_err(|_| refused())
+}
+
+/// The pattern with the classes of Java, which know ASCII only; the `regex` crate takes them for those of Unicode.
+fn ascii(p: &[char]) -> String {
+    let mut out = String::with_capacity(p.len());
+    let (mut i, mut class) = (0, 0usize);
+    while i < p.len() {
+        let (c, next) = (p[i], p.get(i + 1));
+        i += 1;
+        match (c, next) {
+            ('\\', Some(n)) => {
+                i += 1;
+                match n {
+                    'w' => out.push_str("[0-9A-Za-z_]"),
+                    'W' => out.push_str("[^0-9A-Za-z_]"),
+                    'd' => out.push_str("[0-9]"),
+                    'D' => out.push_str("[^0-9]"),
+                    's' => out.push_str(r"[\t\n\x0B\x0C\r\x20]"),
+                    'S' => out.push_str(r"[^\t\n\x0B\x0C\r\x20]"),
+                    'b' if class == 0 => out.push_str(r"(?-u:\b)"),
+                    n => out.extend(['\\', *n]),
+                }
+                continue;
+            }
+            ('[', _) => class += 1,
+            (']', _) => class = class.saturating_sub(1),
+            _ => {}
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Whether a quantifier has a `+` after it, which the `regex` crate reads as one more repetition.
@@ -395,24 +433,16 @@ const FINAL: [&str; 5] = [
     "index.history.uuid",
 ];
 
-/// The groups of index settings Elasticsearch has, by the first part of the name after `index.`: a setting of no
-/// group is one it does not know.
-const SETTING_GROUPS: &str = "allocation analysis analyze auto_expand_replicas blocks bloom_filter_for_id_field \
-    check_on_startup codec compound_format creation_date data_path default_pipeline dense_vector downsample esql \
-    fielddata final_pipeline flush_after_merge format frozen gc_deletes hidden highlight history indexing \
-    lifecycle load_fixed_bitset_filters_eagerly logsdb look_ahead_time look_back_time mapper mapping max_adjacency_matrix_filters \
-    max_docvalue_fields_search max_inner_result_window max_ngram_diff max_refresh_listeners max_regex_length \
-    max_rescore_window max_result_window max_script_fields max_shingle_diff max_slices_per_pit \
-    max_slices_per_scroll max_terms_count merge mode number_of_replicas number_of_routing_shards number_of_shards \
-    percolator plugins prefer_ilm priority provided_name queries query recovery refresh_interval requests resize \
-    routing routing_partition_size routing_path search seq_no shard similarity soft_deletes sort source_only \
-    store time_series translog unassigned uuid verified_before_close version warmer write xpack";
+/// The groups of index settings that Elasticsearch has and [`crate::ixsettings`] does not name: none of them can be changed
+/// here.
+const UNSET_GROUPS: &str = "check_on_startup creation_date frozen history mapper max_adjacency_matrix_filters \
+    max_slices_per_pit plugins prefer_ilm provided_name resize uuid";
 
 /// Elasticsearch keeps settings it does not know under `archived.` when an index is restored.
 fn archive_unknown(flat: &mut BTreeMap<String, J>) {
     let known = |k: &str| {
         let group = k.strip_prefix("index.").map(|r| r.split('.').next().unwrap_or(r));
-        group.is_none_or(|g| SETTING_GROUPS.split_whitespace().any(|x| x == g))
+        group.is_none_or(|g| crate::ixsettings::is_group(g) || UNSET_GROUPS.split(' ').any(|x| x == g))
     };
     for k in flat.keys().filter(|k| !known(k)).cloned().collect::<Vec<_>>() {
         if let Some(v) = flat.remove(&k) {
@@ -515,8 +545,14 @@ impl Changes {
     }
 }
 
-/// The names of a snapshot that the patterns of a request select.
-fn select(have: &[&str], pats: Option<&[String]>, ignore: bool) -> EsResult<HashSet<String>> {
+/// The names of a snapshot that the patterns of a request select: first all that is named, then without what is excluded,
+/// in whatever order they stand.
+pub(crate) fn select(
+    have: &[&str],
+    pats: Option<&[String]>,
+    ignore: bool,
+    allow_none: bool,
+) -> EsResult<HashSet<String>> {
     let Some(pats) = pats else {
         return Ok(have.iter().map(|s| s.to_string()).collect());
     };
@@ -528,50 +564,69 @@ fn select(have: &[&str], pats: Option<&[String]>, ignore: bool) -> EsResult<Hash
             pats.len()
         )));
     }
-    let mut out: HashSet<String> = HashSet::new();
-    for (at, p) in pats.iter().enumerate() {
-        match p.strip_prefix('-') {
-            Some(x) => {
-                if at == 0 {
-                    out.extend(have.iter().map(|s| s.to_string()));
-                }
-                out.retain(|n| !util::named(x, n));
-            }
-            None if p.contains('*') || p == "_all" => out.extend(
-                have.iter()
-                    .filter(|n| p == "_all" || util::named(p, n))
-                    .map(|s| s.to_string()),
-            ),
-            None if have.contains(&p.as_str()) => {
-                out.insert(p.clone());
-            }
-            None if ignore => {}
-            None => {
-                let e = EsError::new(404, "index_not_found_exception", format!("no such index [{p}]"));
-                return Err(about(e, p));
-            }
+    let names: HashSet<&str> = have.iter().copied().collect();
+    let unknown = |p: &str| {
+        let e = EsError::new(404, "index_not_found_exception", format!("no such index [{p}]"));
+        Err(about(e, p))
+    };
+    let (without, with): (Vec<&str>, Vec<&str>) = pats
+        .iter()
+        .map(String::as_str)
+        .partition(|p| p.starts_with('-') && !names.contains(p));
+    let all = |p: &&str| matches!(*p, "_all" | "*");
+    let mut out: HashSet<&str> = match with.is_empty() || with.iter().any(all) {
+        true => names.clone(),
+        false => HashSet::new(),
+    };
+    for p in with.into_iter().filter(|p| !all(p)) {
+        if p.contains('*') {
+            out.extend(have.iter().filter(|n| util::named(p, n)));
+        } else if let Some(n) = names.get(p) {
+            out.insert(n);
+        } else if !ignore {
+            return unknown(p);
         }
     }
-    Ok(out)
+    for p in without {
+        let p = &p[1..];
+        if all(&p) {
+            out.clear();
+        } else if p.contains('*') {
+            out.retain(|n| !util::named(p, n));
+        } else if !names.contains(p) && !ignore {
+            return unknown(p);
+        } else {
+            out.remove(p);
+        }
+    }
+    if out.is_empty() && !allow_none {
+        return unknown(&pats.join(","));
+    }
+    Ok(out.into_iter().map(String::from).collect())
 }
 
 // ------------------------------------------------------------------ the plan
 
 /// One index of a restore, fully validated before anything is written.
-struct RestoreIndex {
-    target: String,
-    meta: IndexMeta,
+pub(crate) struct RestoreIndex {
+    pub target: String,
+    pub meta: IndexMeta,
     /// per shard: (sequence number, segments)
-    shards: Vec<(u64, Vec<SegFile>)>,
-    aliases: Vec<(String, AliasMeta)>,
+    pub shards: Vec<(u64, Vec<SegFile>)>,
+    pub aliases: Vec<(String, AliasMeta)>,
     /// restored segment base (under the new index uuid) -> segment base recorded in the snapshot
-    sources: HashMap<String, String>,
+    pub sources: HashMap<String, String>,
     /// shards the snapshot does not have
-    failed: usize,
+    pub failed: usize,
     /// the closed index it takes the place of
-    instead: Option<String>,
+    pub instead: Option<String>,
     /// it has the aliases of that index, whatever they are by then
-    keeps: bool,
+    pub keeps: bool,
+}
+
+/// Whether an index of a snapshot could be restored by what its description says.
+pub(crate) fn check_index(name: &str, text: &[u8]) -> EsResult<()> {
+    plan_index(name, text).map(drop)
 }
 
 /// Parses and validates one index of a snapshot payload. The payload is repository content — external,
@@ -678,19 +733,34 @@ fn plan_index(target: &str, text: &[u8]) -> EsResult<RestoreIndex> {
     })
 }
 
-/// Everything one restore does.
-struct Plan {
+/// Everything one restore does, or the copy of an index that is there ([`crate::resize`]).
+#[derive(Default)]
+pub(crate) struct Plan {
     /// `[default:repository:snapshot/uuid]`, for errors (`default` is the project)
-    at: String,
+    pub at: String,
     repo: String,
+    repo_uuid: Option<String>,
     snap: String,
-    indices: Vec<RestoreIndex>,
+    pub indices: Vec<RestoreIndex>,
     /// data streams to register, with their new names
     streams: Vec<(String, rdb_common::sync::Arc<J>)>,
     global: Option<J>,
     failed_shards: usize,
     /// what the rest of the restore takes when the indices are there and it is too late to refuse it
     room: usize,
+    /// asked once the files are copied, before the indices can be seen
+    pub last: Option<Box<dyn Fn(&Server) -> EsResult<()> + Send + Sync>>,
+}
+
+impl Plan {
+    /// The copy of an index that is there.
+    pub(crate) fn of_copy(at: String, index: RestoreIndex) -> Plan {
+        Plan {
+            at,
+            indices: vec![index],
+            ..Plan::default()
+        }
+    }
 }
 
 /// `/_restore` takes only what Elasticsearch takes.
@@ -719,6 +789,13 @@ fn make_plan(srv: &Server, rname: &str, snap: &str, doc: &repo::Doc, b: &J) -> E
     if !matches!(state, "SUCCESS" | "PARTIAL") {
         return Err(err(format!("unsupported snapshot state [{state}]")));
     }
+    let format = info["segment_format"].as_u64().unwrap_or(0);
+    if format > rdb_format::segment::FORMAT_VERSION as u64 {
+        return Err(err(format!(
+            "the snapshot was made by a newer version of ryntar: its files have the format [{format}], and this one reads up to [{}]",
+            rdb_format::segment::FORMAT_VERSION
+        )));
+    }
     let partial = body_bool(b, "partial", false)?;
     let ignore = body_bool(b, "ignore_unavailable", false)?;
     let include_aliases = body_bool(b, "include_aliases", true)?;
@@ -746,7 +823,7 @@ fn make_plan(srv: &Server, rname: &str, snap: &str, doc: &repo::Doc, b: &J) -> E
         .flat_map(|o| o.keys().map(String::as_str))
         .collect();
     let have: Vec<&str> = doc.indices().map(|x| x.0).chain(stream_names.iter().copied()).collect();
-    let mut picked = select(&have, pats.as_deref(), ignore)?;
+    let mut picked = select(&have, pats.as_deref(), ignore, body_bool(b, "allow_no_indices", true)?)?;
     let rename = Rename::parse(b)?;
     let renamed = |n: &str| rename.as_ref().map_or_else(|| Ok(n.to_string()), |r| r.apply(n));
     // (an index of a data stream stays one by its name)
@@ -864,6 +941,8 @@ fn make_plan(srv: &Server, rname: &str, snap: &str, doc: &repo::Doc, b: &J) -> E
                     .into(),
             ));
         }
+        check_global(&info["global"])
+            .map_err(|what| err(format!("the global state of the snapshot is damaged: {what}")))?;
         Some(info["global"].clone())
     } else {
         None
@@ -871,15 +950,33 @@ fn make_plan(srv: &Server, rname: &str, snap: &str, doc: &repo::Doc, b: &J) -> E
     let plan = Plan {
         at,
         repo: rname.to_string(),
+        repo_uuid: None,
         snap: snap.to_string(),
         indices,
         streams,
         global,
         failed_shards,
         room: 0,
+        last: None,
     };
     check_conflicts(srv, &plan, &srv.cat())?;
     Ok(plan)
+}
+
+/// Whether the cluster-wide part of a description is what a server writes: it is known before anything is changed.
+pub(crate) fn check_global(g: &J) -> Result<(), String> {
+    use serde::Deserialize;
+    for k in GLOBAL_SECTIONS.iter().chain(&["persistent_settings"]) {
+        if !matches!(g[*k], J::Null | J::Object(_)) {
+            return Err(format!("[{k}] is not an object"));
+        }
+    }
+    match &g["templates"] {
+        J::Null => Ok(()),
+        t => crate::templates::Templates::deserialize(t)
+            .map(drop)
+            .map_err(|e| format!("[templates] cannot be read: {e}")),
+    }
 }
 
 fn is_stream(cat: &crate::index::Catalog, name: &str) -> bool {
@@ -906,7 +1003,7 @@ fn check_target(at: &str, t: &str, cat: &crate::index::Catalog) -> EsResult<()> 
 
 /// The names the restore takes must be free. Checked before the copy and again, under the lock of the catalog,
 /// when the indices become visible.
-fn check_conflicts(srv: &Server, plan: &Plan, cat: &crate::index::Catalog) -> EsResult<()> {
+pub(crate) fn check_conflicts(srv: &Server, plan: &Plan, cat: &crate::index::Catalog) -> EsResult<()> {
     let err = |why: String| Err(restore_err(format!("{} {why}", plan.at)));
     let targets: HashSet<&str> = plan.indices.iter().map(|p| p.target.as_str()).collect();
     for p in &plan.indices {
@@ -984,12 +1081,21 @@ fn check_conflicts(srv: &Server, plan: &Plan, cat: &crate::index::Catalog) -> Es
 
 // ------------------------------------------------------------------ the copy
 
-/// A file to copy: object in the repository, path of the restored file, size, crc32.
-struct Job {
-    blob: String,
-    path: String,
-    size: u64,
-    crc: u32,
+/// A file to copy: object in the repository, path of the restored file, size and crc32 (None: nobody noted them).
+pub(crate) struct Job {
+    pub blob: String,
+    pub path: String,
+    pub sum: Option<(u64, u32)>,
+}
+
+/// Opens what a file is copied from, by its name there.
+pub(crate) type Origin<'a> = dyn Fn(&str) -> EsResult<(u64, Box<dyn Read + Send>)> + Sync + 'a;
+
+fn from_repo<'a>(st: &'a Store) -> impl Fn(&str) -> EsResult<(u64, Box<dyn Read + Send>)> + Sync + 'a {
+    |blob| {
+        st.open(blob)?
+            .ok_or_else(|| restore_err(format!("missing blob [{blob}]")))
+    }
 }
 
 /// The files of a plan. Every one must be in the repository with the recorded size.
@@ -1009,8 +1115,7 @@ fn jobs(st: &dyn ObjectStore, plan: &Plan) -> EsResult<Vec<Job>> {
                 out.push(Job {
                     blob: blob_name(src, ext),
                     path: format!("{}.{ext}", f.base),
-                    size: *size,
-                    crc: *crc,
+                    sum: Some((*size, *crc)),
                 });
             }
         }
@@ -1020,12 +1125,13 @@ fn jobs(st: &dyn ObjectStore, plan: &Plan) -> EsResult<Vec<Job>> {
     }
     let have: HashMap<String, u64> = st.list_sized("blobs/")?.into_iter().collect();
     for j in &out {
+        let size = j.sum.map_or(0, |s| s.0);
         match have.get(&j.blob) {
-            Some(n) if *n == j.size => {}
+            Some(n) if *n == size => {}
             Some(n) => {
                 return Err(restore_err(format!(
-                    "{} blob [{}] has {n} bytes, the snapshot recorded {}",
-                    plan.at, j.blob, j.size
+                    "{} blob [{}] has {n} bytes, the snapshot recorded {size}",
+                    plan.at, j.blob
                 )))
             }
             None => return Err(restore_err(format!("{} missing blob [{}]", plan.at, j.blob))),
@@ -1035,7 +1141,7 @@ fn jobs(st: &dyn ObjectStore, plan: &Plan) -> EsResult<Vec<Job>> {
 }
 
 /// The local storage of a node as the destination of a copy.
-struct LocalStore<'a>(&'a dyn rdb_format::storage::Storage);
+pub(crate) struct LocalStore<'a>(pub &'a dyn rdb_format::storage::Storage);
 
 impl ObjectStore for LocalStore<'_> {
     fn put(&self, name: &str, data: &[u8]) -> EsResult<()> {
@@ -1059,10 +1165,14 @@ impl ObjectStore for LocalStore<'_> {
     fn head(&self, name: &str) -> EsResult<Option<u64>> {
         Ok(self.0.size(name).ok())
     }
+    fn buffer_bytes(&self) -> usize {
+        PIECE
+    }
     /// Into the final name: the file is reachable only through a manifest written after it.
     fn put_stream(&self, name: &str, r: &mut dyn Read, _len: u64) -> EsResult<()> {
-        let mut w = self.0.create(name)?;
-        let mut buf = vec![0u8; 256 << 10];
+        // (it comes in large pieces: they need not be gathered)
+        let mut w = self.0.create_small(name)?;
+        let mut buf = vec![0u8; PIECE];
         loop {
             let n = r
                 .read(&mut buf)
@@ -1077,15 +1187,20 @@ impl ObjectStore for LocalStore<'_> {
     }
 }
 
+/// What [`LocalStore`] reads at once.
+const PIECE: usize = 256 << 10;
+
+/// Gives the sums of the files nobody had noted one of, by their paths.
 fn copy_files(
     srv: &Server,
-    st: &Store,
+    from: &Origin,
     def: &J,
     plan: &Plan,
     jobs: &[Job],
     dst: &dyn ObjectStore,
     stop: &(dyn Fn() -> bool + Sync),
-) -> EsResult<()> {
+) -> EsResult<HashMap<String, (u64, u32)>> {
+    let found: Mutex<HashMap<String, (u64, u32)>> = Mutex::default();
     let limit = limiter(
         srv,
         format!("restore/{}", plan.repo),
@@ -1107,12 +1222,13 @@ fn copy_files(
                 return;
             }
             crate::memgov::settle();
-            let source = || {
-                st.open(&j.blob)?
-                    .ok_or_else(|| restore_err(format!("{} missing blob [{}]", plan.at, j.blob)))
-            };
-            let err = match copy(&source, dst, &format!("{prefix}{}", j.path), &pace) {
-                Ok(got) if got == (j.size, j.crc) => continue,
+            let err = match copy(&|| from(&j.blob), dst, &format!("{prefix}{}", j.path), &pace) {
+                Ok(got) if j.sum == Some(got) => continue,
+                Ok(got) if j.sum.is_none() => {
+                    let mut found = found.lock().unwrap_or_else(|p| p.into_inner());
+                    found.insert(j.path.clone(), got);
+                    continue;
+                }
                 Ok(_) => {
                     rdb_common::metrics::METRICS.checksum_failures_total.inc();
                     restore_err(format!(
@@ -1137,7 +1253,7 @@ fn copy_files(
     match e {
         Some(e) => Err(e),
         None if stop() => Err(restore_err(format!("{} the restore was interrupted", plan.at))),
-        None => Ok(()),
+        None => Ok(found.into_inner().unwrap_or_else(|p| p.into_inner())),
     }
 }
 
@@ -1150,7 +1266,24 @@ fn remove_local(srv: &Server, uuid: &str) {
     let _ = gone.and_then(|()| srv.storage.delete(&format!("{NOTES}/{uuid}")));
 }
 
-/// At the start, with the catalog loaded: removes the files of restores that had not finished.
+/// Leaves a note of indices that are about to be deleted, for [`sweep_local`]. (A disk that is too full for it gets them
+/// deleted all the same.)
+pub(crate) fn note_going(srv: &Server, uuids: &[String]) {
+    for u in uuids {
+        let _ = srv.storage.put_atomic(&format!("{NOTES}/{u}"), b"{}");
+    }
+}
+
+/// Takes the notes of deleted indices away whose files are gone; the files of the others still have a user.
+pub(crate) fn forget_gone(srv: &Server, uuids: &[String]) {
+    for u in uuids {
+        if srv.storage.list(u).is_ok_and(|l| l.is_empty()) {
+            let _ = srv.storage.delete(&format!("{NOTES}/{u}"));
+        }
+    }
+}
+
+/// At the start, with the catalog loaded: removes the files of restores that had not finished, and of deleted indices.
 pub fn sweep_local(srv: &Server) -> EsResult<()> {
     let live: HashSet<String> = srv.cat().indices.values().map(|i| i.uuid.clone()).collect();
     for note in srv.storage.list(NOTES).unwrap_or_default() {
@@ -1160,7 +1293,7 @@ pub fn sweep_local(srv: &Server) -> EsResult<()> {
         if live.contains(uuid) {
             srv.storage.delete(&note)?;
         } else {
-            rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Info, "removing the files of a restore that did not finish"; uuid = uuid);
+            rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Info, "removing the files of an index that was deleted, or whose restore did not finish"; uuid = uuid);
             remove_local(srv, uuid);
         }
     }
@@ -1182,7 +1315,14 @@ impl Drop for StagedLocal<'_> {
     }
 }
 
-fn run_local(srv: &Server, st: &Store, def: &J, plan: &mut Plan, jobs: &[Job]) -> EsResult<()> {
+pub(crate) fn run_local(
+    srv: &Server,
+    from: &Origin,
+    def: &J,
+    plan: &mut Plan,
+    jobs: &[Job],
+    global: Option<&mut J>,
+) -> EsResult<()> {
     let storage = &srv.storage;
     let mut staged = StagedLocal {
         srv,
@@ -1192,20 +1332,26 @@ fn run_local(srv: &Server, st: &Store, def: &J, plan: &mut Plan, jobs: &[Job]) -
     for u in &staged.uuids {
         storage.put_atomic(&format!("{NOTES}/{u}"), b"{}")?;
     }
-    copy_files(srv, st, def, plan, jobs, &LocalStore(&**storage), &|| closing(srv))?;
+    let found = copy_files(srv, from, def, plan, jobs, &LocalStore(&**storage), &|| closing(srv))?;
+    for f in plan
+        .indices
+        .iter_mut()
+        .flat_map(|p| &mut p.shards)
+        .flat_map(|s| &mut s.1)
+    {
+        for (ext, size, crc) in &mut f.files {
+            if let Some(sum) = found.get(&format!("{}.{ext}", f.base)) {
+                (*size, *crc) = *sum;
+            }
+        }
+    }
+    plan.last.as_ref().map_or(Ok(()), |last| last(srv))?;
     let mut open = Vec::new();
     for p in &mut plan.indices {
         for (sh, (seq, segs)) in p.shards.iter().enumerate() {
-            let list: Vec<SegFile> = segs
-                .iter()
-                .map(|f| SegFile {
-                    files: vec![],
-                    ..f.clone()
-                })
-                .collect();
             let manifest = Manifest {
                 seq: *seq,
-                segs: list,
+                segs: segs.clone(),
                 ..Manifest::default()
             };
             crate::index::write_json(&**storage, &format!("{}/{sh}/manifest.json", p.meta.uuid), &manifest)?;
@@ -1223,16 +1369,18 @@ fn run_local(srv: &Server, st: &Store, def: &J, plan: &mut Plan, jobs: &[Job]) -
     }
     crate::memgov::reserve(plan.room);
     // (what changes the catalog may be ended until it is put in place; nothing from there on)
-    crate::memgov::apart(|| register_local(srv, plan, open, &mut staged))
+    crate::memgov::apart(|| register_local(srv, plan, open, &mut staged, global))
 }
 
-/// The restored indices get into the catalog.
+/// The restored indices get into the catalog, and the cluster-wide part of the snapshot with them: all of it or nothing.
 fn register_local(
     srv: &Server,
     plan: &Plan,
     open: Vec<rdb_common::sync::Arc<Index>>,
     staged: &mut StagedLocal,
+    global: Option<&mut J>,
 ) -> EsResult<()> {
+    let mut undo = None;
     // (the closed indices these take the place of: their files go when nobody holds them any more)
     let (mut before, mut aliases_before) = (Vec::new(), Vec::new());
     let restored = open.clone();
@@ -1276,9 +1424,13 @@ fn register_local(
                     .or_default()
                     .insert(p.target.clone(), m.clone());
             }
+            i.listed();
             cat.indices.insert(p.target.clone(), i);
         }
         srv.cat().check_aliases(&cat.aliases)?;
+        if let Some(g) = global {
+            undo = Some(GlobalUndo::put(&mut cat, g));
+        }
         cat.put();
     }
     // from here on the files belong to indices of the catalog
@@ -1286,6 +1438,9 @@ fn register_local(
     if let Err(e) = srv.save_catalog() {
         // not durable: taken back, as if it had not happened
         let mut cat = srv.cat_mut();
+        if let Some(u) = undo {
+            u.back(&mut cat);
+        }
         for (p, u) in plan.indices.iter().zip(&staged.uuids) {
             if cat.indices.get(&p.target).is_some_and(|i| i.uuid == *u) {
                 cat.indices.remove(&p.target);
@@ -1333,22 +1488,22 @@ fn remove_prefix(st: &dyn ObjectStore, prefix: &str) -> EsResult<()> {
 
 /// The note of a restore in a cluster: what a dead node leaves is found by it, and no node deletes the snapshot
 /// while it is there.
-fn note(srv: &Server, plan: &Plan) -> EsResult<Option<Claim>> {
+pub(crate) fn note(srv: &Server, plan: &Plan) -> EsResult<Option<Claim>> {
     let Some(n) = srv.node.get() else { return Ok(None) };
     let uuids: Vec<&String> = plan.indices.iter().map(|p| &p.meta.uuid).collect();
     let id = util::uuid();
-    let note =
-        json!({"state": "IN_PROGRESS", "uuid": id, "indices": uuids, "repository": plan.repo, "snapshot": plan.snap});
+    let note = json!({"state": "IN_PROGRESS", "uuid": id, "indices": uuids, "repository": plan.repo,
+        "repository_uuid": plan.repo_uuid, "snapshot": plan.snap});
     Claim::acquire(&n.store, &format!("{NOTES}/{id}.json"), note, &identity(srv), false)?
         .ok_or_else(|| restore_err(format!("{} cannot write into the object store", plan.at)))
         .map(Some)
 }
 
 /// Gives `claim` back when the indices are there.
-fn run_cluster(
+pub(crate) fn run_cluster(
     srv: &Server,
     n: &Node,
-    st: &Store,
+    from: &Origin,
     def: &J,
     plan: &Plan,
     jobs: &[Job],
@@ -1377,24 +1532,51 @@ fn run_cluster(
         #[serde(skip_serializing_if = "Option::is_none")]
         keeps: Option<bool>,
     }
+    for p in &plan.indices {
+        crate::cluster::check_types(n, &p.meta.mapping)?;
+    }
     let whole = n.masters_know(1);
     let unique = n.masters_know(3).then_some(true);
     let views = n.masters_know(4).then_some(true);
     let fifth = n.masters_know(5).then_some(true);
     let uuids: Vec<&String> = plan.indices.iter().map(|p| &p.meta.uuid).collect();
     let mut created: Vec<&RestoreIndex> = Vec::new();
+    // (the limit of all aliases together, before anything is made)
+    let fits = || {
+        let cat = srv.cat();
+        let mut all = cat.aliases.clone();
+        for p in plan.indices.iter().filter(|p| !p.keeps) {
+            all.values_mut().for_each(|m| drop(m.remove(&p.target)));
+            for (a, m) in &p.aliases {
+                all.entry(a.clone()).or_default().insert(p.target.clone(), m.clone());
+            }
+        }
+        all.retain(|_, m| !m.is_empty());
+        cat.check_aliases(&all)
+    };
     let res = crate::memgov::guarded(|| {
-        copy_files(srv, st, def, plan, jobs, &*n.store, &|| {
+        fits()?;
+        let found = copy_files(srv, from, def, plan, jobs, &*n.store, &|| {
             closing(srv) || claim.check().is_err()
         })?;
+        plan.last.as_ref().map_or(Ok(()), |last| last(srv))?;
         for p in &plan.indices {
             for (sh, (seq, segs)) in p.shards.iter().enumerate() {
+                let mut segs = segs.clone();
+                // (a file whose sum nobody had noted)
+                for f in &mut segs {
+                    for (ext, size, crc) in f.files.iter_mut().filter(|f| f.2 == 0) {
+                        if let Some(sum) = found.get(&format!("{}.{ext}", f.base)) {
+                            (*size, *crc) = *sum;
+                        }
+                    }
+                }
                 let manifest = Manifest {
                     next: None,
                     term: Some(0),
                     gen: Some(0),
                     seq: *seq,
-                    segs: segs.clone(),
+                    segs,
                     heartbeat_ms: None,
                 };
                 let text = serde_json::to_vec(&manifest).map_err(|e| restore_err(e.to_string()))?;
@@ -1432,7 +1614,7 @@ fn run_cluster(
             if crate::cluster::is_own(&r, &p.meta.uuid) {
                 // (nothing names the files of the index it took the place of)
                 if let Some(old) = &p.instead {
-                    crate::cluster::drop_objects(n, old);
+                    crate::cluster::drop_objects(n, vec![old.clone()]);
                 }
                 continue;
             }
@@ -1463,10 +1645,17 @@ fn run_cluster(
         // that one is in, the files can go. Otherwise they stay, with the note, for the sweep)
         let mut sure = true;
         for p in created {
-            // (the one it took the place of is gone, and this one is whole: it stays)
-            let there = || srv.cat().indices.get(&p.target).is_some_and(|i| i.uuid == p.meta.uuid);
-            if p.instead.is_some() && there() {
-                continue;
+            // (the one it took the place of is gone, and this one is whole: it stays. The state is asked, which this node
+            // may not have yet)
+            if p.instead.is_some() {
+                match unknown_of(n, &[&p.meta.uuid]) {
+                    Ok(none) if none.is_empty() => continue,
+                    Ok(_) => {}
+                    Err(_) => {
+                        sure = false;
+                        continue;
+                    }
+                }
             }
             let op = json!({"op": "delete_index", "name": p.target, "uuid": p.meta.uuid});
             sure &= n.propose_sync(op).is_ok();
@@ -1488,18 +1677,23 @@ fn run_cluster(
 /// answer comes after every change proposed before, also one whose own answer was lost, and none comes without a
 /// majority of the masters.
 fn remove_unused(n: &Node, uuids: &[&String]) -> EsResult<()> {
+    for u in unknown_of(n, uuids)? {
+        remove_prefix(&*n.store, &format!("idx/{u}/"))?;
+    }
+    Ok(())
+}
+
+/// Those of these indices that the cluster does not have.
+fn unknown_of(n: &Node, uuids: &[&String]) -> EsResult<Vec<String>> {
     if uuids.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let r = n.propose(json!({"op": "unknown_indices", "uuids": uuids}))?;
     // (masters of an older version do not know the question: the files stay for a later sweep)
     let gone = r["unknown"]
         .as_array()
         .ok_or_else(|| restore_err(format!("the masters do not say which indices there are: {r}")))?;
-    for u in gone.iter().filter_map(|u| u.as_str()) {
-        remove_prefix(&*n.store, &format!("idx/{u}/"))?;
-    }
-    Ok(())
+    Ok(gone.iter().filter_map(|u| u.as_str().map(String::from)).collect())
 }
 
 /// Removes what nodes that died in the middle of a restore left in the object store.
@@ -1508,13 +1702,39 @@ pub(crate) fn sweep_cluster(srv: &Server) -> EsResult<()> {
     if !n.ready() {
         return Ok(());
     }
-    for key in n.store.list(&format!("{NOTES}/"))? {
-        let Some(b) = n.store.get(&key)? else { continue };
+    let mut seen = srv.snaps.kv_seen.lock().unwrap_or_else(|p| p.into_inner());
+    sweep(&*n.store, &|uuids| remove_unused(n, uuids), &mut seen, Instant::now())
+}
+
+/// One thing that cannot be removed does not keep the others: the first error comes back at the end.
+/// `seen`: since when what has no heartbeat is there.
+fn sweep(
+    st: &dyn ObjectStore,
+    remove: &dyn Fn(&[&String]) -> EsResult<()>,
+    seen: &mut HashMap<String, Instant>,
+    now: Instant,
+) -> EsResult<()> {
+    let mut first = None;
+    let mut note = |r: EsResult<()>| {
+        if let Err(e) = r {
+            first.get_or_insert(e);
+        }
+    };
+    // (keys of the kv module on their way to or from a repository, and notes that cannot be read: what is there for a day
+    // has nobody any more)
+    let mut mute = Vec::new();
+    match st.list("kv-snapshots/") {
+        Ok(l) => mute.extend(l),
+        Err(e) => note(Err(e)),
+    }
+    let mut dead = |key: &String| -> EsResult<()> {
+        let Some(b) = st.get(key)? else { return Ok(()) };
         let Ok(v) = crate::jsonin::from_slice::<J>(&b) else {
-            continue;
+            mute.push(key.clone());
+            return Ok(());
         };
         if !repo::is_stale(&v) {
-            continue;
+            return Ok(());
         }
         let uuids: Vec<String> = v["indices"]
             .as_array()
@@ -1524,27 +1744,32 @@ pub(crate) fn sweep_cluster(srv: &Server) -> EsResult<()> {
             .filter(|u| !u.is_empty() && u.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
             .collect();
         // first the files, then the note
-        remove_unused(n, &uuids.iter().collect::<Vec<_>>())?;
-        repo::remove_dead(&*n.store, &key, &b)?;
+        remove(&uuids.iter().collect::<Vec<_>>())?;
+        repo::remove_dead(st, key, &b).map(drop)
+    };
+    match st.list(&format!("{NOTES}/")) {
+        Ok(l) => l.iter().for_each(|key| note(dead(key))),
+        Err(e) => note(Err(e)),
     }
-    for t in n.store.list("takeover-")? {
-        let old = n.store.get(&t)?.and_then(|b| crate::jsonin::from_slice::<J>(&b).ok());
-        if old.is_none_or(|v| repo::is_stale(&v)) {
-            n.store.delete(&t)?;
+    let old = |t: &String| -> EsResult<()> {
+        let of = st.get(t)?.and_then(|b| crate::jsonin::from_slice::<J>(&b).ok());
+        match of.is_none_or(|v| repo::is_stale(&v)) {
+            true => st.delete(t),
+            false => Ok(()),
         }
+    };
+    match st.list("takeover-") {
+        Ok(l) => l.iter().for_each(|t| note(old(t))),
+        Err(e) => note(Err(e)),
     }
-    // keys of the kv module on their way to or from a repository. They have no heartbeat: what is there for a day
-    // has nobody any more
-    let now = Instant::now();
-    let there = n.store.list("kv-snapshots/")?;
-    let mut seen = srv.snaps.kv_seen.lock().unwrap_or_else(|p| p.into_inner());
+    let there: HashSet<&String> = mute.iter().collect();
     seen.retain(|k, _| there.contains(k));
-    for k in there {
+    for k in &mute {
         if now.duration_since(*seen.entry(k.clone()).or_insert(now)) > KV_LEFT {
-            n.store.delete(&k)?;
+            note(st.delete(k));
         }
     }
-    Ok(())
+    first.map_or(Ok(()), Err)
 }
 
 const KV_LEFT: Duration = Duration::from_secs(24 * 3600);
@@ -1552,7 +1777,7 @@ const KV_LEFT: Duration = Duration::from_secs(24 * 3600);
 // ------------------------------------------------------------------ global state
 
 /// The objects with the kv keys of a snapshot: name, size, and CRC-32 (snapshots since 1.3 have it).
-fn kv_blobs(g: &J) -> Vec<(&str, Option<u64>, Option<u32>)> {
+pub(crate) fn kv_blobs(g: &J) -> Vec<(&str, Option<u64>, Option<u32>)> {
     let g = &g["kv"];
     std::iter::once(g)
         .chain(g["shards"].as_array().into_iter().flatten())
@@ -1670,9 +1895,90 @@ fn fetch_kv(
     Ok(files)
 }
 
-/// Applies the cluster-wide part of a snapshot as Elasticsearch does: the persistent settings and each kind of
-/// document are replaced as a whole, legacy templates are added to those there are. All of it is one change.
-fn restore_global(srv: &Server, g: &mut J) -> EsResult<()> {
+/// The documents of the cluster-wide part of a snapshot: section, name, what there is from now on (`None`: nothing).
+/// The persistent settings and each kind of document are replaced as a whole, as Elasticsearch does it.
+/// `there`: the names a section has now.
+fn global_docs(g: &mut J, there: &dyn Fn(&str) -> Vec<String>) -> Vec<(&'static str, String, Option<J>)> {
+    let mut docs: Vec<(&'static str, String, Option<J>)> = Vec::new();
+    for s in GLOBAL_SECTIONS {
+        let J::Object(new) = g[s].take() else { continue };
+        let gone = there(s).into_iter().filter(|o| !new.contains_key(o));
+        docs.extend(gone.map(|o| (s, o, None)));
+        docs.extend(new.into_iter().map(|(k, v)| (s, k, Some(v))));
+    }
+    let persistent = match g["persistent_settings"].take() {
+        J::Null => json!({}),
+        v => v,
+    };
+    if persistent != json!({}) || there("cluster_settings").iter().any(|k| k == "persistent") {
+        docs.push(("cluster_settings", "persistent".into(), Some(persistent)));
+    }
+    docs
+}
+
+/// `new`, with the legacy templates there are besides its own.
+fn templates_over(new: &crate::templates::Templates, now: &crate::templates::Templates) -> crate::templates::Templates {
+    let mut all = new.clone();
+    for (k, v) in &now.legacy {
+        all.legacy.entry(k.clone()).or_insert_with(|| v.clone());
+    }
+    all
+}
+
+/// What the cluster-wide part of a snapshot has changed in the catalog of a single node.
+#[derive(Default)]
+struct GlobalUndo {
+    /// section, name, before, after
+    docs: Vec<(&'static str, String, Option<Arc<J>>, Option<Arc<J>>)>,
+    /// before, after
+    templates: Option<(crate::templates::Templates, crate::templates::Templates)>,
+}
+
+impl GlobalUndo {
+    fn put(cat: &mut crate::index::Catalog, g: &mut J) -> GlobalUndo {
+        let there = |s: &str| cat.meta.get(s).map_or_else(Vec::new, |m| m.keys().cloned().collect());
+        let docs = global_docs(g, &there);
+        let mut undo = GlobalUndo::default();
+        for (s, k, v) in docs {
+            let of = cat.meta.entry(s.into()).or_default();
+            let new: Option<Arc<J>> = v.map(Into::into);
+            let old = match &new {
+                Some(v) => of.insert(k.clone(), v.clone()),
+                None => of.remove(&k),
+            };
+            undo.docs.push((s, k, old, new));
+        }
+        if let Ok(t) = serde_json::from_value(g["templates"].take()) {
+            let all = templates_over(&t, &cat.templates);
+            undo.templates = Some((std::mem::replace(&mut cat.templates, all.clone()), all));
+        }
+        undo
+    }
+
+    /// As it was, but for what others have changed since.
+    fn back(self, cat: &mut crate::index::Catalog) {
+        for (s, k, old, new) in self.docs {
+            let of = cat.meta.entry(s.into()).or_default();
+            let same = match (of.get(&k), &new) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (a, b) => a.is_none() && b.is_none(),
+            };
+            match old {
+                _ if !same => {}
+                Some(old) => drop(of.insert(k, old)),
+                None => drop(of.remove(&k)),
+            }
+        }
+        if let Some((old, new)) = self.templates {
+            if cat.templates == new {
+                cat.templates = old;
+            }
+        }
+    }
+}
+
+/// Applies the cluster-wide part of a snapshot in a cluster: all of it is one change.
+fn restore_global(srv: &Server, n: &Node, g: &mut J) -> EsResult<()> {
     /// A command of the state of the cluster, written from the parts without copies of them.
     #[derive(serde::Serialize)]
     #[serde(untagged)]
@@ -1697,44 +2003,9 @@ fn restore_global(srv: &Server, g: &mut J) -> EsResult<()> {
         cmds: Vec<Cmd<'a>>,
     }
     use crate::templates::Templates;
-    // (section, name, what there is from now on)
-    let mut docs: Vec<(&str, String, Option<J>)> = Vec::new();
-    for s in GLOBAL_SECTIONS {
-        let J::Object(new) = g[s].take() else { continue };
-        let gone = srv.meta(s).into_iter().filter(|o| !new.contains_key(&o.0));
-        docs.extend(gone.map(|o| (s, o.0, None)));
-        docs.extend(new.into_iter().map(|(k, v)| (s, k, Some(v))));
-    }
-    let persistent = match g["persistent_settings"].take() {
-        J::Null => json!({}),
-        v => v,
-    };
-    if persistent != json!({}) || srv.meta("cluster_settings").contains_key("persistent") {
-        docs.push(("cluster_settings", "persistent".into(), Some(persistent)));
-    }
+    let docs = global_docs(g, &|s| srv.meta(s).into_keys().collect());
     let templates = serde_json::from_value::<Templates>(g["templates"].take()).ok();
-    let over = |t: &Templates| {
-        let mut all = templates.clone()?;
-        for (k, v) in &t.legacy {
-            all.legacy.entry(k.clone()).or_insert_with(|| v.clone());
-        }
-        Some(all)
-    };
-    let Some(n) = srv.node.get() else {
-        let mut cat = srv.cat_mut();
-        for (s, k, v) in docs {
-            let of = cat.meta.entry(s.into()).or_default();
-            match v {
-                Some(v) => of.insert(k, v.into()),
-                None => of.remove(&k),
-            };
-        }
-        if let Some(all) = over(&cat.templates) {
-            cat.templates = all;
-        }
-        cat.put();
-        return srv.save_catalog();
-    };
+    let over = |t: &Templates| templates.as_ref().map(|new| templates_over(new, t));
     if n.masters_know(2) {
         let state = n.sm.get();
         let all = over(&state.templates);
@@ -1767,7 +2038,7 @@ fn restore_global(srv: &Server, g: &mut J) -> EsResult<()> {
     }
     // (over those there are by then: here when somebody else has just changed them)
     if over(&n.sm.get().templates).is_some_and(|all| all != n.sm.get().templates) {
-        srv.templates_update(|t| {
+        srv.templates_update(|t, _| {
             if let Some(all) = over(t) {
                 *t = all;
             }
@@ -1783,6 +2054,8 @@ fn restore_global(srv: &Server, g: &mut J) -> EsResult<()> {
 pub(crate) struct Restoring {
     id: u64,
     pub repo: String,
+    /// that of the repository itself, whatever it is called here
+    pub repo_uuid: Option<String>,
     pub snap: String,
     /// the indices it makes
     targets: Vec<String>,
@@ -1794,35 +2067,38 @@ impl Restoring {
         Restoring {
             id: 0,
             repo: repo.into(),
+            repo_uuid: None,
             snap: snap.into(),
             targets: Vec::new(),
         }
     }
 }
 
-/// Whether a live node of the cluster restores the snapshot: every restore has a note in the object store.
-/// Notes that cannot be read are an error: nobody knows then.
-pub(crate) fn restored_elsewhere(n: &Node, repo: &str, snap: &str) -> EsResult<bool> {
+/// The snapshots that live nodes of the cluster restore from a repository: every restore has a note in the object store.
+/// Notes that cannot be read are an error: nobody knows then. `of`: whether it is that one, by its name and its uuid.
+pub(crate) fn restored_elsewhere(n: &Node, of: &dyn Fn(&str, Option<&str>) -> bool) -> EsResult<HashSet<String>> {
+    let mut all = HashSet::new();
     for k in n.store.list(&format!("{NOTES}/"))? {
         // (none: that restore ended meanwhile)
         let Some(note) = n.store.get(&k)? else { continue };
         let v: J = crate::util::read_back(&note, "the note of a restore")?;
-        if v["repository"] == repo && v["snapshot"] == snap && !repo::is_stale(&v) {
-            return Ok(true);
+        let text = |k: &str| v[k].as_str();
+        if of(text("repository").unwrap_or_default(), text("repository_uuid")) && !repo::is_stale(&v) {
+            all.extend(text("snapshot").map(String::from));
         }
     }
-    Ok(false)
+    Ok(all)
 }
 
 /// Names being restored, so that two restores do not copy into the same name, and the repository stays.
-struct Reserved<'a> {
-    srv: &'a Server,
-    id: u64,
-    moved: bool,
+pub(crate) struct Reserved<'a> {
+    pub srv: &'a Server,
+    pub id: u64,
+    pub moved: bool,
 }
 
 impl<'a> Reserved<'a> {
-    fn new(srv: &'a Server, rname: &str, snap: &str, plan: &Plan) -> EsResult<Self> {
+    pub(crate) fn new(srv: &'a Server, rname: &str, snap: &str, plan: &Plan) -> EsResult<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let targets: Vec<String> = plan.indices.iter().map(|p| p.target.clone()).collect();
@@ -1836,6 +2112,7 @@ impl<'a> Reserved<'a> {
         g.push(Restoring {
             id,
             repo: rname.to_string(),
+            repo_uuid: plan.repo_uuid.clone(),
             snap: snap.to_string(),
             targets,
         });
@@ -1878,6 +2155,7 @@ pub fn restore(srv: &Server, req: &Request, rname: &str, snap: &str) -> EsResult
         None => return Err(missing()),
     };
     let mut plan = make_plan(srv, rname, snap, &info, &b)?;
+    plan.repo_uuid = repo::repo_uuid(&*st).ok().flatten();
     let uuid = info.head["uuid"].clone();
     drop(info);
     // (from here on no deletion of the snapshot begins. All of it may be ended until the indices get into the catalog: what
@@ -1886,7 +2164,7 @@ pub fn restore(srv: &Server, req: &Request, rname: &str, snap: &str) -> EsResult
     let note = note(srv, &plan)?;
     // (one that began before did not see this restore: it ends first, and may have removed the snapshot)
     if !crate::snapshot::readonly(&def) {
-        repo::wait_not_deleted(&*st, rname, snap)?;
+        repo::wait_not_deleted(&*st, rname, snap, &identity(srv))?;
     }
     match repo::read_doc(&*st, snap)? {
         Some(Ok(v)) if v.head["uuid"] == uuid => {}
@@ -1945,19 +2223,41 @@ fn run(srv: &Server, st: &Store, def: &J, plan: &mut Plan, jobs: &[Job], note: O
     if let (Some(kv), false) = (srv.kv.get(), keys.is_empty()) {
         plan.room += kv.restore_needs(&paths_of(&keys)).map_err(keys_unread)?;
     }
+    // (whoever reads the error must not begin anew: the names are taken)
+    let at = plan.at.clone();
+    let half = |mut e: EsError| {
+        e.reason = format!("{at} the indices are restored, but the rest is not: {}", e.reason);
+        e
+    };
     let _note = match (srv.node.get(), note) {
-        (Some(n), Some(note)) => Some(run_cluster(srv, n, st, def, plan, jobs, note)?),
+        (Some(n), Some(note)) => {
+            let note = run_cluster(srv, n, &from_repo(st), def, plan, jobs, note)?;
+            if let Some(g) = &mut global {
+                crate::memgov::step(|| restore_global(srv, n, g)).map_err(half)?;
+            }
+            Some(note)
+        }
         _ => {
-            run_local(srv, st, def, plan, jobs)?;
+            run_local(srv, &from_repo(st), def, plan, jobs, global.as_mut())?;
             None
         }
     };
-    if let Some(g) = &mut global {
-        crate::memgov::step(|| restore_global(srv, g))?;
-        restore_kv(srv, st, g, &keys)?;
+    settle(srv, plan);
+    if let Some(g) = &global {
+        restore_kv(srv, st, g, &keys).map_err(half)?;
     }
     rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Info, "snapshot restored"; snapshot = plan.at.as_str(), indices = plan.indices.len() as u64);
     Ok(())
+}
+
+/// The analyzers of the indices that came get the rules that the sets of synonyms have here and now.
+pub(crate) fn settle(srv: &Server, plan: &Plan) {
+    for p in &plan.indices {
+        let made = srv.cat().indices.get(&p.target).cloned();
+        if let Some(i) = made.filter(|i| i.uuid == p.meta.uuid) {
+            crate::synsets::settle(srv, &i);
+        }
+    }
 }
 
 /// In a cluster: until the primary copies have started (bounded). The number of those that did not.
@@ -1991,6 +2291,34 @@ fn not_started(there: &BTreeMap<String, Arc<IndexMeta>>, restored: &[RestoreInde
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What others have changed since stays.
+    #[test]
+    fn the_global_state_of_a_restore_that_fails_is_taken_back() {
+        let mut cat = crate::index::Catalog::default();
+        let old = |cat: &mut crate::index::Catalog, k: &str| {
+            let of = cat.meta.entry("pipelines".into()).or_default();
+            of.insert(k.into(), Arc::new(json!({"of": k})));
+        };
+        old(&mut cat, "same");
+        old(&mut cat, "gone");
+        let before = cat.clone();
+        let section = GLOBAL_SECTIONS.iter().find(|s| **s == "pipelines");
+        assert!(section.is_some());
+        let mut g = json!({"pipelines": {"same": {"new": 1}, "more": {"new": 2}}, "templates": crate::templates::Templates::default(), "persistent_settings": {"a": "1"}});
+        let undo = GlobalUndo::put(&mut cat, &mut g);
+        assert_eq!(cat.meta["pipelines"].keys().collect::<Vec<_>>(), ["more", "same"]);
+        assert_eq!(*cat.meta["cluster_settings"]["persistent"], json!({"a": "1"}));
+        cat.meta
+            .get_mut("pipelines")
+            .unwrap()
+            .insert("more".into(), Arc::new(json!({"of": "another"})));
+        undo.back(&mut cat);
+        assert_eq!(cat.meta["pipelines"]["same"], before.meta["pipelines"]["same"]);
+        assert_eq!(cat.meta["pipelines"]["gone"], before.meta["pipelines"]["gone"]);
+        assert_eq!(*cat.meta["pipelines"]["more"], json!({"of": "another"}));
+        assert!(cat.meta["cluster_settings"].is_empty());
+    }
 
     /// A connection that breaks while the keys of a snapshot are read is made again.
     #[test]
@@ -2239,7 +2567,7 @@ mod tests {
         let have = ["a1", "a2", "b"];
         let sel = |p: &[&str], ignore| {
             let p: Vec<String> = p.iter().map(|s| s.to_string()).collect();
-            select(&have, Some(&p), ignore).map(|s| {
+            select(&have, Some(&p), ignore, true).map(|s| {
                 let mut v: Vec<String> = s.into_iter().collect();
                 v.sort();
                 v
@@ -2250,6 +2578,105 @@ mod tests {
         assert_eq!(sel(&["b", "zz"], true).unwrap(), ["b"]);
         assert_eq!(sel(&["zz"], false).unwrap_err().typ, "index_not_found_exception");
         assert!(sel(&["z*"], false).unwrap().is_empty());
+        // (the order says nothing)
+        assert_eq!(sel(&["*", "-a1", "a*"], false).unwrap(), ["a2", "b"]);
+        assert_eq!(sel(&["-a*", "b*"], false).unwrap(), ["b"]);
+        assert_eq!(sel(&["-a*"], false).unwrap(), ["b"]);
+        assert!(sel(&["_all", "-*"], false).unwrap().is_empty());
+        let e = sel(&["*", "-zz"], false).unwrap_err();
+        assert_eq!((e.status, e.reason.as_str()), (404, "no such index [zz]"));
+        assert_eq!(sel(&["*", "-zz"], true).unwrap().len(), 3);
+        let none = select(&have, Some(&["z*".to_string()]), true, false).unwrap_err();
+        assert_eq!((none.status, none.reason.as_str()), (404, "no such index [z*]"));
+        // (however often it is said)
+        let names: Vec<String> = (0..1000).map(|i| format!("i{i}")).collect();
+        let many: Vec<&str> = names.iter().map(String::as_str).collect();
+        let asked = [vec!["_all".to_string(); 32_768], vec!["i999".to_string(); 32_768]].concat();
+        let t = Instant::now();
+        assert_eq!(select(&many, Some(&asked), false, true).unwrap().len(), 1000);
+        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+    }
+
+    /// (`\w` of Java is a letter of ASCII)
+    #[test]
+    fn the_classes_of_a_rename_pattern_are_those_of_java() {
+        let to = |p: &str, name: &str| {
+            let r = Rename::parse(&json!({"rename_pattern": p, "rename_replacement": "x"})).unwrap();
+            r.unwrap().apply(name).unwrap()
+        };
+        assert_eq!(to(r"\w+", "журнал-a1"), "журнал-x");
+        assert_eq!(to(r"[\w-]+", "журнал-a1"), "журналx");
+        assert_eq!((to(r"\d", "٣3"), to(r"\D+", "٣3")), ("٣x".into(), "x3".into()));
+        assert_eq!(to(r"\bfoo", "fooж-жfoo"), "xж-жx");
+        assert_eq!(to(r"a\\w|\.b", "a.b"), "ax");
+    }
+
+    #[test]
+    fn settings_that_an_index_may_have_are_not_archived() {
+        let of = |k: &str| BTreeMap::from([(k.to_string(), json!("1"))]);
+        for k in [
+            "index.top_metrics_max_size",
+            "index.similarity.default.type",
+            "index.creation_date",
+            "index.blocks.write",
+        ] {
+            let mut flat = of(k);
+            archive_unknown(&mut flat);
+            assert_eq!(flat, of(k));
+        }
+        let mut flat = of("index.nobody.knows");
+        archive_unknown(&mut flat);
+        assert_eq!(flat, of("archived.index.nobody.knows"));
+    }
+
+    #[test]
+    fn a_sweep_goes_on_after_what_it_cannot_remove() {
+        let d = std::env::temp_dir().join(format!("sweep-{}", util::new_id()));
+        let st = crate::objstore::FsStore::new(&d).unwrap();
+        let note = |u: &str| json!({"indices": [u], "run": "r", "heartbeat_ms": 1}).to_string();
+        for (n, text) in [
+            ("restoring/a.json", note("bad")),
+            ("restoring/b.json", note("good")),
+            ("restoring/c.json", "x".into()),
+            ("takeover-1.json", "x".into()),
+            ("kv-snapshots/k", "x".into()),
+        ] {
+            st.put(n, text.as_bytes()).unwrap();
+        }
+        let asked = std::cell::RefCell::new(Vec::new());
+        let remove = |l: &[&String]| {
+            asked.borrow_mut().push(l[0].clone());
+            match l[0].as_str() {
+                "bad" => Err(restore_err("no")),
+                _ => Ok(()),
+            }
+        };
+        let (mut seen, now) = (HashMap::new(), Instant::now());
+        assert!(sweep(&st, &remove, &mut seen, now).is_err());
+        assert_eq!(*asked.borrow(), ["bad", "good"]);
+        let left = || {
+            st.list("")
+                .unwrap()
+                .into_iter()
+                .filter(|n| !n.starts_with("takeover-"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(left(), ["kv-snapshots/k", "restoring/a.json", "restoring/c.json"]);
+        assert!(sweep(&st, &remove, &mut seen, now + KV_LEFT * 2).is_err());
+        assert_eq!(left(), ["restoring/a.json"]);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_damaged_global_state_is_known_before_anything_is_done() {
+        for bad in [
+            json!({"templates": 5}),
+            json!({"persistent_settings": [1]}),
+            json!({"pipelines": "x"}),
+        ] {
+            assert!(check_global(&bad).is_err(), "{bad}");
+        }
+        check_global(&json!({"templates": crate::templates::Templates::default(), "pipelines": {}})).unwrap();
     }
 
     #[test]

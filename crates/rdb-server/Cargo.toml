@@ -3,6 +3,7 @@ license.workspace = true
 name = "rdb-server"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 
 [[bin]]
 name = "ryntar-server"
@@ -43,13 +44,13 @@ regex = "1"
 memchr = "2"
 # the lazy DFA of `regexp` queries, stepped over the sorted term dictionary (the engine `regex` already uses)
 regex-syntax = "0.8"
+# grok: patterns that look ahead and behind, which `regex` has not
+fancy-regex = "0.22"
 regex-automata = { version = "0.4", default-features = false, features = ["std", "syntax", "hybrid"] }
 # dictionary word segmentation of Chinese, Japanese and Southeast Asian scripts, as the ICU tokenizer does it
 icu_segmenter = "2"
 icu_provider = "2"
-icu_collections = "2"
 icu_properties = "2"
-zerotrie = "0.2"
 # time zones: the IANA database is compiled in, so named zones work without system tzdata (Alpine image)
 jiff = { version = "0.2", default-features = false, features = ["std", "tzdb-bundle-always"] }
 sha1 = "0.10"
@@ -60,7 +61,7 @@ base64 = "0.22"
 rquickjs = { version = "0.15", default-features = false }
 idna = "1"
 # text out of files, for the ingest processor `attachment`
-ryntar-extract = { git = "https://github.com/ryntar/ryntar-extract", rev = "80b870336bd29e99c98f697059d26bef0e3d8676" }
+ryntar-extract = { git = "https://github.com/ryntar/ryntar-extract", rev = "cc329ab3c29c35bf25314164ad6e6df6c124f921" }
 h3o = { version = "0.11", default-features = false }
 
 [dev-dependencies]

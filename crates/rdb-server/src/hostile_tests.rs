@@ -61,7 +61,7 @@ fn analyze_stops_before_it_makes_too_much() {
         "POST /_analyze",
         &json!({"tokenizer": "whitespace", "filter": [syn], "text": words(29_999)}),
     );
-    assert!(st == 500 && r.to_string().contains("max_token_count"), "{st}");
+    assert!(st == 400 && r.to_string().contains("max_token_count"), "{st}");
     // one spelling is left where all of them would be long
     let long = format!("{}{}", "シ".repeat(12), "ヮ".repeat(350_000));
     let (st, _) = ask(
@@ -207,17 +207,19 @@ fn no_step_of_an_analyzer_is_slow_with_long_words() {
         assert_eq!(st, 200, "{tokenizer} {filter:?}: {r}");
         for text in &texts {
             // (refused, as a term may have 32766 bytes and an answer 10000 tokens, or done)
-            ask(
-                &s,
-                &format!("POST /z{i}/_analyze"),
-                &json!({"analyzer": "z", "text": text}),
-            );
-            ask(&s, &format!("PUT /z{i}/_doc/1"), &json!({"t": text}));
-            ask(
-                &s,
-                &format!("POST /z{i}/_search"),
-                &json!({"query": {"match": {"t": text}}}),
-            );
+            for (line, body) in [
+                ("POST /z/_analyze", json!({"analyzer": "z", "text": text})),
+                ("PUT /z/_doc/1", json!({"t": text})),
+                ("POST /z/_search", json!({"query": {"match": {"t": text}}})),
+            ] {
+                let (st, r) = ask(&s, &line.replace("/z/", &format!("/z{i}/")), &body);
+                let r = r.to_string();
+                assert!(
+                    st < 300 || st == 400 && r.contains("\"reason\"") || st == 500 && r.contains("max_token_count"),
+                    "{tokenizer} {filter:?} {line}: {st} {}",
+                    &r[..r.floor_char_boundary(500)]
+                );
+            }
         }
         ask(&s, &format!("DELETE /z{i}"), &J::Null);
         // (nine requests of a debug build beside other tests: a step that is not linear takes minutes)

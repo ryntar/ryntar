@@ -8,6 +8,7 @@ use crate::error::{EsError, EsResult};
 use crate::http::{Request, Response};
 use crate::index::Index;
 use crate::ixopts::IndicesOptions;
+use rdb_common::sync::atomic::Ordering::Relaxed;
 use rdb_common::sync::Arc;
 use serde_json::{json, Map, Value as J};
 
@@ -17,6 +18,11 @@ pub(crate) static STARTED: rdb_common::sync::LazyLock<(std::time::Instant, u128)
 
 pub fn mark_started() {
     let _ = &*STARTED;
+}
+
+/// When the server began to run, in milliseconds.
+pub(crate) fn started_ms() -> i64 {
+    STARTED.1 as i64
 }
 
 /// How long the server has been running.
@@ -447,15 +453,13 @@ pub(crate) fn stats_with(
 
 /// The segments of a shard: `{"n", "docs", "deleted", "bytes"}` each.
 pub(crate) fn segment_rows(s: &crate::index::Shard) -> Vec<J> {
-    s.snapshot()
-        .segs
-        .iter()
-        .enumerate()
-        .map(|(n, st)| {
-            json!({"n": n, "docs": st.live_count(), "deleted": st.deletes.as_ref().map_or(0, |d| d.len()),
-                   "bytes": st.seg.store_bytes(None)})
-        })
-        .collect()
+    let snap = s.snapshot();
+    let bytes = snap.store_bytes();
+    let segs = snap.segs.iter().zip(bytes).enumerate();
+    segs.map(|(n, (st, bytes))| {
+        json!({"n": n, "docs": st.live_count(), "deleted": st.deletes.as_ref().map_or(0, |d| d.len()), "bytes": bytes})
+    })
+    .collect()
 }
 
 /// One shard of `_segments`, from its `segment_rows`.
@@ -631,7 +635,7 @@ pub fn cluster_settings_get(srv: &Server, req: &Request) -> EsResult<Response> {
     };
     let mut out = json!({"persistent": section("persistent"), "transient": section("transient")});
     if req.flag("include_defaults") {
-        let defaults = json!({
+        let mut defaults = json!({
             "search.max_buckets": crate::query::limits::MAX_BUCKETS.to_string(),
             "search.default_search_timeout": "-1",
             "indices.query.bool.max_clause_count": crate::query::limits::MAX_CLAUSE_COUNT.to_string(),
@@ -639,6 +643,9 @@ pub fn cluster_settings_get(srv: &Server, req: &Request) -> EsResult<Response> {
             "action.destructive_requires_name": crate::util::destructive_requires_name().to_string(),
             "cluster.name": srv.conf.cluster_name
         });
+        for (k, v) in crate::slmrun::SETTINGS {
+            defaults[k] = json!(v);
+        }
         out["defaults"] = if req.flag("flat_settings") {
             defaults
         } else {
@@ -672,39 +679,112 @@ fn flatten(prefix: &str, v: &J, out: &mut crate::btree::BTreeMap<String, J>) {
     }
 }
 
-/// Cluster settings that only describe shard allocation / logging / recovery: on a single node they have
-/// nothing to change, so they are stored and echoed as ES does.
+/// Cluster settings that only describe logging / recovery / monitoring: they are stored and echoed as ES does.
 const NOOP_SETTING_PREFIXES: &[&str] = &[
-    "cluster.routing.allocation.",
-    "cluster.routing.rebalance.",
     "cluster.info.",
     "logger.",
     "indices.recovery.",
     "xpack.monitoring.collection.",
 ];
 
+/// The settings of shard allocation under `cluster.routing.`; on a single node they have nothing to change.
+const ALLOCATION_SETTINGS: &[&str] = &[
+    "allocation.allow_rebalance",
+    "allocation.cluster_concurrent_frozen_rebalance",
+    "allocation.cluster_concurrent_rebalance",
+    "allocation.enable",
+    "allocation.enforce_default_tier_preference",
+    "allocation.node_concurrent_incoming_recoveries",
+    "allocation.node_concurrent_outgoing_recoveries",
+    "allocation.node_concurrent_recoveries",
+    "allocation.node_initial_primaries_recoveries",
+    "allocation.same_shard.host",
+    "allocation.total_shards_per_node",
+    "allocation.total_shards_per_node.frozen",
+    "allocation.type",
+    "allocation.unthrottle_replica_assignment_in_simulation",
+    "rebalance.enable",
+    "use_adaptive_replica_selection",
+];
+
+/// Groups of them: those that say which nodes may hold shards first.
+const PLACING_SETTINGS: [&str; 4] = [
+    "allocation.include.",
+    "allocation.exclude.",
+    "allocation.require.",
+    "allocation.awareness.",
+];
+const ALLOCATION_GROUPS: [&str; 8] = [
+    "allocation.balance.",
+    "allocation.desired_balance.",
+    "allocation.disk.",
+    "allocation.estimated_heap.",
+    "allocation.index_balance_decider.",
+    "allocation.index_balance_metrics.",
+    "allocation.stats.",
+    "allocation.write_load_decider.",
+];
+
+/// A setting of shard allocation. This server places shards by rules of its own: in a cluster (`cluster`) a value that
+/// would move shards, or keep them where they are, is refused, for who sets it waits for that before a node is stopped.
+fn check_allocation_setting(section: &str, key: &str, value: &str, cluster: bool) -> EsResult<()> {
+    let of = key.strip_prefix("cluster.routing.").unwrap_or(key);
+    let places = PLACING_SETTINGS.iter().any(|p| of.starts_with(p));
+    if !places && !ALLOCATION_SETTINGS.contains(&of) && !ALLOCATION_GROUPS.iter().any(|p| of.starts_with(p)) {
+        return Err(EsError::illegal(format!("{section} setting [{key}], not recognized")));
+    }
+    let known: Option<(&str, &[&str])> = match of {
+        "allocation.enable" => Some((
+            "allocation.decider.EnableAllocationDecider.Allocation",
+            &["all", "primaries", "new_primaries", "none"],
+        )),
+        "rebalance.enable" => Some((
+            "allocation.decider.EnableAllocationDecider.Rebalance",
+            &["all", "primaries", "replicas", "none"],
+        )),
+        _ => None,
+    };
+    let value = value.trim();
+    if let Some((of, _)) = known.filter(|(_, k)| !k.contains(&value.to_ascii_lowercase().as_str())) {
+        return Err(EsError::illegal(format!(
+            "No enum constant org.elasticsearch.cluster.routing.{of}.{}",
+            value.to_uppercase()
+        )));
+    }
+    let idle = match known {
+        Some(_) => value.eq_ignore_ascii_case("all"),
+        None => !places || matches!(value, "" | "[]"),
+    };
+    if cluster && !idle {
+        return Err(EsError::illegal(format!(
+            "{section} setting [{key}] cannot be [{value}] on this server: shards are placed by rules of its own; to take \
+             a node out of the cluster stop it, it hands its shards over first"
+        )));
+    }
+    Ok(())
+}
+
 /// Refuses a cluster setting ES does not know (as ES does) or one whose effect this server does not
 /// implement (unless the value is the one in effect), instead of acknowledging it silently.
-fn check_cluster_setting(section: &str, key: &str, value: &str) -> EsResult<()> {
+fn check_cluster_setting(section: &str, key: &str, value: &str, cluster: bool) -> EsResult<()> {
     let of = key.strip_suffix(".lifecycle.poll_interval");
     if matches!(of, Some("indices" | "data_streams")) {
-        if crate::util::parse_duration(value).is_none() {
+        let time = crate::util::time_value(key, value)?;
+        if time.is_none_or(|t| t < std::time::Duration::from_secs(1)) {
             return Err(EsError::illegal(format!(
-                "failed to parse setting [{key}] with value [{value}] as a time value: unit is missing or unrecognized"
+                "failed to parse value [{value}] for setting [{key}], must be >= [1s]"
             )));
         }
         return Ok(());
+    }
+    if key.starts_with("cluster.routing.") {
+        return check_allocation_setting(section, key, value, cluster);
     }
     if NOOP_SETTING_PREFIXES.iter().any(|p| key.starts_with(p)) {
         return Ok(());
     }
     if key == "search.default_search_timeout" {
-        if value != "-1" && crate::util::parse_duration(value).is_none() {
-            return Err(EsError::illegal(format!(
-                "failed to parse setting [{key}] with value [{value}] as a time value: unit is missing or unrecognized"
-            )));
-        }
-        return Ok(());
+        return crate::util::time_value(key, value).map(|_| ());
     }
     if key == "xpack.applications.rules.max_rules_per_ruleset" {
         return match value.parse::<i64>() {
@@ -720,14 +800,18 @@ fn check_cluster_setting(section: &str, key: &str, value: &str) -> EsResult<()> 
     }
     if key == "search.max_buckets" {
         return match value.parse::<i64>() {
-            Ok(n) if n >= 0 => Ok(()),
+            Ok(n) if (0..=i32::MAX as i64).contains(&n) => Ok(()),
             Ok(n) => Err(EsError::illegal(format!(
-                "Failed to parse value [{n}] for setting [{key}] must be >= 0"
+                "Failed to parse value [{n}] for setting [{key}] must be {}",
+                if n < 0 { ">= 0" } else { "<= 2147483647" }
             ))),
             Err(_) => Err(EsError::illegal(format!(
                 "Failed to parse value [{value}] for setting [{key}]"
             ))),
         };
+    }
+    if let Some(checked) = crate::slmrun::check_setting(key, value) {
+        return checked;
     }
     let effective = match key {
         "action.destructive_requires_name" => crate::util::destructive_requires_name().to_string(),
@@ -776,12 +860,11 @@ pub fn cluster_settings_put(srv: &Server, req: &Request) -> EsResult<Response> {
             "[cluster_update_settings_request] unknown field [{k}]"
         )));
     }
-    if !o.contains_key("persistent") && !o.contains_key("transient") {
-        return Err(EsError::new(
-            400,
-            "action_request_validation_exception",
-            "Validation Failed: 1: no settings to update;",
-        ));
+    if let Some((k, v)) = o.iter().find(|(_, v)| !v.is_object() && !v.is_null()) {
+        return Err(EsError::parsing(format!(
+            "[cluster_update_settings_request] [{k}] is an object, not [{}]",
+            crate::vectors::token_name(v)
+        )));
     }
     // (validated as a whole first: a refused setting changes nothing)
     let text = |v: &J| match v {
@@ -803,7 +886,7 @@ pub fn cluster_settings_put(srv: &Server, req: &Request) -> EsResult<Response> {
                 J::String(s) => s.clone(),
                 other => other.to_string(),
             };
-            check_cluster_setting(section, k, &text)?;
+            check_cluster_setting(section, k, &text, srv.node.get().is_some())?;
         }
         let applied: Map<String, J> = flat
             .iter()
@@ -816,28 +899,39 @@ pub fn cluster_settings_put(srv: &Server, req: &Request) -> EsResult<Response> {
         } else {
             nest(&applied)
         };
-        changes.push((section, flat));
+        if !flat.is_empty() {
+            changes.push((section, flat));
+        }
+    }
+    if changes.is_empty() {
+        return Err(EsError::new(
+            400,
+            "action_request_validation_exception",
+            "Validation Failed: 1: no settings to update;",
+        ));
     }
     let answer = ok(out)?;
-    for (section, flat) in changes {
-        srv.meta_change("cluster_settings", section, |stored| {
-            let mut current: Map<String, J> = stored.and_then(|v| v.as_object().cloned()).unwrap_or_default();
-            for (k, v) in &flat {
-                if !v.is_null() {
-                    current.insert(k.clone(), text(v));
-                    continue;
-                }
-                // `a.b.*: null` resets a group
-                match k.strip_suffix('*') {
-                    Some(prefix) => current.retain(|name, _| !name.starts_with(prefix)),
-                    None => {
-                        current.remove(k);
-                    }
+    let change = |flat: &crate::btree::BTreeMap<String, J>, stored: Option<&J>| {
+        let mut current: Map<String, J> = stored.and_then(|v| v.as_object().cloned()).unwrap_or_default();
+        for (k, v) in flat {
+            if !v.is_null() {
+                current.insert(k.clone(), text(v));
+                continue;
+            }
+            // `a.b.*: null` resets a group
+            match k.strip_suffix('*') {
+                Some(prefix) => current.retain(|name, _| !name.starts_with(prefix)),
+                None => {
+                    current.remove(k);
                 }
             }
-            Ok(J::Object(current))
-        })?;
-    }
+        }
+        J::Object(current)
+    };
+    let names: Vec<&str> = changes.iter().map(|(section, _)| *section).collect();
+    srv.meta_change_all("cluster_settings", &names, |at, stored| {
+        Ok(change(&changes[at].1, stored))
+    })?;
     Ok(answer)
 }
 
@@ -874,10 +968,10 @@ pub(crate) fn cluster_state_with(
     let wanted = |m: &str| metrics.is_none_or(|x| x == "_all" || x.split(',').any(|p| p == m));
     let mut out = Map::new();
     out.insert("cluster_name".into(), json!(srv.conf.cluster_name));
-    out.insert("cluster_uuid".into(), json!(srv.cluster_uuid));
+    out.insert("cluster_uuid".into(), json!(srv.cluster_uuid()));
     if wanted("version") {
         out.insert("version".into(), json!(c.as_ref().map_or(1, |c| c.version)));
-        out.insert("state_uuid".into(), json!(srv.cluster_uuid));
+        out.insert("state_uuid".into(), json!(srv.cluster_uuid()));
     }
     if wanted("master_node") {
         let master = c.as_ref().map_or(Some(node), |c| c.master.as_deref());
@@ -940,8 +1034,8 @@ pub(crate) fn cluster_state_with(
         out.insert(
             "metadata".into(),
             json!({
-                "cluster_uuid": srv.cluster_uuid, "cluster_uuid_committed": true,
-                "cluster_coordination": {"term": 1, "last_committed_config": masters, "last_accepted_config": masters, "voting_config_exclusions": []},
+                "cluster_uuid": srv.cluster_uuid(), "cluster_uuid_committed": true,
+                "cluster_coordination": {"term": 1, "last_committed_config": masters, "last_accepted_config": masters, "voting_config_exclusions": crate::voting::listed(srv)},
                 "templates": templates.get(crate::templates::Kind::Legacy, None).unwrap_or_else(|_| json!({})),
                 "indices": indices,
                 "index-graveyard": {"tombstones": []}
@@ -1050,6 +1144,8 @@ pub(crate) struct ClusterNumbers<'a> {
     pub status: &'static str,
     /// (all copies started, primaries started)
     pub shards: (u64, u64),
+    /// The same of an index.
+    pub of_index: &'a dyn Fn(&Index) -> (u64, u64),
     /// (nodes, data, master-eligible, coordinating only)
     pub nodes: (u64, u64, u64, u64),
 }
@@ -1074,6 +1170,23 @@ pub(crate) fn cluster_stats_with(srv: &Server, c: Option<ClusterNumbers>) -> EsR
         total.segments += n.segments;
         shards += i.shard_count() as u64;
     }
+    // (least, most and on average of an index)
+    let each = |of: &dyn Fn(&Index) -> f64| {
+        let all: Vec<f64> = list.iter().map(|i| of(i)).collect();
+        let least = all.iter().copied().reduce(f64::min).unwrap_or(0.0);
+        let most = all.iter().copied().reduce(f64::max).unwrap_or(0.0);
+        (least, most, all.iter().sum::<f64>() / all.len().max(1) as f64)
+    };
+    let whole = |(least, most, avg): (f64, f64, f64)| json!({"min": least as u64, "max": most as u64, "avg": avg});
+    let started = |i: &Index| match &c {
+        Some(c) => (c.of_index)(i),
+        None => (i.shard_count() as u64, i.shard_count() as u64),
+    };
+    let of_replicas = each(&|i| match started(i) {
+        (_, 0) => 0.0,
+        (all, primaries) => (all - primaries) as f64 / primaries as f64,
+    });
+    let pipelines = srv.with_meta("pipelines", |m| m.map_or(0, |m| m.len()));
     let mem = crate::obs::process_rss().unwrap_or(0);
     let status = c.as_ref().map_or(health, |c| c.status);
     let (all_shards, primaries) = c.as_ref().map_or((shards, shards), |c| c.shards);
@@ -1085,7 +1198,7 @@ pub(crate) fn cluster_stats_with(srv: &Server, c: Option<ClusterNumbers>) -> EsR
     };
     ok(json!({
         "_nodes": {"total": nodes, "successful": nodes, "failed": 0},
-        "cluster_name": srv.conf.cluster_name, "cluster_uuid": srv.cluster_uuid,
+        "cluster_name": srv.conf.cluster_name, "cluster_uuid": srv.cluster_uuid(),
         "timestamp": crate::util::now_ms() as u64,
         "status": status,
         "indices": {
@@ -1093,10 +1206,9 @@ pub(crate) fn cluster_stats_with(srv: &Server, c: Option<ClusterNumbers>) -> EsR
             "shards": {
                 "total": all_shards, "primaries": primaries, "replication": replication,
                 "index": {
-                    "shards": {"min": if list.is_empty() { 0 } else { list.iter().map(|i| i.shard_count()).min().unwrap_or(0) },
-                               "max": list.iter().map(|i| i.shard_count()).max().unwrap_or(0),
-                               "avg": if list.is_empty() { 0.0 } else { shards as f64 / list.len() as f64 }},
-                    "primaries": {"min": 0, "max": 0, "avg": 0.0}, "replication": {"min": 0.0, "max": 0.0, "avg": 0.0}
+                    "shards": whole(each(&|i| started(i).0 as f64)),
+                    "primaries": whole(each(&|i| started(i).1 as f64)),
+                    "replication": {"min": of_replicas.0, "max": of_replicas.1, "avg": of_replicas.2}
                 }
             },
             "docs": {"count": total.docs, "deleted": total.deleted, "total_size_in_bytes": total.bytes},
@@ -1119,7 +1231,7 @@ pub(crate) fn cluster_stats_with(srv: &Server, c: Option<ClusterNumbers>) -> EsR
             "plugins": [], "network_types": {"transport_types": {}, "http_types": {"ryntar": 1}},
             "discovery_types": if c.is_some() { json!({"multi-node": nodes}) } else { json!({"single-node": 1}) },
             "packaging_types": [{"flavor": "default", "type": "ryntar", "count": nodes}],
-            "ingest": {"number_of_pipelines": 0, "processor_stats": {}}
+            "ingest": {"number_of_pipelines": pipelines, "processor_stats": {}}
         }
     }))
 }
@@ -1147,6 +1259,9 @@ pub(crate) fn node_info(srv: &Server) -> J {
 }
 
 /// What `_nodes/stats` tells of this node.
+/// How many requests this node refused for want of memory.
+pub(crate) static TRIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub(crate) fn node_stats(srv: &Server) -> J {
     let list: Vec<Arc<Index>> = srv.cat().indices.values().cloned().collect();
     let mut total = IndexNumbers::ZERO;
@@ -1172,11 +1287,11 @@ pub(crate) fn node_stats(srv: &Server) -> J {
             "thread_pool": {"search": {"threads": srv.pool.current_num_threads(), "queue": 0, "active": 0, "rejected": 0, "largest": srv.pool.current_num_threads(), "completed": 0}},
             "fs": {"timestamp": crate::util::now_ms() as u64, "total": {"total_in_bytes": 0, "free_in_bytes": 0, "available_in_bytes": 0}, "data": []},
             "transport": {"server_open": 0, "total_outbound_connections": 0, "rx_count": 0, "rx_size_in_bytes": 0, "tx_count": 0, "tx_size_in_bytes": 0},
-            "http": {"current_open": 0, "total_opened": 0},
-            "breakers": {"parent": {"limit_size_in_bytes": heap_max, "limit_size": format_bytes(heap_max as u64), "estimated_size_in_bytes": used, "estimated_size": format_bytes(used as u64), "overhead": 1.0, "tripped": 0}},
-            "script": {"compilations": 0, "cache_evictions": 0, "compilation_limit_triggered": 0},
+            "http": {"current_open": crate::http::CONNECTIONS.0.load(Relaxed), "total_opened": crate::http::CONNECTIONS.1.load(Relaxed)},
+            "breakers": {"parent": {"limit_size_in_bytes": heap_max, "limit_size": format_bytes(heap_max as u64), "estimated_size_in_bytes": used, "estimated_size": format_bytes(used as u64), "overhead": 1.0, "tripped": TRIPPED.load(std::sync::atomic::Ordering::Relaxed)}},
+            "script": {"compilations": crate::script::COMPILED.load(Relaxed), "cache_evictions": 0, "compilation_limit_triggered": 0},
             "discovery": {"cluster_state_queue": {"total": 0, "pending": 0, "committed": 0}},
-            "ingest": {"total": {"count": 0, "time_in_millis": 0, "current": 0, "failed": 0}, "pipelines": {}}
+            "ingest": crate::ingest::stats(srv)
     })
 }
 
@@ -1188,7 +1303,7 @@ pub fn pending_tasks() -> EsResult<Response> {
 /// `GET /_license`, `/_xpack`: there is no licensing; clients that ask get the open tier.
 pub fn license(srv: &Server) -> EsResult<Response> {
     ok(json!({"license": {
-        "status": "active", "uid": srv.cluster_uuid, "type": "basic",
+        "status": "active", "uid": srv.cluster_uuid(), "type": "basic",
         "issue_date": crate::datemath::format_date(None, STARTED.1 as i64, &crate::tz::Zone::UTC),
         "issue_date_in_millis": STARTED.1 as u64, "max_nodes": 1000, "max_resource_units": null,
         "issued_to": srv.conf.cluster_name, "issuer": "ryntar", "start_date_in_millis": -1
@@ -1198,7 +1313,7 @@ pub fn license(srv: &Server) -> EsResult<Response> {
 pub fn xpack(srv: &Server) -> EsResult<Response> {
     ok(json!({
         "build": {"hash": "ryntar", "date": "2026-12-01T00:00:00.000Z"},
-        "license": {"uid": srv.cluster_uuid, "type": "basic", "mode": "basic", "status": "active"},
+        "license": {"uid": srv.cluster_uuid(), "type": "basic", "mode": "basic", "status": "active"},
         "features": crate::absent::features(),
         "tagline": "You know, for X"
     }))
@@ -1219,12 +1334,12 @@ pub(crate) fn table<C: Into<Cell>>(req: &Request, cols: &[&str], rows: Vec<Vec<C
 /// `GET /_cat` and the `_cat/*` tables that describe a single node.
 pub fn cat(srv: &Server, req: &Request, parts: &[&str]) -> EsResult<Response> {
     let now_s = (crate::util::now_ms() / 1000) as u64;
-    let name = srv.conf.node_name.as_str();
     match parts {
         [] => {
             let list = [
                 "aliases",
                 "allocation",
+                "circuit_breaker",
                 "component_templates",
                 "count",
                 "fielddata",
@@ -1269,6 +1384,8 @@ pub fn cat(srv: &Server, req: &Request, parts: &[&str]) -> EsResult<Response> {
         }
         ["master"] => crate::layout::cat_master(srv, req),
         ["nodes"] => crate::layout::cat_nodes(srv, req),
+        ["circuit_breaker"] => crate::layout::cat_breakers(srv, req, None),
+        ["circuit_breaker", names] => crate::layout::cat_breakers(srv, req, Some(names)),
         ["nodeattrs"] => table::<&str>(req, &["node", "host", "ip", "attr", "value"], vec![]),
         ["plugins"] => table::<&str>(req, &["name", "component", "version"], vec![]),
         ["pending_tasks"] => table::<&str>(req, &["insertOrder", "timeInQueue", "priority", "source"], vec![]),
@@ -1310,11 +1427,18 @@ pub fn cat(srv: &Server, req: &Request, parts: &[&str]) -> EsResult<Response> {
             2,
             crate::snapshot::cat_snapshots(srv, req, parts.get(1).copied().unwrap_or("_all"))?,
         ),
-        ["thread_pool"] | ["thread_pool", _] => table(
-            req,
-            &["node_name", "name", "active", "queue", "rejected"],
-            vec![vec![name, "search", "0", "0", "0"], vec![name, "write", "0", "0", "0"]],
-        ),
+        ["thread_pool"] | ["thread_pool", _] => {
+            let asked = parts.get(1).copied().unwrap_or("*");
+            let wanted = |pool: &str| asked.split(',').any(|p| crate::util::named(p, pool));
+            let pools: Vec<&str> = ["search", "write"].into_iter().filter(|p| wanted(p)).collect();
+            let nodes = crate::layout::members(srv);
+            let row = |node: &str, pool: &str| vec![node.to_string(), pool.into(), "0".into(), "0".into(), "0".into()];
+            let rows = nodes
+                .iter()
+                .flat_map(|n| pools.iter().map(|p| row(&n.name, p)))
+                .collect();
+            table::<String>(req, &["node_name", "name", "active", "queue", "rejected"], rows)
+        }
         ["allocation"] | ["allocation", _] => crate::layout::cat_allocation(srv, req, parts.get(1).copied()),
         ["shards"] | ["shards", _] => crate::layout::cat_shards(srv, req, parts.get(1).copied()),
         ["segments"] | ["segments", _] => {
@@ -1336,6 +1460,14 @@ pub fn cat(srv: &Server, req: &Request, parts: &[&str]) -> EsResult<Response> {
             let keep = |n: &str| pattern.is_none_or(|p| p == n || crate::util::named(p, n));
             if parts[0] == "component_templates" {
                 let all = t.get(crate::templates::Kind::Component, None).unwrap_or(J::Null);
+                let composable = t.get(crate::templates::Kind::Index, None).unwrap_or(J::Null);
+                let mut users: std::collections::HashMap<&str, Vec<&str>> = std::collections::HashMap::new();
+                for c in composable["index_templates"].as_array().into_iter().flatten() {
+                    let parts = c["index_template"]["composed_of"].as_array();
+                    for part in parts.into_iter().flatten().filter_map(J::as_str) {
+                        users.entry(part).or_default().extend(c["name"].as_str());
+                    }
+                }
                 let rows = all["component_templates"]
                     .as_array()
                     .into_iter()
@@ -1355,8 +1487,17 @@ pub fn cat(srv: &Server, req: &Request, parts: &[&str]) -> EsResult<Response> {
                                 .map_or(0, |o| o.len())
                                 .to_string(),
                             count("settings"),
-                            "0".into(),
-                            "[]".into(),
+                            c["component_template"]["_meta"]
+                                .as_object()
+                                .map_or(0, |o| o.len())
+                                .to_string(),
+                            format!(
+                                "[{}]",
+                                c["name"]
+                                    .as_str()
+                                    .and_then(|n| users.get(n))
+                                    .map_or(String::new(), |u| u.join(", "))
+                            ),
                         ]
                     })
                     .collect();

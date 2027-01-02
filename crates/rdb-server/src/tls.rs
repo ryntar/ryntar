@@ -3,7 +3,7 @@
 use crate::http::Sock;
 use crate::settings::{Error, TlsConfig};
 use rdb_common::log::{Level, Module};
-use rdb_common::sync::{Arc, RwLock};
+use rdb_common::sync::{Arc, Mutex, RwLock};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::WebPkiClientVerifier;
@@ -46,7 +46,32 @@ struct Active {
     server: Arc<ServerConfig>,
     /// for connections to the other nodes
     client: Option<Arc<ClientConfig>>,
+    /// the end of the certificate, in seconds since 1970
+    until: i64,
+    /// what `_ssl/certificates` tells of the files
+    shown: serde_json::Value,
 }
+
+/// The end of the certificate that is in use; 0: there is none.
+static EXPIRES: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+pub(crate) fn expires() -> Option<i64> {
+    Some(EXPIRES.load(std::sync::atomic::Ordering::Relaxed)).filter(|t| *t != 0)
+}
+
+static SHOWN: Mutex<serde_json::Value> = Mutex::new(serde_json::Value::Null);
+
+/// `GET /_ssl/certificates`: those in use.
+pub(crate) fn listed() -> serde_json::Value {
+    match &*SHOWN.lock().unwrap_or_else(|p| p.into_inner()) {
+        serde_json::Value::Null => serde_json::json!([]),
+        all => all.clone(),
+    }
+}
+
+const DAY: i64 = 86_400;
+/// So long before the end of a certificate it is told each day.
+const WARNED: i64 = 14 * DAY;
 
 /// The TLS side of a server.
 pub struct Tls {
@@ -152,6 +177,112 @@ fn validity(cert: &[u8]) -> Option<(i64, i64)> {
     Some((asn1_time(tag, from)?, asn1_time(tag2, to)?))
 }
 
+/// A name of a certificate as Java writes it: the last part first.
+fn distinguished(name: &[u8]) -> Option<String> {
+    let (mut parts, mut rest) = (Vec::new(), name);
+    while !rest.is_empty() {
+        let (0x31, mut set, after) = der(rest)? else {
+            return None;
+        };
+        rest = after;
+        let mut of_set = Vec::new();
+        while !set.is_empty() {
+            let (0x30, pair, after) = der(set)? else { return None };
+            set = after;
+            let (0x06, id, value) = der(pair)? else { return None };
+            let (tag, value, _) = der(value)?;
+            let value = match tag {
+                // (of two bytes a character)
+                0x1e => char::decode_utf16(
+                    value
+                        .chunks(2)
+                        .map(|c| c.iter().fold(0, |a, &b| (a << 8) | u16::from(b))),
+                )
+                .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+                .collect(),
+                _ => String::from_utf8_lossy(value).into_owned(),
+            };
+            let key = match id {
+                [0x55, 4, 3] => "CN".to_string(),
+                [0x55, 4, 4] => "SURNAME".into(),
+                [0x55, 4, 5] => "SERIALNUMBER".into(),
+                [0x55, 4, 6] => "C".into(),
+                [0x55, 4, 7] => "L".into(),
+                [0x55, 4, 8] => "ST".into(),
+                [0x55, 4, 9] => "STREET".into(),
+                [0x55, 4, 10] => "O".into(),
+                [0x55, 4, 11] => "OU".into(),
+                [0x55, 4, 12] => "T".into(),
+                [0x55, 4, 42] => "GIVENNAME".into(),
+                [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 9, 1] => "EMAILADDRESS".into(),
+                [0x09, 0x92, 0x26, 0x89, 0x93, 0xf2, 0x2c, 0x64, 1, 25] => "DC".into(),
+                [0x09, 0x92, 0x26, 0x89, 0x93, 0xf2, 0x2c, 0x64, 1, 1] => "UID".into(),
+                other => format!("OID.{}", oid(other)),
+            };
+            let quoted = value.contains([',', '+', '=', '\n', '<', '>', '#', ';', '\\', '"'])
+                || value.starts_with(' ')
+                || value.ends_with(' ');
+            of_set.push(match quoted {
+                true => format!("{key}=\"{}\"", value.replace('\\', r"\\").replace('"', "\\\"")),
+                false => format!("{key}={value}"),
+            });
+        }
+        parts.push(of_set.join(" + "));
+    }
+    parts.reverse();
+    Some(parts.join(", "))
+}
+
+/// An object identifier as numbers with dots.
+fn oid(id: &[u8]) -> String {
+    let (mut out, mut n, mut first) = (String::new(), 0u64, true);
+    for b in id {
+        n = (n << 7) | u64::from(b & 0x7f);
+        if b & 0x80 != 0 {
+            continue;
+        }
+        match std::mem::take(&mut first) {
+            true => {
+                let a = (n / 40).min(2);
+                out = format!("{a}.{}", n - a * 40);
+            }
+            false => out.push_str(&format!(".{n}")),
+        }
+        n = 0;
+    }
+    out
+}
+
+/// What is told of the certificates of a file; `key`: whether the first one comes with its key.
+fn shown(path: &Path, pem: &[u8], key: bool) -> Vec<serde_json::Value> {
+    let of = |i: usize, cert: &[u8]| {
+        let (0x30, whole, _) = der(cert)? else { return None };
+        let (0x30, mut tbs, _) = der(whole)? else { return None };
+        if tbs.first() == Some(&0xa0) {
+            tbs = der(tbs)?.2;
+        }
+        let (0x02, serial, rest) = der(tbs)? else { return None };
+        let (_, _, rest) = der(rest)?;
+        let (0x30, issuer, rest) = der(rest)? else { return None };
+        let (_, _, rest) = der(rest)?;
+        let (0x30, subject, _) = der(rest)? else { return None };
+        let serial = crate::s3::hex(serial);
+        let until = validity(cert)?.1;
+        Some(serde_json::json!({
+            "path": path.display().to_string(),
+            "format": "PEM",
+            "alias": null,
+            "subject_dn": distinguished(subject)?,
+            "serial_number": match serial.trim_start_matches('0') { "" => "0", s => s },
+            "has_private_key": key && i == 0,
+            "expiry": crate::datemath::format_date(None, until * 1000, &crate::tz::Zone::UTC),
+            "issuer": distinguished(issuer)?,
+        }))
+    };
+    let all = certificates(pem, "", path).unwrap_or_default();
+    all.iter().enumerate().filter_map(|(i, c)| of(i, c)).collect()
+}
+
 /// Why files cannot be used.
 struct Unusable {
     why: String,
@@ -213,6 +344,13 @@ fn build(conf: &TlsConfig, f: &Files) -> Result<Active, Unusable> {
         }
         _ => builder.with_no_client_auth(),
     };
+    let mut shown = shown(&conf.cert, &f.cert, true);
+    for (pem, path) in [(&f.client_ca, &conf.client_ca), (&f.ca, &conf.ca)] {
+        if let (Some(pem), Some(path)) = (pem, path) {
+            shown.extend(self::shown(path, pem, false));
+        }
+    }
+    let shown = serde_json::Value::Array(shown);
     let mut server = builder.with_single_cert(chain.clone(), key.clone_key()).map_err(fail)?;
     server.alpn_protocols = vec![b"http/1.1".to_vec(), b"http/1.0".to_vec()];
     // sessions are resumed by tickets: clients that connect for every request skip most of the handshake
@@ -237,6 +375,8 @@ fn build(conf: &TlsConfig, f: &Files) -> Result<Active, Unusable> {
     Ok(Active {
         server: Arc::new(server),
         client,
+        until: to,
+        shown,
     })
 }
 
@@ -254,6 +394,23 @@ impl Tls {
 
     fn client(&self) -> Option<Arc<ClientConfig>> {
         self.active.read().unwrap_or_else(|p| p.into_inner()).client.clone()
+    }
+
+    /// What is to be said of the end of the certificate; `told`: when it was said last.
+    fn ending(&self, told: &mut i64, now: i64) -> Option<String> {
+        let active = self.active.read().unwrap_or_else(|p| p.into_inner());
+        let until = active.until;
+        *SHOWN.lock().unwrap_or_else(|p| p.into_inner()) = active.shown.clone();
+        drop(active);
+        EXPIRES.store(until, std::sync::atomic::Ordering::Relaxed);
+        if until - now > WARNED || now - *told < DAY {
+            return None;
+        }
+        *told = now;
+        Some(match until - now {
+            left if left < 0 => "the TLS certificate has expired: clients refuse it".into(),
+            left => format!("the TLS certificate expires in {} days", left / DAY),
+        })
     }
 
     /// Looks at the files once: `seen` is what they held the last time. New connections use the new files; what
@@ -303,7 +460,14 @@ pub struct Follower {
 
 impl Follower {
     pub fn run(mut self, stop: &AtomicBool) {
-        while !crate::embed::nap(RELOAD_EVERY, stop) {
+        let mut told = 0;
+        loop {
+            if let Some(what) = self.tls.ending(&mut told, now()) {
+                rdb_common::log!(Module::Core, Level::Warn, what.as_str(); cert = self.tls.conf.cert.display().to_string().as_str());
+            }
+            if crate::embed::nap(RELOAD_EVERY, stop) {
+                return;
+            }
             self.tls.refresh(&mut self.seen);
         }
     }
@@ -401,10 +565,15 @@ impl Conn {
     }
 
     /// Writes what the protocol has to send.
+    /// (A client that takes a few bytes now and then does not keep what there is for long.)
     fn send(&mut self) -> std::io::Result<()> {
+        let end = Instant::now() + std::time::Duration::from_secs(60);
         while self.tls.wants_write() {
             if self.tls.write_tls(&mut self.sock)? == 0 {
                 return Err(ErrorKind::WriteZero.into());
+            }
+            if Instant::now() > end {
+                return Err(ErrorKind::TimedOut.into());
             }
         }
         Ok(())
@@ -753,6 +922,52 @@ mod tests {
         d.pair(&new);
         tls.refresh(&mut seen);
         assert!(!ok(&first) && ok(&second));
+    }
+
+    #[test]
+    fn the_end_of_a_certificate_is_told_once_a_day() {
+        let (ca, d) = (ca(), Dir::new("ends"));
+        let (tls, _) = Tls::load(d.pair(&leaf(&ca, (2020, 2090)))).unwrap();
+        let (end, mut told) = (tls.active.read().unwrap().until, 0);
+        assert!(end > now());
+        assert_eq!(tls.ending(&mut told, end - 15 * DAY), None);
+        assert!(expires().is_some());
+        let said = tls.ending(&mut told, end - 3 * DAY - 5);
+        assert_eq!(said.as_deref(), Some("the TLS certificate expires in 3 days"));
+        assert_eq!(tls.ending(&mut told, end - 2 * DAY - 10), None);
+        assert!(tls
+            .ending(&mut told, end + DAY)
+            .is_some_and(|t| t.contains("has expired")));
+    }
+
+    #[test]
+    fn the_certificates_in_use_are_listed() {
+        let d = Dir::new("listed");
+        let key = KeyPair::generate().unwrap();
+        let mut p = CertificateParams::new(vec!["localhost".into()]).unwrap();
+        p.not_after = rcgen::date_time_ymd(2090, 1, 1);
+        p.serial_number = Some(vec![0x0a, 0xbc].into());
+        let mut dn = rcgen::DistinguishedName::new();
+        dn.push(rcgen::DnType::CountryName, "KG");
+        dn.push(rcgen::DnType::OrganizationName, "a, b");
+        dn.push(rcgen::DnType::CommonName, "node 1");
+        p.distinguished_name = dn;
+        let cert = p.self_signed(&key).unwrap();
+        let (tls, _) = Tls::load(d.pair(&(cert.pem(), key.serialize_pem()))).unwrap();
+        let of = tls.active.read().unwrap().shown.clone();
+        assert_eq!(of.as_array().unwrap().len(), 1);
+        let name = "CN=node 1, O=\"a, b\", C=KG";
+        for (k, v) in [
+            ("subject_dn", name.into()),
+            ("issuer", name.into()),
+            ("serial_number", "abc".into()),
+            ("format", "PEM".into()),
+            ("expiry", "2090-01-01T00:00:00.000Z".into()),
+            ("has_private_key", serde_json::Value::Bool(true)),
+        ] {
+            assert_eq!(of[0][k], v, "{k} of {of}");
+        }
+        assert_eq!(oid(&[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d]), "1.2.840.113549");
     }
 
     /// A certificate that was not of the time when it came is taken when it is, though the files stay as they are.

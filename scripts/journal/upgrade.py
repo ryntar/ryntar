@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
-"""A data directory that goes from a version without a journal to one with it, and back: upgrade.py OLD NEW DATA_DIR"""
-import http.client, json, os, shutil, signal, subprocess, sys, time
+"""A data directory that goes from a version without a journal to one with it, and back: upgrade.py OLD NEW DATA_DIR
+
+DATA_DIR is emptied at the start: it has to be new, or of an earlier run."""
+import http.client, json, os, signal, subprocess, sys, time
+
+from own import emptied
 
 old, new, data = sys.argv[1:4]
 PORT = 19379
@@ -44,7 +48,7 @@ class Server:
 
 
 stop, kill = signal.SIGTERM, signal.SIGKILL
-shutil.rmtree(data, ignore_errors=True)
+emptied(data)
 s = Server(old)
 s.put("a", 1)
 s.end(stop)

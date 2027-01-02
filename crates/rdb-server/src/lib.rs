@@ -74,6 +74,7 @@ mod agg_shape_tests;
 #[cfg(test)]
 mod agg_tests;
 mod aggmath;
+mod aggmetric;
 mod aggs;
 mod analysis;
 mod analysis_files;
@@ -82,11 +83,17 @@ mod anatests;
 mod api;
 mod apikeys;
 mod appprivs;
+#[cfg(test)]
+mod async_tests;
 mod asyncs;
 mod attachment;
+#[cfg(test)]
+mod audit17_tests;
 mod auth;
+mod bodyin;
 mod brstem;
 mod btree;
+mod bulkline;
 mod byquery;
 mod cat;
 mod charfilter;
@@ -96,20 +103,28 @@ mod cjkfilters;
 mod client_tests;
 mod cluster;
 mod col;
+mod cron;
 mod dashboard;
 mod datastream;
 mod datefmt;
 mod datemath;
 mod decfmt;
 mod dictseg;
+mod diskuse;
 mod dissect;
 mod dmname;
 mod docapi;
+mod doccount;
 mod docpos;
+mod downsample;
+#[cfg(test)]
+mod downsample_tests;
+mod dschange;
 mod dslife;
 #[cfg(test)]
 mod edge_tests;
 mod embed;
+mod endmatch;
 mod enrich;
 mod eql;
 mod error;
@@ -132,6 +147,7 @@ mod gix;
 mod graphquery;
 mod greekstem;
 mod grok;
+mod health;
 mod highlight;
 mod hitfields;
 mod hll;
@@ -169,9 +185,17 @@ mod kstem;
 mod kuromoji;
 mod kvglue;
 mod langstem;
+#[cfg(test)]
+mod language_tests;
 mod lattice;
 mod layout;
 mod longest;
+#[cfg(test)]
+mod low_agg_tests;
+#[cfg(test)]
+mod low_api_tests;
+#[cfg(test)]
+mod low_index_tests;
 #[cfg(test)]
 mod low_search_tests;
 mod mapcheck;
@@ -192,11 +216,13 @@ mod mcp;
 mod medium_tests;
 mod memgov;
 mod merge_policy;
+mod methods;
 mod mlt;
 mod mmdb;
 mod multiterm;
 mod multival;
 mod mustache;
+mod mvt;
 mod nested;
 #[cfg(test)]
 mod new_functions_tests;
@@ -207,8 +233,11 @@ mod openclose;
 #[cfg(test)]
 mod openclose_tests;
 #[cfg(test)]
+mod operate_tests;
+#[cfg(test)]
 mod oracle;
 mod painless;
+mod params;
 mod patterns;
 mod percolate;
 mod phrase;
@@ -225,15 +254,23 @@ mod query;
 mod querystring;
 mod raft;
 mod ranges;
+mod rank_eval;
+#[cfg(test)]
+mod rank_tests;
 mod redact;
 #[cfg(test)]
 mod regress;
 mod remote;
 #[cfg(test)]
 mod remote_tests;
+mod reroute;
+mod resize;
+#[cfg(test)]
+mod resize_tests;
 mod retrievers;
 mod rewrite;
 mod rights;
+mod rolemap;
 mod routes;
 mod rowscript;
 mod runtime;
@@ -246,13 +283,21 @@ mod scriptdoc;
 mod search;
 mod searchapp;
 mod secquery;
+#[cfg(test)]
+mod security_tests;
 mod segparts;
 mod semantic;
 #[cfg(test)]
 mod semantic_tests;
+mod service;
 mod settings;
 #[cfg(test)]
 mod shape_tests;
+mod simpledate;
+mod slm;
+#[cfg(test)]
+mod slm_tests;
+mod slmrun;
 mod sloppy;
 mod smartcn;
 mod snaprepo;
@@ -265,9 +310,12 @@ mod sortform;
 mod spans;
 mod sparse;
 mod sql;
+#[cfg(test)]
+mod sql_page_tests;
 mod stem;
 mod suggest;
 mod synonyms;
+mod synsets;
 mod tasks;
 mod templates;
 mod text;
@@ -283,12 +331,14 @@ mod uagent;
 mod uax29;
 mod uax29_tables;
 mod updates;
+mod usage;
 mod util;
 mod util_fmt;
 mod vectors;
 mod version;
 mod vix;
 mod vixpart;
+mod voting;
 
 pub use attachment::{main as read_file, COMMAND as READ_FILE};
 pub use auth::{Credential, Role};
@@ -306,5 +356,9 @@ pub(crate) const ES_VERSION: &str = "9.5.7";
 pub(crate) const VERSION_ID: &str = "9111002";
 /// What the description of a snapshot calls that version (nothing reads it back).
 pub(crate) const SNAPSHOT_VERSION: &str = "9.5.6-9.5.7";
+#[cfg(test)]
+mod served_tests;
+#[cfg(test)]
+mod synsets_tests;
 #[cfg(test)]
 mod zero_tests;

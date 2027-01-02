@@ -645,7 +645,12 @@ impl S3Store {
     }
 
     fn upload_parts(&self, key: &str, id: &str, r: &mut dyn Read, len: u64) -> EsResult<()> {
-        let part = (self.0.t.part as u64).max(len.div_ceil(MAX_PARTS));
+        let part = part_of(self.0.t.part, len);
+        // (the thread that copies has reserved room for a part of the usual size)
+        match part.saturating_sub(self.0.t.part as u64) {
+            0 => {}
+            more => crate::memgov::check_room(more as usize, "<snapshot>")?,
+        }
         let mut buf = Vec::new();
         let (mut done, mut xml, mut n) = (0u64, String::from("<CompleteMultipartUpload>"), 0u32);
         while done < len {
@@ -792,13 +797,14 @@ impl S3Store {
             if element(&xml, "IsTruncated").as_deref() != Some("true") {
                 break;
             }
-            token = element(&xml, "NextContinuationToken");
-            if token.is_none() {
+            let next = element(&xml, "NextContinuationToken");
+            if next.is_none() || next == token {
                 return Err(unavailable(format!(
-                    "s3 list [{}/{full}]: a truncated listing without a continuation token",
+                    "s3 list [{}/{full}]: a truncated listing without a new continuation token",
                     self.0.t.bucket
                 )));
             }
+            token = next;
         }
         out.sort();
         Ok(out)
@@ -820,6 +826,11 @@ fn backoff(n: u32) -> Duration {
     let full = full / 50;
     let r = crate::util::now_ms() as u64 ^ (std::process::id() as u64).wrapping_mul(0x9E37_79B9);
     Duration::from_millis(full / 2 + r % (full / 2 + 1))
+}
+
+/// The size of the parts of an object of `len` bytes, of which there may be [`MAX_PARTS`].
+fn part_of(usual: usize, len: u64) -> u64 {
+    (usual as u64).max(len.div_ceil(MAX_PARTS))
 }
 
 /// Exactly `want` bytes of `r`, after what `buf` holds.
@@ -949,6 +960,21 @@ impl ObjectStore for S3Store {
             };
             (len, Box::new(r) as Box<dyn Read + Send>)
         }))
+    }
+
+    fn open_part(&self, name: &str, from: u64, len: u64) -> EsResult<Option<Box<dyn Read + Send>>> {
+        validate_name(name)?;
+        let key = self.full(name);
+        let range = crate::objstore::part_range(from, len);
+        let get = |_| match self.send("GET", &key, &[], &[("range", &range)], &[]) {
+            Ok(r) if r.status() == 206 => Ok(Some(Box::new(r.into_reader().take(len)) as Box<dyn Read + Send>)),
+            Ok(r) => Err(Fail::Status(r.status(), String::new(), "the range was ignored".into())),
+            Err(Fail::Status(404, code, _)) if code != "NoSuchBucket" => Ok(None),
+            Err(e) => Err(e),
+        };
+        let got = self.retry("get", &key, get).map_err(|e| e.1)?;
+        STATS.gets.fetch_add(u64::from(got.is_some()), Ordering::Relaxed);
+        Ok(got)
     }
 
     fn get(&self, name: &str) -> EsResult<Option<Vec<u8>>> {
@@ -1092,6 +1118,67 @@ mod tests {
         read_again(&client);
         assert_eq!(keys(), pair("a2", "s2"));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_huge_object_has_larger_parts() {
+        assert_eq!(part_of(MIN_PART, 100 << 20), MIN_PART as u64);
+        let huge = 100u64 << 30;
+        assert!(part_of(MIN_PART, huge) > MIN_PART as u64 && huge.div_ceil(part_of(MIN_PART, huge)) <= MAX_PARTS);
+    }
+
+    /// A listing of two pages is read to its end, and one whose service gives the same page again and again is an error.
+    #[test]
+    fn a_listing_that_does_not_go_on_ends() {
+        use std::io::{BufRead, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", l.local_addr().unwrap());
+        rdb_common::thread::spawn(move || {
+            for c in l.incoming() {
+                let Ok(mut c) = c else { return };
+                let mut lines = std::io::BufReader::new(c.try_clone().unwrap()).lines();
+                let first = lines.next().unwrap().unwrap();
+                lines.map_while(Result::ok).take_while(|l| !l.is_empty()).for_each(drop);
+                let (again, second) = (first.contains("again"), first.contains("continuation-token=t1"));
+                let key = format!("{}/{}", if again { "again" } else { "two" }, u8::from(second));
+                let more = match again || !second {
+                    true => "<IsTruncated>true</IsTruncated><NextContinuationToken>t1</NextContinuationToken>",
+                    false => "<IsTruncated>false</IsTruncated>",
+                };
+                let body = format!(
+                    "<ListBucketResult><Contents><Key>{key}</Key><Size>3</Size></Contents>{more}</ListBucketResult>"
+                );
+                let n = body.len();
+                let _ = write!(
+                    c,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {n}\r\nConnection: close\r\n\r\n{body}"
+                );
+            }
+        });
+        let client = format!("listing{}", crate::util::uuid());
+        let prefix = env_prefix(&client);
+        // (kept from here on)
+        let keys = |k: &str| match k.strip_prefix(&prefix)? {
+            "ACCESS_KEY" | "SECRET_KEY" => Some("k".to_string()),
+            _ => None,
+        };
+        kept_conf(&client, &keys).unwrap();
+        let s = S3Store::new(Target {
+            origin,
+            region: "us-east-1".into(),
+            bucket: "b".into(),
+            prefix: String::new(),
+            path_style: true,
+            client,
+            put_headers: vec![],
+            part: MIN_PART,
+            read_timeout: Duration::from_secs(5),
+            retries: 0,
+        });
+        let found = s.list_entries("two/").unwrap();
+        assert_eq!(found, [("two/0".to_string(), 3), ("two/1".to_string(), 3)]);
+        let e = s.list_entries("again/").unwrap_err();
+        assert!(e.reason.contains("without a new continuation token"), "{}", e.reason);
     }
 
     /// The examples of the Amazon S3 documentation ("Signature Calculations for the Authorization Header"), whose

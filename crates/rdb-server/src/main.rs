@@ -148,7 +148,15 @@ fn main() {
     for sig in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
         let _ = signal_hook::flag::register(sig, term.clone());
     }
-    let server = Server::builder(config).start().unwrap_or_else(|e| fail(e));
+    config.stop_waiting = Some(term.clone());
+    let server = match Server::builder(config).start() {
+        Ok(s) => s,
+        Err(e) if term.load(Ordering::Relaxed) => {
+            rdb_common::log!(Module::Core, Level::Info, "stopped before the start was done"; reason = e.to_string().as_str());
+            std::process::exit(0);
+        }
+        Err(e) => fail(e),
+    };
     let stop = server.stop_handle();
     rdb_common::thread::spawn(move || {
         while !term.load(Ordering::Relaxed) {

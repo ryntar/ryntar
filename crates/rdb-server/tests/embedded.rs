@@ -151,6 +151,8 @@ fn own_routes_next_to_the_api_and_data_after_a_restart() {
         .database(Role::Write)
         .request("PUT", "/goods/_doc/2", r#"{"name":"desk","parts":[{"n":1}]}"#);
     assert_eq!(r.status(), 201, "{}", String::from_utf8_lossy(r.body()));
+    let uuid = call(&server, None, "GET", "/", "").1["cluster_uuid"].clone();
+    assert!(uuid.as_str().is_some_and(|u| u.len() == 20), "{uuid}");
     let late = server.database(Role::Admin);
     let addr = server.addr();
     let idle = std::net::TcpStream::connect(addr).unwrap();
@@ -161,6 +163,7 @@ fn own_routes_next_to_the_api_and_data_after_a_restart() {
 
     let server = Server::builder(config(&dir.0)).start().unwrap();
     assert_eq!(count(&server, "goods"), 2);
+    assert_eq!(call(&server, None, "GET", "/", "").1["cluster_uuid"], uuid);
     let (s, v) = call(&server, None, "GET", "/goods/_doc/2", "");
     assert_eq!((s, &v["_source"]["name"]), (200, &json!("desk")));
     let (_, v) = call(
@@ -372,6 +375,35 @@ fn the_dashboard_is_for_those_who_may_look() {
         "{head}"
     );
     assert_eq!(raw(&server, looker, "GET", "/_dashboard/", "").0, 301);
+    // a browser gets words where the page is refused, and a way to give another name
+    let browse = |user: &str, path: &str| {
+        use base64::Engine;
+        let token = base64::engine::general_purpose::STANDARD.encode(format!("{user}:secret"));
+        let mut c = std::net::TcpStream::connect(server.addr()).expect("connect");
+        c.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+        let head = format!(
+            "GET {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic {token}\r\nAccept: text/html,*/*\r\nConnection: close\r\n\r\n"
+        );
+        c.write_all(head.as_bytes()).unwrap();
+        let mut out = String::new();
+        c.read_to_string(&mut out).expect("response");
+        out.to_lowercase()
+    };
+    let no = browse("shop", "/_dashboard");
+    assert!(
+        no.starts_with("http/1.1 403") && no.contains("href=\"_dashboard/sign-in\""),
+        "{no}"
+    );
+    let no = browse("shop", "/_dashboard/sign-in");
+    assert!(
+        no.starts_with("http/1.1 401") && no.contains("www-authenticate: basic") && no.contains("href=\"sign-in\""),
+        "{no}"
+    );
+    let yes = browse("looker", "/_dashboard/sign-in");
+    assert!(
+        yes.starts_with("http/1.1 303") && yes.contains("location: ../_dashboard"),
+        "{yes}"
+    );
     assert_eq!(call(&server, looker, "GET", "/_dashboard/zzz", "").0, 404);
     assert_eq!(call(&server, looker, "GET", "/_dashboard/nodes?since=x", "").0, 400);
 
@@ -383,6 +415,16 @@ fn the_dashboard_is_for_those_who_may_look() {
         "{v}"
     );
     assert_eq!(i["shards"][0]["written"], 21, "{v}");
+    // (one that is closed counts for the colour as it does for the health, so it is there, and named)
+    let root = Some("root");
+    let more = r#"{"settings":{"number_of_replicas":1}}"#;
+    assert_eq!(call(&server, root, "PUT", "/shut", more).0, 200);
+    assert_eq!(call(&server, root, "POST", "/shut/_close", "").0, 200);
+    let (_, v) = call(&server, looker, "GET", "/_dashboard/indices?find=SHUT", "");
+    assert_eq!((&v["count"], &v["found"]), (&json!(2), &json!(1)), "{v}");
+    assert_eq!(v["indices"][0]["closed"], true, "{v}");
+    let names = v["trouble"]["yellow"]["names"].as_array().expect("the names");
+    assert!(names.contains(&json!("shut")), "{v}");
 
     let (_, v) = call(&server, looker, "GET", "/_dashboard/nodes", "");
     let n = &v["nodes"][0];
@@ -546,8 +588,8 @@ fn limits_apply_to_routes_and_a_shutdown_waits_for_them() {
     })
     .route("POST", "/app/slow", move |req| {
         let (there, gate) = &*ends.lock().unwrap();
-        there.send(()).unwrap();
-        gate.recv().unwrap();
+        let _ = there.send(());
+        let _ = gate.recv_timeout(Duration::from_secs(60));
         // (the one place in flight is this request's own: a request inside needs none)
         req.database().request("PUT", "/late/_doc/1", "{}")
     })
@@ -556,7 +598,9 @@ fn limits_apply_to_routes_and_a_shutdown_waits_for_them() {
     assert_eq!(call(&server, None, "POST", "/app/slow", &"x".repeat(1001)).0, 413);
     rdb_common::thread::scope(|sc| {
         let slow = sc.spawn(|| call(&server, None, "POST", "/app/slow", "").0);
-        begun.recv().unwrap();
+        begun
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the request is there");
         assert_eq!(call(&server, None, "GET", "/", "").0, 429);
         // (longer than the slow log allows)
         std::thread::sleep(Duration::from_millis(600));
@@ -576,7 +620,9 @@ fn limits_apply_to_routes_and_a_shutdown_waits_for_them() {
         c.read_to_string(&mut out).unwrap();
         out
     });
-    begun.recv().unwrap();
+    begun
+        .recv_timeout(Duration::from_secs(60))
+        .expect("the request is there");
     let later = rdb_common::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(700));
         go.send(()).unwrap();
@@ -727,6 +773,7 @@ fn acknowledged_documents_outlive_a_kill_of_the_program() {
 fn memory_is_governed_while_a_server_runs() {
     let _one = alone();
     let dir = Dir::new("memory");
+    let mut buffers = Vec::new();
     for limit in [64 << 20, 1500 << 20, 64 << 20] {
         let mut c = config(&dir.0);
         c.memory_limit = Some(limit);
@@ -740,17 +787,20 @@ fn memory_is_governed_while_a_server_runs() {
         assert_eq!(r["items"].as_array().unwrap().len(), 5000);
         assert_eq!(r["items"][4999]["index"]["_id"], json!("4999"));
         assert_eq!(count(&server, "m"), json!(5000));
+        let (_, _, text) = raw(&server, None, "GET", "/_prometheus/metrics", "");
+        let gauge = |name: &str| -> f64 {
+            let l = text.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix(' '));
+            l.unwrap_or_else(|| panic!("no {name}")).parse().unwrap()
+        };
+        buffers.push(gauge("ryntar_memory_indexing_limit_bytes"));
+        assert!(gauge("ryntar_disk_size_bytes") > gauge("ryntar_disk_free_bytes"));
         if cfg!(target_os = "linux") {
-            let (_, _, text) = raw(&server, None, "GET", "/_prometheus/metrics", "");
-            let gauge = |name: &str| -> f64 {
-                let l = text.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix(' '));
-                l.unwrap_or_else(|| panic!("no {name}")).parse().unwrap()
-            };
             assert!(gauge("ryntar_memory_process_bytes") > 0.0);
             assert!(gauge("ryntar_memory_ceiling_bytes") > gauge("ryntar_memory_process_bytes"));
         }
         server.shutdown().unwrap();
     }
+    assert!(buffers[0] < buffers[1] && buffers[0] == buffers[2], "{buffers:?}");
 }
 
 /// A RESP command on a connection; the raw reply (one line, or a bulk string with its line).
@@ -848,6 +898,58 @@ fn snapshots_with_the_global_state_keep_the_kv_keys() {
     assert_eq!(call(&server, None, "DELETE", "/_snapshot/r/with", "").0, 200);
     assert_eq!(blobs(), 0);
     server.shutdown().unwrap();
+}
+
+/// A closed index waits with its hashes alone: those of another are indexed meanwhile, and its own once it is open.
+#[test]
+fn a_closed_index_keeps_no_other_hashes_waiting() {
+    let _one = alone();
+    let dir = Dir::new("kv-shut");
+    let mut cfg = Config {
+        credentials: vec![credential("root", Role::Admin)],
+        ..config(&dir.0)
+    };
+    cfg.kv = Some(rdb_server::KvConfig {
+        addr: "127.0.0.1:0".into(),
+        ..Default::default()
+    });
+    let server = Server::builder(cfg).start().unwrap();
+    let mut c = std::net::TcpStream::connect(server.kv_addr().unwrap()).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    assert_eq!(resp(&mut c, &["AUTH", "root", "secret"]), "+OK\r\n");
+    let ok = |method: &str, path: &str, body: &str| {
+        let r = call(&server, Some("root"), method, path, body);
+        assert_eq!(r.0, 200, "{path}: {}", r.1);
+        r.1
+    };
+    for i in ["a", "b"] {
+        resp(&mut c, &["HSET", &format!("{i}:0"), "n", "0"]);
+        ok("PUT", &format!("/_kv/_index/{i}"), &format!(r#"{{"prefix":"{i}:"}}"#));
+    }
+    ok("POST", "/a/_close", "");
+    resp(&mut c, &["DEL", "a:0"]);
+    // (more than the queue has room for)
+    let fill = "local k = string.rep('x', 400) for i = 1, 5000 do redis.call('HSET', 'a:' .. ARGV[1] .. ':' .. i .. k, 'n', i) end return 1";
+    for part in 0..30 {
+        assert_eq!(resp(&mut c, &["EVAL", fill, "0", &part.to_string()]), ":1\r\n");
+    }
+    resp(&mut c, &["HSET", "b:1", "n", "1"]);
+    let t0 = Instant::now();
+    while call(&server, Some("root"), "GET", "/b/_doc/b:1", "").0 != 200 {
+        assert!(t0.elapsed() < Duration::from_secs(10), "b waits for a");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    ok("POST", "/a/_open", "");
+    let t0 = Instant::now();
+    loop {
+        ok("POST", "/a/_refresh", "");
+        let n = ok("GET", "/a/_count", "")["count"].clone();
+        if n == json!(150_000) && call(&server, Some("root"), "GET", "/a/_doc/a:0", "").0 == 404 {
+            break;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(90), "{n}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
 }
 
 #[test]
@@ -1066,6 +1168,109 @@ fn the_kv_module_speaks_redis_and_feeds_the_search() {
     server.shutdown().unwrap();
 }
 
+/// What is declared, and the ids of documents that keys and entries make.
+#[test]
+fn kv_declarations_and_ids_of_documents() {
+    let _one = alone();
+    let dir = Dir::new("kv-declared");
+    let mut cfg = Config {
+        credentials: vec![credential("watcher", Role::Monitor), credential("root", Role::Admin)],
+        ..config(&dir.0)
+    };
+    cfg.kv = Some(rdb_server::KvConfig {
+        addr: "127.0.0.1:0".into(),
+        ..Default::default()
+    });
+    let server = Server::builder(cfg).start().unwrap();
+    let mut c = std::net::TcpStream::connect(server.kv_addr().unwrap()).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let root = |method: &str, path: &str, body: &str| call(&server, Some("root"), method, path, body);
+    // who only watches reads no keys over HTTP, and none here
+    assert_eq!(call(&server, Some("watcher"), "GET", "/_kv/a", "").0, 403);
+    assert!(resp(&mut c, &["AUTH", "watcher", "secret"]).starts_with("-WRONGPASS"));
+    assert_eq!(resp(&mut c, &["AUTH", "root", "secret"]), "+OK\r\n");
+    // the names of the endpoints are no keys
+    for (method, path) in [
+        ("PUT", "/_kv/_index"),
+        ("DELETE", "/_kv/_shards"),
+        ("GET", "/_kv/_command"),
+        ("POST", "/_kv/_sink"),
+    ] {
+        assert_eq!(root(method, path, "x").0, 405, "{method} {path}");
+    }
+    assert_eq!(raw(&server, Some("root"), "HEAD", "/_kv/_index", "").0, 200);
+    assert_eq!(resp(&mut c, &["DBSIZE"]), ":0\r\n");
+    // names that are not UTF-8 look the same in JSON: none of their values is lost
+    let h = "return redis.call('HSET', 'h', '\\255', '1', '\\254', '2')";
+    assert_eq!(resp(&mut c, &["EVAL", h, "0"]), ":2\r\n");
+    let r = root("POST", "/_kv/_command", r#"["HGETALL","h"]"#).1;
+    assert_eq!(r["result"], json!([["\u{fffd}", "1"], ["\u{fffd}", "2"]]));
+    resp(&mut c, &["HSET", "plain", "a", "1"]);
+    let r = root("POST", "/_kv/_command", r#"["HGETALL","plain"]"#).1;
+    assert_eq!(r["result"], json!({"a": "1"}));
+    // nor is such a key the id of a document: of two one would hide the other
+    let keys = "for _, k in ipairs({'u:\\255', 'u:\\254', 'u:1'}) do redis.call('HSET', k, 'a', '1') end return 1";
+    assert_eq!(resp(&mut c, &["EVAL", keys, "0"]), ":1\r\n");
+    let (st, r) = root("PUT", "/_kv/_index/u", r#"{"prefix":"u:"}"#);
+    assert_eq!((st, &r["indexed"], &r["refused"]), (200, &json!(1), &json!(2)), "{r}");
+    assert_eq!(resp(&mut c, &["EVAL", keys, "0"]), ":1\r\n");
+    resp(&mut c, &["HSET", "u:2", "a", "1"]);
+    let until = |path: &str, want: u64| {
+        let t0 = Instant::now();
+        loop {
+            root("POST", &format!("/{path}/_refresh"), "");
+            let n = root("GET", &format!("/{path}/_count"), "").1["count"].clone();
+            if n == json!(want) {
+                break;
+            }
+            assert!(t0.elapsed() < Duration::from_secs(20), "{path}: {n}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    until("u", 2);
+    // another prefix would leave the documents of the first for ever
+    assert_eq!(root("PUT", "/_kv/_index/u", r#"{"prefix":"v:"}"#).0, 400);
+    assert_eq!(root("PUT", "/_kv/_index/u", r#"{"prefix":"u:"}"#).0, 200);
+    // a declaration is a write: none where those are refused
+    resp(&mut c, &["CONFIG", "SET", "min-replicas-to-write", "1"]);
+    let sink = r#"{"stream":"s","index":"i"}"#;
+    let refused = [
+        root("PUT", "/_kv/_index/w", r#"{"prefix":"w:"}"#).0,
+        root("DELETE", "/_kv/_index/u", "").0,
+        root("PUT", "/_kv/_sink/w", sink).0,
+        root("DELETE", "/_kv/_sink/w", "").0,
+    ];
+    resp(&mut c, &["CONFIG", "SET", "min-replicas-to-write", "0"]);
+    assert_eq!(refused, [503; 4]);
+    assert_eq!(root("GET", "/_kv/_index", "").1, json!([{"name": "u", "prefix": "u:"}]));
+    // sinks that are declared at once for one index: neither takes the ids of the other
+    rdb_common::thread::scope(|s| {
+        for k in 0..8 {
+            let body = format!(r#"{{"stream":"s{k}","index":"many"}}"#);
+            s.spawn(move || assert_eq!(root("PUT", &format!("/_kv/_sink/s{k}"), &body).0, 200));
+        }
+    });
+    for k in 0..8 {
+        resp(&mut c, &["XADD", &format!("s{k}"), "5-5", "f", "v"]);
+    }
+    until("many", 8);
+    // an entry that is never taken is acknowledged with its error beside it, and a long one leaves its fields behind
+    let typed = r#"{"mappings":{"properties":{"n":{"type":"long"}}}}"#;
+    assert_eq!(root("PUT", "/typed", typed).0, 200);
+    assert_eq!(root("PUT", "/_kv/_sink/t", r#"{"stream":"t","index":"typed"}"#).0, 200);
+    resp(&mut c, &["XADD", "t", "1-1", "n", "no"]);
+    resp(&mut c, &["XADD", "t", "1-2", "n", &"x".repeat(100_000)]);
+    resp(&mut c, &["XADD", "t", "1-3", "n", "5"]);
+    until("typed", 1);
+    assert_eq!(resp(&mut c, &["XLEN", "{t}:failed:t"]), ":2\r\n");
+    assert!(resp(&mut c, &["XPENDING", "t", "ryntar-sink-t"]).starts_with("*4\r\n:0\r\n"));
+    let r = root("POST", "/_kv/_command", r#"["XRANGE","{t}:failed:t","-","+"]"#).1;
+    let fields = |k: usize| r["result"][k][1].as_array().unwrap().len();
+    assert_eq!((fields(0), fields(1)), (8, 6), "{}", r.to_string().len());
+    drop(c);
+    server.shutdown().unwrap();
+}
+
 /// Bulks that create indices, beside refreshes of several indices: nothing may wait for ever.
 #[test]
 fn bulks_and_refreshes_side_by_side() {
@@ -1204,6 +1409,23 @@ fn mcp_scripts_combine_search_redis_and_writes_within_limits_and_permissions() {
         r#"try { es("GET", "/missing/_doc/1"); } catch (e) { return e.status; }"#,
     );
     assert_eq!((err, text.as_str()), (false, "404"));
+    // what a promise comes to is the result; one that nothing settles is an error
+    let (err, text) = mcp_run(&server, root, "return (async () => { await null; return 5; })()");
+    assert_eq!((err, text.as_str()), (false, "5"));
+    assert!(mcp_run(&server, root, "return new Promise(() => {})").0);
+    // a text of `_cat` stays one
+    let (_, text) = mcp_run(&server, root, r#"return typeof es("GET", "/_cat/count?h=count")"#);
+    assert_eq!(text, "\"string\"");
+    for bad in [
+        json!([]),
+        json!(5),
+        json!({"jsonrpc": "2.0", "id": 1, "method": 5}),
+        json!({"jsonrpc": "2.0"}),
+    ] {
+        let (_, v) = call(&server, root, "POST", "/_mcp", &bad.to_string());
+        let v = if v.is_array() { v[0].clone() } else { v };
+        assert_eq!(v["error"]["code"], -32600, "{bad}: {v}");
+    }
     let (err, text) = mcp_run(&server, root, "throw new Error('mine')");
     assert!(err && text.starts_with("mine"), "{text}");
     // the caller's permissions apply to every operation
@@ -1268,7 +1490,7 @@ fn mcp_scripts_combine_search_redis_and_writes_within_limits_and_permissions() {
     let every = |of: &str| {
         format!(
             "const names = Object.getOwnPropertyNames(Array.prototype).filter(k => k !== 'constructor' && \
-             typeof Array.prototype[k] === 'function'); const k = names[N]; if (k === undefined) return 'no more'; \
+             typeof Array.prototype[k] === 'function'); const k = names[NUMBER]; if (k === undefined) return 'no more'; \
              let turn = 0; const long = {of}; let r = Array.prototype[k].call(long, (a) => a, 0); \
              if (r && r.next) for (const x of r) {{}} return k;"
         )
@@ -1296,21 +1518,36 @@ fn mcp_scripts_combine_search_redis_and_writes_within_limits_and_permissions() {
          return new RegExp('[' + s + ']', 'u').test('b')"
             .into(),
     ];
+    let fixed = codes.len();
     for i in 0..45 {
         for of in [
             "{get length() { return turn++ ? 2**53-1 : 0 }}",
             "{length: 2**53-1}",
             "[]; long.length = 4e9",
         ] {
-            codes.push(every(of).replace('N', &i.to_string()));
+            codes.push(every(of).replace("NUMBER", &i.to_string()));
         }
     }
-    for code in codes {
+    let (mut ran, mut last) = (Vec::new(), String::new());
+    for (i, code) in codes.iter().enumerate() {
         let t = Instant::now();
-        let (_, text) = mcp_run(&server, root, &code);
+        let (err, text) = mcp_run(&server, root, code);
         let took = t.elapsed();
         assert!(took < Duration::from_secs(4), "{code}: {took:?}: {text}");
+        assert!(
+            !text.contains("not a function") && !text.contains("SyntaxError"),
+            "{code}: {text}"
+        );
+        if i >= fixed && !err {
+            ran.push(text.clone());
+        }
+        last = text;
     }
+    // (every function of arrays was called: there are none behind the last)
+    assert_eq!(last, "\"no more\"");
+    ran.sort();
+    ran.dedup();
+    assert!(ran.len() > 20 && ran.contains(&"\"fill\"".to_string()), "{ran:?}");
     // (the marks of a letter in their order, those of one class as they came; what is blocked is not composed)
     for (code, want) in [
         (
@@ -1557,12 +1794,20 @@ fn files_are_read_by_another_process() {
     let (_, d) = call(&s, None, "GET", "/f/_source/1", "");
     let want = json!({"attachment": {
         "content": "Some words about lions.", "content_length": 24, "content_type": "application/rtf",
-        "title": "A title", "author": "Ann", "keywords": "what", "language": d["attachment"]["language"],
+        "title": "A title", "author": "Ann", "keywords": "what",
     }});
     assert_eq!(d["attachment"]["content"], want["attachment"]["content"]);
     for (k, v) in want["attachment"].as_object().unwrap() {
         assert_eq!(&d["attachment"][k], v, "{k}");
     }
+    // (too few words to tell their language; enough of them)
+    assert!(d["attachment"].get("language").is_none(), "{d}");
+    let story =
+        "The old fisherman walked slowly along the shore every morning, and he thought about the years when the \
+                 harbour had been full of boats and the children had waited there for their fathers to come home. ";
+    assert_eq!(put("story", story.repeat(3).as_bytes()).0, 201);
+    let (_, d) = call(&s, None, "GET", "/f/_source/story", "");
+    assert_eq!(d["attachment"]["language"], "en", "{d}");
     let (_, found) = call(&s, None, "GET", "/f/_search?q=attachment.content:lions", "");
     assert_eq!(found["hits"]["total"]["value"], 1);
 
@@ -1573,7 +1818,7 @@ fn files_are_read_by_another_process() {
     let cells = "\\cell".repeat(9 << 20);
     let (code, e) = put("3", format!("{{\\rtf1 {cells}\\row}}").as_bytes());
     let why = e["error"]["caused_by"]["reason"].as_str().unwrap_or("").to_string();
-    assert!(code == 201 || (code == 400 && why.contains("memory")), "{code} {e}");
+    assert!(code == 400 && why.contains("memory"), "{code} {e}");
 
     // many at once, good and bad, and each gets its own answer
     let mut bulk = String::new();
@@ -1600,6 +1845,16 @@ fn files_are_read_by_another_process() {
 fn files_are_read_in_this_process() {
     let _one = alone();
     let dir = Dir::new("attachment-here");
+    let page = json!({"pipeline": {"processors": [{"attachment": {"field": "d"}}]},
+        "docs": [{"_source": {"d": "PGh0bWw+PHA+b25lPHA+dHdv"}}]});
+    let simulate = |s: &Server| call(s, None, "POST", "/_ingest/pipeline/_simulate", &page.to_string()).1;
+    // (a server before this one had a program for it, which is not there)
+    let mut c = config(&dir.0);
+    c.read_files_with = Some("/no/such/program".into());
+    let s = Server::builder(c).start().unwrap();
+    let r = simulate(&s).to_string();
+    assert!(r.contains("the process that reads files does not start"), "{r}");
+    s.shutdown().unwrap();
     let s = Server::builder(config(&dir.0)).start().unwrap();
     let ask = |data: &str| {
         let body = json!({"pipeline": {"processors": [{"attachment": {"field": "d", "properties": ["content", "Content_Type"]}}]},

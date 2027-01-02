@@ -17,7 +17,10 @@ use std::path::{Component, Path, PathBuf};
 /// The largest file read.
 const MAX_FILE: u64 = 5 << 20;
 /// The most an index keeps, all its files together.
-const MAX_TOTAL: usize = 10 << 20;
+pub(crate) const MAX_TOTAL: usize = 10 << 20;
+
+/// The rules of a synonym set (`_synonyms`) by its name, one on a line; none: there is no such set.
+pub type Sets<'a> = &'a dyn Fn(&str) -> Option<String>;
 
 /// The settings that name a file.
 const SETTINGS: [&str; 12] = [
@@ -35,7 +38,10 @@ const SETTINGS: [&str; 12] = [
     "user_dictionary",
 ];
 
-/// The files an index was made with: path as the settings give it → text (lines end in `\n`).
+/// The files an index was made with: path as the settings give it → text (lines end in `\n`). One that was read again
+/// for the filters that take new words at search time is there beside it, under [`again`]: an analyzer that documents are
+/// indexed with may have a filter of the same file, and goes on with the words of before. The rules of synonym sets are
+/// there under [`of_set`].
 #[derive(Clone, Default)]
 pub struct Files(Arc<Kept>);
 
@@ -69,17 +75,36 @@ impl Files {
     pub fn is_empty(&self) -> bool {
         self.0.texts.is_empty()
     }
+    #[cfg(test)]
     pub fn get(&self, path: &str) -> Option<&str> {
         self.0.texts.get(path).map(String::as_str)
     }
-    /// These files with those of `newer` in place of the ones of the same path.
+    /// The text of `path` for the filter `d`.
+    pub fn of(&self, d: &J, path: &str) -> Option<&str> {
+        let newer = is_updateable(d).then(|| self.0.texts.get(&again(path))).flatten();
+        newer.or_else(|| self.0.texts.get(path)).map(String::as_str)
+    }
+    /// The rules of the synonym set `name`.
+    pub fn set(&self, name: &str) -> Option<&str> {
+        self.0.texts.get(&of_set(name)).map(String::as_str)
+    }
+    /// These files and those that [`collect_updateable`] read again. Of the sets those of now are all.
     pub fn updated(&self, newer: &Files) -> Files {
+        let is_set = |k: &str| k.starts_with("\0\0");
         let mut all = self.0.texts.clone();
-        all.extend(newer.0.texts.iter().map(|(k, v)| (k.clone(), v.clone())));
+        all.retain(|k, _| !is_set(k));
+        let name = |k: &String| if is_set(k) { k.clone() } else { again(k) };
+        all.extend(newer.0.texts.iter().map(|(k, v)| (name(k), v.clone())));
+        Files::new(all)
+    }
+    /// These files with those of `other` in place of the ones of the same path.
+    pub fn with(&self, other: &Files) -> Files {
+        let mut all = self.0.texts.clone();
+        all.extend(other.0.texts.iter().map(|(k, v)| (k.clone(), v.clone())));
         Files::new(all)
     }
     #[cfg(test)]
-    pub fn of(files: &[(&str, &str)]) -> Files {
+    pub fn made_of(files: &[(&str, &str)]) -> Files {
         Files::new(files.iter().map(|(p, t)| (p.to_string(), t.to_string())).collect())
     }
 }
@@ -252,11 +277,13 @@ fn read_under(base: &Path, setting: &str, path: &str) -> EsResult<String> {
 }
 
 /// The files named in analysis settings, each as (setting, path).
-fn named<'a>(v: &'a J, out: &mut Vec<(&'a str, &'a str)>) {
-    match v {
+fn named<'a>(v0: &'a J, out: &mut Vec<(&'a str, &'a str)>) {
+    match v0 {
         J::Object(o) => {
             for (k, v) in o {
                 match v {
+                    // (a set goes before a file, which is not looked for)
+                    J::String(_) if k == "synonyms_path" && set_names(v0).is_some() => {}
                     J::String(path) if SETTINGS.contains(&k.as_str()) => out.push((k, path)),
                     v => named(v, out),
                 }
@@ -265,6 +292,90 @@ fn named<'a>(v: &'a J, out: &mut Vec<(&'a str, &'a str)>) {
         J::Array(a) => a.iter().for_each(|v| named(v, out)),
         _ => {}
     }
+}
+
+/// The sets a synonym filter takes its rules from, if it does: rules of its own go before them.
+pub fn set_names(d: &J) -> Option<Vec<String>> {
+    if !matches!(d.get("type")?.as_str()?, "synonym" | "synonym_graph")
+        || d.get("synonyms").is_some_and(|v| !v.is_null())
+    {
+        return None;
+    }
+    let text = |v: &J| v.as_str().map_or_else(|| v.to_string(), String::from);
+    match d.get("synonyms_set")? {
+        J::Null | J::Object(_) => None,
+        J::Array(a) => Some(a.iter().filter(|v| !v.is_null()).map(text).collect()),
+        v => {
+            let names = text(v);
+            let names = names.split(',').map(|n| n.trim_matches(|c| c <= ' '));
+            Some(names.filter(|n| !n.is_empty()).map(String::from).collect())
+        }
+    }
+}
+
+/// The names of all synonym sets the analysis settings name.
+pub fn sets_of(analysis: &J) -> Vec<String> {
+    fn look(v: &J, out: &mut Vec<String>) {
+        match v {
+            J::Object(o) => match set_names(v) {
+                Some(names) => out.extend(names),
+                None => o.values().for_each(|v| look(v, out)),
+            },
+            J::Array(a) => a.iter().for_each(|v| look(v, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    look(analysis, &mut out);
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Whether a filter that is not `lenient` takes its rules from the synonym set `name`.
+fn strict_about(v: &J, name: &str) -> bool {
+    match v {
+        J::Object(o) => match set_names(v) {
+            Some(names) => {
+                let lenient = o
+                    .get("lenient")
+                    .map_or(is_updateable(v), |l| *l == true || *l == "true");
+                !lenient && names.iter().any(|n| n == name)
+            }
+            None => o.values().any(|v| strict_about(v, name)),
+        },
+        J::Array(a) => a.iter().any(|v| strict_about(v, name)),
+        _ => false,
+    }
+}
+
+/// The analyzers with a filter that takes new words, and takes them from `resource`: a file, or a synonym set.
+pub fn analyzers_with(analysis: &J, resource: &str) -> Vec<String> {
+    let takes = |d: &J| {
+        let sets = set_names(d);
+        is_updateable(d)
+            && match &sets {
+                Some(sets) => sets.iter().any(|s| s == resource),
+                None => SETTINGS.iter().any(|s| d.get(s).is_some_and(|p| p == resource)),
+            }
+    };
+    let filters = |a: &J| -> bool {
+        let list = a.get("filter");
+        let list = list.map_or(&[][..], |f| f.as_array().map_or(std::slice::from_ref(f), Vec::as_slice));
+        list.iter().any(|f| match f {
+            J::String(name) => analysis.get("filter").and_then(|d| d.get(name)).is_some_and(takes),
+            d => takes(d),
+        })
+    };
+    let all = analysis.get("analyzer").and_then(J::as_object);
+    let mut names: Vec<String> = all
+        .into_iter()
+        .flatten()
+        .filter(|(_, a)| filters(a))
+        .map(|(n, _)| n.clone())
+        .collect();
+    names.sort();
+    names
 }
 
 /// A filter that takes a file or a list, not both, says so before the file is looked for.
@@ -279,8 +390,40 @@ fn one_list(v: &J) -> EsResult<()> {
     o.values().try_for_each(one_list)
 }
 
-/// Reads the files the analysis settings name.
-pub fn collect(analysis: &J) -> EsResult<Files> {
+/// Reads the files and the synonym sets the analysis settings name.
+pub fn collect(analysis: &J, sets: Sets) -> EsResult<Files> {
+    let files = collect_files(analysis)?;
+    let names = sets_of(analysis);
+    if names.is_empty() {
+        return Ok(files);
+    }
+    let mut all = files.0.texts.clone();
+    let mut total: usize = all.values().map(String::len).sum();
+    for name in names {
+        // (one that is not there has no rules, until it is; a filter that is not lenient wants it there)
+        let Some(text) = sets(&name) else {
+            if strict_about(analysis, &name) {
+                return Err(EsError::illegal(format!("synonyms set [{name}] not found")));
+            }
+            continue;
+        };
+        total += text.len();
+        if total > MAX_TOTAL {
+            return Err(too_large());
+        }
+        all.insert(of_set(&name), text);
+    }
+    Ok(Files::new(all))
+}
+
+fn too_large() -> EsError {
+    EsError::illegal(format!(
+        "the files and synonym sets of the analyzers are larger than {} MB together",
+        MAX_TOTAL >> 20
+    ))
+}
+
+fn collect_files(analysis: &J) -> EsResult<Files> {
     one_list(analysis)?;
     let mut paths = Vec::new();
     named(analysis, &mut paths);
@@ -296,8 +439,26 @@ pub fn collect(analysis: &J) -> EsResult<Files> {
     collect_under(&base, &paths)
 }
 
-/// Reads again the files of the filters that take new words at search time (`updateable`).
-pub fn collect_updateable(analysis: &J) -> EsResult<Files> {
+/// The name of a file that was read again. (No path of a file has such a character.)
+fn again(path: &str) -> String {
+    format!("\0{path}")
+}
+
+/// The name of the rules of a synonym set.
+fn of_set(name: &str) -> String {
+    format!("\0\0{name}")
+}
+
+fn is_updateable(d: &J) -> bool {
+    match d.get("updateable") {
+        Some(J::Bool(b)) => *b,
+        Some(v) => v.as_str() == Some("true"),
+        None => false,
+    }
+}
+
+/// Reads again the files and sets of the filters that take new words at search time (`updateable`).
+pub fn collect_updateable(analysis: &J, sets: Sets) -> EsResult<Files> {
     let named = |of: &str| {
         analysis
             .get(of)
@@ -312,14 +473,10 @@ pub fn collect_updateable(analysis: &J) -> EsResult<Files> {
         .flat_map(|f| f.as_array().map_or(std::slice::from_ref(f), Vec::as_slice));
     let updateable: Vec<J> = named("filter")
         .chain(inline)
-        .filter(|d| match d.get("updateable") {
-            Some(J::Bool(b)) => *b,
-            Some(v) => v.as_str() == Some("true"),
-            None => false,
-        })
+        .filter(|d| is_updateable(d))
         .cloned()
         .collect();
-    collect(&J::Array(updateable))
+    collect(&J::Array(updateable), sets)
 }
 
 fn collect_under(base: &Path, paths: &[(&str, &str)]) -> EsResult<Files> {
@@ -332,10 +489,7 @@ fn collect_under(base: &Path, paths: &[(&str, &str)]) -> EsResult<Files> {
         let text = read_under(base, setting, path)?;
         total += text.len();
         if total > MAX_TOTAL {
-            return Err(EsError::illegal(format!(
-                "the files of the analyzers are larger than {} MB together",
-                MAX_TOTAL >> 20
-            )));
+            return Err(too_large());
         }
         files.insert(path.to_string(), text);
     }
@@ -399,10 +553,13 @@ mod tests {
         configure(Some(&dir)).unwrap();
         let of =
             |path: &str, updateable: bool| json!({"type": "synonym", "synonyms_path": path, "updateable": updateable});
-        let files = collect_updateable(&json!({
-            "filter": {"f": of("a", true)},
-            "analyzer": {"x": {"filter": ["f", of("b", true), of("c", false)]}, "y": {"filter": of("d", true)}},
-        }));
+        let files = collect_updateable(
+            &json!({
+                "filter": {"f": of("a", true)},
+                "analyzer": {"x": {"filter": ["f", of("b", true), of("c", false)]}, "y": {"filter": of("d", true)}},
+            }),
+            &|_| None,
+        );
         *DIRECTORY.write().unwrap() = was;
         std::fs::remove_dir_all(&dir).unwrap();
         let files = files.unwrap();
@@ -414,7 +571,7 @@ mod tests {
 
     #[test]
     fn files_survive_serialization() {
-        let files = Files::of(&[("a.txt", "один\nдва"), ("b/c.txt", "")]);
+        let files = Files::made_of(&[("a.txt", "один\nдва"), ("b/c.txt", "")]);
         let text = serde_json::to_string(&files).unwrap();
         let back: Files = crate::jsonin::from_str(&text).unwrap();
         assert_eq!(back.get("a.txt"), Some("один\nдва"));

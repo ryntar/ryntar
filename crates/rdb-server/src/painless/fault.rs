@@ -178,6 +178,8 @@ exceptions! {
     "illegal_format_conversion_exception" = "java.util.IllegalFormatConversionException",
     "illegal_format_precision_exception" = "java.util.IllegalFormatPrecisionException",
     "format_flags_conversion_mismatch_exception" = "java.util.FormatFlagsConversionMismatchException",
+    "illegal_format_width_exception" = "java.util.IllegalFormatWidthException",
+    "illegal_format_argument_index_exception" = "java.util.IllegalFormatArgumentIndexException",
     "illegal_format_flags_exception" = "java.util.IllegalFormatFlagsException",
     "duplicate_format_flags_exception" = "java.util.DuplicateFormatFlagsException",
     "date_time_exception" = "java.time.DateTimeException",

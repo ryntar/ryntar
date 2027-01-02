@@ -11,45 +11,21 @@
 //!
 //! Matching semantics are those of `ShardCtx::eval_bool`, including its rules for `minimum_should_match`: with
 //! no required clause at least one optional clause must match; a minimum above the number of optional clauses
-//! matches nothing. One legacy quirk is not reproduced natively: a `range` filter over a floating point field may
-//! be evaluated by the legacy code with all four bounds compared (`gt` and `gte` both applied) and malformed
-//! bounds ignored, depending on how many rows the other filters left; a `bool` holding such a filter (two lower
-//! or two upper bounds, or a bound that is not a number) is compiled as a whole to the legacy clause.
+//! matches nothing.
 
 use super::clause::{compile, universe, Clause, Est, KeyTest, Verifier, Within};
-use super::leaf_basic::MatchNone;
+use super::leaf_basic::{ConstScore, MatchNone};
 use crate::error::EsResult;
 use crate::index::SegState;
-use crate::query::{num_value, ShardCtx, Q};
+use crate::query::{ShardCtx, Q};
 use roaring::RoaringBitmap;
 use serde_json::Value as J;
-
-/// Whether `q` is a `range` filter over a floating point field that the legacy `bool` may evaluate by its
-/// shortcut with a result different from the general path.
-pub(crate) fn float_range_quirk(ctx: &ShardCtx, q: &Q) -> bool {
-    let Q::Range {
-        field,
-        gt,
-        gte,
-        lt,
-        lte,
-        ..
-    } = q
-    else {
-        return false;
-    };
-    if !ctx.mapping.get(field).is_some_and(|f| f.ty.is_float()) {
-        return false;
-    }
-    let bad = |v: &Option<J>| v.as_ref().is_some_and(|v| num_value(v).is_none());
-    (gt.is_some() && gte.is_some()) || (lt.is_some() && lte.is_some()) || [gt, gte, lt, lte].into_iter().any(bad)
-}
 
 fn is_float_range(ctx: &ShardCtx, q: &Q) -> bool {
     matches!(q, Q::Range { field, .. } if ctx.mapping.get(field).is_some_and(|f| f.ty.is_float()))
 }
 
-/// Compiles a `bool` (`Ok(None)`: it must be evaluated by the legacy code, see the module documentation).
+/// Compiles a `bool`; one that asks a single clause only is that clause, with what it can tell without its rows.
 /// Clauses are compiled in the order the legacy code evaluates them, so that the first error is the same.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compile_bool(
@@ -62,10 +38,7 @@ pub(crate) fn compile_bool(
     msm: Option<&J>,
     boost: f32,
     need: bool,
-) -> EsResult<Option<Box<dyn Clause>>> {
-    if filter.iter().any(|q| float_range_quirk(ctx, q)) {
-        return Ok(None);
-    }
+) -> EsResult<Box<dyn Clause>> {
     let rows = st.seg.rows;
     let mut req: Vec<Box<dyn Clause>> = Vec::with_capacity(must.len() + filter.len());
     for q in filter.iter().filter(|q| !is_float_range(ctx, q)) {
@@ -109,7 +82,7 @@ pub(crate) fn compile_bool(
         None
     };
     if min_should > n_should || (min_should > 0 && should.is_empty()) {
-        return Ok(Some(Box::new(MatchNone::new(score))));
+        return Ok(Box::new(MatchNone::new(score)));
     }
     let msm = min_should.max(0) as usize;
     if msm == 0 {
@@ -121,6 +94,14 @@ pub(crate) fn compile_bool(
         req.retain(|c| !all_rows(&**c));
     } else {
         req.truncate(1);
+    }
+    if let (1, 0, true, Some(score)) = (req.len(), msm, not.is_empty(), score) {
+        if let Some(one) = req.pop() {
+            return Ok(match one.const_score() {
+                Some(own) if own.to_bits() == score.to_bits() => one,
+                _ => Box::new(ConstScore::new(one, Some(score))),
+            });
+        }
     }
     // the lead first; ties keep the request order
     req.sort_by_key(|c| c.est().rows);
@@ -149,7 +130,7 @@ pub(crate) fn compile_bool(
             exact: e.exact && (not.is_empty() || (req.is_empty() && msm == 0 && not.len() == 1 && not[0].est().exact)),
         }
     };
-    Ok(Some(Box::new(BoolClause {
+    Ok(Box::new(BoolClause {
         rows,
         req,
         opt,
@@ -157,7 +138,7 @@ pub(crate) fn compile_bool(
         msm,
         est,
         score,
-    })))
+    }))
 }
 
 pub(crate) struct BoolClause {
@@ -174,7 +155,7 @@ pub(crate) struct BoolClause {
 }
 
 /// Keeps the rows of `acc` the verifier accepts.
-fn filter_rows(acc: &RoaringBitmap, v: &mut dyn Verifier, keep: bool) -> EsResult<RoaringBitmap> {
+pub(crate) fn filter_rows(acc: &RoaringBitmap, v: &mut dyn Verifier, keep: bool) -> EsResult<RoaringBitmap> {
     if let Some(m) = v.matches_of(acc)? {
         return Ok(if keep { m } else { acc - m });
     }
@@ -188,31 +169,47 @@ fn filter_rows(acc: &RoaringBitmap, v: &mut dyn Verifier, keep: bool) -> EsResul
     Ok(out)
 }
 
+/// `acc ∩ c`.
+pub(crate) fn and(c: &dyn Clause, acc: &RoaringBitmap) -> EsResult<RoaringBitmap> {
+    crate::util::in_time();
+    if acc.len().saturating_mul(8) < c.est().rows {
+        if let Some(mut v) = c.verifier() {
+            return filter_rows(acc, &mut *v, true);
+        }
+    }
+    c.bitmap(Some(&Within::Set(acc)))
+}
+
+/// `acc − c`.
+pub(crate) fn minus(c: &dyn Clause, mut acc: RoaringBitmap) -> EsResult<RoaringBitmap> {
+    crate::util::in_time();
+    if acc.len().saturating_mul(8) < c.est().rows {
+        if let Some(mut v) = c.verifier() {
+            return filter_rows(&acc, &mut *v, false);
+        }
+    }
+    let m = c.bitmap(Some(&Within::Set(&acc)))?;
+    acc -= m;
+    Ok(acc)
+}
+
+/// The rows of all of the clauses (of one at least), the rarest first.
+pub(crate) fn all_of(mut cs: Vec<&dyn Clause>) -> EsResult<RoaringBitmap> {
+    cs.sort_by_key(|c| c.est().rows);
+    let Some((lead, rest)) = cs.split_first() else {
+        return Ok(RoaringBitmap::new());
+    };
+    let mut acc = lead.bitmap(None)?;
+    for c in rest {
+        if acc.is_empty() {
+            break;
+        }
+        acc = and(*c, &acc)?;
+    }
+    Ok(acc)
+}
+
 impl BoolClause {
-    /// `acc ∩ c`.
-    fn and(&self, c: &dyn Clause, acc: RoaringBitmap) -> EsResult<RoaringBitmap> {
-        crate::util::in_time();
-        if acc.len().saturating_mul(8) < c.est().rows {
-            if let Some(mut v) = c.verifier() {
-                return filter_rows(&acc, &mut *v, true);
-            }
-        }
-        c.bitmap(Some(&Within::Set(&acc)))
-    }
-
-    /// `acc − c`.
-    fn minus(&self, c: &dyn Clause, mut acc: RoaringBitmap) -> EsResult<RoaringBitmap> {
-        crate::util::in_time();
-        if acc.len().saturating_mul(8) < c.est().rows {
-            if let Some(mut v) = c.verifier() {
-                return filter_rows(&acc, &mut *v, false);
-            }
-        }
-        let m = c.bitmap(Some(&Within::Set(&acc)))?;
-        acc -= m;
-        Ok(acc)
-    }
-
     /// Rows of `base` (the caller's window or set, or all rows) matched by at least `msm` optional clauses.
     fn optional(&self, base: Option<&Within>) -> EsResult<RoaringBitmap> {
         // few candidates: count per row through the verifiers
@@ -430,7 +427,7 @@ impl Clause for BoolClause {
                 if acc.is_empty() {
                     break;
                 }
-                acc = self.and(&**c, acc)?;
+                acc = and(&**c, &acc)?;
             }
             if self.msm > 0 && !acc.is_empty() {
                 acc = self.optional(Some(&Within::Set(&acc)))?;
@@ -445,7 +442,7 @@ impl Clause for BoolClause {
             if acc.is_empty() {
                 break;
             }
-            acc = self.minus(&**c, acc)?;
+            acc = minus(&**c, acc)?;
         }
         Ok(acc)
     }

@@ -83,7 +83,7 @@ pub fn check(name: &str, typ: &str, o: &Map<String, J>) -> EsResult<()> {
             "stored scripts are not supported on field [{name}]"
         )));
     }
-    crate::painless::shape_in_map(def)?;
+    crate::painless::shape_in_map(def, false)?;
     if def.is_object() && def.get("source").is_none() {
         return Err(EsError::new(
             400,
@@ -147,7 +147,15 @@ thread_local! {
 
 /// The values the script `def` of the field gives for a document, in its order: milliseconds for a date, `{lat, lon}` for a
 /// point. `new`: the document is being written.
-pub fn run(f: &FieldDef, def: &J, source: &J, mapping: &Mapping, index: &str, new: bool) -> EsResult<Vec<J>> {
+pub fn run(
+    f: &FieldDef,
+    def: &J,
+    source: &J,
+    mapping: &Mapping,
+    analyzers: &crate::analysis::Registry,
+    index: &str,
+    new: bool,
+) -> EsResult<Vec<J>> {
     struct Out;
     impl Drop for Out {
         fn drop(&mut self) {
@@ -190,7 +198,7 @@ pub fn run(f: &FieldDef, def: &J, source: &J, mapping: &Mapping, index: &str, ne
     let (program, params) =
         crate::painless::parsed_for(def, crate::painless::context::emits(emits_as(typ).unwrap_or(typ)))?;
     let names = Names::of_program(&program, &[&params]);
-    let record = Record::read(&names, source, mapping, index, new);
+    let record = Record::read(&names, source, mapping, analyzers, index, new);
     let given = crate::painless::execute::emitted(&program, record, &params, source, &f.path)?;
     let mut out = Vec::with_capacity(given.len());
     for v in given {
@@ -207,10 +215,26 @@ pub fn run(f: &FieldDef, def: &J, source: &J, mapping: &Mapping, index: &str, ne
     Ok(out)
 }
 
+/// The values a script made for a reader: a document has none where the script failed as it was written. That there is no
+/// memory for them, or no time, ends the request.
+pub fn or_none(made: EsResult<Vec<J>>) -> Vec<J> {
+    match made {
+        Err(e) if matches!(e.status, 429 | 504) => crate::memgov::raise(e),
+        made => made.unwrap_or_default(),
+    }
+}
+
 /// The values of a field with a script as `fields` (or, `doc_values`, `docvalue_fields`) shows them.
 pub fn shown(r: &Reader<'_>, f: &FieldDef, def: &J, src: &J, format: Option<&str>, doc_values: bool) -> Vec<J> {
-    // (the document has none, where the script failed as it was written)
-    let vals = run(f, def, r.whole.unwrap_or(src), r.mapping, r.index, doc_values).unwrap_or_default();
+    let vals = or_none(run(
+        f,
+        def,
+        r.whole.unwrap_or(src),
+        r.mapping,
+        r.analyzers,
+        r.index,
+        doc_values,
+    ));
     if !doc_values && matches!(f.ty, FType::Keyword { .. }) {
         return vals;
     }
@@ -246,7 +270,7 @@ impl Index {
         let m = self.mapping();
         for f in m.scripted.iter().filter_map(|p| m.get(p)) {
             let Some(def) = of(f) else { continue };
-            let made = run(f, def, src, &m, &self.name, true).and_then(|vals| {
+            let made = run(f, def, src, &m, &self.analyzers, &self.name, true).and_then(|vals| {
                 let vals: Vec<&J> = vals.iter().collect();
                 self.index_defs(std::iter::once(&plain(f)), &vals, out)
             });

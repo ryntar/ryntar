@@ -22,11 +22,11 @@
   <section class="hero">
     <div id="mark" class="mark" aria-hidden="true"></div>
     <div>
-      <h1 id="headline"></h1>
+      <h1 id="headline" aria-live="polite"></h1>
       <p id="summary" class="soft"></p>
     </div>
   </section>
-  <ul id="issues" class="issues"></ul>
+  <ul id="issues" class="issues" aria-live="polite"></ul>
 
   <section aria-labelledby="h-activity">
     <div class="head">
@@ -55,11 +55,12 @@
       </div>
     </div>
     <div class="card scroll" tabindex="0" role="region" aria-labelledby="h-data"><table id="table"></table></div>
-    <p id="more" class="soft foot"></p>
+    <p id="more" class="soft foot"><span id="notes"></span> <button id="grow" type="button" hidden></button></p>
   </section>
 </main>
 <div id="wait" class="wait"><p id="waiting">Asking the server…</p></div>
 <div id="tip" class="tip" hidden></div>
+<p id="said" class="unseen" aria-live="polite"></p>
 <noscript><p class="wait">This page needs JavaScript. The same numbers are at <code>/_nodes/stats</code>, <code>/_cat/shards</code> and <code>/_prometheus/metrics</code>.</p></noscript>
 </body>
 </html>

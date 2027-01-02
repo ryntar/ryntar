@@ -363,6 +363,7 @@ pub(crate) struct TermScorer<'a> {
 impl<'a> TermScorer<'a> {
     pub(crate) fn new(t: &'a TermDocs, sim: &'a Bm25) -> EsResult<TermScorer<'a>> {
         let c = t.cursor()?;
+        t.tf.reads(crate::usage::NORMS);
         let max = match c.has_bounds() {
             true => {
                 (0..c.blocks().div_ceil(GROUP)).fold(0f32, |m, g| m.max(c.group_bound(g, sim).unwrap_or(sim.max())))

@@ -18,12 +18,111 @@ struct Spec {
     /// the letter of a date
     date: bool,
     conv: char,
+    /// written in capitals
+    upper: bool,
     text: String,
 }
 
 fn bad(typ: &str, reason: impl Into<String>) -> EsError {
     thrown(typ, reason)
 }
+
+impl Spec {
+    fn has(&self, flag: char) -> bool {
+        self.flags.contains(flag)
+    }
+
+    fn mismatch(&self, flag: char) -> EsError {
+        bad(
+            "format_flags_conversion_mismatch_exception",
+            format!("Conversion = {}, Flags = {flag}", self.conv),
+        )
+    }
+
+    /// Whether the letter takes what stands before it: this is known before there is a value.
+    fn check(&self) -> EsResult<()> {
+        let refuse = |flags: &str| match flags.chars().find(|f| self.has(*f)) {
+            Some(f) => Err(self.mismatch(f)),
+            None => Ok(()),
+        };
+        let flags = || {
+            let all = "-#+ 0,(<".chars().filter(|f| self.has(*f)).collect::<String>();
+            Err(bad("illegal_format_flags_exception", format!("Flags = '{all}'")))
+        };
+        let width = |needs: bool| match needs && self.width.is_none() {
+            true => Err(bad("missing_format_width_exception", self.text.clone())),
+            false => Ok(()),
+        };
+        let precise = || match self.precision {
+            Some(p) => Err(bad("illegal_format_precision_exception", p.to_string())),
+            None => Ok(()),
+        };
+        let conv = self.conv.to_ascii_lowercase();
+        if self.date {
+            precise()?;
+            if !DATES.contains(self.conv) {
+                return Err(bad(
+                    "unknown_format_conversion_exception",
+                    format!("Conversion = 't{}'", self.conv),
+                ));
+            }
+            refuse("#+ 0,(")?;
+            return width(self.has('-'));
+        }
+        match conv {
+            'n' => {
+                if let Some(w) = self.width {
+                    return Err(bad("illegal_format_width_exception", w.to_string()));
+                }
+                precise()?;
+                match self.flags.is_empty() {
+                    true => Ok(()),
+                    false => flags(),
+                }
+            }
+            '%' => {
+                precise()?;
+                match self.flags.as_str() {
+                    "" | "-" => width(self.has('-')),
+                    _ => flags(),
+                }
+            }
+            's' | 'b' | 'h' | 'c' => {
+                if conv == 'c' {
+                    precise()?;
+                }
+                if conv != 's' {
+                    refuse("#")?;
+                }
+                if conv == 'c' {
+                    refuse("+ 0,(")?;
+                    return width(self.has('-'));
+                }
+                width(self.has('-'))?;
+                refuse("+ 0,(")
+            }
+            _ => {
+                width(self.has('-') || self.has('0'))?;
+                if self.has('-') && self.has('0') || self.has('+') && self.has(' ') {
+                    return flags();
+                }
+                match conv {
+                    'd' | 'o' | 'x' => {
+                        precise()?;
+                        refuse(if conv == 'd' { "#" } else { "," })
+                    }
+                    'a' => refuse("(,"),
+                    'e' => refuse(","),
+                    'g' => refuse("#"),
+                    _ => Ok(()),
+                }
+            }
+        }
+    }
+}
+
+/// The letters of a date.
+const DATES: &str = "HIklMNLQpsSTzZaAbBCdehjmyYrRcDF";
 
 fn spec(s: &str) -> EsResult<(Spec, usize)> {
     let b = s.as_bytes();
@@ -36,24 +135,34 @@ fn spec(s: &str) -> EsResult<(Spec, usize)> {
     let digits = |i: usize| b[i..].iter().take_while(|c| c.is_ascii_digit()).count();
     let n = digits(i);
     if n > 0 && b.get(i + n) == Some(&b'$') {
-        out.index = Some(s[i..i + n].parse().unwrap_or(usize::MAX));
+        let at = match s[i..i + n].parse::<i32>() {
+            Ok(0) => "Illegal format argument index = 0",
+            Err(_) => "Format argument index: (not representable as int)",
+            Ok(at) => {
+                out.index = Some(at as usize);
+                ""
+            }
+        };
+        if !at.is_empty() {
+            return Err(bad("illegal_format_argument_index_exception", at));
+        }
         i += n + 1;
     } else if b.get(i) == Some(&b'<') {
         out.index = Some(0);
+        out.flags.push('<');
         i += 1;
     }
     while let Some(c) = b.get(i).filter(|c| b"-#+ 0,(<".contains(c)) {
+        if out.flags.contains(*c as char) {
+            return Err(bad(
+                "duplicate_format_flags_exception",
+                format!("Flags = '{}'", *c as char),
+            ));
+        }
         if *c == b'<' {
             out.index = Some(0);
-        } else {
-            if out.flags.contains(*c as char) {
-                return Err(bad(
-                    "duplicate_format_flags_exception",
-                    format!("Flags = '{}'", *c as char),
-                ));
-            }
-            out.flags.push(*c as char);
         }
+        out.flags.push(*c as char);
         i += 1;
     }
     let n = digits(i);
@@ -71,9 +180,7 @@ fn spec(s: &str) -> EsResult<(Spec, usize)> {
     }
     if matches!(b.get(i), Some(b't' | b'T')) {
         out.date = true;
-        if b[i] == b'T' {
-            out.flags.push('^');
-        }
+        out.upper = b[i] == b'T';
         i += 1;
     }
     let Some(c) = s.get(i..).and_then(|r| r.chars().next()) else {
@@ -88,6 +195,8 @@ fn spec(s: &str) -> EsResult<(Spec, usize)> {
     if out.width.unwrap_or(0) > WIDEST || out.precision.unwrap_or(0) > WIDEST {
         return Err(err(format!("[{}] asks for more than [{WIDEST}] characters", out.text)));
     }
+    out.upper |= !out.date && c.is_ascii_uppercase();
+    out.check()?;
     Ok((out, i))
 }
 
@@ -97,6 +206,13 @@ pub fn format(f: &str, args: &V) -> EsResult<String> {
         V::Null => vec![V::Null],
         v => v.items()?.unwrap_or_else(|| vec![v.clone()]),
     };
+    // (all of it is read before any of it is written)
+    let mut rest = f;
+    while let Some(i) = rest.find('%') {
+        work_checked(4)?;
+        rest = &rest[i..];
+        rest = &rest[spec(rest)?.1..];
+    }
     let (mut out, mut rest) = (String::new(), f);
     let (mut next, mut last) = (0, None);
     while let Some(i) = rest.find('%') {
@@ -112,9 +228,6 @@ pub fn format(f: &str, args: &V) -> EsResult<String> {
                 continue;
             }
             '%' => {
-                if s.flags.contains('-') && s.width.is_none() {
-                    return Err(bad("missing_format_width_exception", s.text));
-                }
                 out.push_str(&padded("%".into(), &s));
                 check_len(out.len())?;
                 continue;
@@ -158,10 +271,7 @@ fn padded(text: String, s: &Spec) -> String {
 }
 
 fn place(s: &Spec, v: &V) -> EsResult<String> {
-    let has = |c: char| s.flags.contains(c);
-    if (has('-') || has('0')) && s.width.is_none() {
-        return Err(bad("missing_format_width_exception", s.text.clone()));
-    }
+    let has = |c: char| s.has(c);
     let clash = || {
         bad(
             "illegal_format_conversion_exception",
@@ -173,20 +283,13 @@ fn place(s: &Spec, v: &V) -> EsResult<String> {
             V::Null => "null".into(),
             _ => date(s.conv, v)?.ok_or_else(clash)?,
         };
-        return Ok(padded(if has('^') { text.to_uppercase() } else { text }, s));
+        return Ok(padded(if s.upper { text.to_uppercase() } else { text }, s));
     }
-    let upper = s.conv.is_ascii_uppercase();
     let conv = s.conv.to_ascii_lowercase();
-    let mismatch = |flag: char| {
-        bad(
-            "format_flags_conversion_mismatch_exception",
-            format!("Conversion = {}, Flags = {flag}", s.conv),
-        )
-    };
     let text = match conv {
         's' | 'b' | 'h' | 'c' => {
-            if let Some(f) = s.flags.chars().find(|f| "+ 0,(".contains(*f) || *f == '#') {
-                return Err(mismatch(f));
+            if has('#') {
+                return Err(s.mismatch('#'));
             }
             let mut t = match (conv, v) {
                 ('b', V::Null) => "false".to_string(),
@@ -203,24 +306,13 @@ fn place(s: &Spec, v: &V) -> EsResult<String> {
                 },
                 (_, v) => v.text()?,
             };
-            if let Some(p) = s.precision {
-                if conv == 'c' {
-                    return Err(bad("illegal_format_precision_exception", p.to_string()));
-                }
-                if p < text::len(&t) {
-                    t = text::part(&t, 0, p);
-                }
+            if let Some(p) = s.precision.filter(|p| *p < text::len(&t)) {
+                t = text::part(&t, 0, p);
             }
             t
         }
         _ if matches!(v, V::Null) => "null".into(),
         'd' | 'o' | 'x' => {
-            if let Some(p) = s.precision {
-                return Err(bad("illegal_format_precision_exception", p.to_string()));
-            }
-            if has('-') && has('0') || has('+') && has(' ') {
-                return Err(bad("illegal_format_flags_exception", format!("Flags = '{}'", s.flags)));
-            }
             let big = match v {
                 V::Big(u) => Some(Whole::from(*u)),
                 V::Obj(o) => match &*o.borrow() {
@@ -235,18 +327,16 @@ fn place(s: &Spec, v: &V) -> EsResult<String> {
                 return Err(clash());
             }
             if conv == 'd' {
-                if has('#') {
-                    return Err(mismatch('#'));
-                }
                 let (minus, digits) = match (n, &big) {
                     (Some(n), _) => (n < 0, n.unsigned_abs().to_string()),
                     (_, Some(w)) => (w.sign() < 0, w.clone().abs().text(10)),
                     _ => return Err(clash()),
                 };
-                return Ok(padded(signed(s, minus, digits, ""), s));
+                return Ok(padded(signed(s, minus, "", digits, ""), s));
             }
-            if let (Some(f), true) = (s.flags.chars().find(|f| "+ (,".contains(*f)), big.is_none() || has(',')) {
-                return Err(mismatch(f));
+            // (the digits of a number of a fixed width have no sign)
+            if let (Some(f), None) = ("( +".chars().find(|f| has(*f)), &big) {
+                return Err(s.mismatch(f));
             }
             // (of the width of their type)
             let bits = match (v, n) {
@@ -257,25 +347,18 @@ fn place(s: &Spec, v: &V) -> EsResult<String> {
                 _ => 0,
             };
             let radix = if conv == 'x' { 16 } else { 8 };
-            let digits = match &big {
-                Some(w) => w.text(radix),
-                None => text::unsigned(bits, radix as u64),
+            let (minus, digits) = match &big {
+                Some(w) => (w.sign() < 0, w.clone().abs().text(radix)),
+                None => (false, text::unsigned(bits, radix as u64)),
             };
             let lead = match (has('#'), conv) {
                 (false, _) => "",
                 (_, 'x') => "0x",
                 _ => "0",
             };
-            let zeros = match has('0') {
-                true => s.width.unwrap_or(0).saturating_sub(digits.len() + lead.len()),
-                false => 0,
-            };
-            format!("{lead}{}{digits}", "0".repeat(zeros))
+            signed(s, minus, lead, digits, "")
         }
         _ => {
-            if has('-') && has('0') || has('+') && has(' ') {
-                return Err(bad("illegal_format_flags_exception", format!("Flags = '{}'", s.flags)));
-            }
             let exact = match v {
                 V::Obj(o) => match &*o.borrow() {
                     Obj::Exact(e) => Some(e.clone()),
@@ -300,10 +383,11 @@ fn place(s: &Spec, v: &V) -> EsResult<String> {
                 };
                 let mut s = s.clone();
                 s.flags.retain(|c| c != '0');
-                return Ok(padded(if upper { t.to_uppercase() } else { t }, &s));
+                return Ok(padded(if s.upper { t.to_uppercase() } else { t }, &s));
             }
             if conv == 'a' {
-                text::hex_text(x, matches!(v, V::F32(_)))
+                let digits = hex_digits(x.abs(), s.precision);
+                signed(s, x.is_sign_negative(), "0x", digits, "")
             } else {
                 // (from the digits a `double` is printed with, as Java rounds them)
                 let e = match (exact, v) {
@@ -316,16 +400,8 @@ fn place(s: &Spec, v: &V) -> EsResult<String> {
                 let e = if e.n.sign() < 0 { e.neg() } else { e };
                 let (digits, tail) = match conv {
                     'f' => (e.scaled(p as i64, HALF_UP)?.plain(), String::new()),
-                    'e' => {
-                        if has(',') {
-                            return Err(mismatch(','));
-                        }
-                        scientific(&e, p)?
-                    }
+                    'e' => scientific(&e, p)?,
                     _ => {
-                        if has('#') {
-                            return Err(mismatch('#'));
-                        }
                         let p = p.max(1);
                         let r = e.round(p as i64, HALF_UP)?;
                         let low = Exact::parse("0.0001")?;
@@ -345,11 +421,11 @@ fn place(s: &Spec, v: &V) -> EsResult<String> {
                 } else {
                     digits
                 };
-                signed(s, minus, digits, &tail)
+                signed(s, minus, "", digits, &tail)
             }
         }
     };
-    Ok(padded(if upper { text.to_uppercase() } else { text }, s))
+    Ok(padded(if s.upper { text.to_uppercase() } else { text }, s))
 }
 
 /// The digits with one before the point, and the exponent.
@@ -366,9 +442,42 @@ fn scientific(e: &Exact, places: usize) -> EsResult<(String, String)> {
     ))
 }
 
-/// A number with its sign, groups of three and zeros before it.
-fn signed(s: &Spec, minus: bool, digits: String, tail: &str) -> String {
-    let has = |c: char| s.flags.contains(c);
+/// The digits of a number that is not below zero as `%a` writes them, without the `0x`.
+fn hex_digits(x: f64, places: Option<usize>) -> String {
+    // (none are asked for: one is given)
+    let places = places.map(|p| p.max(1));
+    let text = |x: f64| text::hex_text(x, false)[2..].to_string();
+    let Some(places) = places else { return text(x) };
+    let out = match x == 0.0 || places >= 13 {
+        true => text(x),
+        false => {
+            // (a number with fewer bits than others is rounded as one with all of them)
+            let small = x < f64::MIN_POSITIVE;
+            let up = if small { x * 2f64.powi(54) } else { x };
+            let drop = 52 - 4 * places;
+            let (kept, rest, half) = (up.to_bits() >> drop, up.to_bits() & ((1 << drop) - 1), 1 << (drop - 1));
+            let more = rest > half || rest == half && kept & 1 == 1;
+            let near = f64::from_bits((kept + more as u64) << drop);
+            match near.is_infinite() {
+                true => "1.0p1024".into(),
+                false => {
+                    let t = text(near);
+                    let (digits, exp) = t.split_once('p').unwrap_or((&t, "0"));
+                    let exp = exp.parse::<i32>().unwrap_or(0) - if small { 54 } else { 0 };
+                    format!("{digits}p{exp}")
+                }
+            }
+        }
+    };
+    let (digits, exp) = out.split_once('p').unwrap_or((&out, "0"));
+    let there = digits.len().saturating_sub(2);
+    wrote(places);
+    format!("{digits}{}p{exp}", "0".repeat(places.saturating_sub(there)))
+}
+
+/// A number with its sign, what stands before its digits, groups of three and zeros.
+fn signed(s: &Spec, minus: bool, lead: &str, digits: String, tail: &str) -> String {
+    let has = |c: char| s.has(c);
     let (whole, part) = match digits.find('.') {
         Some(i) => digits.split_at(i),
         None => (&digits[..], ""),
@@ -392,24 +501,54 @@ fn signed(s: &Spec, minus: bool, digits: String, tail: &str) -> String {
         true => s
             .width
             .unwrap_or(0)
-            .saturating_sub(body.len() + before.len() + after.len()),
+            .saturating_sub(body.len() + before.len() + lead.len() + after.len()),
         false => 0,
     };
-    format!("{before}{}{body}{after}", "0".repeat(zeros))
+    format!("{before}{lead}{}{body}{after}", "0".repeat(zeros))
 }
 
-/// `%tY` and the like; `None`: the value is no point in time.
+/// The letters of the patterns of dates whose parts a letter of a format writes.
+fn parts(conv: char) -> &'static str {
+    match conv {
+        'H' | 'k' => "H",
+        'I' | 'l' => "h",
+        'M' => "m",
+        'S' | 'N' | 'L' => "s",
+        'p' => "a",
+        'z' => "x",
+        'Z' => "z",
+        'a' | 'A' => "E",
+        'b' | 'h' | 'B' | 'm' => "M",
+        'C' | 'Y' | 'y' => "y",
+        'j' => "D",
+        'd' | 'e' => "d",
+        'R' => "Hm",
+        'T' => "Hms",
+        'r' => "hmsa",
+        'D' => "Mdy",
+        'F' => "yMd",
+        'c' => "EMdHmszy",
+        _ => "",
+    }
+}
+
+/// `%tY` and the like; `None`: the value has no such part.
 fn date(conv: char, v: &V) -> EsResult<Option<String>> {
-    let (ms, zone) = match v {
-        V::Int(ms) => (*ms, crate::tz::Zone::UTC),
+    let (ms, rest, zone) = match v {
+        V::Int(ms) => (*ms, 0, crate::tz::Zone::UTC),
         V::Obj(o) => match &*o.borrow() {
-            Obj::Date(ms) => (*ms, crate::tz::Zone::UTC),
+            Obj::Date(ms) => (*ms, 0, crate::tz::Zone::UTC),
             _ => return Ok(None),
         },
-        V::Time(t) => match t.moment() {
-            Some(m) => m,
-            None => return Ok(None),
-        },
+        V::Time(t) => {
+            if matches!(conv, 's' | 'Q') && t.millis().is_none() || !t.has_all(parts(conv)) {
+                return Ok(None);
+            }
+            match t.in_full() {
+                Some(m) => m,
+                None => return Ok(None),
+            }
+        }
         _ => return Ok(None),
     };
     let print = |p: &str| match crate::datefmt::items(p) {
@@ -424,7 +563,7 @@ fn date(conv: char, v: &V) -> EsResult<Option<String>> {
         'M' => print("mm"),
         'S' => print("ss"),
         'L' => print("SSS"),
-        'N' => print("SSS") + "000000",
+        'N' => print("SSS") + &format!("{rest:06}"),
         'p' => print("a").to_lowercase(),
         'z' => print("xx"),
         'Z' => print("z"),
@@ -447,12 +586,7 @@ fn date(conv: char, v: &V) -> EsResult<Option<String>> {
         'D' => print("MM/dd/yy"),
         'F' => print("yyyy-MM-dd").replace('+', ""),
         'c' => print("EEE MMM dd HH:mm:ss z ") + &print("yyyy").replace('+', ""),
-        c => {
-            return Err(bad(
-                "unknown_format_conversion_exception",
-                format!("Conversion = 't{c}'"),
-            ))
-        }
+        _ => return Ok(None),
     }))
 }
 

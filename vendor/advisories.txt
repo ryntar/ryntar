@@ -1,0 +1,35 @@
+# Known advisories of the C code in this folder, and why none of them is open in it. scripts/vendored_advisories.py
+# (weekly, ci.yml) asks for the list of today and fails at one that is not here: read it, repair the code or find why it
+# does not matter, and add it.
+
+# Lua 5.1.5 (lua-src), by the advisories of Lua itself and of the scripts of Redis and Valkey, which have the same Lua
+CVE-2014-5461   repaired: luaD_precall asks for the room of the fixed arguments too
+CVE-2025-46817  repaired: ryntar.patch, unpack
+CVE-2025-46819  repaired: ryntar.patch, long strings
+CVE-2025-49844  repaired: ryntar.patch, the name of a chunk
+CVE-2019-6706   lua_upvaluejoin came with Lua 5.2
+CVE-2020-15888  of Lua 5.4
+CVE-2020-15889  of Lua 5.4
+CVE-2020-15945  of Lua 5.4
+CVE-2020-24342  of Lua 5.4
+CVE-2020-24369  of Lua 5.4
+CVE-2020-24370  of the library debug, which scripts do not have
+CVE-2020-24371  of Lua 5.4
+CVE-2021-43519  lua_resume counts the calls of C, and a coroutine goes on with the count of its maker (lua_setlevel)
+CVE-2021-44647  of Lua 5.4
+CVE-2021-44964  of Lua 5.4
+CVE-2021-45985  of Lua 5.4
+CVE-2022-28805  of Lua 5.4
+CVE-2022-33099  of Lua 5.4
+CVE-2021-32626  calls of Redis that did not ask Lua for stack; mlua asks
+CVE-2021-32672  the debugger of Redis, which is not here
+CVE-2022-0543   the packages of Debian
+CVE-2022-24735  the globals of scripts are read-only (script.rs)
+CVE-2022-24736  a script of Redis itself
+CVE-2022-24834  cjson in C; ours is written in Rust (cjson.rs)
+CVE-2023-36824  COMMAND GETKEYS in C
+CVE-2024-31449  bit in C; ours is written in Rust
+CVE-2024-46981  the end of an interpreter of Redis; mlua closes ours
+CVE-2025-46818  the metatables of strings are locked (script.rs)
+CVE-2025-67733  line breaks in an error are written as spaces (resp.rs)
+CVE-2026-23631  the functions of Redis that a replica replaces while a script runs

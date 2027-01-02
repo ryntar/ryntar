@@ -426,6 +426,38 @@ impl FileIds {
     }
 }
 
+impl IdTable {
+    /// The bytes of a file: of the ids, of what finds a row by its id, of the versions and of the sequence numbers.
+    /// `None`: there is none.
+    pub fn sizes(&self) -> EsResult<Option<[u64; 4]>> {
+        match self {
+            IdTable::Mem { .. } => Ok(None),
+            IdTable::File(f) => {
+                let (rows, ids) = (f.rows as u64 * 8, f.lookup_at()? - f.offs_at());
+                let all = f.storage.size(&f.path).map_err(io)?;
+                Ok(Some([ids, all.saturating_sub(f.lookup_at()?), rows, rows]))
+            }
+            IdTable::Mapped(m) => Ok(Some(m.sizes())),
+        }
+    }
+}
+
+impl MappedIds {
+    fn sizes(&self) -> [u64; 4] {
+        let b = self.bytes();
+        let packed = |dir: usize| -> u64 {
+            let bits = |k: usize| u64_at(b, dir + k * 24 + 16);
+            let rows = |k: usize| VER_BLOCK.min(self.rows - k * VER_BLOCK) as u64;
+            let blocks = 0..self.rows.div_ceil(VER_BLOCK);
+            blocks.map(|k| 24 + (rows(k) * bits(k)).div_ceil(8)).sum()
+        };
+        let (versions, numbers) = (packed(self.vers_dir), packed(self.seqs_dir));
+        let lookup = self.cap as u64 * 4;
+        let ids = (b.len() as u64).saturating_sub(versions + numbers + lookup);
+        [ids, lookup, versions, numbers]
+    }
+}
+
 /// A version 2 id file, mapped.
 pub struct MappedIds {
     map: Arc<dyn Mapped>,
@@ -528,8 +560,13 @@ impl MappedIds {
         Some(p)
     }
 
+    /// The id of a row in `buf`; `false`: there is no such row.
     fn id_into(&self, row: usize, buf: &mut Vec<u8>) -> bool {
-        row < self.rows && self.decode(row / ID_BLOCK, 0, row % ID_BLOCK, 0, buf).is_some()
+        if row >= self.rows {
+            return false;
+        }
+        let read = self.decode(row / ID_BLOCK, 0, row % ID_BLOCK, 0, buf);
+        read_or_end(read.map(|_| true).ok_or_else(|| damaged(row)), false)
     }
 
     /// `None`: outside of the file.
@@ -563,7 +600,10 @@ impl MappedIds {
     }
 
     fn ver(&self, row: usize) -> (u64, u64) {
-        self.read_ver(row).unwrap_or((1, 0))
+        match row < self.rows {
+            true => read_or_end(self.read_ver(row).ok_or_else(|| damaged(row)), (1, 0)),
+            false => (1, 0),
+        }
     }
 
     fn row_of(&self, id: &[u8]) -> Option<u32> {
@@ -664,7 +704,12 @@ impl MappedIds {
     }
 }
 
-/// What was read of an id file of the first version. Where that fails nobody may go on as if the id was not there: a
+fn damaged(row: usize) -> EsError {
+    let why = format!("the id of row {row} of a segment cannot be read");
+    EsError::new(500, "corrupt_index_exception", why)
+}
+
+/// What was read of an id file. Where that fails nobody may go on as if the id was not there: a
 /// document would be made a second time.
 fn read_or_end<T>(r: EsResult<T>, else_: T) -> T {
     r.unwrap_or_else(|e| {
@@ -706,18 +751,12 @@ impl IdCursor<'_> {
     /// The `_id` of a row as bytes, its version and its seq_no, for what is written anew and replaces this table:
     /// an error, and not an empty id, if they cannot be read.
     pub fn read(&mut self, row: u32) -> EsResult<(&[u8], u64, u64)> {
-        let damaged = || {
-            EsError::new(
-                500,
-                "corrupt_index_exception",
-                format!("the id of row {row} of a segment cannot be read"),
-            )
-        };
+        let damaged = || damaged(row as usize);
         let (v, q) = match self.t {
             IdTable::Mapped(m) => m.read_ver(row as usize).ok_or_else(damaged)?,
             t => t.ver(row),
         };
-        self.get(row);
+        self.step(row);
         if self.at.is_none() && matches!(self.t, IdTable::Mapped(_)) {
             return Err(damaged());
         }
@@ -726,6 +765,15 @@ impl IdCursor<'_> {
 
     /// The `_id` of a row as bytes (empty if it cannot be read).
     pub fn get(&mut self, row: u32) -> &[u8] {
+        self.step(row);
+        if self.at.is_none() && (row as usize) < self.t.len() && matches!(self.t, IdTable::Mapped(_)) {
+            read_or_end(Err(damaged(row as usize)), ());
+        }
+        &self.buf
+    }
+
+    /// Brings `buf` to the id of a row; `at` is `None` where it cannot be read.
+    fn step(&mut self, row: u32) -> &[u8] {
         let IdTable::Mapped(m) = self.t else {
             self.buf.clear();
             self.buf.extend_from_slice(self.t.id(row).as_bytes());
@@ -951,9 +999,8 @@ impl IdTable {
             IdTable::Mem { ids, .. } => Ok(ids.clone()),
             IdTable::Mapped(m) => {
                 let mut c = self.cursor();
-                Ok((0..m.rows as u32)
-                    .map(|r| String::from_utf8_lossy(c.get(r)).into())
-                    .collect())
+                let all = (0..m.rows as u32).map(|r| Ok(String::from_utf8_lossy(c.read(r)?.0).into()));
+                all.collect()
             }
             IdTable::File(f) => {
                 let offs = f.read(f.offs_at(), (f.rows + 1) * 8)?;
@@ -973,7 +1020,10 @@ impl IdTable {
     pub fn all_vers(&self) -> EsResult<Vec<(u64, u64)>> {
         match self {
             IdTable::Mem { vers, .. } => Ok(vers.clone()),
-            IdTable::Mapped(m) => Ok((0..m.rows).map(|r| m.ver(r)).collect()),
+            IdTable::Mapped(m) => {
+                let all = (0..m.rows).map(|r| m.read_ver(r).ok_or_else(|| damaged(r)));
+                all.collect()
+            }
             IdTable::File(f) => {
                 let b = f.read(f.vers_at(), f.rows * 16)?;
                 Ok((0..f.rows)
@@ -1152,6 +1202,18 @@ mod tests {
         let e = c.read(ID_BLOCK as u32 + 3).unwrap_err();
         assert_eq!(e.typ, "corrupt_index_exception");
         assert!(c.read(2 * ID_BLOCK as u32).is_ok());
+        // (and not one that is not there, wherever it is looked for)
+        let row = ID_BLOCK as u32 + 3;
+        let lost = |f: &dyn Fn()| {
+            crate::memgov::job(|| {
+                f();
+                Ok(())
+            })
+        };
+        assert!(lost(&|| drop(bad.id(row))).is_err());
+        assert!(lost(&|| assert!(bad.row_of(&format!("doc-{row}")).is_none())).is_err());
+        assert!(bad.all_ids().is_err());
+        assert!(lost(&|| drop(bad.id(0))).is_ok());
     }
 
     #[test]

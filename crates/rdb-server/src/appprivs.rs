@@ -21,14 +21,14 @@ fn is_action(p: &str) -> bool {
     p.contains(['/', '*', ':'])
 }
 
-/// The name of an application, or a pattern of them (`pattern`: a role has one).
-pub(crate) fn check_application(name: &str, pattern: bool) -> EsResult<()> {
-    let bad = |why: String| Err(validation(&why));
+/// What is wrong with the name of an application, or a pattern of them (`pattern`: a role has one).
+fn application_fault(name: &str, pattern: bool) -> Option<String> {
+    let bad = |why: String| Some(why);
     let mut plain = name;
     if pattern {
         if let Some(front) = name.strip_suffix('*') {
             if front.is_empty() {
-                return Ok(());
+                return None;
             }
             plain = front;
         }
@@ -56,7 +56,12 @@ pub(crate) fn check_application(name: &str, pattern: bool) -> EsResult<()> {
             "An application name suffix may not contain any of the characters '\\/*?\"<>|,' (found '{name}')"
         ));
     }
-    Ok(())
+    None
+}
+
+/// The name of an application, or a pattern of them, is one that can be.
+pub(crate) fn check_application(name: &str, pattern: bool) -> EsResult<()> {
+    application_fault(name, pattern).map_or(Ok(()), |why| Err(validation(&why)))
 }
 
 fn check_name(name: &str) -> EsResult<()> {
@@ -70,8 +75,9 @@ fn check_name(name: &str) -> EsResult<()> {
     }
 }
 
-/// The rights on applications of a role, checked: `applications` as it is stored.
-pub(crate) fn of_role(given: Option<&J>) -> EsResult<J> {
+/// The rights on applications of a role: `applications` as it is stored. What can be read and is not taken is put to
+/// `bad`.
+pub(crate) fn of_role(given: Option<&J>, bad: &mut Vec<String>) -> EsResult<J> {
     let wrong = |what: &str| malformed(format!("failed to parse application privileges. {what}"));
     let groups = match given {
         None | Some(J::Null) => return Ok(json!([])),
@@ -81,12 +87,12 @@ pub(crate) fn of_role(given: Option<&J>) -> EsResult<J> {
     let mut out = Vec::with_capacity(groups.len());
     for g in groups {
         let (app, privileges, resources) = group(g)?;
-        check_application(app, true)?;
+        bad.extend(application_fault(app, true));
         for p in &privileges {
             if p.is_empty() || !p.chars().all(|c| c.is_ascii_graphic()) {
-                return Err(validation(&format!(
+                bad.push(format!(
                     "Application privilege names and actions must match the pattern ^\\p{{Graph}}*$ (found '{p}')"
-                )));
+                ));
             }
         }
         out.push(json!({"application": app, "privileges": privileges, "resources": resources}));
@@ -452,7 +458,7 @@ mod tests {
         let known = stored(&s, "myapp").unwrap();
         let has = |app: &str, privileges: J, resources: J, asked: &str, on: &str| {
             let role = json!([{"application": app, "privileges": privileges, "resources": resources}]);
-            let roles = [json!({"applications": of_role(Some(&role)).unwrap()})];
+            let roles = [json!({"applications": of_role(Some(&role), &mut Vec::new()).unwrap()})];
             Judge::new("myapp", known.as_deref(), &roles).has(asked, on)
         };
         for (app, privileges, resources, asked, on, want) in [
@@ -536,7 +542,9 @@ mod tests {
             json!([{"application": "myapp", "privileges": ["read"], "resources": ["*"], "x": 1}]),
             json!({"a": 1}),
         ] {
-            assert_eq!(of_role(Some(&bad)).unwrap_err().status, 400, "{bad}");
+            let mut wrong = Vec::new();
+            let read = of_role(Some(&bad), &mut wrong);
+            assert!(read.is_err() || !wrong.is_empty(), "{bad}");
         }
     }
 }

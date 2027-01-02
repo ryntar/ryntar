@@ -504,7 +504,7 @@
    },
    "targets": [
     {
-     "expr": "sum by (endpoint) (rate(ryntar_http_requests_total{namespace=~\"$namespace\",endpoint!~\"internal.*\"}[1m]))",
+     "expr": "sum by (endpoint) (rate(ryntar_http_requests_total{namespace=~\"$namespace\",endpoint!~\"internal.*\"}[$__rate_interval]))",
      "legendFormat": "{{endpoint}}",
      "refId": "A"
     }
@@ -542,12 +542,12 @@
    },
    "targets": [
     {
-     "expr": "sum by (type, status) (rate(ryntar_errors_total{namespace=~\"$namespace\"}[1m]))",
+     "expr": "sum by (type, status) (rate(ryntar_errors_total{namespace=~\"$namespace\"}[$__rate_interval]))",
      "legendFormat": "{{status}} {{type}}",
      "refId": "A"
     },
     {
-     "expr": "sum by (status) (rate(ryntar_http_requests_total{namespace=~\"$namespace\",endpoint!~\"internal.*\",status=~\"[45]..\"}[1m]))",
+     "expr": "sum by (status) (rate(ryntar_http_requests_total{namespace=~\"$namespace\",endpoint!~\"internal.*\",status=~\"[45]..\"}[$__rate_interval]))",
      "legendFormat": "HTTP {{status}}",
      "refId": "B"
     }
@@ -887,7 +887,24 @@
     "defaults": {
      "unit": "bytes"
     },
-    "overrides": []
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byFrameRefID",
+       "options": "C"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "ops"
+       },
+       {
+        "id": "custom.axisPlacement",
+        "value": "right"
+       }
+      ]
+     }
+    ]
    },
    "options": {
     "legend": {
@@ -914,6 +931,11 @@
      "expr": "sum(rate(ryntar_indexing_pressure_rejections{namespace=~\"$namespace\"}[5m]))",
      "legendFormat": "rejections/s",
      "refId": "C"
+    },
+    {
+     "expr": "sum by (pod) (ryntar_indexing_buffer_bytes{namespace=~\"$namespace\"})",
+     "legendFormat": "buffer {{pod}}",
+     "refId": "D"
     }
    ]
   },
@@ -1141,7 +1163,7 @@
   },
   {
    "type": "timeseries",
-   "title": "Disk and descriptors",
+   "title": "Disk",
    "id": 29,
    "datasource": {
     "type": "prometheus",
@@ -1174,6 +1196,11 @@
      "expr": "max by (pod) (ryntar_disk_used_bytes{namespace=~\"$namespace\"})",
      "legendFormat": "{{pod}} disk",
      "refId": "A"
+    },
+    {
+     "expr": "max by (pod) (ryntar_disk_free_bytes{namespace=~\"$namespace\"})",
+     "legendFormat": "free {{pod}}",
+     "refId": "B"
     }
    ]
   },
@@ -1290,12 +1317,12 @@
    },
    "targets": [
     {
-     "expr": "sum by (op, result) (rate(ryntar_storage_ops_total{namespace=~\"$namespace\"}[1m]))",
+     "expr": "sum by (op, result) (rate(ryntar_storage_ops_total{namespace=~\"$namespace\"}[$__rate_interval]))",
      "legendFormat": "{{op}} {{result}}",
      "refId": "A"
     },
     {
-     "expr": "sum by (op) (rate(ryntar_storage_retries_total{namespace=~\"$namespace\"}[1m]))",
+     "expr": "sum by (op) (rate(ryntar_storage_retries_total{namespace=~\"$namespace\"}[$__rate_interval]))",
      "legendFormat": "retries {{op}}",
      "refId": "B"
     }
@@ -1410,6 +1437,170 @@
    "targets": [
     {
      "expr": "min by (pod) (ryntar_storage_healthy{namespace=~\"$namespace\"})",
+     "legendFormat": "{{pod}}",
+     "refId": "A"
+    }
+   ]
+  },
+  {
+   "type": "row",
+   "title": "kv (Redis protocol)",
+   "id": 36,
+   "gridPos": {
+    "h": 1,
+    "w": 24,
+    "x": 0,
+    "y": 104
+   },
+   "collapsed": false
+  },
+  {
+   "type": "timeseries",
+   "title": "Shards with a primary",
+   "id": 37,
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${ds}"
+   },
+   "gridPos": {
+    "h": 8,
+    "w": 12,
+    "x": 0,
+    "y": 105
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short"
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "table",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull",
+      "max"
+     ]
+    }
+   },
+   "targets": [
+    {
+     "expr": "min by (shard) (ryntar_kv_shard_has_primary{namespace=~\"$namespace\"})",
+     "legendFormat": "shard {{shard}}",
+     "refId": "A"
+    }
+   ]
+  },
+  {
+   "type": "timeseries",
+   "title": "Replicas connected, by primary",
+   "id": 38,
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${ds}"
+   },
+   "gridPos": {
+    "h": 8,
+    "w": 12,
+    "x": 12,
+    "y": 105
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short"
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "table",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull",
+      "max"
+     ]
+    }
+   },
+   "targets": [
+    {
+     "expr": "max by (pod) (ryntar_kv_replicas{namespace=~\"$namespace\"})",
+     "legendFormat": "{{pod}}",
+     "refId": "A"
+    }
+   ]
+  },
+  {
+   "type": "timeseries",
+   "title": "Replicas behind",
+   "id": 39,
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${ds}"
+   },
+   "gridPos": {
+    "h": 8,
+    "w": 12,
+    "x": 0,
+    "y": 113
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "bytes"
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "table",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull",
+      "max"
+     ]
+    }
+   },
+   "targets": [
+    {
+     "expr": "max by (pod, replica) (ryntar_kv_replica_lag_bytes{namespace=~\"$namespace\"})",
+     "legendFormat": "{{pod}} to {{replica}}",
+     "refId": "A"
+    }
+   ]
+  },
+  {
+   "type": "timeseries",
+   "title": "Journal cannot be written (1: writes are refused)",
+   "id": 40,
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${ds}"
+   },
+   "gridPos": {
+    "h": 8,
+    "w": 12,
+    "x": 12,
+    "y": 113
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short"
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "table",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull",
+      "max"
+     ]
+    }
+   },
+   "targets": [
+    {
+     "expr": "max by (pod) (ryntar_kv_journal_failed{namespace=~\"$namespace\"})",
      "legendFormat": "{{pod}}",
      "refId": "A"
     }

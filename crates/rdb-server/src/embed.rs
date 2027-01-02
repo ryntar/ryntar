@@ -248,15 +248,12 @@ impl Core {
         }
         let caller = match self.caller(req, &own, mcp) {
             Ok(c) => c,
-            Err(denied) => return denied,
+            Err(denied) => return crate::dashboard::denied(req, denied),
         };
         if matches!(own, Found::Nothing) {
             if let Some(r) = crate::kvglue::http(self, req, caller.as_ref().map_or(Role::Admin, |c| c.role)) {
                 return r;
             }
-        }
-        if mcp {
-            return crate::mcp::http(self, req, caller);
         }
         if req.path == "/_prometheus/metrics" {
             let mut out = String::new();
@@ -270,6 +267,7 @@ impl Core {
         // request metrics by kind and status, trace (OpenTelemetry), slow log
         let t0 = Instant::now();
         let ep = match &own {
+            _ if mcp => "mcp",
             Found::Nothing => obs::endpoint(&req.method, &req.path),
             _ => "app",
         };
@@ -292,7 +290,8 @@ impl Core {
         let traced = Untraced;
         let _scope = crate::scope::enter(caller.clone());
         let mut resp = match own {
-            Found::Nothing => self.api.handle(req),
+            _ if mcp => crate::mcp::http(self, req, caller),
+            Found::Nothing => crate::dashboard::denied(req, self.api.handle(req)),
             Found::Route(route, path) => {
                 // without authentication every client may do everything, as over HTTP
                 let role = caller.as_ref().map_or(Role::Admin, |c| c.role);
@@ -309,12 +308,17 @@ impl Core {
             1,
         );
         obs::observe("http_request_seconds", &[("endpoint", ep)], took);
+        obs::failed_request(ep, req, &resp);
         if let Some(t) = trace {
             // the slow log line and the trace are finished once the response is written (or its write failed:
             // `http.write` then has `ok` false): compression and the socket write are stages too, and the total
             // runs to the last byte
             let (method, path, status) = (req.method.clone(), req.path.clone(), resp.status);
-            let body = req.body[..req.body.len().min(4096)].to_vec();
+            // (a program may have secrets in it, and is no search)
+            let body = match mcp {
+                true => Vec::new(),
+                false => req.body[..req.body.len().min(4096)].to_vec(),
+            };
             let first = read_start.unwrap_or(t0);
             resp.on_sent = Some(Box::new(move |sent: http::Sent| {
                 t.span_at(
@@ -333,7 +337,7 @@ impl Core {
                 );
                 let total = sent.done.saturating_duration_since(first);
                 if !ep.starts_with("internal") {
-                    obs::slowlog(ep, &path, &body, took, Some(total), status, Some(&t));
+                    obs::slowlog(ep, (&method, &path), &body, took, Some(total), status, Some(&t));
                 }
                 let name = if ep.starts_with("internal") {
                     format!("internal {path}")
@@ -343,7 +347,7 @@ impl Core {
                 t.finish(&name, first, serde_json::json!({"http.method": method, "http.target": path, "http.status_code": status, "ryntar.endpoint": ep}));
             }));
         } else if !ep.starts_with("internal") {
-            obs::slowlog(ep, &req.path, &req.body, took, None, resp.status, None);
+            obs::slowlog(ep, (&req.method, &req.path), &req.body, took, None, resp.status, None);
         }
         resp
     }
@@ -500,6 +504,15 @@ pub(crate) fn unpanicked<T>(f: impl FnOnce() -> crate::error::EsResult<T>) -> cr
     })
 }
 
+/// A thread that has to be there as long as the server: a panic of one of its rounds does not end it.
+fn spawn_kept(name: &'static str, rounds: impl Fn() + Send + 'static) -> Result<JoinHandle<()>, Error> {
+    spawn(name, move || {
+        rdb_common::thread::kept(&rounds, |why| {
+            rdb_common::log!(Module::Core, Level::Error, "a background thread panicked and goes on"; thread = name, error = why);
+        })
+    })
+}
+
 fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> Result<JoinHandle<()>, Error> {
     rdb_common::thread::Builder::new()
         .name(name.into())
@@ -520,7 +533,19 @@ pub(crate) fn nap(time: Duration, end: &AtomicBool) -> bool {
     true
 }
 
-/// `reached`: the state of the process if the start fails.
+/// Says that others on this machine can read the data directory. (One that the server makes is closed to them.)
+fn tell_open_dir(dir: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(dir).map_or(0, |m| m.permissions().mode() & 0o777);
+        if mode & 0o005 != 0 {
+            rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Info, "every user of this machine can read the data directory";
+                dir = dir.display().to_string().as_str(), mode = format!("{mode:o}").as_str());
+        }
+    }
+}
+
 /// How long a server waits for the data directory to be released by the process before it.
 const NODE_LOCK_WAIT: Duration = Duration::from_secs(300);
 
@@ -531,6 +556,7 @@ const NODE_LOCK_WAIT: Duration = Duration::from_secs(300);
 fn lock_data_dir(
     storage: &dyn rdb_format::storage::Storage,
     data: &std::path::Path,
+    stop: Option<&AtomicBool>,
 ) -> Result<Box<dyn std::any::Any + Send + Sync>, Error> {
     let end = Instant::now() + NODE_LOCK_WAIT;
     let mut said = None::<Instant>;
@@ -538,6 +564,12 @@ fn lock_data_dir(
         match storage.lock_exclusive("node.lock") {
             Ok(l) => return Ok(l),
             Err(rdb_common::Error::Unavailable(_)) if Instant::now() < end => {
+                if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                    return Err(Error::Start(format!(
+                        "stopped while it waited for the data dir {}",
+                        data.display()
+                    )));
+                }
                 if said.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
                     rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Warn, "data directory is locked by another process, waiting"; dir = data.display().to_string().as_str());
                     said = Some(Instant::now());
@@ -545,15 +577,17 @@ fn lock_data_dir(
                 std::thread::sleep(Duration::from_millis(200));
             }
             Err(e) => {
-                return Err(Error::Start(format!(
-                    "data dir {}: {e} (another ryntar-server uses it)",
-                    data.display()
-                )))
+                let whose = match e {
+                    rdb_common::Error::Unavailable(_) => " (another ryntar-server uses it)",
+                    _ => "",
+                };
+                return Err(Error::Start(format!("data dir {}: {e}{whose}", data.display())));
             }
         }
     }
 }
 
+/// `reached`: the state of the process if the start fails.
 fn start(mut cfg: Config, routes: Routes, reached: &mut Slot) -> Result<Server, Error> {
     crate::kvglue::carve_memory(&mut cfg)?;
     let memory = Memory::of(&cfg)?;
@@ -587,7 +621,8 @@ fn start(mut cfg: Config, routes: Routes, reached: &mut Slot) -> Result<Server, 
     let storage: Arc<dyn rdb_format::storage::Storage> = Arc::new(rdb_format::pack::PackFs::new(
         rdb_format::storage::LocalFs::new(&data).map_err(|e| Error::Start(format!("data dir: {e}")))?,
     ));
-    let node_lock = lock_data_dir(storage.as_ref(), &data)?;
+    tell_open_dir(&cfg.data_dir);
+    let node_lock = lock_data_dir(storage.as_ref(), &data, cfg.stop_waiting.as_deref())?;
     // server memory quotas (ADR-0030): the structure cache (columns, text indices) gets 45% of the limit,
     // the raw block cache at most 15% (it is needed mainly for _source and one-off decoding)
     index::STRUCTS.cap.store(memory.limit * 45 / 100, Ordering::Relaxed);
@@ -746,7 +781,8 @@ impl Server {
     pub fn wait(&self) {
         self.served.wait();
         // the slow log lines still queued to its writer thread are written before the process exits; a stuck
-        // stderr delays the exit by at most the timeout
+        // stderr delays the exit by at most the timeout; the traces of the last requests go the same way
+        obs::flush_traces(Duration::from_secs(2));
         obs::flush_slowlog(Duration::from_secs(2));
     }
 
@@ -781,14 +817,12 @@ impl Server {
         memory_limit: usize,
         tls: Option<(Arc<tls::Tls>, tls::Follower)>,
     ) -> Result<(), Error> {
-        if let Some(program) = &cfg.read_files_with {
-            crate::attachment::read_with(program.clone());
-        }
+        crate::attachment::read_with(cfg.read_files_with.clone());
         // what is measured from here on keeps the process under its memory
-        if let Some(mut governor) = memgov::Governor::new(cfg.release_memory) {
+        if let Some(governor) = memgov::Governor::new(cfg.release_memory) {
             let (relief, quit) = (Relief(Arc::downgrade(&self.core)), self.quit.clone());
             self.threads
-                .push(spawn("memory", move || governor.run(&relief, &quit))?);
+                .push(spawn("memory", move || governor.stay(&relief, &quit))?);
         }
         let (tls, follow) = tls.unzip();
         if let Some(follow) = follow {
@@ -811,7 +845,7 @@ impl Server {
             }
             crate::percolate::sweep(&core.api);
             let (core, quit) = (core.clone(), self.quit.clone());
-            self.threads.push(spawn("catalog-saver", move || {
+            self.threads.push(spawn_kept("catalog-saver", move || {
                 while !nap(Duration::from_millis(500), &quit) {
                     if let Err(e) = core.api.save_catalog() {
                         rdb_common::log!(Module::Core, Level::Warn, "catalog save failed"; error = e.reason.as_str());
@@ -834,15 +868,17 @@ impl Server {
                             .into(),
                     ));
                 }
+                crate::settings::check_roles(&c.roles)?;
+                let has = |role: &str| crate::settings::has_role(&c.roles, role);
                 let port = cfg.http_addr.rsplit(':').next().unwrap_or("9200").to_string();
                 obs::set_node_id(c.node_id.clone());
                 let conf = cluster::NodeConf {
                     id: c.node_id.clone(),
                     addr: c.advertise.clone().unwrap_or_else(|| format!("{}:{port}", hostname())),
                     zone: c.zone.clone(),
-                    master: c.roles.contains("master"),
-                    data: c.roles.contains("data"),
-                    coordinator: c.roles.contains("coordinator"),
+                    master: has("master"),
+                    data: has("data"),
+                    coordinator: has("coordinator"),
                     masters: c.masters.clone(),
                     store_url: c
                         .store
@@ -858,6 +894,8 @@ impl Server {
             }
         };
         if single {
+            // (in a cluster the leader sees to it. Without it the loop below tries again)
+            let _ = crate::slmrun::ensure_owner(&self.core.api);
             self.background()?;
         }
         let (server, stop) = (self.core.api.clone(), self.stop.clone());
@@ -870,6 +908,9 @@ impl Server {
         self.threads
             .push(spawn("transforms", move || crate::transform::runner(server, stop))?);
         snapshot::start(&self.core.api, self.stop.clone());
+        let (server, stop) = (self.core.api.clone(), self.stop.clone());
+        self.threads
+            .push(spawn("slm", move || crate::slmrun::runner(server, stop))?);
         let (core, stop) = (self.core.clone(), self.stop.clone());
         self.threads
             .push(spawn("snapshot-janitor", move || snapshot::janitor(&core.api, &stop))?);
@@ -929,9 +970,21 @@ impl Server {
 
     /// The background work of a single node (a cluster node has loops of its own).
     fn background(&mut self) -> Result<(), Error> {
+        // the journals that are synced by the time: a refresh of another index may take longer than their interval
+        let (core, stop) = (self.core.clone(), self.stop.clone());
+        self.threads.push(spawn_kept("journals", move || {
+            while !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(100));
+                for i in core.api.indices() {
+                    if let Err(e) = unpanicked(|| i.sync_in_time()) {
+                        rdb_common::log!(Module::Ingest, Level::Warn, "the journal cannot be written"; index = i.name.as_str(), error = e.reason.as_str());
+                    }
+                }
+            }
+        })?);
         // refresh by index.refresh_interval
         let (core, stop) = (self.core.clone(), self.stop.clone());
-        self.threads.push(spawn("refresher", move || {
+        self.threads.push(spawn_kept("refresher", move || {
             let server = &core.api;
             let mut last: HashMap<String, Instant> = HashMap::new();
             while !stop.load(Ordering::Relaxed) {
@@ -965,7 +1018,7 @@ impl Server {
             return Ok(());
         }
         let (core, stop) = (self.core.clone(), self.stop.clone());
-        self.threads.push(spawn("merger", move || {
+        self.threads.push(spawn_kept("merger", move || {
             let server = &core.api;
             while !stop.load(Ordering::Relaxed) {
                 // the shards over their budget now: two of them are merged side by side (two merges each);
@@ -1085,6 +1138,7 @@ impl Server {
         if let Ok(mut c) = search::REQ_CACHE.lock() {
             c.clear();
         }
+        obs::flush_traces(Duration::from_secs(2));
         obs::flush_slowlog(Duration::from_secs(2));
         Ok(())
     }
@@ -1189,12 +1243,21 @@ mod node_lock_tests {
         let dir = std::env::temp_dir().join(format!("ryntar-node-lock-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let st = rdb_format::storage::LocalFs::new(&dir).unwrap();
-        let first = lock_data_dir(&st, &dir).unwrap();
+        let first = lock_data_dir(&st, &dir, None).unwrap();
+        // (only another server is one that uses it)
+        std::fs::create_dir_all(dir.join("no/node.lock")).unwrap();
+        let other = rdb_format::storage::LocalFs::new(dir.join("no")).unwrap();
+        let e = lock_data_dir(&other, &dir, None).map(|_| ()).unwrap_err();
+        assert!(!e.to_string().contains("another ryntar-server"), "{e}");
+        // (a signal to stop ends the wait)
+        let stop = AtomicBool::new(true);
+        let e = lock_data_dir(&st, &dir, Some(&stop)).map(|_| ()).unwrap_err();
+        assert!(e.to_string().contains("stopped while it waited"), "{e}");
         let (tx, rx) = rdb_common::sync::mpsc::channel();
         let d = dir.clone();
         let t = rdb_common::thread::spawn(move || {
             let st = rdb_format::storage::LocalFs::new(&d).unwrap();
-            let l = lock_data_dir(&st, &d);
+            let l = lock_data_dir(&st, &d, None);
             tx.send(()).unwrap();
             l.map(|_| ())
         });

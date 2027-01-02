@@ -70,15 +70,17 @@ pub fn hmget(c: &mut Ctx, a: &[Bytes]) -> Reply {
 
 pub fn hgetall(c: &mut Ctx, a: &[Bytes]) -> Reply {
     match c.hash_of(&a[1]) {
-        Ok(h) => Reply::Map(
-            h.map(|h| {
-                h.map()
-                    .iter()
-                    .map(|(k, v)| (Reply::bulk(k.clone()), Reply::bulk(v.clone())))
-                    .collect()
-            })
-            .unwrap_or_default(),
-        ),
+        Ok(None) => Reply::Map(Vec::new()),
+        Ok(Some(h)) => match super::Room::new().many(2 * h.map().len(), h.bytes()) {
+            Ok(()) => {
+                let all = h.map().iter();
+                Reply::Map(
+                    all.map(|(k, v)| (Reply::bulk(k.clone()), Reply::bulk(v.clone())))
+                        .collect(),
+                )
+            }
+            Err(e) => e,
+        },
         Err(e) => e,
     }
 }
@@ -173,20 +175,20 @@ pub fn hlen(c: &mut Ctx, a: &[Bytes]) -> Reply {
 
 pub fn hkeys(c: &mut Ctx, a: &[Bytes]) -> Reply {
     match c.hash_of(&a[1]) {
-        Ok(h) => Reply::bulks(
-            h.map(|h| h.map().keys().cloned().collect::<Vec<_>>())
-                .unwrap_or_default(),
-        ),
+        Ok(h) => {
+            let mut room = super::Room::new();
+            super::array(h.iter().flat_map(|h| h.map().keys()).map(|k| room.copy(k)))
+        }
         Err(e) => e,
     }
 }
 
 pub fn hvals(c: &mut Ctx, a: &[Bytes]) -> Reply {
     match c.hash_of(&a[1]) {
-        Ok(h) => Reply::bulks(
-            h.map(|h| h.map().values().cloned().collect::<Vec<_>>())
-                .unwrap_or_default(),
-        ),
+        Ok(h) => {
+            let mut room = super::Room::new();
+            super::array(h.iter().flat_map(|h| h.map().values()).map(|v| room.copy(v)))
+        }
         Err(e) => e,
     }
 }
@@ -204,24 +206,29 @@ pub fn hscan(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Ok(n) => n,
         Err(e) => return e,
     };
-    let o = match scan_opts(&a[3..], false) {
+    let o = match scan_opts(&a[3..], "hscan") {
         Ok(o) => o,
         Err(e) => return e,
     };
     match c.hash_of(&a[1]) {
         Ok(h) => {
-            let mut out = Vec::new();
+            let (mut out, mut work, mut room) = (Vec::new(), glob::Work::default(), super::Room::new());
             let (part, next) = h.map_or((0..0, 0), |h| super::scan_part(at, h.map().len(), o.count, h.packed));
             for (k, v) in h
                 .into_iter()
                 .flat_map(|h| part.clone().filter_map(|i| h.map().get_index(i)))
             {
-                if o.pattern.as_ref().map(|p| glob::matches(p, k)).unwrap_or(true) {
-                    out.push(Reply::bulk(k.clone()));
-                    if !o.novalues {
-                        out.push(Reply::bulk(v.clone()));
+                if o.pattern.as_ref().map(|p| work.matches(p, k)).unwrap_or(true) {
+                    for x in [Some(k), (!o.novalues).then_some(v)].into_iter().flatten() {
+                        match room.copy(x) {
+                            Ok(x) => out.push(x),
+                            Err(e) => return e,
+                        }
                     }
                 }
+            }
+            if let Err(e) = work.done() {
+                return e;
             }
             Reply::Array(vec![Reply::str(&next.to_string()), Reply::Array(out)])
         }
@@ -280,8 +287,13 @@ pub fn hrandfield(c: &mut Ctx, a: &[Bytes]) -> Reply {
     if count >= 0 {
         idx.sort_unstable();
     }
-    let mut out = Vec::new();
+    let (mut out, mut room) = (Vec::new(), super::Room::new());
     for i in idx {
+        if let Some((k, v)) = h.map().get_index(i) {
+            if let Err(e) = room.many(2, k.len() + if withvalues { v.len() } else { 0 }) {
+                return e;
+            }
+        }
         if let Some((k, v)) = pick(i) {
             if withvalues && v3 {
                 out.push(Reply::Array(vec![Reply::Bulk(k), Reply::Bulk(v)]));

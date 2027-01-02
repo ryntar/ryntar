@@ -66,6 +66,7 @@ fn made_of(src: &str, context: &'static Context, free: bool) -> Result<Program, 
             src.len()
         ))));
     }
+    crate::script::COMPILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let bad = |f: Box<fault::Fault>| Box::new(f.error(src));
     let script = parse(src, free).map_err(bad)?;
     let mut reads = DocReads::default();
@@ -292,10 +293,7 @@ impl Run<'_> {
         // (one step can go over a large list or string: that counts too)
         let limits = &self.limits;
         if self.steps + (self.worked + WORK.get()) / WORK_PER_STEP > limits.steps {
-            return Err(thrown(
-                "painless_error",
-                "The maximum number of statements that can be executed in a loop has been reached.",
-            ));
+            return Err(thrown("painless_error", super::ENDLESS));
         }
         let (large, all) = MADE.with(|m| m.get());
         if all > LOOK || large > limits.made {
@@ -648,14 +646,12 @@ impl Run<'_> {
             Xk::Const(m) => lib::constant(m)?,
             Xk::Call(of, m, args) => {
                 let v = self.eval(of)?;
-                if matches!(v, V::Null) {
-                    if m.name == "matcher" {
-                        return Err(call::no_pattern());
-                    }
-                    return Err(call::null_call(m, &self.held(of)));
-                }
                 let var = matches!(of.k, Xk::Local(..));
-                self.with(args, |run, a| lib::method(run, &v, m, a, var))?
+                self.with(args, |run, a| match &v {
+                    V::Null if m.name == "matcher" => Err(call::no_pattern()),
+                    V::Null => Err(call::null_call(m, &run.held(of))),
+                    v => lib::method(run, v, m, a, var),
+                })?
             }
             Xk::CallDef(of, name, args, types, site) => {
                 let v = self.eval(of)?;
@@ -938,10 +934,9 @@ impl Run<'_> {
             }
             Place::Bean(it, get, set) => {
                 let of = self.eval(it)?;
-                if matches!(of, V::Null) {
-                    return Err(call::null_call(set, &self.held(it)));
-                }
+                let none = matches!(of, V::Null);
                 let old = match (change, get) {
+                    (Some(_), Some(get)) if none => return Err(call::null_call(get, &self.held(it))),
                     (Some(_), Some(get)) => lib::method(self, &of, get, &[], false)?,
                     _ => V::Null,
                 };
@@ -949,6 +944,9 @@ impl Run<'_> {
                     Some(c) => self.changed(c, &old, v)?,
                     None => self.eval(v)?,
                 };
+                if none {
+                    return Err(call::null_call(set, &self.held(it)));
+                }
                 lib::method(self, &of, set, std::slice::from_ref(&new), false)?;
                 return Ok(match change {
                     Some(c) if c.old => old,
@@ -957,19 +955,25 @@ impl Run<'_> {
             }
         };
         let named = matches!(place, Place::Def(..));
-        match place {
-            Place::DefAt(_, i, ty) => self.index(&of, &key, *ty, i.at)?,
-            Place::Array(x, ..) | Place::List(x, _) | Place::Map(x, _) if matches!(of, V::Null) => {
-                let why = self.held(x);
-                let what = match place {
-                    Place::Map(..) => "Cannot invoke \"java.util.Map.put(Object, Object)\"".to_string(),
-                    Place::List(..) => "Cannot invoke \"java.util.List.set(int, Object)\"".to_string(),
-                    Place::Array(_, _, t) => format!("Cannot store to {} array", call::array_kind(*t)),
-                    _ => String::new(),
-                };
-                return Err(thrown("null_pointer_exception", format!("{what}{why}")));
-            }
-            _ => {}
+        if let Place::DefAt(_, i, ty) = place {
+            self.index(&of, &key, *ty, i.at)?;
+        }
+        // (the value is there before it is put, but what is changed is read first)
+        let nowhere = |run: &Self| {
+            let (x, what) = match (place, change.is_some()) {
+                (Place::Map(x, _), true) => (x, "Cannot invoke \"java.util.Map.get(Object)\"".into()),
+                (Place::Map(x, _), false) => (x, "Cannot invoke \"java.util.Map.put(Object, Object)\"".into()),
+                (Place::List(x, _), true) => (x, "Cannot invoke \"java.util.List.get(int)\"".into()),
+                (Place::List(x, _), false) => (x, "Cannot invoke \"java.util.List.set(int, Object)\"".into()),
+                (Place::Array(x, _, t), true) => (x, format!("Cannot load from {} array", call::array_kind(*t))),
+                (Place::Array(x, _, t), false) => (x, format!("Cannot store to {} array", call::array_kind(*t))),
+                _ => return Ok(()),
+            };
+            Err(thrown("null_pointer_exception", format!("{what}{}", run.held(x))))
+        };
+        let none = matches!(of, V::Null);
+        if none && change.is_some() {
+            nowhere(self)?;
         }
         let old = match change {
             None => V::Null,
@@ -980,6 +984,9 @@ impl Run<'_> {
             Some(c) => self.changed(c, &old, v)?,
             None => self.eval(v)?,
         };
+        if none {
+            nowhere(self)?;
+        }
         call::put(self, &of, &key, new.clone(), named, var)?;
         Ok(match change {
             Some(c) if c.old => old,
@@ -1043,8 +1050,20 @@ impl Program {
     }
 
     /// [`Program::run`], where the result is only told of: it may be what is no JSON.
+    #[cfg(test)]
     pub fn run_any(&self, vars: Vec<(&str, V)>) -> EsResult<V> {
         crate::api::guarded_reading(|| self.run_with(vars, false))
+    }
+
+    /// The text of what it gives, which is made by the run: an error of that is one of the script.
+    pub fn run_text(&self, vars: Vec<(&str, V)>) -> EsResult<String> {
+        crate::api::guarded_reading(|| {
+            let text = match self.run_with(vars, false)? {
+                V::Null => return Ok("null".to_string()),
+                v => v.text(),
+            };
+            text.map_err(|e| self.explained(e, UNKNOWN))
+        })
     }
 
     /// [`Program::run`] for one document of many. What the

@@ -34,9 +34,15 @@ impl Flags {
                 None => (flag, None),
             };
             let value = if valued.contains(&name) {
-                value
-                    .or_else(|| args.next().cloned())
-                    .ok_or_else(|| Error::invalid(format!("--{name}: a value is missing")))?
+                match value {
+                    Some(v) => v,
+                    // (the next flag is none: `--table --compact` is not about a table of this name)
+                    None => args
+                        .next()
+                        .filter(|v| !v.starts_with("--"))
+                        .cloned()
+                        .ok_or_else(|| Error::invalid(format!("--{name}: a value is missing")))?,
+                }
             } else if switches.contains(&name) && value.is_none() {
                 String::new()
             } else {
@@ -102,6 +108,67 @@ impl Engine {
     }
 }
 
+/// The data directory of a server that runs is not to be written to, nor its disk to be kept busy: the lock the server
+/// holds (`lock_data_dir` of rdb-server), until the result goes. Without a server there nothing is made.
+pub fn lock_of_server(cfg: &Config) -> Result<Box<dyn std::any::Any + Send + Sync>> {
+    if !cfg.data_dir.join("server").is_dir() {
+        return Ok(Box::new(()));
+    }
+    LocalFs::new(&cfg.data_dir)?
+        .lock_exclusive("server/node.lock")
+        .map_err(|e| match e {
+            Error::Unavailable(_) => Error::Unavailable(format!(
+                "a ryntar-server runs in the data directory {}: give another with --data-dir",
+                cfg.data_dir.display()
+            )),
+            e => e,
+        })
+}
+
+/// `--rows` of a table to be made.
+fn rows_of(f: &Flags, default: u64) -> Result<u64> {
+    match f.num("rows", default)? {
+        0 => Err(Error::invalid("--rows: expected at least 1")),
+        n => Ok(n),
+    }
+}
+
+/// `--batch-rows`: as many rows as the memory for loading holds for each loader, which keeps its batch twice in it
+/// (`Txn::stage`). Where nothing is said, the usual number, with room left for the batches themselves, which are made
+/// before that memory is asked for.
+fn batch_rows_of(f: &Flags, spec: &GenSpec, loaders: u64, cfg: &Config) -> Result<u64> {
+    const SAMPLE: usize = 64;
+    let row = (spec.batch(0, SAMPLE).heap_bytes() / SAMPLE) as u64 + 1;
+    let fit = cfg.ingest_memory as u64 / loaders / row / 2;
+    let usual = if spec.doubles > 500 { 20_000 } else { 500_000 };
+    let n = f.num("batch-rows", usual.min(fit * 2 / 3).max(1))?;
+    match n {
+        0 => Err(Error::invalid("--batch-rows: expected at least 1")),
+        n if n > fit => Err(Error::invalid(format!(
+            "--batch-rows: batches of {n} rows for {loaders} loader(s) do not fit into the memory for loading \
+             (--ingest-memory, {} MB): at most {fit} rows",
+            cfg.ingest_memory >> 20
+        ))),
+        n => Ok(n),
+    }
+}
+
+/// Fills a table that was made for it with `load`; where that fails before anything was published, the table goes, so
+/// that the command can be given again.
+fn filled(eng: &Engine, name: &str, table: Arc<Table>, load: impl FnOnce(&Table) -> Result<()>) -> Result<Arc<Table>> {
+    let Err(e) = load(&table) else {
+        return Ok(table);
+    };
+    if table.snapshot().live_rows() == 0 {
+        drop(table);
+        for file in eng.storage.list(name)? {
+            eng.storage.delete(&file)?;
+        }
+        eng.storage.remove_empty(name);
+    }
+    Err(e)
+}
+
 /// `--doubles`: a table without any has nothing to aggregate.
 fn doubles_of(f: &Flags) -> Result<u32> {
     match f.num("doubles", 30)? {
@@ -130,46 +197,15 @@ fn spec_of(table: &Table) -> GenSpec {
     }
 }
 
-pub fn gen(cfg: &Config, f: &Flags) -> Result<()> {
-    let eng = Engine::new(cfg)?;
-    let name = f.get("table").unwrap_or("bench");
-    let rows = f.num("rows", 1_000_000)?;
-    let doubles = doubles_of(f)?;
-    let batch_rows = f
-        .num("batch-rows", if doubles > 500 { 20_000 } else { 500_000 })?
-        .max(1);
-    let loaders = f.num("loaders", 2)?.max(1) as usize;
-    let spec = GenSpec {
-        seed: 20_251_201,
-        doubles,
-        longs: 2,
-    };
-    let opts = TableOptions {
-        shards: u32::try_from(f.num("shards", cfg.default_shards as u64)?)
-            .map_err(|_| Error::invalid("--shards: the number is too large"))?,
-        block_rows: cfg.block_rows,
-        compression: cfg.compression.as_str().into(),
-        max_segments_per_shard: f.num("max-segments", 64)? as usize,
-        merge_max_bytes_per_sec: cfg.merge_max_bytes_per_sec,
-        ..Default::default()
-    };
-    let table = Table::create(
-        eng.storage.clone(),
-        name,
-        spec.schema()?,
-        opts,
-        eng.cache(),
-        eng.ctx.clone(),
-    )?;
+/// Loads rows 0 to `rows` into `table`, a transaction for each round of the loaders.
+fn load(table: &Table, spec: &GenSpec, rows: u64, batch_rows: u64, loaders: u64) -> Result<()> {
     let t0 = Instant::now();
     let mut start = 0u64;
-    let mut gen_time = Duration::ZERO;
     while start < rows {
         // round: `loaders` threads prepare batches of one transaction, then one atomic publish
         let txn = table.begin();
-        let tg = Instant::now();
-        let ranges: Vec<(u64, usize)> = (0..loaders as u64)
-            .map(|i| start + i * batch_rows)
+        let ranges: Vec<(u64, usize)> = (0..loaders)
+            .map(|i| start.saturating_add(i * batch_rows))
             .filter(|s| *s < rows)
             .map(|s| (s, batch_rows.min(rows - s) as usize))
             .collect();
@@ -177,7 +213,7 @@ pub fn gen(cfg: &Config, f: &Flags) -> Result<()> {
             let hs: Vec<_> = ranges
                 .iter()
                 .map(|(s, n)| {
-                    let (txn, spec) = (&txn, &spec);
+                    let txn = &txn;
                     sc.spawn(move || txn.stage(&spec.batch(*s, *n)))
                 })
                 .collect();
@@ -191,16 +227,52 @@ pub fn gen(cfg: &Config, f: &Flags) -> Result<()> {
         for e in errs {
             e?;
         }
-        gen_time += tg.elapsed();
         txn.commit()?;
-        start += loaders as u64 * batch_rows;
+        start = start.saturating_add(loaders * batch_rows);
         eprintln!(
             "  loaded {} / {rows} rows ({:.0} s)",
             start.min(rows),
             t0.elapsed().as_secs_f64()
         );
     }
-    let load = t0.elapsed();
+    Ok(())
+}
+
+pub fn gen(cfg: &Config, f: &Flags) -> Result<()> {
+    let _alone = lock_of_server(cfg)?;
+    let eng = Engine::new(cfg)?;
+    let name = f.get("table").unwrap_or("bench");
+    let rows = rows_of(f, 1_000_000)?;
+    let doubles = doubles_of(f)?;
+    let loaders = match f.num("loaders", 2)? {
+        n @ 1..=256 => n,
+        n => return Err(Error::invalid(format!("--loaders: expected 1 to 256, got {n}"))),
+    };
+    let spec = GenSpec {
+        seed: 20_251_201,
+        doubles,
+        longs: 2,
+    };
+    let batch_rows = batch_rows_of(f, &spec, loaders, cfg)?;
+    let opts = TableOptions {
+        shards: u32::try_from(f.num("shards", cfg.default_shards as u64)?)
+            .map_err(|_| Error::invalid("--shards: the number is too large"))?,
+        block_rows: cfg.block_rows,
+        compression: cfg.compression.as_str().into(),
+        merge_max_bytes_per_sec: cfg.merge_max_bytes_per_sec,
+        ..Default::default()
+    };
+    let table = Table::create(
+        eng.storage.clone(),
+        name,
+        spec.schema()?,
+        opts,
+        eng.cache(),
+        eng.ctx.clone(),
+    )?;
+    let t0 = Instant::now();
+    let table = filled(&eng, name, table, |t| load(t, &spec, rows, batch_rows, loaders))?;
+    let took = t0.elapsed();
     let snap = table.snapshot();
     println!(
         "table '{name}': {} rows, {} columns, {} shard(s), {} segments",
@@ -217,11 +289,10 @@ pub fn gen(cfg: &Config, f: &Flags) -> Result<()> {
     );
     println!(
         "load (generation + encoding + write + fsync, {loaders} threads): {:.1} s = {:.0} rows/s = {:.1} M values/s",
-        load.as_secs_f64(),
-        rows as f64 / load.as_secs_f64(),
-        rows as f64 * table.schema().columns.len() as f64 / load.as_secs_f64() / 1e6
+        took.as_secs_f64(),
+        rows as f64 / took.as_secs_f64(),
+        rows as f64 * table.schema().columns.len() as f64 / took.as_secs_f64() / 1e6
     );
-    let _ = gen_time;
     if f.has("compact") {
         let t = Instant::now();
         table.compact_all()?;
@@ -239,6 +310,7 @@ pub fn gen(cfg: &Config, f: &Flags) -> Result<()> {
 }
 
 pub fn compact(cfg: &Config, f: &Flags) -> Result<()> {
+    let _alone = lock_of_server(cfg)?;
     let eng = Engine::new(cfg)?;
     let name = f.get("table").unwrap_or("bench");
     let table = Table::open(eng.storage.clone(), name, eng.cache(), eng.ctx.clone())?;
@@ -553,6 +625,14 @@ fn scenarios<'a>(spec: &'a GenSpec, rows: u64, ncols: usize, all_cols: &'a [u32]
     ]
 }
 
+/// Tells the clients of a measurement to end.
+struct Stop<'a>(&'a std::sync::atomic::AtomicBool);
+impl Drop for Stop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 pub fn bench(cfg: &Config, f: &Flags) -> Result<()> {
     let eng = Engine::new(cfg)?;
     let name = f.get("table").unwrap_or("bench");
@@ -623,29 +703,31 @@ pub fn bench(cfg: &Config, f: &Flags) -> Result<()> {
         let stop = std::sync::atomic::AtomicBool::new(false);
         let t_conc = Instant::now();
         let conc: Vec<Result<Vec<f64>>> = rdb_common::thread::scope(|s| {
-            let hs: Vec<_> = (0..clients)
-                .map(|c| {
-                    let (stop, table) = (&stop, &table);
-                    s.spawn(move || -> Result<Vec<f64>> {
-                        let mut lat = Vec::new();
-                        let mut i = c as u64 * 7919;
-                        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                            lat.push(time_ms(|| run(table, i % np))?.0);
-                            i += 1;
-                        }
-                        Ok(lat)
-                    })
-                })
-                .collect();
+            // (also when this closure ends early: the clients run until they are told)
+            let _stop = Stop(&stop);
+            let mut hs = Vec::new();
+            for c in 0..clients {
+                let (stop, table) = (&stop, &table);
+                let client = move || -> Result<Vec<f64>> {
+                    let mut lat = Vec::new();
+                    let mut i = c as u64 * 7919;
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        lat.push(time_ms(|| run(table, i % np))?.0);
+                        i += 1;
+                    }
+                    Ok(lat)
+                };
+                let h = s.try_spawn(client);
+                hs.push(h.map_err(|e| Error::io(format!("the thread of client {} of {clients}", c + 1), e))?);
+            }
             std::thread::sleep(Duration::from_secs(conc_secs));
             stop.store(true, std::sync::atomic::Ordering::Relaxed);
-            hs.into_iter()
-                .map(|h| {
-                    h.join()
-                        .unwrap_or_else(|_| Err(Error::Unavailable("client thread panicked".into())))
-                })
-                .collect()
-        });
+            let ended = hs.into_iter().map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err(Error::Unavailable("client thread panicked".into())))
+            });
+            Ok::<_, Error>(ended.collect())
+        })?;
         let mut all = Lat(Vec::new());
         for c in conc {
             all.0.extend(c?);
@@ -691,23 +773,21 @@ pub fn bench(cfg: &Config, f: &Flags) -> Result<()> {
 
 /// End-to-end scenario in one process: load → publish → cold query → warm query.
 pub fn e2e(cfg: &Config, f: &Flags) -> Result<()> {
+    let _alone = lock_of_server(cfg)?;
     let eng = Engine::new(cfg)?;
     let name = f.get("table").unwrap_or("e2e");
-    let rows = f.num("rows", 2_000_000)?;
+    let rows = rows_of(f, 2_000_000)?;
     let doubles = doubles_of(f)?;
-    let batch_rows = f
-        .num("batch-rows", if doubles > 500 { 20_000 } else { 500_000 })?
-        .max(1);
     let spec = GenSpec {
         seed: 20_251_201,
         doubles,
         longs: 2,
     };
+    let batch_rows = batch_rows_of(f, &spec, 1, cfg)?;
     let opts = TableOptions {
         shards: cfg.default_shards,
         block_rows: cfg.block_rows,
         compression: cfg.compression.as_str().into(),
-        max_segments_per_shard: 64,
         ..Default::default()
     };
     let t0 = Instant::now();
@@ -720,21 +800,24 @@ pub fn e2e(cfg: &Config, f: &Flags) -> Result<()> {
         eng.ctx.clone(),
     )?;
     let (mut gen_s, mut stage_s, mut commit_s) = (0.0, 0.0, 0.0);
-    let mut start = 0u64;
-    while start < rows {
-        let n = batch_rows.min(rows - start) as usize;
-        let t = Instant::now();
-        let b = spec.batch(start, n);
-        gen_s += t.elapsed().as_secs_f64();
-        let txn = table.begin();
-        let t = Instant::now();
-        txn.stage(&b)?;
-        stage_s += t.elapsed().as_secs_f64();
-        let t = Instant::now();
-        txn.commit()?;
-        commit_s += t.elapsed().as_secs_f64();
-        start += n as u64;
-    }
+    let table = filled(&eng, name, table, |table| {
+        let mut start = 0u64;
+        while start < rows {
+            let n = batch_rows.min(rows - start) as usize;
+            let t = Instant::now();
+            let b = spec.batch(start, n);
+            gen_s += t.elapsed().as_secs_f64();
+            let txn = table.begin();
+            let t = Instant::now();
+            txn.stage(&b)?;
+            stage_s += t.elapsed().as_secs_f64();
+            let t = Instant::now();
+            txn.commit()?;
+            commit_s += t.elapsed().as_secs_f64();
+            start += n as u64;
+        }
+        Ok(())
+    })?;
     let total = t0.elapsed().as_secs_f64();
     let ncols = table.schema().columns.len();
     let snap = table.snapshot();
@@ -873,8 +956,107 @@ mod tests {
             assert!(f.has("compact"));
         }
         assert_eq!(parse("").unwrap().num("rows", 1).unwrap(), 1);
-        for s in ["--row 5", "--rows", "5", "--compact=1", "--table a b"] {
+        for s in [
+            "--row 5",
+            "--rows",
+            "5",
+            "--compact=1",
+            "--table a b",
+            "--table --compact",
+            "--table --rows=5",
+        ] {
             assert!(parse(s).is_err(), "{s}");
         }
+    }
+
+    /// A configuration over an empty directory of this test.
+    fn config(name: &str, memory: &str) -> Config {
+        let dir = std::env::temp_dir().join(format!("ryntar-cli-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let args = [
+            format!("--data-dir={}", dir.display()),
+            format!("--memory-limit={memory}"),
+        ];
+        Config::load(&rdb_common::config::parse_cli(&args).unwrap(), &[]).unwrap()
+    }
+
+    fn flags(s: &str) -> Flags {
+        let args: Vec<String> = s.split_whitespace().map(String::from).collect();
+        Flags::parse(&args, &["table", "rows", "doubles", "batch-rows", "loaders"], &[]).unwrap()
+    }
+
+    #[test]
+    fn a_batch_fits_into_the_memory_for_loading() {
+        let cfg = config("batches", "256MB");
+        // (by itself as many rows as fit, whatever the columns)
+        for doubles in [1, 500, 501, 10_000] {
+            let spec = GenSpec {
+                seed: 1,
+                doubles,
+                longs: 2,
+            };
+            let n = batch_rows_of(&flags(""), &spec, 2, &cfg).unwrap();
+            let held = spec.batch(0, n.min(1000) as usize).heap_bytes() as u64 * n / n.min(1000);
+            assert!(held * 2 * 2 <= cfg.ingest_memory as u64, "{doubles} doubles: {n} rows");
+        }
+        for bad in [
+            "--doubles 10000 --batch-rows 40000",
+            "--batch-rows 9223372036854775808",
+            "--batch-rows 0",
+            "--rows 0",
+            "--loaders 257",
+        ] {
+            let e = gen(&cfg, &flags(bad)).unwrap_err();
+            assert!(matches!(e, Error::InvalidArgument(_)), "{bad}: {e}");
+            // (refused before the table was made)
+            assert!(!cfg.data_dir.join("bench").exists(), "{bad}");
+        }
+        assert!(e2e(&cfg, &flags("--rows 0")).is_err());
+        gen(&cfg, &flags("--rows 1000 --doubles 501")).unwrap();
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+    }
+
+    #[test]
+    fn a_table_whose_first_load_fails_goes() {
+        let cfg = config("first-load", "64MB");
+        let eng = Engine::new(&cfg).unwrap();
+        let spec = GenSpec {
+            seed: 1,
+            doubles: 2,
+            longs: 2,
+        };
+        for _ in 0..2 {
+            let opts = TableOptions::default();
+            let schema = spec.schema().unwrap();
+            // (the second time there is nothing in the way)
+            let t = Table::create(eng.storage.clone(), "t", schema, opts, eng.cache(), eng.ctx.clone()).unwrap();
+            let r = filled(&eng, "t", t, |t| {
+                t.begin().stage(&spec.batch(0, 10))?;
+                Err(Error::Unavailable("no".into()))
+            });
+            assert!(r.is_err());
+            assert!(!cfg.data_dir.join("t").exists());
+        }
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+    }
+
+    #[test]
+    fn the_directory_of_a_running_server_is_left_alone() {
+        let cfg = config("server", "64MB");
+        drop(lock_of_server(&cfg).unwrap());
+        assert!(!cfg.data_dir.join("server").exists());
+        let server = LocalFs::new(cfg.data_dir.join("server")).unwrap();
+        let held = server.lock_exclusive("node.lock").unwrap();
+        for e in [
+            gen(&cfg, &flags("")).unwrap_err(),
+            e2e(&cfg, &flags("")).unwrap_err(),
+            compact(&cfg, &flags("")).unwrap_err(),
+            crate::hw::probe(&cfg).unwrap_err(),
+        ] {
+            assert!(e.to_string().contains("a ryntar-server runs"), "{e}");
+        }
+        drop(held);
+        drop(lock_of_server(&cfg).unwrap());
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
     }
 }

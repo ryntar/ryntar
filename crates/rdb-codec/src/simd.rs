@@ -111,6 +111,16 @@ pub fn level() -> &'static str {
 
 /// Sum and count of the set values.
 pub fn sum_f64(v: &[f64], validity: Option<&Bitmap>) -> (f64, u64) {
+    let (s, n) = sum_by_lanes(v, validity);
+    if s.is_finite() {
+        return (s, n);
+    }
+    // (one of the partial sums went over the largest number: one after the other, as the rows come, they need not)
+    let set = |i: &usize| validity.is_none_or(|b| b.get(*i));
+    ((0..v.len()).filter(set).fold(0.0, |s, i| s + v[i]), n)
+}
+
+fn sum_by_lanes(v: &[f64], validity: Option<&Bitmap>) -> (f64, u64) {
     let k = kernels();
     match validity {
         None => ((k.sum)(v), v.len() as u64),
@@ -227,5 +237,18 @@ mod tests {
         assert!(["neon", "avx2", "baseline"].contains(&level()));
         assert!(min_max_f64(&[], None).is_none());
         assert!(min_max_f64(&[1.0], Some(&Bitmap::new(1, false))).is_none());
+    }
+
+    #[test]
+    fn a_sum_does_not_overflow_by_its_lanes() {
+        let mut v = [0.0; 16];
+        (v[0], v[1], v[8], v[9]) = (1e308, -1e308, 1e308, -1e308);
+        assert_eq!(sum_f64(&v, None), (0.0, 16));
+        // (the null between them counts for nothing)
+        v[2] = f64::NAN;
+        let all_but_one = Bitmap::from_fn(16, |i| i != 2);
+        assert_eq!(sum_f64(&v, Some(&all_but_one)), (0.0, 15));
+        assert!(sum_f64(&v, None).0.is_nan());
+        assert_eq!(sum_f64(&[1e308; 9], None).0, f64::INFINITY);
     }
 }

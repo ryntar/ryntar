@@ -34,6 +34,18 @@ pub trait ObjectStore: Send + Sync {
             )
         }))
     }
+    /// `len` bytes of an object from byte `from` on (the object has them); None — no such object.
+    fn open_part(&self, name: &str, from: u64, len: u64) -> EsResult<Option<Box<dyn Read + Send>>> {
+        let Some((_, mut r)) = self.open(name)? else {
+            return Ok(None);
+        };
+        std::io::copy(&mut r.by_ref().take(from), &mut std::io::sink()).map_err(|e| unavailable(e.to_string()))?;
+        Ok(Some(Box::new(r.take(len))))
+    }
+    /// What is free where the objects are, if that is known.
+    fn free_bytes(&self) -> Option<u64> {
+        None
+    }
     /// Streaming write of `len` bytes from `r` (a single attempt: the stream cannot be rewound; the caller retries).
     fn put_stream(&self, name: &str, r: &mut dyn Read, len: u64) -> EsResult<()> {
         // `len` comes from the caller's metadata: never pre-allocate from it unchecked
@@ -56,12 +68,19 @@ pub trait ObjectStore: Send + Sync {
     fn buffer_bytes(&self) -> usize {
         64 << 10
     }
+    /// The objects under `dir` are deleted for good: where a name is a path, its empty directories go as well.
+    fn tidy(&self, _dir: &str) {}
+    /// Frees what writers that died left under `dir`, where nobody writes any more.
+    fn sweep_under(&self, _dir: &str) {}
     /// Frees what uploads broken off more than `older` ago left in the storage outside of any object; returns how
     /// many there were.
     fn sweep_abandoned(&self, _older: Duration) -> EsResult<u64> {
         Ok(0)
     }
 }
+
+/// What a file that is open for reading holds. (Who copies one reads more at once, past it.)
+pub(crate) const OPEN_BUFFER: usize = 64 << 10;
 
 /// Longest accepted object name (GCS allows 1024 bytes).
 const MAX_NAME: usize = 1024;
@@ -91,6 +110,11 @@ fn check_chars(name: &str) -> EsResult<()> {
         return Err(bad_name(name, "control character or backslash"));
     }
     Ok(())
+}
+
+/// The header for `len` bytes from `from` on.
+pub(crate) fn part_range(from: u64, len: u64) -> String {
+    format!("bytes={from}-{}", from + len.max(1) - 1)
 }
 
 /// The single validator of object names for every store: a relative `/`-separated path whose components
@@ -164,8 +188,10 @@ fn io_err(e: std::io::Error) -> EsError {
     unavailable(e.to_string())
 }
 
-fn sync_dir(d: &Path) -> std::io::Result<()> {
-    std::fs::File::open(d)?.sync_all()
+#[cfg(test)]
+thread_local! {
+    /// the directories [`FsStore`] has synced on the way to a new one
+    static SYNCED: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 pub struct FsStore {
@@ -186,7 +212,7 @@ impl FsStore {
 
     pub fn with_durability(root: impl Into<PathBuf>, durable: bool) -> EsResult<Self> {
         let root = root.into();
-        std::fs::create_dir_all(&root).map_err(io_err)?;
+        rdb_common::dirs::make(&root, durable, None).map_err(io_err)?;
         Ok(FsStore {
             root,
             durable,
@@ -199,32 +225,55 @@ impl FsStore {
         Ok(self.root.join(name))
     }
 
-    /// Creates the directory chain; in durable mode every newly created directory entry is fsynced into its parent.
+    /// The file of an object that is there. Links are not followed, neither to the file nor to a directory on the way, as
+    /// in a list; what is no file (a pipe would be waited for) is none.
+    fn file(&self, name: &str) -> EsResult<Option<std::fs::File>> {
+        let p = self.path(name)?;
+        let mut how = std::fs::OpenOptions::new();
+        how.read(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut how, libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        let f = match how.open(&p) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            #[cfg(unix)]
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Ok(None),
+            Err(e) => return Err(io_err(e)),
+        };
+        if !f.metadata().map_err(io_err)?.is_file() {
+            return Ok(None);
+        }
+        let mut dirs = name.split('/').rev().skip(1).collect::<Vec<_>>();
+        let mut at = self.root.clone();
+        while let Some(d) = dirs.pop() {
+            at.push(d);
+            if std::fs::symlink_metadata(&at).is_ok_and(|m| m.file_type().is_symlink()) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(f))
+    }
+
+    /// Creates the directory chain. In durable mode every directory on the way is known to be in its parent after that,
+    /// whoever created it: it may be there and not on the disk yet.
     fn ensure_dir(&self, d: &Path) -> std::io::Result<()> {
         if self.dirs.lock().unwrap_or_else(|p| p.into_inner()).contains(d) {
             return Ok(());
         }
-        let mut created = Vec::new();
-        let mut cur = d;
-        while !cur.exists() {
-            created.push(cur);
-            match cur.parent() {
-                Some(p) => cur = p,
-                None => break,
-            }
-        }
         std::fs::create_dir_all(d)?;
-        if self.durable {
-            for c in created.iter().rev() {
-                if let Some(p) = c.parent() {
-                    sync_dir(p)?;
-                }
-            }
+        let known = self.dirs.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let way: Vec<&Path> = d
+            .ancestors()
+            .take_while(|a| *a != self.root && !known.contains(*a))
+            .collect();
+        for p in way.iter().rev().filter(|_| self.durable).filter_map(|a| a.parent()) {
+            #[cfg(test)]
+            SYNCED.with(|s| s.borrow_mut().push(p.to_path_buf()));
+            rdb_common::dirs::sync(p)?;
         }
-        self.dirs
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(d.to_path_buf());
+        let mut dirs = self.dirs.lock().unwrap_or_else(|p| p.into_inner());
+        dirs.extend(way.iter().map(|a| a.to_path_buf()));
+        dirs.insert(d.to_path_buf());
         Ok(())
     }
 
@@ -267,10 +316,12 @@ impl FsStore {
             self.ensure_dir(&dir).map_err(io_err)?;
             match self.write_tmp(&dir, fill) {
                 Ok(t) => break t,
-                // the directory was removed behind our back (index deletion): forget it and recreate once
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound && attempt == 0 => {
+                // the directory was removed behind our back (index deletion, `tidy`): forget it, and those on the way to
+                // it, and recreate
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && attempt < 5 => {
                     attempt += 1;
-                    self.dirs.lock().unwrap_or_else(|p| p.into_inner()).remove(&dir);
+                    let mut dirs = self.dirs.lock().unwrap_or_else(|p| p.into_inner());
+                    dirs.retain(|d| !dir.starts_with(d));
                 }
                 Err(e) => return Err(io_err(e)),
             }
@@ -281,7 +332,7 @@ impl FsStore {
         }
         let done = done.map_err(io_err)?;
         if done && self.durable {
-            sync_dir(&dir).map_err(io_err)?;
+            rdb_common::dirs::sync(&dir).map_err(io_err)?;
         }
         Ok(done)
     }
@@ -327,15 +378,12 @@ impl ObjectStore for FsStore {
         }
     }
     fn get(&self, name: &str) -> EsResult<Option<Vec<u8>>> {
-        match std::fs::read(self.path(name)?) {
-            Ok(b) => {
-                STATS.gets.fetch_add(1, Ordering::Relaxed);
-                STATS.bytes_down.fetch_add(b.len() as u64, Ordering::Relaxed);
-                Ok(Some(b))
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(io_err(e)),
-        }
+        let Some(mut f) = self.file(name)? else { return Ok(None) };
+        let mut b = Vec::new();
+        f.read_to_end(&mut b).map_err(io_err)?;
+        STATS.gets.fetch_add(1, Ordering::Relaxed);
+        STATS.bytes_down.fetch_add(b.len() as u64, Ordering::Relaxed);
+        Ok(Some(b))
     }
     /// Walks only the directory the prefix points into (never the whole root) and never follows symlinks.
     fn list(&self, prefix: &str) -> EsResult<Vec<String>> {
@@ -369,7 +417,11 @@ impl ObjectStore for FsStore {
                     continue;
                 }
                 // `file_type` does not follow symlinks: links are neither listed nor descended into
-                let ft = e.file_type().map_err(io_err)?;
+                // (some file systems do not tell it with the name: it is asked for then, and the file may have gone)
+                let ft = match e.file_type() {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    ft => ft.map_err(io_err)?,
+                };
                 if ft.is_dir() {
                     stack.push((e.path(), format!("{rel}{name}/"), ""));
                 } else if ft.is_file() {
@@ -393,24 +445,69 @@ impl ObjectStore for FsStore {
     }
     fn delete(&self, name: &str) -> EsResult<()> {
         match std::fs::remove_file(self.path(name)?) {
+            // (the objects in the root tell of others, such as a snapshot of its files: after a crash one must not be back
+            // without them, which are deleted next)
+            Ok(()) if self.durable && !name.contains('/') => rdb_common::dirs::sync(&self.root).map_err(io_err),
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(io_err(e)),
+        }
+    }
+    fn sweep_under(&self, dir: &str) {
+        let Ok(at) = self.path(dir.trim_end_matches('/')) else {
+            return;
+        };
+        let mut stack = vec![at];
+        while let Some(dir) = stack.pop() {
+            for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                match e.file_type() {
+                    Ok(t) if t.is_dir() => stack.push(e.path()),
+                    Ok(t) if t.is_file() && e.file_name().to_string_lossy().starts_with(TMP_PREFIX) => {
+                        let _ = std::fs::remove_file(e.path());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    fn tidy(&self, dir: &str) {
+        fn empty(d: &Path) {
+            for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+                if e.file_type().is_ok_and(|t| t.is_dir()) {
+                    empty(&e.path());
+                }
+            }
+            // (one that is not empty stays)
+            let _ = std::fs::remove_dir(d);
+        }
+        if let Ok(d) = self.path(dir.trim_end_matches('/')) {
+            empty(&d);
+            if !d.exists() {
+                self.dirs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .retain(|k| !k.starts_with(&d));
+            }
         }
     }
     fn describe(&self) -> String {
         format!("fs:{}", self.root.display())
     }
     fn open(&self, name: &str) -> EsResult<Option<(u64, Box<dyn Read + Send>)>> {
-        match std::fs::File::open(self.path(name)?) {
-            Ok(f) => {
-                let len = f.metadata().map_err(io_err)?.len();
-                STATS.gets.fetch_add(1, Ordering::Relaxed);
-                Ok(Some((len, Box::new(std::io::BufReader::with_capacity(1 << 20, f)))))
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(io_err(e)),
-        }
+        let Some(f) = self.file(name)? else { return Ok(None) };
+        let len = f.metadata().map_err(io_err)?.len();
+        STATS.gets.fetch_add(1, Ordering::Relaxed);
+        Ok(Some((len, Box::new(std::io::BufReader::with_capacity(OPEN_BUFFER, f)))))
+    }
+    fn open_part(&self, name: &str, from: u64, len: u64) -> EsResult<Option<Box<dyn Read + Send>>> {
+        use std::io::Seek;
+        let Some(mut f) = self.file(name)? else { return Ok(None) };
+        f.seek(std::io::SeekFrom::Start(from)).map_err(io_err)?;
+        STATS.gets.fetch_add(1, Ordering::Relaxed);
+        Ok(Some(Box::new(f.take(len))))
+    }
+    fn free_bytes(&self) -> Option<u64> {
+        crate::obs::space_at(&self.root).map(|s| s.1)
     }
     /// The temporary files of writers that died (a live one touches its file all the time).
     fn sweep_abandoned(&self, older: Duration) -> EsResult<u64> {
@@ -773,7 +870,7 @@ impl GcsStore {
             return token_of(&f).map(|k| (k, Duration::from_secs(300)));
         }
         if let Some(k) = set("GCS_TOKEN") {
-            return Ok((k, Duration::from_secs(KEEP)));
+            return token_in(&k, "GCS_TOKEN").map(|k| (k, Duration::from_secs(KEEP)));
         }
         let url = format!(
             "{}/computeMetadata/v1/instance/service-accounts/default/token",
@@ -791,7 +888,8 @@ impl GcsStore {
         // (the server gives out a token of its own cache, which may end soon)
         let left = v["expires_in"].as_u64().unwrap_or(KEEP).min(KEEP);
         let token = v["access_token"].as_str().ok_or("the metadata server gave none")?;
-        Ok((token.to_string(), Duration::from_secs(left)))
+        let token = token_in(token, "the answer of the metadata server")?;
+        Ok((token, Duration::from_secs(left)))
     }
 
     /// Retries: network errors, 429 and 5xx; backoff 100 ms × 2^n (up to 3.2 s).
@@ -799,7 +897,9 @@ impl GcsStore {
         let mut last = String::new();
         let mut renewed = false;
         let t0 = std::time::Instant::now();
+        let mut done = 0;
         for n in 0..self.attempts {
+            done = n + 1;
             self.ensure_bucket();
             match f() {
                 Ok(v) => {
@@ -827,10 +927,13 @@ impl GcsStore {
                     last = e;
                     STATS.retries.fetch_add(1, Ordering::Relaxed);
                     crate::obs::count("storage_retries_total", &[("op", what)], 1);
-                    if too_late() {
+                    if done == self.attempts || too_late() {
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(100 << n.min(5)));
+                    if too_late() {
+                        break;
+                    }
                 }
             }
         }
@@ -838,16 +941,24 @@ impl GcsStore {
         self.is_healthy(false);
         crate::obs::count("storage_ops_total", &[("op", what), ("result", "unavailable")], 1);
         Err(unavailable(format!(
-            "{what}: object storage unavailable after {} attempts: {last}",
-            self.attempts
+            "{what}: object storage unavailable after {done} attempts: {last}"
         )))
     }
 }
 
 fn token_of(file: &str) -> Result<String, String> {
     let text = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
+    token_in(&text, file)
+}
+
+/// The token in `text`, which `from` has given. What cannot be in a header is refused here: the client would put the whole
+/// line, with the token, into its error.
+fn token_in(text: &str, from: &str) -> Result<String, String> {
     match text.trim() {
-        "" => Err(format!("{file} is empty")),
+        "" => Err(format!("{from} is empty")),
+        k if !k.bytes().all(|b| b.is_ascii_graphic()) => Err(format!(
+            "{from} is no token: one is of letters, digits and signs, without blanks"
+        )),
         k => Ok(k.to_string()),
     }
 }
@@ -948,6 +1059,23 @@ impl ObjectStore for GcsStore {
         if r.is_some() {
             STATS.gets.fetch_add(1, Ordering::Relaxed);
         }
+        Ok(r)
+    }
+    fn open_part(&self, name: &str, from: u64, len: u64) -> EsResult<Option<Box<dyn Read + Send>>> {
+        validate_name(name)?;
+        let (base, bucket) = (&self.base, &self.bucket);
+        let url = format!("{base}/storage/v1/b/{bucket}/o/{}?alt=media", enc(&self.full(name)));
+        let range = part_range(from, len);
+        let get = || self.auth(self.for_objects().get(&url)).map(|r| r.set("Range", &range));
+        let r = self.retry("get", || match get()?.call() {
+            Err(ureq::Error::Status(404, _)) => Ok(None),
+            Ok(resp) if resp.status() == 206 => {
+                Ok(Some(Box::new(resp.into_reader().take(len)) as Box<dyn Read + Send>))
+            }
+            Ok(_) => Err(Fail::Retry("the range was ignored".into())),
+            Err(e) => Err(Fail::from(e)),
+        })?;
+        STATS.gets.fetch_add(u64::from(r.is_some()), Ordering::Relaxed);
         Ok(r)
     }
     fn put_stream(&self, name: &str, r: &mut dyn Read, len: u64) -> EsResult<()> {
@@ -1060,6 +1188,9 @@ impl ObjectStore for GcsStore {
                         .ok_or_else(|| unavailable(format!("list {prefix}: object without size")))?;
                     out.push((n.to_string(), size));
                 }
+            }
+            if matches!((&token, v["nextPageToken"].as_str()), (Some(Page::Token(had)), Some(new)) if had == new) {
+                return Err(unavailable(format!("list {prefix}: the same page again")));
             }
             token = match (v["nextPageToken"].as_str(), last) {
                 (Some(t), _) => Some(Page::Token(t.to_string())),
@@ -1468,9 +1599,10 @@ pub const REPO_TYPES: &[&str] = &[
 fn resolve_repo(kind: &str, settings: &serde_json::Value, policy: &RepoPolicy) -> EsResult<RepoTarget> {
     match kind {
         "fs" => {
-            let loc = settings["location"]
-                .as_str()
-                .filter(|l| !l.is_empty() && !l.contains('\0'))
+            let loc = setting(settings, "location");
+            let loc = loc
+                .as_deref()
+                .filter(|l| !l.contains('\0'))
                 .ok_or_else(|| repo_err("missing location"))?;
             let denied = || {
                 let why = if policy.path_repo.is_empty() {
@@ -1497,17 +1629,18 @@ fn resolve_repo(kind: &str, settings: &serde_json::Value, policy: &RepoPolicy) -
             Ok(RepoTarget::Fs(real))
         }
         "gcs" => {
-            let bucket = settings["bucket"].as_str().ok_or_else(|| repo_err("missing bucket"))?;
-            if !valid_bucket(bucket) {
+            let bucket = setting(settings, "bucket").ok_or_else(|| repo_err("missing bucket"))?;
+            if !valid_bucket(&bucket) {
                 return Err(repo_err(format!("invalid bucket name [{}]", bucket.escape_debug())));
             }
-            let prefix = settings["base_path"].as_str().unwrap_or("").trim_matches('/');
+            let prefix = setting(settings, "base_path").unwrap_or_default();
+            let prefix = prefix.trim_matches('/');
             if !prefix.is_empty() {
                 validate_name(prefix).map_err(|e| repo_err(format!("invalid base_path: {}", e.reason)))?;
             }
-            let ep = match settings["endpoint"].as_str().filter(|e| !e.is_empty()) {
+            let ep = match setting(settings, "endpoint") {
                 Some(e) => {
-                    let ep = parse_endpoint(e).map_err(|e| repo_err(e.reason))?;
+                    let ep = parse_endpoint(&e).map_err(|e| repo_err(e.reason))?;
                     let trusted = ep.google
                         || policy.gcs_endpoints.contains(&ep.origin)
                         || TRUSTED_ENDPOINTS
@@ -1869,9 +2002,53 @@ mod tests {
             std::os::unix::fs::symlink(d.join("outside"), d.join("root/blobs/link")).unwrap();
             std::os::unix::fs::symlink(d.join("outside/secret"), d.join("root/blobs/file-link")).unwrap();
             assert_eq!(s.list("blobs/").unwrap(), vec!["blobs/x.seg"]);
+            for n in ["blobs/file-link", "blobs/link/secret"] {
+                assert_eq!(s.get(n).unwrap(), None, "{n}");
+                assert!(s.open(n).unwrap().is_none(), "{n}");
+            }
             assert_eq!(s.head("blobs/file-link").unwrap(), None);
         }
         let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// A directory that is there may not be on the disk yet: whoever uses it first syncs its whole way.
+    #[test]
+    fn the_way_to_a_directory_is_synced_whoever_made_it() {
+        let d = tmp("way");
+        let s = FsStore::with_durability(d.join("root"), true).unwrap();
+        std::fs::create_dir_all(d.join("root/a/b")).unwrap();
+        let synced = || {
+            let all = SYNCED.with(|s| s.take());
+            all.iter()
+                .map(|p| p.strip_prefix(&d).unwrap().display().to_string())
+                .collect::<Vec<_>>()
+        };
+        synced();
+        s.put("a/b/c", b"x").unwrap();
+        assert_eq!(synced(), ["root", "root/a"]);
+        s.put("a/b/d", b"x").unwrap();
+        s.put("a/e/f", b"x").unwrap();
+        assert_eq!(synced(), ["root/a"]);
+        // (directories that went are made, and synced, anew)
+        for n in ["a/b/c", "a/b/d", "a/e/f"] {
+            s.delete(n).unwrap();
+        }
+        s.tidy("a");
+        assert_eq!(std::fs::read_dir(d.join("root")).unwrap().count(), 0);
+        s.put("a/b/c", b"x").unwrap();
+        assert_eq!(synced(), ["root", "root/a"]);
+        s.tidy("a");
+        assert_eq!(s.get("a/b/c").unwrap().as_deref(), Some(&b"x"[..]));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_token_that_is_none_is_not_told() {
+        assert_eq!(token_in(" ya29.a-b_c\n", "GCS_TOKEN").unwrap(), "ya29.a-b_c");
+        for bad in ["sec\nret", "sec ret", "", "сек"] {
+            let why = token_in(bad, "GCS_TOKEN").unwrap_err();
+            assert!(why.contains("GCS_TOKEN") && !why.contains("sec"), "{why}");
+        }
     }
 
     #[test]

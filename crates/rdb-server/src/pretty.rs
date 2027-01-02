@@ -88,10 +88,16 @@ fn write(json: &[u8], out: &mut impl Out) {
     out.put(b"\n");
 }
 
-/// `json` laid out; an error when there is no room for the text, which may be far longer.
-pub fn pretty(json: &[u8]) -> EsResult<Vec<u8>> {
+/// How long the text of `json` is laid out.
+pub fn len(json: &[u8]) -> usize {
     let mut n = 0usize;
     write(json, &mut n);
+    n
+}
+
+/// `json` laid out; an error when there is no room for the text, which may be far longer.
+pub fn pretty(json: &[u8]) -> EsResult<Vec<u8>> {
+    let n = len(json);
     crate::memgov::check_room(n, "<http_response>")?;
     let mut out = Vec::with_capacity(n);
     write(json, &mut out);

@@ -69,8 +69,9 @@ struct Tables {
     clients: HashMap<u64, Track>,
     /// Key (stored name) → clients that read it, in order.
     keys: IndexMap<Bytes, Vec<u64>, std::hash::RandomState>,
-    /// About the bytes of `keys`.
+    /// About the bytes of `keys`, and the clients in them all.
     size: usize,
+    items: usize,
     /// The prefixes of BCAST clients, with those of each.
     prefixes: BTreeMap<Arc<[u8]>, Vec<u64>>,
     /// `prefixes` in order, once a write asked for them.
@@ -80,12 +81,12 @@ struct Tables {
 impl Tables {
     fn without_prefixes(&mut self, id: u64) {
         let had = self.clients.get_mut(&id).map(|t| std::mem::take(&mut t.prefixes));
-        self.nested = None;
         for p in had.unwrap_or_default() {
             if let Some(ids) = self.prefixes.get_mut(&p) {
                 ids.retain(|x| *x != id);
                 if ids.is_empty() {
                     self.prefixes.remove(&p);
+                    self.nested = None;
                 }
             }
         }
@@ -300,7 +301,6 @@ impl Ctl {
             later: std::mem::take(&mut mine.later),
             ..t
         };
-        g.nested = None;
         let mut bytes = 0;
         for p in new {
             if mine.prefixes.contains(p) {
@@ -312,7 +312,10 @@ impl Ctl {
                 .get_key_value(p)
                 .map_or_else(|| Arc::from(p), |(p, _)| p.clone());
             mine.prefixes.insert(p.clone());
-            let ids = g.prefixes.entry(p).or_default();
+            let ids = g.prefixes.entry(p).or_insert_with(|| {
+                g.nested = None;
+                Vec::new()
+            });
             if let Err(i) = ids.binary_search(&id) {
                 ids.insert(i, id);
             }
@@ -334,7 +337,7 @@ impl Ctl {
         // client could write. Of one that is gone, or has BCAST now, nobody is told)
         if g.clients.is_empty() {
             g.keys = IndexMap::default();
-            g.size = 0;
+            (g.size, g.items) = (0, 0);
             self.tracking.store(false, Ordering::Relaxed);
         }
     }
@@ -364,9 +367,8 @@ impl Ctl {
         }
     }
 
-    /// After a read-only command of `id`: its keys are remembered (unless OPTIN/OPTOUT say no); the one-shot
-    /// `CLIENT CACHING` is used up.
-    pub fn read<'a>(&self, id: u64, keys: impl Iterator<Item = &'a Bytes>, is_caching_cmd: bool) {
+    /// After a read-only command of `id`: its keys are remembered (unless OPTIN/OPTOUT say no).
+    pub fn read<'a>(&self, id: u64, keys: impl Iterator<Item = &'a Bytes>) {
         if !self.tracking.load(Ordering::Relaxed) {
             return;
         }
@@ -382,14 +384,14 @@ impl Ctl {
         } else {
             true
         };
-        if !is_caching_cmd {
-            t.caching = None;
-        }
         if !want {
             return;
         }
+        // (too many, or too little memory: some are forgotten, as if they had changed. Only a few: where that makes no room
+        // the client is told of the key at once, and the others keep theirs)
+        let mut scarce = 16;
         for k in keys {
-            // (too many, or too little memory: some are forgotten, as if they had changed)
+            let mut tries = 16;
             loop {
                 let there = g
                     .keys
@@ -403,14 +405,14 @@ impl Ctl {
                     None if g.keys.len() == g.keys.capacity() => (tracked(k, 1), 2 * 160 * g.keys.len()),
                     None => (tracked(k, 1), 0),
                 };
-                let fits = g.size + more <= MAX_TRACKED_BYTES
-                    && (there.is_some() || g.keys.len() < MAX_TRACKED)
-                    && (more == 0 || crate::refuse::left() >= 2 * more + table);
-                if fits {
+                let room = more == 0 || crate::refuse::left() >= 2 * more + table;
+                let fits = g.size + more <= MAX_TRACKED_BYTES && (there.is_some() || g.keys.len() < MAX_TRACKED);
+                if fits && room {
                     if more > 0 {
                         crate::refuse::found(2 * more + table);
                     }
                     g.size += more;
+                    g.items += 1;
                     match (there, g.keys.get_mut(k)) {
                         (Some((Err(i), ..)), Some(ids)) => {
                             if more > 0 {
@@ -426,12 +428,20 @@ impl Ctl {
                 }
                 // (any of them, as Redis does. The last key takes its place: at a fixed one that would be the key read
                 // before this, again and again, while the old ones stay)
-                let any = crate::rand_below(g.keys.len().max(1));
-                let Some((old, ids)) = g.keys.swap_remove_index(any) else {
+                let left = if room { &mut tries } else { &mut scarce };
+                let old = (*left > 0).then(|| {
+                    *left -= 1;
+                    {
+                        let at = crate::rand_below(g.keys.len().max(1));
+                        g.keys.swap_remove_index(at)
+                    }
+                });
+                let Some((old, ids)) = old.flatten() else {
                     self.deliver(&mut g, id, &note(Some(&[k])), true);
                     break;
                 };
                 g.size = g.size.saturating_sub(tracked(&old, ids.capacity()));
+                g.items -= ids.len();
                 let n = note(Some(&[&old]));
                 for id in ids {
                     self.deliver(&mut g, id, &n, true);
@@ -463,6 +473,7 @@ impl Ctl {
         for k in keys {
             let Some(ids) = g.keys.swap_remove(k) else { continue };
             g.size = g.size.saturating_sub(tracked(k, ids.capacity()));
+            g.items -= ids.len();
             match &mut same {
                 Some((of, ks)) if *of == ids => ks.push(k),
                 _ => {
@@ -527,7 +538,7 @@ impl Ctl {
         }
         let mut g = self.t.lock().unwrap_or_else(|p| p.into_inner());
         g.keys.clear();
-        g.size = 0;
+        (g.size, g.items) = (0, 0);
         let ids: Vec<u64> = g.clients.keys().copied().collect();
         let n = note(None);
         for id in ids {
@@ -582,8 +593,7 @@ impl Ctl {
     /// `INFO`: tracked keys, (key, client) pairs, BCAST prefixes, tracking clients.
     pub fn stats(&self) -> (usize, usize, usize, usize) {
         let g = self.t.lock().unwrap_or_else(|p| p.into_inner());
-        let items = g.keys.values().map(|s| s.len()).sum();
-        (g.keys.len(), items, g.prefixes.len(), g.clients.len())
+        (g.keys.len(), g.items, g.prefixes.len(), g.clients.len())
     }
 }
 
@@ -639,7 +649,7 @@ mod tests {
         let c = Ctl::default();
         c.track(1, Track::default(), &[]).unwrap();
         for i in 0..2 * MAX_TRACKED {
-            c.read(1, [format!("k{i}").into_bytes()].iter(), false);
+            c.read(1, [format!("k{i}").into_bytes()].iter());
         }
         assert_eq!(c.stats().0, MAX_TRACKED);
         // (of the last thousand read about six in ten are left; with one that only makes way for the next, one)
@@ -648,14 +658,53 @@ mod tests {
         assert!(new.count() > MAX_TRACKED / 3);
     }
 
+    /// A client that turns tracking on and off does not have the prefixes of others put in order again.
+    #[test]
+    fn prefixes_are_put_in_order_when_they_change() {
+        let c = Ctl::default();
+        let on = |id: u64, ps: &[&[u8]]| {
+            let t = Track {
+                bcast: !ps.is_empty(),
+                ..Default::default()
+            };
+            c.track(id, t, ps).unwrap();
+        };
+        let ready = || c.t.lock().unwrap().nested.is_some();
+        on(1, &[b"a", b"b"]);
+        c.changed(&[b"a1".to_vec()], 0);
+        assert!(ready());
+        on(2, &[]);
+        c.untrack(2);
+        on(3, &[b"a"]);
+        c.untrack(3);
+        assert!(ready());
+        on(3, &[b"c"]);
+        assert!(!ready());
+        c.changed(&[b"a1".to_vec()], 0);
+        c.untrack(3);
+        assert!(!ready());
+    }
+
+    /// A key that has no room even alone costs the others a few of theirs, not all.
+    #[test]
+    fn a_key_without_room_does_not_empty_the_table() {
+        let c = Ctl::default();
+        c.track(1, Track::default(), &[]).unwrap();
+        for i in 0..500 {
+            c.read(1, [format!("k{i}").into_bytes()].iter());
+        }
+        c.read(1, [vec![b'x'; MAX_TRACKED_BYTES + 1]].iter());
+        assert!(c.stats().0 >= 500 - 16);
+    }
+
     #[test]
     fn readers_are_counted_and_forgotten() {
         let c = Ctl::default();
         let ks: Vec<Bytes> = (0..100).map(|i| format!("k{i}").into_bytes()).collect();
         for id in 1..=50 {
             c.track(id, Track::default(), &[]).unwrap();
-            c.read(id, ks.iter(), false);
-            c.read(id, ks.iter(), false);
+            c.read(id, ks.iter());
+            c.read(id, ks.iter());
         }
         assert_eq!((c.stats().0, c.stats().1), (100, 5000));
         let size = |c: &Ctl| {

@@ -394,7 +394,9 @@ pub(super) fn run(mut p: Planned, d: &AggDef, s: &mut St, docs: &RoaringBitmap) 
                 }
             }
             if let Some(a) = &p.lat_more {
-                n += docs.iter().map(|r| a.range(r).len() as u64).sum::<u64>();
+                for part in stretches_of(span(docs)) {
+                    n += docs.range(part).map(|r| a.range(r).len() as u64).sum::<u64>();
+                }
             }
             m.count += n;
             Ok(())
@@ -512,6 +514,7 @@ pub(super) fn run(mut p: Planned, d: &AggDef, s: &mut St, docs: &RoaringBitmap) 
             cov(3);
             p.dense_for(docs)?;
             let mut cells: Vec<i64> = Vec::new();
+            let mut full = false;
             let mut rows = def
                 .tile
                 .then(|| crate::geo::TileRows::new(1u32 << def.precision.min(31)));
@@ -535,6 +538,10 @@ pub(super) fn run(mut p: Planned, d: &AggDef, s: &mut St, docs: &RoaringBitmap) 
                     crate::memgov::tick("<agg>");
                 }
                 for &c in &cells {
+                    full = full || super::ext::one_more(map, &super::TKey::I(c)).is_err();
+                    if full {
+                        return;
+                    }
                     map.entry(super::TKey::I(c))
                         .or_insert_with(|| Bucket {
                             count: 0,
@@ -542,7 +549,13 @@ pub(super) fn run(mut p: Planned, d: &AggDef, s: &mut St, docs: &RoaringBitmap) 
                         })
                         .count += 1;
                 }
-            })
+            })?;
+            match full {
+                true => Err(super::limits::too_many_buckets(
+                    super::limits::MAX_SHARD_HISTOGRAM_BUCKETS,
+                )),
+                false => Ok(()),
+            }
         }
         _ => unreachable!("a plan of this module is made for its state"),
     }
@@ -602,7 +615,7 @@ fn centroid_exact(p: &Planned, docs: &RoaringBitmap, acc: &mut [f64], lat: i128,
         (Some(_), None) => false,
         // (only the further points are left)
         (Some(_), Some(_)) => {
-            for row in docs {
+            for row in stretches_of(span(docs)).flat_map(|part| docs.range(part)) {
                 more_of(p, row, |a, b| {
                     ya += crate::geo::enc_lat(a) as i128;
                     xa += crate::geo::enc_lon(b) as i128;
@@ -679,6 +692,7 @@ fn centroid_dense(acc: &mut [f64], la: &[f64], lo: &[f64], docs: &RoaringBitmap)
     let all = span(docs);
     let mut a = all.start;
     while a < all.end {
+        crate::util::in_time();
         let b = a.saturating_add(RUN).min(all.end);
         let n = docs.range_cardinality(a..b);
         if n == 0 {

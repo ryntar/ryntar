@@ -22,7 +22,6 @@ pub enum CmpOp {
     Ne,
 }
 
-#[derive(Clone, Debug, PartialEq)]
 pub enum Expr {
     Col(u32),
     Lit(f64),
@@ -265,6 +264,147 @@ impl Builder {
     }
 }
 
+impl Expr {
+    fn kids(&self) -> [Option<&Expr>; 3] {
+        match self {
+            Expr::Col(_) | Expr::Lit(_) | Expr::Null => [None; 3],
+            Expr::Neg(a) | Expr::Not(a) | Expr::IsNull(a) => [Some(a), None, None],
+            Expr::Add(a, b)
+            | Expr::Sub(a, b)
+            | Expr::Mul(a, b)
+            | Expr::Div(a, b)
+            | Expr::Coalesce(a, b)
+            | Expr::Cmp(_, a, b)
+            | Expr::And(a, b)
+            | Expr::Or(a, b) => [Some(a), Some(b), None],
+            Expr::If(c, a, b) => [Some(c), Some(a), Some(b)],
+        }
+    }
+    fn name(&self) -> &'static str {
+        match self {
+            Expr::Col(_) => "Col",
+            Expr::Lit(_) => "Lit",
+            Expr::Null => "Null",
+            Expr::Add(..) => "Add",
+            Expr::Sub(..) => "Sub",
+            Expr::Mul(..) => "Mul",
+            Expr::Div(..) => "Div",
+            Expr::Neg(_) => "Neg",
+            Expr::Cmp(..) => "Cmp",
+            Expr::And(..) => "And",
+            Expr::Or(..) => "Or",
+            Expr::Not(_) => "Not",
+            Expr::If(..) => "If",
+            Expr::IsNull(_) => "IsNull",
+            Expr::Coalesce(..) => "Coalesce",
+        }
+    }
+}
+
+// An expression of any depth is compiled and released without recursion, and so it is copied, compared and written.
+
+impl Clone for Expr {
+    fn clone(&self) -> Expr {
+        let mut stack = vec![(self, false)];
+        let mut done: Vec<Expr> = Vec::new();
+        while let Some((e, kids_done)) = stack.pop() {
+            if !kids_done {
+                stack.push((e, true));
+                stack.extend(e.kids().into_iter().rev().flatten().map(|k| (k, false)));
+                continue;
+            }
+            // (the last argument is on top)
+            let mut pop = || Box::new(done.pop().unwrap_or(Expr::Null));
+            let copy = match e {
+                Expr::Col(c) => Expr::Col(*c),
+                Expr::Lit(v) => Expr::Lit(*v),
+                Expr::Null => Expr::Null,
+                Expr::Neg(_) => Expr::Neg(pop()),
+                Expr::Not(_) => Expr::Not(pop()),
+                Expr::IsNull(_) => Expr::IsNull(pop()),
+                Expr::If(..) => {
+                    let (b, a) = (pop(), pop());
+                    Expr::If(pop(), a, b)
+                }
+                _ => {
+                    let (b, a) = (pop(), pop());
+                    match e {
+                        Expr::Add(..) => Expr::Add(a, b),
+                        Expr::Sub(..) => Expr::Sub(a, b),
+                        Expr::Mul(..) => Expr::Mul(a, b),
+                        Expr::Div(..) => Expr::Div(a, b),
+                        Expr::Cmp(op, ..) => Expr::Cmp(*op, a, b),
+                        Expr::And(..) => Expr::And(a, b),
+                        Expr::Or(..) => Expr::Or(a, b),
+                        _ => Expr::Coalesce(a, b),
+                    }
+                }
+            };
+            done.push(copy);
+        }
+        done.pop().unwrap_or(Expr::Null)
+    }
+}
+
+impl PartialEq for Expr {
+    fn eq(&self, other: &Expr) -> bool {
+        let mut stack = vec![(self, other)];
+        while let Some((a, b)) = stack.pop() {
+            let same = match (a, b) {
+                (Expr::Col(x), Expr::Col(y)) => x == y,
+                (Expr::Lit(x), Expr::Lit(y)) => x == y,
+                (Expr::Cmp(x, ..), Expr::Cmp(y, ..)) => x == y,
+                _ => std::mem::discriminant(a) == std::mem::discriminant(b),
+            };
+            if !same {
+                return false;
+            }
+            stack.extend(a.kids().into_iter().flatten().zip(b.kids().into_iter().flatten()));
+        }
+        true
+    }
+}
+
+impl std::fmt::Debug for Expr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        enum Part<'a> {
+            Node(&'a Expr),
+            Text(&'static str),
+        }
+        let mut stack = vec![Part::Node(self)];
+        while let Some(p) = stack.pop() {
+            let e = match p {
+                Part::Text(t) => {
+                    f.write_str(t)?;
+                    continue;
+                }
+                Part::Node(e) => e,
+            };
+            f.write_str(e.name())?;
+            match e {
+                Expr::Col(c) => write!(f, "({c})")?,
+                Expr::Lit(v) => write!(f, "({v:?})")?,
+                Expr::Null => {}
+                _ => {
+                    f.write_str("(")?;
+                    if let Expr::Cmp(op, ..) = e {
+                        write!(f, "{op:?}, ")?;
+                    }
+                    stack.push(Part::Text(")"));
+                    for (i, k) in e.kids().into_iter().enumerate().rev() {
+                        let Some(k) = k else { continue };
+                        stack.push(Part::Node(k));
+                        if i > 0 {
+                            stack.push(Part::Text(", "));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Tree release without recursion: the standard `Drop` for nested `Box` is recursive and on a very deep
 /// expression would overflow the stack just like recursive compilation.
 impl Drop for Expr {
@@ -361,6 +501,16 @@ impl CompiledExpr {
     pub fn max_live(&self) -> usize {
         self.max_live
     }
+    /// [`Self::compile`], with the columns checked against the schema: one that is not there is not a column of nulls.
+    pub fn compile_for(e: &Expr, schema: &crate::schema::TableSchema) -> Result<CompiledExpr> {
+        let c = Self::compile(e)?;
+        for id in c.columns() {
+            if schema.ty(*id)? == rdb_format::ColType::Keyword {
+                return Err(keyword_in_arithmetic(*id));
+            }
+        }
+        Ok(c)
+    }
     /// Memory estimate of the evaluator for a block of `rows` rows.
     pub fn memory_estimate(&self, rows: usize) -> usize {
         (self.max_live + 2) * (rows * 8 + rows / 4 + 64)
@@ -386,6 +536,12 @@ pub enum Loaded {
     AllNull,
 }
 
+fn keyword_in_arithmetic(col: u32) -> Error {
+    Error::invalid(format!(
+        "column {col} is a keyword column and cannot be used in arithmetic"
+    ))
+}
+
 struct BlockSource<'a> {
     view: &'a SegmentView,
     block: usize,
@@ -399,9 +555,7 @@ impl ColSource for BlockSource<'_> {
             return Ok(Loaded::AllNull);
         };
         if meta.ty == rdb_format::ColType::Keyword {
-            return Err(Error::invalid(format!(
-                "column {col} is a keyword column and cannot be used in arithmetic"
-            )));
+            return Err(keyword_in_arithmetic(col));
         }
         let blk = self.view.reader.block(&meta, self.block)?;
         if blk.all_null() {
@@ -429,9 +583,7 @@ impl ColSource for GatherSource<'_> {
             return Ok(Loaded::AllNull);
         };
         if meta.ty == rdb_format::ColType::Keyword {
-            return Err(Error::invalid(format!(
-                "column {col} is a keyword column and cannot be used in arithmetic"
-            )));
+            return Err(keyword_in_arithmetic(col));
         }
         let blk = self.view.reader.block(&meta, self.block)?;
         if blk.all_null() {

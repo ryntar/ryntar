@@ -18,7 +18,23 @@ pub enum Utf8Policy {
     Replace,
 }
 
-/// Validate (and if necessary fix/normalize) the strings of a column.
+/// A string as it is stored; an error gives the byte where it stops being UTF-8.
+pub fn clean(raw: &[u8], policy: Utf8Policy, nfc: bool) -> std::result::Result<Cow<'_, str>, usize> {
+    let text: Cow<'_, str> = match std::str::from_utf8(raw) {
+        Ok(s) => Cow::Borrowed(s),
+        Err(e) => match policy {
+            Utf8Policy::Reject => return Err(e.valid_up_to()),
+            Utf8Policy::Replace => String::from_utf8_lossy(raw),
+        },
+    };
+    Ok(if nfc && is_nfc_quick(text.chars()) != IsNormalized::Yes {
+        Cow::Owned(text.nfc().collect())
+    } else {
+        text
+    })
+}
+
+/// Validate (and if necessary fix/normalize) the strings of a column; `what` is how an error names one of them.
 /// Returns `Borrowed` if nothing had to be changed.
 pub fn sanitize<'a>(
     values: &'a StrVec,
@@ -26,45 +42,31 @@ pub fn sanitize<'a>(
     policy: Utf8Policy,
     nfc: bool,
     column: &str,
+    what: &str,
 ) -> Result<Cow<'a, StrVec>> {
     let mut out: Option<StrVec> = None;
     for i in 0..values.len() {
         let raw = values.get(i);
         if validity.is_some_and(|v| !v.get(i)) {
             if let Some(o) = &mut out {
-                o.push(b"");
+                o.try_push(b"")?;
             }
             continue;
         }
-        let text: Cow<'_, str> = match std::str::from_utf8(raw) {
-            Ok(s) => Cow::Borrowed(s),
-            Err(e) => match policy {
-                Utf8Policy::Reject => {
-                    return Err(Error::invalid(format!(
-                        "column '{column}', row {i}: invalid UTF-8 at byte {}",
-                        e.valid_up_to()
-                    )));
-                }
-                Utf8Policy::Replace => String::from_utf8_lossy(raw),
-            },
-        };
-        let text: Cow<'_, str> = if nfc && is_nfc_quick(text.chars()) != IsNormalized::Yes {
-            Cow::Owned(text.nfc().collect())
-        } else {
-            text
-        };
+        let text = clean(raw, policy, nfc)
+            .map_err(|at| Error::invalid(format!("column '{column}', {what} {i}: invalid UTF-8 at byte {at}")))?;
         match (&mut out, &text) {
             (None, Cow::Borrowed(_)) => {}
             (None, Cow::Owned(s)) => {
                 // first modified string: copy everything that came before it
                 let mut o = StrVec::with_capacity(values.len(), values.data_len());
                 for j in 0..i {
-                    o.push(values.get(j));
+                    o.try_push(values.get(j))?;
                 }
-                o.push(s.as_bytes());
+                o.try_push(s.as_bytes())?;
                 out = Some(o);
             }
-            (Some(o), t) => o.push(t.as_bytes()),
+            (Some(o), t) => o.try_push(t.as_bytes())?,
         }
     }
     Ok(match out {
@@ -166,17 +168,17 @@ mod tests {
         let mut v = StrVec::from_iter(MULTI.iter().map(|s| s.as_bytes()));
         // valid multilingual strings pass without copying
         assert!(matches!(
-            sanitize(&v, None, Utf8Policy::Reject, false, "c").unwrap(),
+            sanitize(&v, None, Utf8Policy::Reject, false, "c", "row").unwrap(),
             Cow::Borrowed(_)
         ));
         v.push(&[b'o', b'k', 0xff, 0xfe, b'!']);
         v.push(&[0xe4, 0xb8]); // truncated sequence
         v.push("μετά".as_bytes());
-        let err = sanitize(&v, None, Utf8Policy::Reject, false, "name")
+        let err = sanitize(&v, None, Utf8Policy::Reject, false, "name", "row")
             .unwrap_err()
             .to_string();
         assert!(err.contains("column 'name', row 12") && err.contains("byte 2"), "{err}");
-        let fixed = sanitize(&v, None, Utf8Policy::Replace, false, "name").unwrap();
+        let fixed = sanitize(&v, None, Utf8Policy::Replace, false, "name", "row").unwrap();
         assert_eq!(fixed.get(12), "ok\u{fffd}\u{fffd}!".as_bytes());
         assert_eq!(fixed.get(13), "\u{fffd}".as_bytes());
         assert_eq!(fixed.get(14), "μετά".as_bytes());
@@ -184,7 +186,7 @@ mod tests {
         assert_eq!(fixed.len(), v.len());
         // null strings are not checked
         let valid = Bitmap::from_fn(v.len(), |i| i != 12 && i != 13);
-        assert!(sanitize(&v, Some(&valid), Utf8Policy::Reject, false, "c").is_ok());
+        assert!(sanitize(&v, Some(&valid), Utf8Policy::Reject, false, "c", "row").is_ok());
     }
 
     #[test]
@@ -197,20 +199,22 @@ mod tests {
             "plain".as_bytes(),
             "가".as_bytes(),
         ]);
-        let n = sanitize(&v, None, Utf8Policy::Reject, true, "c").unwrap();
+        let n = sanitize(&v, None, Utf8Policy::Reject, true, "c", "row").unwrap();
         assert_eq!(n.get(0), "ϊωτα".as_bytes());
         assert_eq!(n.get(1), "café".as_bytes());
         assert_eq!(n.get(2), "한가".as_bytes());
         assert_eq!(n.get(3), b"plain");
         // without the option strings are unchanged
         assert_eq!(
-            sanitize(&v, None, Utf8Policy::Reject, false, "c").unwrap().get(1),
+            sanitize(&v, None, Utf8Policy::Reject, false, "c", "row")
+                .unwrap()
+                .get(1),
             "cafe\u{301}".as_bytes()
         );
         // already normalized data is not copied
         let ok = StrVec::from_iter(MULTI.iter().map(|s| s.as_bytes()));
         assert!(matches!(
-            sanitize(&ok, None, Utf8Policy::Reject, true, "c").unwrap(),
+            sanitize(&ok, None, Utf8Policy::Reject, true, "c", "row").unwrap(),
             Cow::Borrowed(_)
         ));
     }

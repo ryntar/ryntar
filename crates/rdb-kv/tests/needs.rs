@@ -62,8 +62,55 @@ fn send(s: &Server, n: usize, command: impl Fn(usize) -> String) {
     }
 }
 
+/// One test at a time: all of them are counted together.
+static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// A key that had many things once, or was sent the same one many times, takes little, and what it takes is told.
+#[test]
+fn a_small_value_takes_little() {
+    let _alone = ALONE.lock().unwrap_or_else(|p| p.into_inner());
+    let s = Server::start(Config {
+        addr: "127.0.0.1:0".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    const N: usize = 200_000;
+    let ask = |words: &mut dyn Iterator<Item = String>| {
+        let all: Vec<String> = words.map(|w| format!("${}\r\n{w}\r\n", w.len())).collect();
+        let mut c = TcpStream::connect(s.addr).unwrap();
+        c.write_all(format!("*{}\r\n{}QUIT\r\n", all.len(), all.concat()).as_bytes())
+            .unwrap();
+        let mut answer = String::new();
+        c.read_to_string(&mut answer).unwrap();
+        assert!(!answer.contains("-ERR"), "{answer:.100}");
+        answer
+    };
+    let words = |t: &'static str| t.split(' ').map(String::from);
+    ask(&mut words("SET first 1"));
+    let before = NOW.load(Relaxed);
+    let same = |n: usize| std::iter::repeat_n("x".to_string(), n);
+    ask(&mut words("SADD set").chain(same(N)));
+    ask(&mut words("HSET hash").chain(same(N)));
+    ask(&mut words("ZADD zset").chain(same(N).map(|_| "1".to_string())));
+    ask(&mut words("RPUSH list").chain(same(N)));
+    ask(&mut words("LTRIM list 0 0"));
+    for k in ["set", "hash", "zset", "list"] {
+        let n = ask(&mut ["MEMORY", "USAGE", k].into_iter().map(String::from));
+        let n: usize = n.lines().next().unwrap()[1..].parse().unwrap();
+        assert!(n < 1000, "{k}: {n}");
+    }
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while NOW.load(Relaxed) > before + (1 << 20) {
+        let more = NOW.load(Relaxed) - before;
+        assert!(std::time::Instant::now() < end, "{more} bytes are still held");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    s.stop();
+}
+
 #[test]
 fn the_keys_of_a_dump_take_what_was_said() {
+    let _alone = ALONE.lock().unwrap_or_else(|p| p.into_inner());
     let start = || {
         Server::start(Config {
             addr: "127.0.0.1:0".into(),

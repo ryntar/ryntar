@@ -144,6 +144,11 @@ impl Chunking {
                     "[chunking_settings] Invalid value [{n}.0]. [{k}] must be {how} than or equal to [{b}.0]"
                 )))
             };
+            if k == "overlap" && n < 1 {
+                return Err(invalid(format!(
+                    "[chunking_settings] Invalid value [{n}]. [{k}] must be a positive integer"
+                )));
+            }
             match usize::try_from(n) {
                 Ok(n) if n >= least => match most {
                     Some(most) if n > most => bound("less", most),

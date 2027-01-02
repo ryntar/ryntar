@@ -553,6 +553,8 @@ pub struct Options {
     pub user: Option<rdb_common::sync::Arc<UserDict>>,
     /// tokens carry what the dictionary says of them, for filters later in the chain
     pub attributes: bool,
+    /// a word of the user dictionary that begins with punctuation is a token all the same (analysis before version 3)
+    pub user_punctuation: bool,
 }
 
 impl Options {
@@ -564,6 +566,7 @@ impl Options {
         reading: false,
         user: None,
         attributes: false,
+        user_punctuation: false,
     };
 }
 
@@ -630,6 +633,10 @@ pub fn tokenize(text: &str, o: &Options, out: &mut Vec<Token>) {
                 .as_ref()
                 .map(|ud| ud.entries[m.extra as usize].1.clone())
                 .unwrap_or_default();
+            let whole = lens.is_empty() || o.mode == Decompound::None;
+            if whole && o.discard_punctuation && !o.user_punctuation && is_punctuation(all[w.start]) {
+                continue;
+            }
             if lens.is_empty() || o.mode != Decompound::Discard {
                 let parts = if o.mode == Decompound::Mixed { lens.len() } else { 1 };
                 emit(surface(), NNG, w.start, w.end, pos, parts, None);

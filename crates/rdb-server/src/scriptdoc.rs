@@ -17,6 +17,7 @@ pub type Cursor = Rc<Cell<u32>>;
 /// The fields a script may read in a segment. (Threads share them.)
 pub struct SegCols {
     salt: u32,
+    /// (in the order of their names, as [`Names`] has them)
     fields: Vec<(Box<str>, Col, Classes)>,
     /// the names in `fields` are all the script can ask for
     all: bool,
@@ -114,7 +115,9 @@ impl SegCols {
     /// The fields `names` of a segment.
     pub fn bind(names: &Names, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<SegCols> {
         let mut fields = Vec::with_capacity(names.fields.len());
+        // (the texts of the parameters may be among them, as many as there are)
         for name in &names.fields {
+            crate::util::paced(16);
             let (col, of) = SegCols::col(name, names.own, ctx, st)?;
             fields.push((name.as_str().into(), col, of));
         }
@@ -130,6 +133,10 @@ impl SegCols {
             fields,
             all: !names.others,
         })
+    }
+
+    fn find(&self, name: &str) -> Option<usize> {
+        self.fields.binary_search_by(|f| (*f.0).cmp(name)).ok()
     }
 
     fn col(name: &str, own: bool, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<(Col, Classes)> {
@@ -237,7 +244,7 @@ impl SegDoc {
 
 impl plan::Known for SegDoc {
     fn field(&self, name: &str) -> Option<u32> {
-        let i = self.cols.fields.iter().position(|f| *f.0 == *name)?;
+        let i = self.cols.find(name)?;
         match &self.cols.fields[i].1 {
             Col::Values(As::Text, dv, _) if matches!(dv.whole(), Dv::K { .. } | Dv::Missing) => Some(i as u32),
             Col::Values(As::Number | As::Bool | As::Date, dv, _) if !matches!(dv.whole(), Dv::K { .. }) => {
@@ -303,7 +310,7 @@ impl Row for SegDoc {
     }
 
     fn field(&self, name: &str) -> EsResult<Option<u32>> {
-        match self.cols.fields.iter().position(|f| *f.0 == *name) {
+        match self.cols.find(name) {
             Some(i) => match &self.cols.fields[i].1 {
                 Col::Unmapped => Ok(None),
                 Col::Refused(e) => Err(e.clone()),
@@ -317,8 +324,8 @@ impl Row for SegDoc {
     }
 
     fn has(&self, name: &str) -> EsResult<bool> {
-        match self.cols.fields.iter().find(|f| *f.0 == *name) {
-            Some(f) => Ok(!matches!(f.1, Col::Unmapped)),
+        match self.cols.find(name) {
+            Some(i) => Ok(!matches!(self.cols.fields[i].1, Col::Unmapped)),
             None => self.field(name).map(|f| f.is_some()),
         }
     }
@@ -440,7 +447,14 @@ impl Record {
 
     /// The fields `names` of a document of an index; `new`: one that is being written, where a word that is there twice is
     /// two values yet.
-    pub fn read(names: &Names, source: &J, mapping: &crate::mapping::Mapping, index: &str, new: bool) -> Record {
+    pub fn read(
+        names: &Names,
+        source: &J,
+        mapping: &crate::mapping::Mapping,
+        analyzers: &crate::analysis::Registry,
+        index: &str,
+        new: bool,
+    ) -> Record {
         let mut out = Record {
             fields: Vec::new(),
             refused: Vec::new(),
@@ -468,7 +482,7 @@ impl Record {
                 out.refused.push((name.clone(), e));
                 continue;
             }
-            let mut l = match Record::values_of(f, source, mapping, index, new) {
+            let mut l = match Record::values_of(f, source, mapping, analyzers, index, new) {
                 Ok(l) => l,
                 Err(e) => {
                     out.refused.push((name.clone(), e));
@@ -490,6 +504,7 @@ impl Record {
         f: &crate::mapping::FieldDef,
         source: &J,
         mapping: &crate::mapping::Mapping,
+        analyzers: &crate::analysis::Registry,
         index: &str,
         new: bool,
     ) -> EsResult<Vec<V>> {
@@ -501,7 +516,7 @@ impl Record {
             return Ok(vec![V::str(c.as_str())]);
         }
         if let Some(def) = crate::fieldscript::of(f) {
-            let made = crate::fieldscript::run(f, def, source, mapping, index, new)?;
+            let made = crate::fieldscript::run(f, def, source, mapping, analyzers, index, new)?;
             let one = |v: &J| match &f.ty {
                 FType::Date { .. } => v.as_i64().map(|ms| V::time(Time::of_millis(ms))),
                 _ => Record::value_of(f, v),
@@ -537,6 +552,13 @@ impl Record {
         if matches!(f.ty, FType::Range(_)) {
             // (all of them are one value, in a form no script reads)
             return Ok(found.first().map(|_| V::Null).into_iter().collect());
+        }
+        if let Some(name) = &f.token_count {
+            let analyzer = analyzers.get(name)?;
+            let counts = found
+                .into_iter()
+                .filter_map(|v| crate::present::tokens_of(f, &analyzer, v));
+            return Ok(counts.map(V::Int).collect());
         }
         // (as the index takes them)
         crate::hitfields::empty_strings_as_null(f, &mut found);
@@ -655,13 +677,25 @@ pub struct Bound {
     /// the parameters, when the script reads the document through them (`params._source`)
     source: Option<V>,
     seg: Arc<crate::index::Seg>,
+    /// (tests: it is in [`was_planned`])
+    #[cfg(test)]
+    told: Cell<bool>,
 }
 
-/// (tests: every script by the interpreter alone; how many rows had an answer of a plan)
+/// (tests: every script by the interpreter alone; the scripts of which a row had an answer of a plan)
 #[cfg(test)]
 pub static NO_PLANS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 #[cfg(test)]
-pub static PLANNED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static PLANNED: rdb_common::sync::Mutex<Vec<String>> = rdb_common::sync::Mutex::new(Vec::new());
+
+/// Whether a row of the script `source` had an answer of a plan since this was asked last.
+#[cfg(test)]
+pub fn was_planned(source: &str) -> bool {
+    let mut all = PLANNED.lock().unwrap();
+    let n = all.len();
+    all.retain(|s| s != source);
+    all.len() < n
+}
 
 impl Bound {
     /// `plain`: see [`SegDoc`].
@@ -708,6 +742,8 @@ impl Bound {
             row,
             at,
             seg,
+            #[cfg(test)]
+            told: Default::default(),
         };
         out.also_in(&params)?;
         out.set(out.prog.name("params"), params);
@@ -781,8 +817,15 @@ impl Bound {
         }
         let v = self.plan.as_ref()?.as_ref()?.run(&self.row, &self.vars);
         #[cfg(test)]
-        PLANNED.fetch_add(v.is_some() as usize, std::sync::atomic::Ordering::Relaxed);
+        self.tell(v.is_some());
         v
+    }
+
+    #[cfg(test)]
+    fn tell(&self, planned: bool) {
+        if planned && !self.told.replace(true) {
+            PLANNED.lock().unwrap().push(self.prog.source().to_string());
+        }
     }
 
     /// Runs the script at the first of `rows`, as many as have a short way together ([`Plan::add_all`]), and gives how many.
@@ -808,7 +851,7 @@ impl Bound {
         let Some(Some(plan)) = &self.plan else { return 0 };
         let n = plan.add_all(&self.row, &self.vars, rows, |r| self.at.set(r));
         #[cfg(test)]
-        PLANNED.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        self.tell(n > 0);
         n
     }
 
@@ -864,14 +907,15 @@ impl Bound {
 /// Whether a script may read the documents through its parameters.
 fn in_params(prog: &Program) -> bool {
     let has = |s: &str| prog.source().contains(s);
-    has("params")
-        && (has("_doc") || has("_fields") || has("params.doc") || has("params['doc']"))
-        && prog.context().name != "filter"
+    // (a text in the script may name the key, in either quotes)
+    let named = || prog.doc_reads().texts.iter().any(|t| t == "doc") || has("'doc'") || has("\"doc\"");
+    has("params") && (has("_doc") || has("_fields") || has("params.doc") || named()) && prog.context().name != "filter"
 }
 
 /// The names of fields a script may ask `doc` for.
 #[derive(Clone, Debug, Default)]
 pub struct Names {
+    /// (sorted, each of them once)
     pub fields: Vec<String>,
     /// some name is made while the script runs: it is one of the texts of the script or its parameters, or refused
     pub others: bool,

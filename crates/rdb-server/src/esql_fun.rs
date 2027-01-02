@@ -157,11 +157,16 @@ pub(super) struct Call {
 enum Ready {
     Nothing,
     Unit(time::Unit),
-    Regex(Option<crate::util::Groups>, String),
+    /// a pattern or what is wrong with it, and its text
+    Regex(Result<crate::util::Groups, String>, String),
     Path(Vec<Segment>),
     /// the points `ROUND_TO` rounds to
     Points(Vec<V>),
     Options(Vec<(String, V)>),
+    /// the networks of `CIDR_MATCH`
+    Networks(Vec<(crate::ip::Addr, crate::ip::Addr)>),
+    /// the internal networks of `NETWORK_DIRECTION`
+    Inside(Vec<crate::ingest::Internal>),
     Zone(crate::tz::Zone),
 }
 
@@ -212,7 +217,11 @@ const KEYWORD: Gives = Gives::Is(Keyword);
 
 static FUNCTIONS: &[Fx] = &[
     // numbers
-    fx(&["abs"], (1, 1), Takes::One, &[NUMERIC], Gives::First, |_, a| match a[0] {
+    fx(&["abs"], (1, 1), Takes::One, &[NUMERIC], Gives::First, |c, a| match a[0] {
+        V::I(i) if c.ty == Integer => match i32::try_from(i.abs()) {
+            Ok(i) => Ok(V::I(i.into())),
+            Err(_) => Err(arithmetic("Overflow to represent absolute value of Integer.MIN_VALUE")),
+        },
         V::I(i) => i.checked_abs().map(V::I).ok_or_else(|| arithmetic("Overflow to represent absolute value of Long.MIN_VALUE")),
         ref v => Ok(v.f64().filter(|_| matches!(v, V::D(_))).map_or(v.clone(), |d| V::D(d.abs()))),
     }),
@@ -297,11 +306,15 @@ static FUNCTIONS: &[Fx] = &[
         let by = i32::try_from(int(&a[1])).map_err(|_| arithmetic("integer overflow"))?;
         finite_number(libm::scalbn(num(&a[0]), by))
     }),
-    fx(&["copy_sign"], (2, 2), Takes::One, &[NUMERIC_NO_UL, NUMERIC_NO_UL], Gives::First, |_, a| {
+    fx(&["copy_sign"], (2, 2), Takes::One, &[NUMERIC_NO_UL, NUMERIC_NO_UL], Gives::First, |c, a| {
         let minus = num(&a[1]).is_sign_negative();
         Ok(match a[0] {
             V::D(d) => V::D(libm::copysign(d, num(&a[1]))),
-            V::I(i) => V::I(if minus { -i.wrapping_abs() } else { i.wrapping_abs() }),
+            // (the least number stays as it is: there is none to be its other sign)
+            V::I(i) => {
+                let i = if c.ty == Integer { i64::from((i as i32).wrapping_abs()) } else { i.wrapping_abs() };
+                V::I(if minus { i.wrapping_neg() } else { i })
+            }
             ref v => v.clone(),
         })
     }),
@@ -569,16 +582,23 @@ static FUNCTIONS: &[Fx] = &[
         }
         Ok(V::S(crate::ip::key(&addr)))
     }),
-    fx(&["network_direction", "netdir"], (3, 3), Takes::All, &[IP, IP, STRING], KEYWORD, |_, a| {
+    fx(&["network_direction", "netdir"], (3, 3), Takes::All, &[IP, IP, STRING], KEYWORD, |c, a| {
         if a.iter().any(V::is_null) {
             return Ok(V::Null);
         }
         if matches!(a[0], V::M(_)) || matches!(a[1], V::M(_)) {
             return Err(many_values());
         }
-        let nets: Vec<String> = a[2].each().iter().map(|v| text(v).to_string()).collect();
+        let own: Vec<_>;
+        let nets = match &c.ready {
+            Ready::Inside(nets) => nets,
+            _ => {
+                own = a[2].each().iter().map(|v| crate::ingest::internal(text(v))).collect();
+                &own
+            }
+        };
         let inside = |v: &V| {
-            crate::ingest::network_internal(&nets, &crate::ip::key_text(text(v))).map_err(|e| illegal(e.reason))
+            crate::ingest::network_internal(nets, &crate::ip::key_text(text(v))).map_err(|e| illegal(e.reason))
         };
         keyword(match (inside(&a[0])?, inside(&a[1])?) {
             (true, true) => "internal",
@@ -789,7 +809,10 @@ static FUNCTIONS: &[Fx] = &[
         };
         let (l, r) = (a[0].each(), a[1].each());
         let one = |i: usize| match (l.get(i), r.get(i)) {
-            (Some(x), Some(y)) => V::S([text(x), by, text(y)].concat()),
+            (Some(x), Some(y)) => {
+                crate::memgov::made(text(x).len() + by.len() + text(y).len(), "esql");
+                V::S([text(x), by, text(y)].concat())
+            }
             (x, y) => x.or(y).cloned().unwrap_or(V::Null),
         };
         Ok(V::many((0..l.len().max(r.len())).map(one).collect()))
@@ -920,7 +943,20 @@ impl Ctx<'_> {
                     ),
                 });
             };
-            ready = Ready::Options(self.options(n, all, &["leading_zeros"])?);
+            let options = self.options(n, all, &["leading_zeros"])?;
+            if let Some((_, v)) = options.first() {
+                let shown = match v {
+                    V::S(s) => s.clone(),
+                    V::I(i) => i.to_string(),
+                    V::D(d) => jd(*d),
+                    V::B(b) => b.to_string(),
+                    _ => "null".into(),
+                };
+                if !matches!(v, V::S(_)) || !["reject", "octal", "decimal"].contains(&shown.as_str()) {
+                    return Err(self.err(n, format!("Illegal leading_zeros [{shown}]")));
+                }
+            }
+            ready = Ready::Options(options);
             args.truncate(1);
         }
         if f.names[0] == "date_parse" {
@@ -1101,10 +1137,19 @@ impl Ctx<'_> {
                 }
             }
             "cidr_match" => {
+                let mut all = Vec::new();
                 for (e, _, _) in &args[1..] {
                     if let E::Lit(V::S(s)) = e {
-                        network(s).map_err(|t| EsError::illegal(t.1))?;
+                        all.push(network(s).map_err(|t| EsError::illegal(t.1))?);
                     }
+                }
+                if all.len() == args.len() - 1 {
+                    ready = Ready::Networks(all);
+                }
+            }
+            "network_direction" => {
+                if let Some(v) = literal(2) {
+                    ready = Ready::Inside(v.each().iter().map(|v| crate::ingest::internal(text(v))).collect());
                 }
             }
             _ => {}
@@ -1119,7 +1164,14 @@ impl Ctx<'_> {
             .chain(all.into_iter().map(|s| arg(E::Lit(V::S(s)), Keyword)))
             .collect();
         match find("cidr_match") {
-            Some(f) => self.made(f, at, &args, Boolean, Ready::Nothing),
+            Some(f) => {
+                let all = args[1..].iter().map(|a| match &a.0 {
+                    E::Lit(V::S(s)) => network(s).ok(),
+                    _ => None,
+                });
+                let ready = all.collect::<Option<_>>().map_or(Ready::Nothing, Ready::Networks);
+                self.made(f, at, &args, Boolean, ready)
+            }
             None => E::Lit(V::Null),
         }
     }
@@ -2008,16 +2060,63 @@ fn to_unsigned(v: &V) -> R {
             }
             let digits = s.strip_prefix(['-', '+']).unwrap_or(s);
             if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                if digits.bytes().all(|b| b == b'0') {
+                    return Ok(V::U(0));
+                }
                 return Err(out(s.trim_start_matches('+').to_string()));
             }
-            match s.parse::<f64>() {
-                Ok(d) if (0.0..MOST).contains(&d) => Ok(V::U(d as u64)),
-                Ok(d) if d.is_finite() && s.bytes().any(|b| b.is_ascii_digit()) => Err(out(s.to_string())),
-                _ => Err(not_a_decimal(s)),
+            match whole_part(s) {
+                Some(Some(u)) => Ok(V::U(u)),
+                Some(None) => Err(out(s.to_string())),
+                None => Err(not_a_decimal(s)),
             }
         }
         _ => Ok(V::Null),
     }
+}
+
+/// The whole part of a decimal number in a text (`-12.5e3`): `None`: it is no number, `Some(None)`: none of 64 bits
+/// without a sign.
+fn whole_part(s: &str) -> Option<Option<u64>> {
+    let (minus, body) = match s.as_bytes().first()? {
+        b'-' => (true, &s[1..]),
+        b'+' => (false, &s[1..]),
+        _ => (false, s),
+    };
+    let (mantissa, power) = match body.split_once(['e', 'E']) {
+        Some((m, p)) => {
+            let digits = p.strip_prefix(['-', '+']).unwrap_or(p);
+            let is = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
+            (m, i64::from(p.parse::<i32>().ok().filter(|_| is)?))
+        }
+        None => (body, 0),
+    };
+    let (whole, part) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = || whole.bytes().chain(part.bytes());
+    if digits().next().is_none() || !digits().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    // the digits before the point, where the power puts it
+    let count = whole.len() as i64 + power;
+    let mut out = 0u64;
+    let mut each = digits().map(|b| b - b'0').enumerate().skip_while(|(_, d)| *d == 0);
+    let Some((zeros, first)) = each.next().filter(|(at, _)| (*at as i64) < count) else {
+        return Some(Some(0));
+    };
+    let mut rest = std::iter::once(first)
+        .chain(each.map(|(_, d)| d))
+        .chain(std::iter::repeat(0));
+    if minus || count - zeros as i64 > 20 {
+        return Some(None);
+    }
+    for _ in zeros as i64..count {
+        let digit = u64::from(rest.next().unwrap_or(0));
+        match out.checked_mul(10).and_then(|o| o.checked_add(digit)) {
+            Some(n) => out = n,
+            None => return Some(None),
+        }
+    }
+    Some(Some(out))
 }
 
 fn to_ip(s: &str, options: &Ready) -> R {
@@ -2027,11 +2126,12 @@ fn to_ip(s: &str, options: &Ready) -> R {
     };
     let mut fixed = String::new();
     if how != "reject" && s.contains('.') && !s.contains(':') {
-        let part = |p: &str| match how {
-            "octal" if p.len() > 1 && p.starts_with('0') => {
-                u32::from_str_radix(p, 8).map_or(p.to_string(), |n| n.to_string())
-            }
-            _ => p.parse::<u32>().map_or(p.to_string(), |n| n.to_string()),
+        let part = |p: &str| {
+            let base = if how == "octal" && p.starts_with('0') { 8 } else { 10 };
+            // (digits only: a sign is none)
+            let n = Some(p).filter(|p| p.bytes().all(|b| b.is_ascii_digit()));
+            n.and_then(|p| u32::from_str_radix(p, base).ok())
+                .map_or(p.to_string(), |n| n.to_string())
         };
         fixed = s.split('.').map(part).collect::<Vec<_>>().join(".");
     }
@@ -2107,26 +2207,9 @@ fn hash(algorithm: &str, s: &str) -> R {
 }
 
 fn from_base64(s: &str) -> R {
-    use base64::engine::{general_purpose::GeneralPurpose, DecodePaddingMode, GeneralPurposeConfig};
-    use base64::Engine;
-    const HOW: GeneralPurposeConfig = GeneralPurposeConfig::new()
-        .with_decode_padding_mode(DecodePaddingMode::Indifferent)
-        .with_decode_allow_trailing_bits(true);
-    if s.len() == 1 {
-        return Err(illegal("Input byte[] should at least have 2 bytes for base64 bytes"));
-    }
-    if let Some(b) = s
-        .bytes()
-        .find(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')))
-    {
-        return Err(illegal(format!("Illegal base64 character {b:x}")));
-    }
-    match GeneralPurpose::new(&base64::alphabet::STANDARD, HOW).decode(s) {
-        Ok(b) => (String::from_utf8(b).map(V::S))
-            .map_err(|_| illegal("decoded value is not valid UTF-8, which is not supported yet")),
-        Err(_) if s.trim_end_matches('=').len() % 4 == 1 => Err(illegal("Last unit does not have enough valid bits")),
-        Err(_) => Err(illegal("Input byte array has incorrect ending byte at 4")),
-    }
+    let bytes = crate::attachment::decode(s).map_err(|e| illegal(e.reason))?;
+    (String::from_utf8(bytes).map(V::S))
+        .map_err(|_| illegal("decoded value is not valid UTF-8, which is not supported yet"))
 }
 
 fn url_encode(s: &str, plus: bool) -> String {
@@ -2189,6 +2272,10 @@ struct Flags {
     unicode: bool,
     /// `x`
     comments: bool,
+    /// `d`: a line ends with `\n` alone
+    unix: bool,
+    /// `U`: the classes are those of Unicode
+    wide: bool,
 }
 
 impl Flags {
@@ -2222,9 +2309,36 @@ impl Flags {
     }
 }
 
-/// The classes that Java takes from POSIX: of ASCII, whatever Unicode has under the name.
-fn posix(name: &str, any_case: bool) -> Option<&'static str> {
+/// The classes that Java takes from POSIX: of ASCII, whatever Unicode has under the name, but for the flag `U`. And those
+/// it has from its own `Character`.
+fn posix(name: &str, any_case: bool, wide: bool) -> Option<&'static str> {
     Some(match name {
+        "Lower" | "Upper" if any_case && wide => "\\p{Lowercase}\\p{Uppercase}\\p{Lt}",
+        "Lower" if wide => "\\p{Lowercase}",
+        "Upper" if wide => "\\p{Uppercase}",
+        "Alpha" if wide => "\\p{Alphabetic}",
+        "Digit" if wide => "\\p{Nd}",
+        "Alnum" if wide => "\\p{Alphabetic}\\p{Nd}",
+        "Punct" if wide => "\\p{P}",
+        "Graph" if wide => "[^\\p{White_Space}\\p{Cc}\\p{Cn}]",
+        "Print" if wide => "[^\\p{Cc}\\p{Cn}\\p{Zl}\\p{Zp}]",
+        "Blank" if wide => "\\p{Zs}\\t",
+        "Cntrl" if wide => "\\p{Cc}",
+        "XDigit" if wide => "\\p{Nd}\\p{Hex_Digit}",
+        "Space" if wide => "\\p{White_Space}",
+        "javaLowerCase" => "\\p{Lowercase}",
+        "javaUpperCase" => "\\p{Uppercase}",
+        "javaTitleCase" => "\\p{Lt}",
+        "javaAlphabetic" => "\\p{Alphabetic}",
+        "javaIdeographic" => "\\p{Ideographic}",
+        "javaLetter" => "\\p{L}",
+        "javaDigit" => "\\p{Nd}",
+        "javaLetterOrDigit" => "\\p{L}\\p{Nd}",
+        "javaSpaceChar" => "\\p{Z}",
+        "javaWhitespace" => {
+            "\\t-\\r\\x1C-\\x1F\\p{Zl}\\p{Zp}\\x20\\u{1680}\\u{2000}-\\u{2006}\\u{2008}-\\u{200A}\\u{205F}\\u{3000}"
+        }
+        "javaISOControl" => "\\x00-\\x1F\\x7F-\\x9F",
         "Lower" | "Upper" if any_case => "A-Za-z",
         "Lower" => "a-z",
         "Upper" => "A-Z",
@@ -2243,8 +2357,21 @@ fn posix(name: &str, any_case: bool) -> Option<&'static str> {
     })
 }
 
-/// A pattern of Java as one of the `regex` crate. `None`: neither takes it. What only Java has is refused.
-fn java_regex(pattern: &str) -> EsResult<Option<crate::util::Groups>> {
+/// Properties of characters whose names Java has and the `regex` crate has not.
+fn of_java(name: &str) -> bool {
+    const MADE: &str =
+        "javaDefined javaMirrored javaIdentifierIgnorable javaJavaIdentifierStart javaJavaIdentifierPart \
+        javaUnicodeIdentifierStart javaUnicodeIdentifierPart javaValidCodePoint javaBmpCodePoint \
+        javaSupplementaryCodePoint javaEmoji javaEmojiPresentation javaEmojiModifier javaEmojiModifierBase \
+        javaEmojiComponent javaExtendedPictographic L1 LC LD all";
+    // (the blocks of characters)
+    let block = ["In", "blk=", "block="].iter().any(|b| name.starts_with(b));
+    block || MADE.split_whitespace().any(|n| n == name)
+}
+
+/// A pattern of Java as one of the `regex` crate, or what is wrong with it. What only Java has is refused.
+pub(crate) fn java_regex(pattern: &str) -> EsResult<Result<crate::util::Groups, String>> {
+    let wrong = || Ok(Err(format!("the regular expression is not one: {pattern}")));
     let no = |what: &str| unsupported(format!("{what} in the regular expression [{pattern}]"));
     let c: Vec<char> = pattern.chars().collect();
     let mut out = String::with_capacity(pattern.len() + 16);
@@ -2258,7 +2385,7 @@ fn java_regex(pattern: &str) -> EsResult<Option<crate::util::Groups>> {
         let quantified = std::mem::take(&mut counted);
         match c[i] {
             '\\' => {
-                let Some(&e) = c.get(i + 1) else { return Ok(None) };
+                let Some(&e) = c.get(i + 1) else { return wrong() };
                 i += 1;
                 match e {
                     'Q' => {
@@ -2273,6 +2400,8 @@ fn java_regex(pattern: &str) -> EsResult<Option<crate::util::Groups>> {
                         }
                         i += n + if end.is_some() { 2 } else { 0 };
                     }
+                    'd' | 'D' | 's' | 'S' | 'w' | 'W' if now.wide => out.extend(['\\', e]),
+                    'b' | 'B' if class == 0 && now.wide => out.extend(['\\', e]),
                     'd' if class > 0 => out.push_str("0-9"),
                     'd' => out.push_str("[0-9]"),
                     'D' => out.push_str("[^0-9]"),
@@ -2293,21 +2422,35 @@ fn java_regex(pattern: &str) -> EsResult<Option<crate::util::Groups>> {
                     }
                     'p' | 'P' if c.get(i + 1) == Some(&'{') => {
                         let Some(n) = c[i..].iter().position(|c| *c == '}') else {
-                            return Ok(None);
+                            return wrong();
                         };
                         let name: String = c[i + 2..i + n].iter().collect();
-                        match posix(&name, now.any_case) {
+                        match posix(&name, now.any_case, now.wide) {
                             Some(of) => {
                                 let not = if e == 'P' { "^" } else { "" };
                                 // (a class within a class is one in both)
                                 out.push_str(&format!("[{not}{of}]"));
                             }
-                            None => out.push_str(&format!("\\{e}{{{name}}}")),
+                            None if regex::Regex::new(&format!("\\p{{{name}}}")).is_ok() => {
+                                out.push_str(&format!("\\{e}{{{name}}}"))
+                            }
+                            None if of_java(&name) => {
+                                return Err(no(&format!(
+                                    "the property of characters [{name}] is not supported by this server"
+                                )))
+                            }
+                            None => {
+                                let at = i + n;
+                                return Ok(Err(format!(
+                                    "Unknown character property name {{{name}}} near index {at}\n{pattern}\n{}^",
+                                    " ".repeat(at)
+                                )));
+                            }
                         }
                         i += n;
                     }
                     'A' | 'z' | 't' | 'n' | 'r' | 'f' | 'a' | 'x' | 'u' | 'p' | 'P' => out.extend(['\\', e]),
-                    e if e.is_alphabetic() => return Ok(None),
+                    e if e.is_alphabetic() => return wrong(),
                     e => out.push_str(&regex::escape(&e.to_string())),
                 }
             }
@@ -2328,6 +2471,7 @@ fn java_regex(pattern: &str) -> EsResult<Option<crate::util::Groups>> {
             }
             '-' | '~' if class > 0 && c.get(i + 1) == Some(&c[i]) => out.extend(['\\', c[i]]),
             '.' if class == 0 && now.any_dot => out.push_str("(?s:.)"),
+            '.' if class == 0 && now.unix => out.push_str("[^\\n]"),
             '.' if class == 0 => out.push_str("[^\\n\\r\\x{85}\\x{2028}\\x{2029}]"),
             '(' if class == 0 && c.get(i + 1) == Some(&'?') => {
                 let look = c.get(i + 2);
@@ -2354,13 +2498,15 @@ fn java_regex(pattern: &str) -> EsResult<Option<crate::util::Groups>> {
                         Some('m') => now.lines = on,
                         Some('u') => now.unicode = on,
                         Some('x') => now.comments = on,
-                        Some('d' | 'U') => return Err(no("the flags [d] and [U] are not supported by this server")),
+                        Some('d') => now.unix = on,
+                        // (it brings `u` with it)
+                        Some('U') => (now.wide, now.unicode) = (on, on),
                         Some(')') => break,
                         Some(':') => {
                             outer.push(around);
                             break;
                         }
-                        _ => return Ok(None),
+                        _ => return wrong(),
                     }
                     i += 1;
                 }
@@ -2389,7 +2535,7 @@ fn java_regex(pattern: &str) -> EsResult<Option<crate::util::Groups>> {
                     _ => lo,
                 };
                 if hi < lo {
-                    return Ok(None);
+                    return wrong();
                 }
                 out.push_str(&format!("{lo}-{}", regex::escape(&hi.to_string())));
                 for (from, to) in [('a', 'z'), ('A', 'Z')] {
@@ -2414,7 +2560,8 @@ fn java_regex(pattern: &str) -> EsResult<Option<crate::util::Groups>> {
     }
     match crate::util::Groups::new(&out) {
         Err(regex::Error::CompiledTooBig(_)) => Err(no("one that is too large")),
-        r => Ok(r.ok()),
+        Ok(r) => Ok(Ok(r)),
+        Err(_) => wrong(),
     }
 }
 
@@ -2454,12 +2601,9 @@ fn replace(c: &Call, a: &[V]) -> R {
             (&own, text(&a[1]))
         }
     };
-    let Some(re) = re else {
-        return Err(Thrown(
-            "java.util.regex.PatternSyntaxException",
-            format!("the regular expression is not one: {pattern}"),
-        ));
-    };
+    let re = re
+        .as_ref()
+        .map_err(|why| Thrown("java.util.regex.PatternSyntaxException", why.clone()))?;
     // (`$` also stands before the end of the last line there)
     if ends_at_a_line(pattern) && s.ends_with(['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}']) {
         crate::memgov::raise(unsupported(
@@ -2484,22 +2628,42 @@ fn replace(c: &Call, a: &[V]) -> R {
         // (a search may look to the end of the text to find a short match)
         crate::util::paced(1 + (s.len() - last + by.len()) / 64);
         out.push_str(&s[last..whole.start]);
-        expand(by, &m, re, &mut out)?;
         last = whole.end;
-        if out.len() + s.len() - last > MOST_BYTES {
-            return Err(illegal(format!(
-                "Creating strings with more than [{MOST_BYTES}] bytes is not supported"
-            )));
-        }
+        // (what comes after the match is a part of it, too)
+        expand(by, &m, re, MOST_BYTES.saturating_sub(s.len() - last), &mut out)?;
     }
     out.push_str(&s[last..]);
     Ok(V::S(out))
 }
 
-/// The replacement of one match, by `Matcher.appendReplacement`.
-fn expand(by: &str, m: &regex::Captures<'_>, re: &crate::util::Groups, out: &mut String) -> Result<(), Thrown> {
+fn too_long() -> Thrown {
+    illegal(format!(
+        "Creating strings with more than [{MOST_BYTES}] bytes is not supported"
+    ))
+}
+
+/// The replacement of one match, by `Matcher.appendReplacement`; `out` does not get longer than `most`.
+fn expand(
+    by: &str,
+    m: &regex::Captures<'_>,
+    re: &crate::util::Groups,
+    most: usize,
+    out: &mut String,
+) -> Result<(), Thrown> {
+    // (a group may be as long as the text, and stand in the replacement any number of times)
+    let put = |s: &str, out: &mut String| {
+        if out.len() + s.len() > most {
+            return Err(too_long());
+        }
+        crate::util::paced(s.len() / 64);
+        out.push_str(s);
+        Ok(())
+    };
     let mut c = by.chars().peekable();
     while let Some(ch) = c.next() {
+        if out.len() > most {
+            return Err(too_long());
+        }
         match ch {
             '\\' => match c.next() {
                 Some(e) => out.push(e),
@@ -2521,7 +2685,7 @@ fn expand(by: &str, m: &regex::Captures<'_>, re: &crate::util::Groups, out: &mut
                     if !re.has_group(&name) {
                         return Err(illegal(format!("No group with name {{{name}}}")));
                     }
-                    out.push_str(m.name(&name).map_or("", |m| m.as_str()));
+                    put(m.name(&name).map_or("", |m| m.as_str()), out)?;
                 }
                 Some(d) if d.is_ascii_digit() => {
                     let mut n = 0;
@@ -2538,7 +2702,7 @@ fn expand(by: &str, m: &regex::Captures<'_>, re: &crate::util::Groups, out: &mut
                     if n >= m.len() {
                         return Err(Thrown("java.lang.IndexOutOfBoundsException", format!("No group {n}")));
                     }
-                    out.push_str(m.get(n).map_or("", |m| m.as_str()));
+                    put(m.get(n).map_or("", |m| m.as_str()), out)?;
                 }
                 Some(_) => return Err(illegal("Illegal group reference")),
                 None => return Err(illegal("Illegal group reference: group index is missing")),
@@ -2861,13 +3025,17 @@ fn network(s: &str) -> Result<(crate::ip::Addr, crate::ip::Addr), Thrown> {
         .ok_or_else(|| illegal(format!("'{s}' is not an IP string literal.")))
 }
 
-fn cidr_match(_: &Call, a: &[V]) -> R {
+fn cidr_match(c: &Call, a: &[V]) -> R {
     match &a[0] {
         V::Null => return Ok(V::Null),
         V::M(_) => return Err(many_values()),
         _ => {}
     }
     let ip = crate::ip::key_addr(text(&a[0])).unwrap_or_default();
+    if let Ready::Networks(all) = &c.ready {
+        crate::util::paced(1 + all.len() / 16);
+        return Ok(V::B(all.iter().any(|(from, to)| *from <= ip && ip <= *to)));
+    }
     for v in &a[1..] {
         match v {
             V::Null => return Ok(V::Null),

@@ -129,9 +129,11 @@ fn defaults(method: &str, parts: &[&str]) -> Option<IndicesOptions> {
     };
     Some(match (method, parts) {
         // (what looks up documents, or an index to write to, takes a name)
-        (_, [_, "_doc" | "_create" | "_update" | "_source" | "_explain" | "_termvectors" | "_bulk" | "_mget", ..]) => {
-            return None
-        }
+        (
+            _,
+            [_, "_doc" | "_create" | "_update" | "_source" | "_explain" | "_termvectors" | "_mtermvectors" | "_bulk"
+            | "_mget", ..],
+        ) => return None,
         (_, ["_cluster", "health", ..]) => IndicesOptions {
             ignore_unavailable: true,
             ..ALL
@@ -152,10 +154,10 @@ fn defaults(method: &str, parts: &[&str]) -> Option<IndicesOptions> {
         },
         ("GET" | "HEAD", ["_cat", "aliases" | "shards" | "recovery", ..]) => ALL,
         ("GET" | "HEAD", ["_alias" | "_aliases", ..] | [_, "_alias" | "_aliases", ..]) => ALL,
-        (_, [.., "_recovery"]) => open_closed,
+        (_, [.., "_recovery" | "_shard_stores"]) => open_closed,
         (_, ["_cat", "indices", ..]) => open_closed,
         ("PUT" | "POST", [_, "_mapping" | "_settings"] | ["_settings"]) => some,
-        ("GET", [.., "_settings"] | [_, "_settings", _]) => about,
+        ("GET", [.., "_settings"] | [_, "_settings", _] | ["_settings", _]) => about,
         ("PUT" | "DELETE", [_, "_block", _]) => open_closed,
         ("DELETE", [i]) if !i.starts_with('_') || *i == "_all" => open_closed,
         ("PUT", [_]) => return None,
@@ -164,7 +166,10 @@ fn defaults(method: &str, parts: &[&str]) -> Option<IndicesOptions> {
         ("GET", [_, "_ilm" | "_lifecycle", "explain"] | ["_resolve", ..] | ["_data_stream", ..]) => about,
         ("POST", ["_aliases"] | [_, "_rollover", ..]) => about,
         ("PUT" | "POST" | "DELETE", [_, "_alias" | "_aliases", ..]) => about,
-        ("POST", [_, "_disk_usage"]) => about,
+        ("POST", [_, "_disk_usage"]) => IndicesOptions {
+            allow_no_indices: false,
+            ..about
+        },
         _ => STRICT,
     })
 }

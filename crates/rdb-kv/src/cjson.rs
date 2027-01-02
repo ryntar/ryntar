@@ -49,10 +49,11 @@ struct Decoder<'a> {
     /// The text of a string with escapes.
     buf: Vec<u8>,
     max: usize,
+    any: bool,
 }
 
-/// Reads `b`; `max`: the most levels.
-pub fn decode(lua: &Lua, b: &[u8], max: usize) -> mlua::Result<Value> {
+/// Reads `b`; `max`: the most levels; `any`: also the numbers of `strtod` that are none of JSON.
+pub fn decode(lua: &Lua, b: &[u8], max: usize, any: bool) -> mlua::Result<Value> {
     if b.len() >= 2 && (b[0] == 0 || b[1] == 0) {
         return Err(lerr("JSON parser does not support UTF-16 or UTF-32"));
     }
@@ -63,6 +64,7 @@ pub fn decode(lua: &Lua, b: &[u8], max: usize) -> mlua::Result<Value> {
         from: 0,
         buf: Vec::new(),
         max,
+        any,
     };
     let t = d.next()?;
     let v = d.value(t, 0)?;
@@ -168,6 +170,8 @@ impl Decoder<'_> {
                     b't' if rest.starts_with(b"true") => (Tok::Bool(true), 4),
                     b'f' if rest.starts_with(b"false") => (Tok::Bool(false), 5),
                     b'n' if rest.starts_with(b"null") => (Tok::Null, 4),
+                    b'-' | b'0'..=b'9' if !self.any && !is_plain(rest) => (Tok::Bad("invalid number"), 0),
+                    c if !self.any && !matches!(c, b'-' | b'0'..=b'9') => (Tok::Bad("invalid token"), 0),
                     _ => number(rest),
                 };
                 self.at += n;
@@ -247,6 +251,15 @@ fn unicode(b: &[u8]) -> Option<(char, usize)> {
     Some((char::from_u32(c)?, 12))
 }
 
+/// Whether a number of JSON may begin so: with a digit, and no other after a zero, nor the `x` of a hexadecimal one.
+fn is_plain(b: &[u8]) -> bool {
+    let b = b.strip_prefix(b"-").unwrap_or(b);
+    match b.first() {
+        Some(b'0') => !matches!(b.get(1), Some(b'0'..=b'9' | b'x' | b'X')),
+        c => c.is_some_and(u8::is_ascii_digit),
+    }
+}
+
 /// The number at the start of `b`, as long as `strtod` reads it.
 fn number(b: &[u8]) -> (Tok, usize) {
     let sign = usize::from(matches!(b.first(), Some(b'-' | b'+')));
@@ -264,15 +277,39 @@ fn number(b: &[u8]) -> (Tok, usize) {
     }
     let run = |from: usize, is: fn(&u8) -> bool| t[from..].iter().take_while(|c| is(c)).count();
     if word(b"0x") {
-        let n = run(2, u8::is_ascii_hexdigit);
-        if n > 0 {
+        let whole = run(2, u8::is_ascii_hexdigit);
+        let mut n = 2 + whole;
+        let mut part = 0;
+        if t.get(n) == Some(&b'.') {
+            part = run(n + 1, u8::is_ascii_hexdigit);
+            n += if whole + part > 0 { 1 + part } else { 0 };
+        }
+        if whole + part > 0 {
+            let digits = t[2..n].iter().filter(|c| **c != b'.');
             let digit = |c: &u8| f64::from(char::from(*c).to_digit(16).unwrap_or(0));
-            let x = t[2..2 + n].iter().fold(0.0, |x, c| x * 16.0 + digit(c));
-            return (signed(x), sign + 2 + n);
+            let x = digits.fold(0.0, |x, c| x * 16.0 + digit(c));
+            let mut exp = -4 * i32::try_from(part).unwrap_or(i32::MAX / 8);
+            if matches!(t.get(n), Some(b'p' | b'P')) {
+                let s = usize::from(matches!(t.get(n + 1), Some(b'-' | b'+')));
+                let e = run(n + 1 + s, u8::is_ascii_digit);
+                if e > 0 {
+                    // (past these any number is 0 or infinite)
+                    let most = |x: i32, c: &u8| (x * 10 + i32::from(c - b'0')).min(100_000);
+                    let by = t[n + 1 + s..n + 1 + s + e].iter().fold(0, most);
+                    exp = exp.saturating_add(if t[n + 1] == b'-' { -by } else { by });
+                    n += 1 + s + e;
+                }
+            }
+            // (in two steps: one power may be out of reach where the number is not)
+            let exp = exp.clamp(-5000, 5000);
+            let x = x * 2f64.powi(exp / 2) * 2f64.powi(exp - exp / 2);
+            return (signed(x), sign + n);
         }
     }
     let mut n = run(0, u8::is_ascii_digit);
-    if n == 0 {
+    // (a number may begin with its point, but not a token)
+    let bare = sign == 1 && t.first() == Some(&b'.') && t.get(1).is_some_and(u8::is_ascii_digit);
+    if n == 0 && !bare {
         let why = if sign == 1 { "invalid number" } else { "invalid token" };
         return (Tok::Bad(why), 0);
     }
@@ -296,7 +333,7 @@ mod tests {
 
     fn get(x: &[u8]) -> Result<Value, String> {
         thread_local!(static LUA: Lua = Lua::new());
-        LUA.with(|l| decode(l, x, 1000)).map_err(|e| e.to_string())
+        LUA.with(|l| decode(l, x, 1000, true)).map_err(|e| e.to_string())
     }
 
     #[test]

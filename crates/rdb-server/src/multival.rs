@@ -39,6 +39,7 @@
 use crate::error::{EsError, EsResult};
 use rdb_common::sync::Arc;
 use rdb_engine::scan::Pred;
+use rdb_engine::schema::{cmp_i64_f64, exact_i64};
 use rdb_format::storage::{Mapped, Storage};
 use rdb_format::view;
 use roaring::RoaringBitmap;
@@ -680,8 +681,8 @@ impl MultiCol {
             }
             MvVals::I(vals) => match p {
                 Pred::Eq(_, Value::I64(v)) => self.rows_where(|i| vals.get(i) == *v),
-                Pred::Eq(_, v) => match num(v) {
-                    Some(v) => self.rows_where(|i| vals.get(i) as f64 == v),
+                Pred::Eq(_, v) => match num(v).and_then(exact_i64) {
+                    Some(v) => self.rows_where(|i| vals.get(i) == v),
                     None => RoaringBitmap::new(),
                 },
                 Pred::In(_, vs) => {
@@ -689,7 +690,7 @@ impl MultiCol {
                         .iter()
                         .filter_map(|v| match v {
                             Value::I64(x) => Some(*x),
-                            Value::F64(x) if x.fract() == 0.0 => Some(*x as i64),
+                            Value::F64(x) => exact_i64(*x),
                             _ => None,
                         })
                         .collect();
@@ -705,12 +706,14 @@ impl MultiCol {
                             (false, true) => x <= *v,
                             (false, false) => x < *v,
                         },
-                        v => num(v).is_some_and(|v| match (lower, b.inclusive) {
-                            (true, true) => x as f64 >= v,
-                            (true, false) => x as f64 > v,
-                            (false, true) => x as f64 <= v,
-                            (false, false) => (x as f64) < v,
-                        }),
+                        v => num(v)
+                            .and_then(|v| cmp_i64_f64(x, v))
+                            .is_some_and(|o| match (lower, b.inclusive) {
+                                (true, true) => o.is_ge(),
+                                (true, false) => o.is_gt(),
+                                (false, true) => o.is_le(),
+                                (false, false) => o.is_lt(),
+                            }),
                     };
                     self.rows_where(|i| {
                         let x = vals.get(i);
@@ -1003,6 +1006,23 @@ mod tests {
         );
         assert_eq!(rows(Pred::range(0, Some((Value::I64(7), false)), None)), vec![1]);
         assert_eq!(rows(Pred::range(0, None, Some((Value::F64(5.5), false)))), vec![1]);
+        // doubles beside longs: compared as numbers, without rounding
+        let p53 = (1i64 << 53) + 1;
+        let far = MultiCol::build(&[(1u32, p53), (2, i64::MAX), (3, i64::MIN)], MvData::I);
+        let rows = |p: Pred| far.matching(&p, &[]).iter().collect::<Vec<u32>>();
+        let d = |v: f64| Value::F64(v);
+        assert_eq!(rows(Pred::Eq(0, d(1e30))), Vec::<u32>::new());
+        assert_eq!(rows(Pred::Eq(0, d((1i64 << 53) as f64))), Vec::<u32>::new());
+        assert_eq!(rows(Pred::Eq(0, d(-9223372036854775808.0))), vec![3]);
+        assert_eq!(
+            rows(Pred::range(0, Some((d(9223372036854775808.0), true)), None)),
+            Vec::<u32>::new()
+        );
+        assert_eq!(
+            rows(Pred::range(0, Some((d((1i64 << 53) as f64), false)), None)),
+            vec![1, 2]
+        );
+        assert_eq!(rows(Pred::range(0, None, Some((d(1e30), false)))), vec![1, 2, 3]);
         let dict: Vec<Arc<str>> = ["apple", "bar", "baz", "cat"].iter().map(|s| Arc::from(*s)).collect();
         let words = MultiCol::build(&[(0u32, 1u32), (0, 3), (2, 2)], MvData::K);
         let rows = |p: Pred| words.matching(&p, &dict).iter().collect::<Vec<u32>>();

@@ -4,6 +4,7 @@ use crate::analysis::Registry;
 use crate::error::{EsError, EsResult};
 use crate::mapping::{FType, FieldDef};
 use crate::textfmt::{encode_positions, PostingsCursor, TermInfo, TextFile, TextWriter};
+use crate::usage::{FREQS, POSTINGS, TERMS};
 use rdb_common::sync::Arc;
 use std::collections::HashMap;
 
@@ -62,6 +63,8 @@ pub struct TextField {
     postings: rdb_common::sync::Mutex<HashMap<u32, Box<Postings>>>,
     /// the key of the index in [`crate::index::STRUCTS`], which is told of the postings decoded later
     pub cache_key: rdb_common::sync::OnceLock<(u64, u8, u32)>,
+    /// what counts its reads, and its column (none while it is merged)
+    pub usage: rdb_common::sync::OnceLock<(rdb_common::sync::Arc<crate::usage::Tracker>, u32)>,
     /// encoded length norm per row (0 — no field)
     pub norms: Norms,
     pub doc_count: u64,
@@ -116,6 +119,20 @@ impl Acc {
         self.docs.extend_from_slice(&o.docs[same..]);
         self.freqs.extend_from_slice(&o.freqs[same..]);
         self.pos_start.extend(o.pos_start[1 + same..].iter().map(|p| p + base));
+    }
+    /// Takes the last row away from the others.
+    fn split_last(&mut self) -> Acc {
+        let mut last = Acc::new();
+        let (Some(d), Some(f), Some(_)) = (self.docs.pop(), self.freqs.pop(), self.pos_start.pop()) else {
+            return last;
+        };
+        last.positions = self
+            .positions
+            .split_off(self.pos_start.last().map_or(0, |p| *p as usize));
+        last.docs.push(d);
+        last.freqs.push(f);
+        last.pos_start.push(last.positions.len() as u32);
+        last
     }
     /// Puts the positions of the last complete row in order.
     fn sort_last(&mut self) {
@@ -237,11 +254,14 @@ impl Part {
 
 /// The terms and positions of `shingle_for(shingle, an.analyze(text))`. The standard tokenizer with at most a
 /// lowercase filter (the default analyzer) does not build the tokens: the terms go to `f` from one buffer.
-fn for_each_term(an: &crate::analysis::Analyzer, shingle: u8, text: &str, f: &mut dyn FnMut(&str, u32)) {
+/// Gives how far the text moves the next value of the field ([`crate::analysis::Analyzer::moves_on`]).
+fn for_each_term(an: &crate::analysis::Analyzer, shingle: u8, text: &str, f: &mut dyn FnMut(&str, u32)) -> u32 {
     if let (0, true, crate::analysis::Tokenizer::Standard { max_len }) = (shingle, an.streams(), &an.tokenizer) {
         let lower = !an.filters.is_empty();
         let mut buf = String::new();
+        let mut moves_on = u32::from(an.old);
         crate::uax29::scan(text, *max_len, |start, end, pos| {
+            moves_on = pos + 1;
             let t = &text[start..end];
             if !lower {
                 return f(t, pos);
@@ -258,14 +278,20 @@ fn for_each_term(an: &crate::analysis::Analyzer, shingle: u8, text: &str, f: &mu
                 f(&buf, pos);
             }
         });
-        return;
+        return moves_on;
     }
     an.analyze_stored(text, |toks| match toks {
-        Some(toks) => shingles(shingle, &toks, |term, first, _| f(term, first.pos)),
+        Some(toks) => {
+            shingles(shingle, &toks, |term, first, _| f(term, first.pos));
+            an.moves_on(text, &toks)
+        }
         // (a text that was there before the field, which Elasticsearch does not index at all, or that came with more
         // memory than there is now)
-        None => rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Warn, "a text is left out of the index: its analyzer makes too much of it"; analyzer = an.name.as_str(), text_bytes = text.len() as u64),
-    });
+        None => {
+            rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Warn, "a text is left out of the index: its analyzer makes too much of it"; analyzer = an.name.as_str(), text_bytes = text.len() as u64);
+            u32::from(an.old)
+        }
+    })
 }
 
 /// The postings of the rows of a range as they come.
@@ -357,30 +383,36 @@ fn analyze_range(
     let mut part = Part::new();
     let mut held = Collected::new();
     let mut failed: Option<EsError> = None;
+    // the terms of the row at hand that are in runs already, where their number is the length
+    let mut had: std::collections::HashSet<String> = Default::default();
     for row in a..b {
         let Some(values) = get(row)? else { continue };
+        had.clear();
         part.present.push(row);
         let mut base = 0u32;
         let mut len = 0u32;
         let mut ttf = 0u64;
         for v in &values {
-            let mut last = 0u32;
             let mut prev_pos: Option<u32> = None;
-            for_each_term(an, shingle, v, &mut |term: &str, pos: u32| {
+            let moves_on = for_each_term(an, shingle, v, &mut |term: &str, pos: u32| {
                 if failed.is_some() {
                     return;
                 }
                 // overlapping tokens (same position) do not count towards length (discountOverlaps)
                 let longer = prev_pos != Some(pos);
                 prev_pos = Some(pos);
-                last = last.max(pos);
                 let new = held.add(row, term, base.saturating_add(pos));
                 // (without frequencies a document is as long as it has distinct terms)
-                len += u32::from(if freqs { longer } else { new });
+                len += u32::from(if freqs { longer } else { new && !had.contains(term) });
                 ttf += 1;
                 if held.made > room && failed.is_none() {
                     held.end_row();
-                    match spill(part.runs.len(), held.take().collect()) {
+                    let list: Vec<(String, Acc)> = held.take().collect();
+                    if !freqs {
+                        let of_row = list.iter().filter(|(_, a)| a.docs.last() == Some(&row));
+                        had.extend(of_row.map(|(t, _)| t.clone()));
+                    }
+                    match spill(part.runs.len(), list) {
                         Ok(run) => part.runs.push(run),
                         Err(e) => failed = Some(e),
                     }
@@ -389,7 +421,7 @@ fn analyze_range(
             if let Some(e) = failed.take() {
                 return Err(e);
             }
-            base = base.saturating_add(last + 1).saturating_add(gap);
+            base = base.saturating_add(moves_on).saturating_add(gap);
         }
         if ttf == 0 {
             continue;
@@ -492,12 +524,15 @@ impl<'a> Run<'a> {
             .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect())
     }
-    fn next(&mut self) -> EsResult<Option<(String, Acc)>> {
+    /// The next term; its postings are read by [`Run::postings`].
+    fn term(&mut self) -> EsResult<Option<Vec<u8>>> {
         if self.off >= self.size && self.at >= self.buf.len() {
             return Ok(None);
         }
         let tl = self.u32s(1)?[0] as usize;
-        let t = String::from_utf8_lossy(self.take(tl)?).into_owned();
+        Ok(Some(self.take(tl)?.to_vec()))
+    }
+    fn postings(&mut self) -> EsResult<Acc> {
         let n = self.u32s(1)?[0] as usize;
         let docs = self.u32s(n)?;
         let freqs = self.u32s(n)?;
@@ -510,15 +545,12 @@ impl<'a> Run<'a> {
             c += f;
             pos_start.push(c);
         }
-        Ok(Some((
-            t,
-            Acc {
-                docs,
-                freqs,
-                pos_start,
-                positions,
-            },
-        )))
+        Ok(Acc {
+            docs,
+            freqs,
+            pos_start,
+            positions,
+        })
     }
 }
 
@@ -560,91 +592,280 @@ impl TextField {
         run_bytes: usize,
         window: u32,
     ) -> EsResult<()> {
-        use rayon::prelude::*;
-        let an = analyzer_of(f, reg)?;
-        let gap = reg.gap(f);
-        let freqs = Rule::of(f).freqs;
-        let n = rows as usize;
-        let mut st = Stats::new(n);
-        let mut maps = new_maps();
-        let mut held = 0usize;
-        let mut runs: Vec<String> = Vec::new();
-        // every run file of the build, also of one that fails
-        let written: rdb_common::sync::Mutex<Vec<String>> = Default::default();
-        let write = |name: String, list: Vec<(String, Acc)>| -> EsResult<String> {
-            let p = format!("{path}.{name}.tmp");
-            written.lock().unwrap_or_else(|p| p.into_inner()).push(p.clone());
-            write_run(&**storage, p, list)
-        };
-        let threads = rayon::current_num_threads().max(1) as u32;
-        let room = run_bytes.saturating_mul(2) / threads as usize;
+        let mut b = Build::new(f, reg, rows, storage, path.to_string(), run_bytes)?;
         let mut a = 0u32;
-        let res = (|| -> EsResult<()> {
-            while a < rows {
-                let b = rows.min(a + window);
-                let step = (b - a).div_ceil(threads).max(1);
-                let ranges: Vec<(u32, u32)> = (a..b).step_by(step as usize).map(|x| (x, (x + step).min(b))).collect();
-                let parts: Vec<Part> = ranges
-                    .par_iter()
-                    .map(|&(x, y)| {
-                        // (sorted on this thread: a wait for others here would start more ranges on top of this one)
-                        analyze_range(&an, f.shingle, freqs, gap, x, y, room, get, &|k, mut list| {
-                            list.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-                            write(format!("r{x}-{k}"), list)
-                        })
-                    })
-                    .collect::<EsResult<_>>()?;
-                let mut parts = parts.into_iter().peekable();
-                while parts.peek().is_some() {
-                    // the partitions side by side, each taking the parts in row order; the runs of a part come before
-                    // its other rows and after all earlier ones
-                    let mut by_part: Vec<Vec<Vec<(String, Acc)>>> = (0..PARTS).map(|_| Vec::new()).collect();
-                    if let Some(p) = parts.peek_mut().filter(|p| !p.runs.is_empty()) {
-                        if maps.iter().any(|m| !m.is_empty()) {
-                            runs.push(write(format!("r{}", runs.len()), sorted_terms(&mut maps))?);
-                            held = 0;
-                        }
-                        runs.append(&mut p.runs);
-                    }
-                    while let Some(mut part) = parts.next_if(|p| p.runs.is_empty()) {
-                        st.add(&part);
-                        for (p, m) in part.maps.drain(..).enumerate() {
-                            by_part[p].push(m);
-                        }
-                    }
-                    held += maps
-                        .par_iter_mut()
-                        .zip(by_part)
-                        .map(|(map, srcs)| {
-                            let mut h = 0;
-                            for src in srcs {
-                                for (t, acc) in src {
-                                    h += join(map, t, acc);
-                                }
-                            }
-                            h
-                        })
-                        .sum::<usize>();
-                }
-                // (after the last window a run would not lower the peak, which is already held: the postings in
-                // memory go to the file as they are, unless earlier runs have to be merged with them)
-                if held > run_bytes && b < rows {
-                    runs.push(write(format!("r{}", runs.len()), sorted_terms(&mut maps))?);
-                    held = 0;
-                }
-                a = b;
+        while a < rows {
+            let to = rows.min(a + window);
+            b.add(a, to, get)?;
+            // (after the last window a run would not lower the peak, which is already held: the postings in
+            // memory go to the file as they are, unless earlier runs have to be merged with them)
+            if b.held > run_bytes && to < rows {
+                b.spill()?;
             }
-            if !runs.is_empty() && maps.iter().any(|m| !m.is_empty()) {
-                runs.push(write(format!("r{}", runs.len()), sorted_terms(&mut maps))?);
-            }
-            Ok(())
-        })();
-        let out = res.and_then(|_| write_index(storage, path, an.approximate, st, maps, &runs));
-        for r in written.into_inner().unwrap_or_else(|p| p.into_inner()) {
-            let _ = storage.delete(&r);
+            a = to;
         }
-        out
+        b.finish()
     }
+}
+
+/// The index of a field being built from its rows in order ([`TextField::build_to`]).
+struct Build<'a> {
+    f: &'a FieldDef,
+    an: rdb_common::sync::Arc<crate::analysis::Analyzer>,
+    gap: u32,
+    storage: &'a rdb_common::sync::Arc<dyn rdb_format::storage::Storage>,
+    path: String,
+    /// bytes of postings one thread collects before it writes them out
+    room: usize,
+    st: Stats,
+    maps: Vec<TermMap<Acc>>,
+    /// bytes of the postings in `maps`
+    held: usize,
+    /// the runs in row order
+    runs: Vec<String>,
+    /// every run file of the build, also of one that fails
+    written: rdb_common::sync::Mutex<Vec<String>>,
+}
+
+impl Drop for Build<'_> {
+    fn drop(&mut self) {
+        for r in self.written.get_mut().unwrap_or_else(|p| p.into_inner()).drain(..) {
+            let _ = self.storage.delete(&r);
+        }
+    }
+}
+
+impl<'a> Build<'a> {
+    fn new(
+        f: &'a FieldDef,
+        reg: &Registry,
+        rows: u32,
+        storage: &'a rdb_common::sync::Arc<dyn rdb_format::storage::Storage>,
+        path: String,
+        run_bytes: usize,
+    ) -> EsResult<Build<'a>> {
+        Ok(Build {
+            f,
+            an: analyzer_of(f, reg)?,
+            gap: reg.gap(f),
+            storage,
+            path,
+            room: run_bytes.saturating_mul(2) / rayon::current_num_threads().max(1),
+            st: Stats::new(rows as usize),
+            maps: new_maps(),
+            held: 0,
+            runs: Vec::new(),
+            written: Default::default(),
+        })
+    }
+
+    fn write(&self, name: String, list: Vec<(String, Acc)>) -> EsResult<String> {
+        let p = format!("{}.{name}.tmp", self.path);
+        self.written.lock().unwrap_or_else(|p| p.into_inner()).push(p.clone());
+        write_run(&**self.storage, p, list)
+    }
+
+    /// The postings in memory become a run.
+    fn spill(&mut self) -> EsResult<()> {
+        let list = sorted_terms(&mut self.maps);
+        let run = self.write(format!("r{}", self.runs.len()), list)?;
+        self.runs.push(run);
+        self.held = 0;
+        Ok(())
+    }
+
+    /// The rows `a..b`, which follow those before.
+    fn add(&mut self, a: u32, b: u32, get: &(dyn Fn(u32) -> EsResult<Option<Vec<Arc<str>>>> + Sync)) -> EsResult<()> {
+        use rayon::prelude::*;
+        let threads = rayon::current_num_threads().max(1) as u32;
+        let step = (b - a).div_ceil(threads).max(1);
+        let ranges: Vec<(u32, u32)> = (a..b).step_by(step as usize).map(|x| (x, (x + step).min(b))).collect();
+        let freqs = Rule::of(self.f).freqs;
+        let this = &*self;
+        let parts: Vec<Part> = ranges
+            .par_iter()
+            .map(|&(x, y)| {
+                // (sorted on this thread: a wait for others here would start more ranges on top of this one)
+                let spill = |k: usize, mut list: Vec<(String, Acc)>| {
+                    list.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+                    this.write(format!("r{x}-{k}"), list)
+                };
+                analyze_range(&this.an, this.f.shingle, freqs, this.gap, x, y, this.room, get, &spill)
+            })
+            .collect::<EsResult<_>>()?;
+        let mut parts = parts.into_iter().peekable();
+        while parts.peek().is_some() {
+            // the partitions side by side, each taking the parts in row order; the runs of a part come before
+            // its other rows and after all earlier ones
+            let mut by_part: Vec<Vec<Vec<(String, Acc)>>> = (0..PARTS).map(|_| Vec::new()).collect();
+            if let Some(p) = parts.peek_mut().filter(|p| !p.runs.is_empty()) {
+                if self.maps.iter().any(|m| !m.is_empty()) {
+                    self.spill()?;
+                }
+                self.runs.append(&mut p.runs);
+            }
+            while let Some(mut part) = parts.next_if(|p| p.runs.is_empty()) {
+                self.st.add(&part);
+                for (p, m) in part.maps.drain(..).enumerate() {
+                    by_part[p].push(m);
+                }
+            }
+            self.held += self
+                .maps
+                .par_iter_mut()
+                .zip(by_part)
+                .map(|(map, srcs)| {
+                    let mut h = 0;
+                    for src in srcs {
+                        for (t, acc) in src {
+                            h += join(map, t, acc);
+                        }
+                    }
+                    h
+                })
+                .sum::<usize>();
+        }
+        Ok(())
+    }
+
+    /// Writes the index file.
+    fn finish(mut self) -> EsResult<()> {
+        if !self.runs.is_empty() && self.maps.iter().any(|m| !m.is_empty()) {
+            self.spill()?;
+        }
+        let st = std::mem::replace(&mut self.st, Stats::new(0));
+        let maps = std::mem::take(&mut self.maps);
+        write_index(self.storage, &self.path, self.an.approximate, st, maps, &self.runs)
+    }
+}
+
+/// The values of a row in some fields: the number of the field, and its values.
+type RowVals = Vec<(u32, Vec<Arc<str>>)>;
+
+/// The values of several text fields in documents, each read once for all of them.
+struct RowPicker<'a> {
+    child: Option<&'a crate::index::ChildOf>,
+    fields: &'a [FieldDef],
+    picker: Option<TextPicker>,
+}
+
+impl<'a> RowPicker<'a> {
+    fn new(child: Option<&'a crate::index::ChildOf>, fields: &'a [FieldDef]) -> RowPicker<'a> {
+        RowPicker {
+            child,
+            fields,
+            picker: TextPicker::new(child, fields),
+        }
+    }
+
+    fn of(&self, src: &[u8]) -> EsResult<RowVals> {
+        let there = |vals: Vec<Option<Vec<Arc<str>>>>| -> RowVals {
+            let n = vals.iter().flatten().count();
+            let mut out = Vec::with_capacity(n);
+            out.extend(vals.into_iter().zip(0u32..).filter_map(|(v, k)| Some((k, v?))));
+            out
+        };
+        if let Some(vals) = self.picker.as_ref().and_then(|p| p.pick(src)) {
+            return Ok(there(vals));
+        }
+        let v: serde_json::Value =
+            crate::jsonin::from_slice(src).map_err(|e| crate::error::EsError::new(500, "exception", e.to_string()))?;
+        let mut one: HashMap<Arc<str>, ()> = HashMap::new();
+        let vals = self
+            .fields
+            .iter()
+            .map(|f| {
+                let mut values = crate::index::text_values_in(self.child, f, &v);
+                for t in values.iter_mut().flatten() {
+                    match one.get_key_value(t) {
+                        Some((had, _)) => *t = had.clone(),
+                        None => {
+                            one.insert(t.clone(), ());
+                        }
+                    }
+                }
+                values
+            })
+            .collect();
+        Ok(there(vals))
+    }
+}
+
+/// Builds the indexes of several fields of a segment from its sources into files of these names, many fields in one
+/// walk over the rows: a document is read and parsed once for them, not once for each.
+pub(crate) fn build_fields(
+    child: Option<&crate::index::ChildOf>,
+    fields: &[FieldDef],
+    reg: &Registry,
+    rows: u32,
+    source: &(dyn Fn(u32) -> EsResult<Arc<[u8]>> + Sync),
+    storage: &rdb_common::sync::Arc<dyn rdb_format::storage::Storage>,
+    path: &(dyn Fn(&FieldDef) -> String + Sync),
+) -> EsResult<()> {
+    use rayon::prelude::*;
+    /// Rows whose values are taken before it is looked how many bytes they are.
+    const STEP: u32 = 256;
+    let run_bytes = crate::memgov::sizes().text_run;
+    // (each field has a byte per row all the time, and its postings share the memory of one)
+    let most = (run_bytes / 2 / (rows as usize).max(1)).clamp(1, 256);
+    for fields in fields.chunks(most) {
+        let picker = RowPicker::new(child, fields);
+        let mut builds = Vec::with_capacity(fields.len());
+        for f in fields {
+            builds.push(Build::new(f, reg, rows, storage, path(f), run_bytes)?);
+        }
+        let mut a = 0u32;
+        while a < rows {
+            // the values of the next rows by field
+            let mut of: Vec<Vec<(u32, rdb_common::sync::Mutex<Vec<Arc<str>>>)>> = vec_of(fields.len());
+            let (mut to, mut bytes) = (a, 0usize);
+            while to < rows && to - a < WINDOW_ROWS && bytes < run_bytes / 4 {
+                let end = rows.min(to + STEP);
+                let picked: Vec<RowVals> = (to..end)
+                    .into_par_iter()
+                    .map(|r| picker.of(&source(r)?))
+                    .collect::<EsResult<_>>()?;
+                for (r, vals) in (to..end).zip(picked) {
+                    for (k, v) in vals {
+                        bytes += v.iter().map(|t| t.len()).sum::<usize>();
+                        of[k as usize].push((r, v.into()));
+                    }
+                }
+                to = end;
+            }
+            for (b, vals) in builds.iter_mut().zip(of) {
+                if vals.is_empty() {
+                    continue;
+                }
+                // (each row is asked for once)
+                let get = |r: u32| -> EsResult<Option<Vec<Arc<str>>>> {
+                    let Ok(i) = vals.binary_search_by_key(&r, |v| v.0) else {
+                        return Ok(None);
+                    };
+                    Ok(Some(std::mem::take(
+                        &mut *vals[i].1.lock().unwrap_or_else(|p| p.into_inner()),
+                    )))
+                };
+                b.add(a, to, &get)?;
+            }
+            a = to;
+            // the largest become runs until the rest fits
+            while a < rows && builds.iter().map(|b| b.held).sum::<usize>() > run_bytes {
+                let Some(b) = builds.iter_mut().max_by_key(|b| b.held) else {
+                    break;
+                };
+                b.spill()?;
+            }
+        }
+        for b in builds {
+            b.finish()?;
+        }
+    }
+    Ok(())
+}
+
+fn vec_of<T>(n: usize) -> Vec<Vec<T>> {
+    (0..n).map(|_| Vec::new()).collect()
 }
 
 /// Writes the index file from the postings in memory (`map`) or, when there are runs, by merging the runs.
@@ -658,8 +879,7 @@ fn write_index(
 ) -> EsResult<()> {
     let mut w = TextWriter::create(&**storage, path, &st.norms, &st.present, approximate)?;
     let mut pb: Vec<u8> = Vec::new();
-    let mut put = |w: &mut TextWriter<'_>, t: &[u8], acc: &Acc| -> EsResult<()> {
-        w.start_term(t);
+    let mut add = |w: &mut TextWriter<'_>, acc: &Acc| -> EsResult<()> {
         for (i, &d) in acc.docs.iter().enumerate() {
             pb.clear();
             encode_positions(
@@ -668,14 +888,16 @@ fn write_index(
             );
             w.add_doc(d, acc.freqs[i], &pb)?;
         }
-        w.finish_term()
+        Ok(())
     };
     if runs.is_empty() {
         let list = sorted_terms(&mut maps);
         drop(maps);
         // (each term's postings are freed once written)
         for (t, acc) in list {
-            put(&mut w, t.as_bytes(), &acc)?;
+            w.start_term(t.as_bytes());
+            add(&mut w, &acc)?;
+            w.finish_term()?;
         }
     } else {
         use std::cmp::Reverse;
@@ -690,36 +912,35 @@ fn write_index(
                 )
             })
             .collect::<EsResult<_>>()?;
-        // the head of every run; the heap orders them by (term bytes, run), so the postings of a term are
-        // joined in run (= row) order
-        let mut heads: Vec<Option<Acc>> = Vec::with_capacity(readers.len());
-        type Heap = std::collections::BinaryHeap<Reverse<(Vec<u8>, usize)>>;
-        let mut heap: Heap = std::collections::BinaryHeap::new();
+        // the next term of every run; the heap orders them by (term bytes, run), so the postings of a term are written
+        // in run (= row) order. They are read one run at a time: a word of every row is more than a run holds
+        let mut heap: std::collections::BinaryHeap<Reverse<(Vec<u8>, usize)>> = Default::default();
         for (i, r) in readers.iter_mut().enumerate() {
-            match r.next()? {
-                Some((t, a)) => {
-                    heap.push(Reverse((t.into_bytes(), i)));
-                    heads.push(Some(a));
-                }
-                None => heads.push(None),
-            }
+            heap.extend(r.term()?.map(|t| Reverse((t, i))));
         }
         while let Some(Reverse((t, i))) = heap.pop() {
-            let mut acc = heads[i].take().expect("head");
-            let mut advance = |i: usize, heads: &mut Vec<Option<Acc>>, heap: &mut Heap| -> EsResult<()> {
-                if let Some((nt, na)) = readers[i].next()? {
-                    heap.push(Reverse((nt.into_bytes(), i)));
-                    heads[i] = Some(na);
+            w.start_term(&t);
+            // (the last row may go on in the next run)
+            let mut last = Acc::new();
+            let mut run = Some(i);
+            while let Some(i) = run {
+                let mut acc = readers[i].postings()?;
+                heap.extend(readers[i].term()?.map(|t| Reverse((t, i))));
+                if !last.docs.is_empty() {
+                    last.append(acc);
+                    acc = last;
                 }
-                Ok(())
-            };
-            advance(i, &mut heads, &mut heap)?;
-            while heap.peek().is_some_and(|Reverse((x, _))| *x == t) {
-                let Some(Reverse((_, j))) = heap.pop() else { break };
-                acc.append(heads[j].take().expect("head"));
-                advance(j, &mut heads, &mut heap)?;
+                last = acc.split_last();
+                add(&mut w, &acc)?;
+                let same = heap.peek().is_some_and(|Reverse((x, _))| *x == t);
+                run = if same {
+                    heap.pop().map(|Reverse((_, j))| j)
+                } else {
+                    None
+                };
             }
-            put(&mut w, &t, &acc)?;
+            add(&mut w, &last)?;
+            w.finish_term()?;
         }
     }
     w.finish(st.doc_count, st.sum_ttf)
@@ -763,6 +984,7 @@ impl TextPicker {
             return None;
         }
         let mut wanted: Vec<String> = Vec::new();
+        let mut slots: HashMap<&str, usize> = HashMap::new();
         let mut per_field = Vec::with_capacity(fields.len());
         for f in fields {
             let mut v = Vec::new();
@@ -771,12 +993,11 @@ impl TextPicker {
                     None => Some(p.as_str()),
                     Some(c) => p.strip_prefix(c.path.as_str()).and_then(|p| p.strip_prefix('.')),
                 };
-                v.push(p.map(|p| match wanted.iter().position(|w| w == p) {
-                    Some(i) => i,
-                    None => {
+                v.push(p.map(|p| {
+                    *slots.entry(p).or_insert_with(|| {
                         wanted.push(p.to_string());
                         wanted.len() - 1
-                    }
+                    })
                 }));
             }
             per_field.push(v);
@@ -903,7 +1124,7 @@ impl<'de> serde::de::Visitor<'de> for PickSeed<'_> {
         use serde::de::Error;
         let base = self.path.len();
         // slots of the keys met in this object (a key twice: left to `text_values_in`)
-        let mut seen: Vec<usize> = Vec::new();
+        let mut seen: rustc_hash::FxHashSet<usize> = Default::default();
         while let Some(key) = m.next_key_seed(KeySeed)? {
             let key: &str = &key;
             if key.contains('.') || key.is_empty() {
@@ -919,10 +1140,9 @@ impl<'de> serde::de::Visitor<'de> for PickSeed<'_> {
                     m.next_value::<serde::de::IgnoredAny>()?;
                 }
                 Some((slot, end)) => {
-                    if seen.contains(&slot) {
+                    if !seen.insert(slot) {
                         return Err(A::Error::custom(NOT_HERE));
                     }
-                    seen.push(slot);
                     match end {
                         Some(i) => {
                             let v: serde_json::Value = m.next_value()?;
@@ -1032,41 +1252,11 @@ pub(crate) fn build_at_flush(cx: &crate::segparts::BuildCx<'_>) -> EsResult<()> 
     const CHUNK: usize = 64;
     type Vals = Vec<Arc<str>>;
     type Chunk = (u32, rdb_common::sync::Mutex<Vec<(u32, Vals)>>);
-    let there = |vals: Vec<Option<Vals>>| -> Vec<(u32, Vals)> {
-        let n = vals.iter().flatten().count();
-        let mut out = Vec::with_capacity(n);
-        out.extend(vals.into_iter().zip(0u32..).filter_map(|(v, k)| Some((k, v?))));
-        out
-    };
-    let picker = TextPicker::new(cx.child, &fields);
-    let rows: Vec<Vec<(u32, Vals)>> = (0..n)
+    let picker = RowPicker::new(cx.child, &fields);
+    let rows: Vec<RowVals> = (0..n)
         .into_par_iter()
         .with_min_len(256)
-        .map(|r| -> EsResult<Vec<(u32, Vals)>> {
-            let src = &cx.docs[cx.order[r]].source;
-            if let Some(vals) = picker.as_ref().and_then(|p| p.pick(src)) {
-                return Ok(there(vals));
-            }
-            let v: serde_json::Value = crate::jsonin::from_slice(src)
-                .map_err(|e| crate::error::EsError::new(500, "exception", e.to_string()))?;
-            let mut one: HashMap<Arc<str>, ()> = HashMap::new();
-            let vals = fields
-                .iter()
-                .map(|f| {
-                    let mut values = crate::index::text_values_in(cx.child, f, &v);
-                    for t in values.iter_mut().flatten() {
-                        match one.get_key_value(t) {
-                            Some((had, _)) => *t = had.clone(),
-                            None => {
-                                one.insert(t.clone(), ());
-                            }
-                        }
-                    }
-                    values
-                })
-                .collect();
-            Ok(there(vals))
-        })
+        .map(|r| picker.of(&cx.docs[cx.order[r]].source))
         .collect::<EsResult<_>>()?;
     let mut values: Vec<Vec<Chunk>> = fields.iter().map(|_| Vec::new()).collect();
     for (row, r) in rows.into_iter().zip(0u32..) {
@@ -1136,12 +1326,7 @@ pub(crate) fn merge_indexes(cx: &crate::segparts::MergeCx<'_>) -> EsResult<()> {
         )
     };
     // the fields side by side; with little memory a few at a time
-    let full = crate::memgov::Sizes::is_full();
-    let at_once = if full {
-        fields.len()
-    } else {
-        crate::memgov::sizes().merge_cols
-    };
+    let at_once = crate::memgov::cols_at_once(fields.len(), rm.rows() as usize);
     for wave in fields.chunks(at_once.max(1)) {
         wave.par_iter().map(merge_one).collect::<EsResult<Vec<()>>>()?;
     }
@@ -1390,11 +1575,21 @@ impl TextField {
             file,
             postings: rdb_common::sync::Mutex::new(HashMap::new()),
             cache_key: rdb_common::sync::OnceLock::new(),
+            usage: Default::default(),
         })
+    }
+
+    /// Notes that a search reads `kinds` of the field ([`crate::usage`]).
+    #[inline]
+    pub(crate) fn reads(&self, kinds: crate::usage::Kinds) {
+        if let Some((u, col)) = self.usage.get() {
+            u.read(*col, kinds);
+        }
     }
 
     /// The dictionary entry of a term.
     pub fn term_info(&self, t: &str) -> EsResult<Option<TermInfo>> {
+        self.reads(TERMS);
         self.file.find(t.as_bytes())
     }
 
@@ -1405,6 +1600,7 @@ impl TextField {
 
     /// A cursor over the postings of a term.
     pub fn postings(&self, ti: &TermInfo) -> EsResult<PostingsCursor<'_>> {
+        self.reads(TERMS | POSTINGS | FREQS);
         self.file.postings(ti)
     }
 
@@ -1416,6 +1612,7 @@ impl TextField {
         let mut sum = 0;
         let mut it = self.file.all_terms();
         while it.next()? {
+            crate::util::paced(1);
             sum += u64::from(it.info().df);
         }
         Ok(*self.sum_df.get_or_init(|| sum))
@@ -1430,10 +1627,12 @@ impl TextField {
     /// statistics). Read on first use and kept in the cache next to the index, under its own key, so the
     /// cache can drop it alone.
     pub fn terms(&self) -> EsResult<rdb_common::sync::Arc<PackedTerms>> {
+        self.reads(TERMS);
         let read = || -> EsResult<(PackedTerms, usize)> {
             let mut out = PackedTerms::default();
             let mut it = self.file.all_terms();
             while it.next()? {
+                crate::util::paced(1);
                 crate::memgov::try_made(it.term().len() + 8, "<terms>")?;
                 out.push(&String::from_utf8_lossy(it.term()));
             }
@@ -1451,6 +1650,7 @@ impl TextField {
     /// searches; built on first use and kept like the terms.
     pub fn letters(&self, terms: &PackedTerms) -> EsResult<rdb_common::sync::Arc<crate::multiterm::LetterSets>> {
         let build = || -> EsResult<(crate::multiterm::LetterSets, usize)> {
+            crate::memgov::check_room(terms.n * 8, "<terms>")?;
             let sets = crate::multiterm::LetterSets::of(terms.iter(), terms.n);
             let w = sets.heap_bytes();
             Ok((sets, w))
@@ -1517,6 +1717,7 @@ impl TextField {
     /// not cached: a later call reads again.
     /// The documents with any of these terms, of `rows` in the segment. (Nothing is kept: a pattern may find all terms.)
     pub fn docs_of(&self, terms: impl Iterator<Item = usize>, rows: u32) -> EsResult<roaring::RoaringBitmap> {
+        self.reads(TERMS | POSTINGS);
         let mut few: Vec<u32> = Vec::new();
         let mut words: Vec<u64> = Vec::new();
         for i in terms {
@@ -1547,6 +1748,7 @@ impl TextField {
     }
 
     pub fn try_posting(&self, i: usize) -> EsResult<&Postings> {
+        self.reads(TERMS | POSTINGS | FREQS);
         let stable = |p: &Postings| -> &Postings {
             // SAFETY: the box is never replaced nor removed while `self` lives (see `postings`), so its heap
             // address — not moved by the map growing — outlives the lock guard
@@ -1590,6 +1792,7 @@ impl TextField {
     /// Gives `f` the terms with a prefix (in dictionary order) with their numbers, none of them copied: for a search of
     /// the whole dictionary.
     pub fn each_prefixed(&self, p: &str, mut f: impl FnMut(usize, &str) -> EsResult<()>) -> EsResult<()> {
+        self.reads(TERMS);
         let mut it = self.file.terms_from(p.as_bytes())?;
         while it.next()? && it.term().starts_with(p.as_bytes()) {
             crate::util::paced(1);
@@ -1600,6 +1803,7 @@ impl TextField {
 
     /// Terms with a prefix (in dictionary order), with their numbers.
     pub fn prefix<'a>(&'a self, p: &'a str) -> Box<dyn Iterator<Item = (usize, String)> + 'a> {
+        self.reads(TERMS);
         let mut it = match self.file.terms_from(p.as_bytes()) {
             Ok(it) => it,
             Err(e) => panic!("text index cannot be read: {}", e.reason),
@@ -2142,13 +2346,13 @@ mod tests {
             let (mut base, mut len) = (0u32, 0u32);
             for s in v {
                 let toks = an.analyze(s);
-                let mut last = 0;
+                // (an empty value has no position of its own)
+                let next = toks.last().map_or(0, |t| t.pos + 1);
                 for t in toks {
                     len += 1;
-                    last = last.max(t.pos);
                     per.entry(t.term.into_bytes()).or_default().push(base + t.pos);
                 }
-                base += last + 1 + POSITION_GAP;
+                base += next + POSITION_GAP;
             }
             if per.is_empty() {
                 continue;
@@ -2230,6 +2434,31 @@ mod tests {
             assert!(left.iter().all(|x| !x.contains("tmp")), "{left:?}");
         }
         assert!(files.windows(2).all(|w| w[0] == w[1]));
+    }
+
+    /// Without frequencies a document is as long as it has distinct words, also when it was written out in pieces; and a
+    /// word of every row, whose postings are in all the runs, comes out as from memory.
+    #[test]
+    fn pieces_of_a_row_count_its_words_once() {
+        let reg = Registry::from_settings(&serde_json::json!({})).unwrap();
+        let props = serde_json::json!({"properties": {"t": {"type": "text", "index_options": "docs"},
+            "p": {"type": "text"}}});
+        let m = crate::mapping::Mapping::from_json(&props).unwrap();
+        let row = |r: u32| (0..40).map(|i| format!("a w{} ", (i + r) % 9)).collect::<String>();
+        let get = |r: u32| -> EsResult<Option<Vec<Arc<str>>>> { Ok(Some(vec![row(r).into(), "a".into()])) };
+        let st: rdb_common::sync::Arc<dyn rdb_format::storage::Storage> =
+            rdb_common::sync::Arc::new(rdb_format::storage::MemStorage::new());
+        for name in ["t", "p"] {
+            let f = m.get(name).unwrap().clone();
+            let build = |path: &str, run: usize| {
+                TextField::build_to_with(&f, &reg, 300, &get, &st, path, run, 50).unwrap();
+                st.read_all(path).unwrap()
+            };
+            assert!(build("whole", usize::MAX) == build("pieces", 1), "{name}");
+            let disk = TextField::open(st.clone(), "pieces").unwrap();
+            let words = if name == "t" { 10 } else { 81 };
+            assert_eq!(disk.norms[7], int_to_byte4(words), "{name}");
+        }
     }
 
     /// Long postings (several blocks, frequencies above one, rows near the end) survive the block encoding.

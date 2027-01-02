@@ -65,7 +65,7 @@ const NUMBER_RANGES: &str = "integer_range long_range float_range double_range";
 const RANGES: &str = "integer_range long_range float_range double_range date_range ip_range";
 const TEXTS: &str = "text match_only_text search_as_you_type";
 /// Types that are not there at all.
-const NO_TYPES: &str = "point aggregate_metric_double counted_keyword";
+const NO_TYPES: &str = "point counted_keyword";
 
 /// Two values a field of the type takes.
 fn samples(ty: &str) -> J {
@@ -91,6 +91,7 @@ fn samples(ty: &str) -> J {
         "ip_range" => json!(["10.0.0.0/8", {"gte": "::1"}]),
         t if t.ends_with("_range") => json!([{"gte": 1, "lt": 5}, {"gte": 7}]),
         "version" => json!(["1.2.0", "1.10.0"]),
+        "aggregate_metric_double" => json!([{"min": 1, "max": 3}, {"min": 2, "max": 9}]),
         _ => json!([3, 1]),
     }
 }
@@ -101,6 +102,7 @@ fn needed(ty: &str) -> J {
         "scaled_float" => json!({"scaling_factor": 10}),
         "token_count" => json!({"analyzer": "standard"}),
         "join" => json!({"relations": {"q": "a"}}),
+        "aggregate_metric_double" => json!({"metrics": ["min", "max"]}),
         _ => json!({}),
     }
 }
@@ -131,8 +133,13 @@ fn rows() -> Vec<Row> {
         row("flattened", "fields", json!({"k": {"type": "keyword"}}), Never),
         row("binary sparse_vector dense_vector", "copy_to", json!("y"), Refused),
         row("rank_features", "fields", json!({"k": {"type": "keyword"}}), Refused),
-        row("geo_shape shape histogram sparse_vector dense_vector", "fields", json!({"k": {"type": "keyword"}}),
+        row("aggregate_metric_double geo_shape shape histogram sparse_vector dense_vector", "fields", json!({"k": {"type": "keyword"}}),
             Kept("they stay empty, as in Elasticsearch")),
+        row("aggregate_metric_double", "copy_to", json!("y"), Docs),
+        row("aggregate_metric_double", "metrics", json!(["max"]), Docs).docs(json!([{"min": 1, "max": 3}])),
+        row("aggregate_metric_double", "default_metric", json!("max"), Kept("queries read the same with any other")),
+        row("aggregate_metric_double", "ignore_malformed", json!(true), Docs).docs(json!([{"min": 1}])),
+        row("aggregate_metric_double", "time_series_metric", json!("gauge"), Kept(SERIES)),
         // numbers, dates and the like
         row(COERCED, "coerce", json!(false), Docs).docs(json!(["1"])),
         row("geo_shape shape", "coerce", json!(true), Docs)
@@ -295,7 +302,8 @@ fn answers(def: &J, docs: &J, demand: &Demand) -> Vec<J> {
     // (a document without the field, too: a script gives it a value)
     let bodies = docs.iter().map(|d| json!({ "x": d })).chain([json!({"other": 1})]);
     for (i, d) in bodies.enumerate() {
-        let (status, _) = call(&s, &format!("PUT /p/_doc/{i}"), &d.to_string());
+        let (status, r) = call(&s, &format!("PUT /p/_doc/{i}"), &d.to_string());
+        assert!(status < 500, "{def} {d}: {r}");
         all.push(json!(status));
     }
     call(&s, "POST /p/_refresh", "");
@@ -304,6 +312,7 @@ fn answers(def: &J, docs: &J, demand: &Demand) -> Vec<J> {
         Get(what) => call(&s, what, ""),
         _ => return all,
     };
+    assert!(status < 500, "{def}: {v}");
     if let Some(o) = v.as_object_mut() {
         o.remove("took");
     }

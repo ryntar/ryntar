@@ -1,7 +1,7 @@
 # Not compared, on purpose (see docs/kv.md):
 #   INCRBYFLOAT past 17 digits (Redis uses long double, whose width depends on the platform);
 #   BYLEX ranges over members of different scores (undefined in Redis);
-#   databases other than 0 (SELECT 1, MOVE), OBJECT, DUMP/RESTORE.
+#   DUMP: kv has a format of its own for the bytes of a value, RESTORE reads that one.
 # strings
 PING
 PING hello
@@ -566,3 +566,205 @@ INCRBYFLOAT f 1.5
 TTL nope
 EXISTS a
 TYPE a
+
+# strings with a time to live
+SETEX a 100 v
+TTL a
+SETEX a 0 v
+SETEX a x v
+PSETEX a 100000 v
+PSETEX a -1 v
+PEXPIRE a 200000
+PEXPIRE a 100 XX GT
+PEXPIRE nope 100
+PEXPIREAT a 99999999999999
+PEXPIRETIME a
+PEXPIREAT a x
+
+# ranges from the end, and the old names
+RPUSH l a b c
+BRPOPLPUSH l m 1
+LRANGE m 0 -1
+BRPOPLPUSH nope m 0.01
+ZADD z 1 a 2 b 3 c
+ZREVRANGE z 0 -1
+ZREVRANGE z 0 1 WITHSCORES
+ZREVRANGE z 0 1 foo
+ZREVRANGE nope 0 -1
+
+# walks of small values
+HSET h a 1 b 2
+HSCAN h 0
+HSCAN h 0 MATCH a* COUNT 5
+HSCAN h 0 NOVALUES
+HSCAN nope 0
+HSCAN h x
+SADD s 1 2 3
+SSCAN s 0
+SSCAN s 0 COUNT 0
+ZADD z 1 a 2.5 b
+ZSCAN z 0
+ZSCAN z 0 MATCH b
+ZSCAN h 0
+
+# sorting
+RPUSH l 3 1 2 10
+SORT l
+SORT l DESC LIMIT 0 2
+SORT l ALPHA
+SORT_RO l
+SORT_RO l STORE x
+SET w_1 9
+SET w_2 1
+SET w_3 5
+SET w_10 2
+SORT l BY w_*
+SORT l BY nosort GET # GET w_*
+SORT l STORE o
+LRANGE o 0 -1
+RPUSH t a b
+SORT t
+SORT nope
+
+# bits
+SETBIT b 7 1
+SETBIT b 7 0
+SETBIT b 100 1
+SETBIT b -1 1
+SETBIT b 1 2
+GETBIT b 100
+GETBIT b 101
+GETBIT nope 3
+SET s foobar
+BITCOUNT s
+BITCOUNT s 0 0
+BITCOUNT s 1 1 BYTE
+BITCOUNT s 5 30 BIT
+BITCOUNT s 1
+BITPOS s 1
+BITPOS s 0 2 -1
+BITPOS s 1 2 3 BIT
+BITPOS nope 0
+BITPOS nope 1
+SET t abcdef
+BITOP AND d s t
+GET d
+BITOP XOR d s t
+BITOP NOT d s
+BITOP NOT d s t
+BITOP FOO d s t
+BITFIELD bf INCRBY i5 100 1 GET u4 0
+BITFIELD bf SET u8 #1 300 OVERFLOW SAT INCRBY u8 #1 300 OVERFLOW FAIL INCRBY u8 #1 1
+BITFIELD bf GET u64 0
+BITFIELD_RO bf GET u8 0
+BITFIELD_RO bf SET u8 0 1
+
+# counts of the distinct
+PFADD p a b c
+PFADD p a
+PFADD p
+PFCOUNT p
+PFADD q c d
+PFCOUNT p q nope
+PFMERGE r p q
+PFCOUNT r
+SET str x
+PFADD str a
+PFCOUNT str
+
+# places
+GEOADD g 13.361389 38.115556 Palermo 15.087269 37.502669 Catania
+GEOADD g XX CH 13.361389 38.115556 Palermo
+GEOADD g 200 38 x
+GEOADD g 1 2
+GEODIST g Palermo Catania
+GEODIST g Palermo Catania km
+GEODIST g Palermo nope
+GEODIST g Palermo Catania foo
+GEOHASH g Palermo Catania nope
+GEOPOS g Palermo nope
+GEORADIUS g 15 37 200 km WITHDIST ASC
+GEORADIUS_RO g 15 37 200 km COUNT 1 ASC
+GEORADIUSBYMEMBER g Palermo 200 km ASC
+GEORADIUSBYMEMBER_RO g nope 200 km
+GEOSEARCH g FROMLONLAT 15 37 BYBOX 400 400 km ASC WITHCOORD WITHDIST WITHHASH
+GEOSEARCH g FROMMEMBER Palermo BYRADIUS 100 km
+GEOSEARCH g BYRADIUS 100 km
+GEOSEARCHSTORE o g FROMLONLAT 15 37 BYRADIUS 400 km ASC STOREDIST
+ZRANGE o 0 -1
+
+# claims
+XADD x 1-1 f v
+XADD x 1-2 f w
+XGROUP CREATE x g 0
+XREADGROUP GROUP g a STREAMS x >
+XCLAIM x g b 0 1-1
+XCLAIM x g b 0 1-1 JUSTID
+XCLAIM x g b 0 9-9
+XCLAIM x g b 100000 1-2
+XCLAIM x nogroup b 0 1-1
+XCLAIM x g b x 1-1
+XAUTOCLAIM x g c 0 0 COUNT 1
+XAUTOCLAIM x g c 0 1-2 JUSTID
+XDEL x 1-1
+XAUTOCLAIM x g c 0 0
+XAUTOCLAIM x g c 0 0 COUNT 0
+
+# scripts
+EVAL "return {1, 'a', false, {2}}" 0
+EVAL "return redis.call('SET', KEYS[1], ARGV[1])" 1 k v
+EVAL "return redis.call('GET', KEYS[1])" 1 k
+EVAL "return redis.status_reply('FINE')" 0
+EVAL "return redis.error_reply('ERR mine')" 0
+EVAL "return redis.pcall('INCR', KEYS[1])" 1 k
+EVAL "return 3.99" 0
+EVAL "return 1" x
+EVAL "return 1" 2 a
+EVAL "return 1" -1
+EVALSHA 0123456789012345678901234567890123456789 0
+SCRIPT LOAD "return 1"
+EVALSHA e0e1f9fabfc9d4800c877a703b823ac0578ff8db 0
+SCRIPT EXISTS e0e1f9fabfc9d4800c877a703b823ac0578ff8db x
+FUNCTION LOAD "#!lua name=kvdiff\nredis.register_function('kvdiff', function(k, a) return a[1] end)"
+FCALL kvdiff 0 x
+FCALL nofunction 0
+FUNCTION DELETE kvdiff
+FUNCTION DELETE kvdiff
+
+# the other databases, and how a value is kept
+SET a 1
+SELECT 16
+SELECT x
+MOVE a 0
+COPY a b DB 1
+SELECT 1
+GET b
+SET a 2
+MOVE a 0
+SWAPDB 0 1
+GET a
+SWAPDB 0 99
+SELECT 0
+GET a
+OBJECT ENCODING a
+RPUSH l a b
+OBJECT ENCODING l
+SADD s 1 2
+OBJECT ENCODING s
+SADD s x
+OBJECT ENCODING s
+HSET h a 1
+OBJECT ENCODING h
+OBJECT REFCOUNT l
+OBJECT ENCODING nope
+OBJECT FOO a
+OBJECT ENCODING
+OBJECT ENCODING a b
+CONFIG FOO
+CONFIG GET
+CONFIG SET maxmemory
+CLIENT FOO
+CLIENT SETNAME
+RESTORE r 0 notadump
+RESTORE r -1 x
+RESTORE r 0

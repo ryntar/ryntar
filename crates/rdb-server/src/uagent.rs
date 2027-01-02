@@ -427,10 +427,13 @@ impl Section {
     }
 
     /// The expressions `text` may match, in their order. `low`: the text in lower case.
-    fn candidates(&self, low: &[u8]) -> Vec<u32> {
+    fn candidates(&self, low: &[u8], look: &dyn Fn() -> EsResult<()>) -> EsResult<Vec<u32>> {
         let mut there = vec![false; self.patterns.len()];
         self.always.iter().for_each(|n| there[*n as usize] = true);
         for (i, w) in low.windows(START).enumerate() {
+            if i % (64 << 10) == 0 {
+                look()?;
+            }
             let Some(l) = <&[u8; START]>::try_from(w).ok().and_then(|w| self.starts.get(w)) else {
                 continue;
             };
@@ -440,12 +443,12 @@ impl Section {
                 }
             }
         }
-        (0..there.len() as u32).filter(|n| there[*n as usize]).collect()
+        Ok((0..there.len() as u32).filter(|n| there[*n as usize]).collect())
     }
 
     /// What the first expression that knows the text makes of it.
     fn find(&self, text: &str, low: &[u8], look: &dyn Fn() -> EsResult<()>) -> EsResult<Option<Named>> {
-        for n in self.candidates(low) {
+        for n in self.candidates(low, look)? {
             look()?;
             if let Some(found) = self.patterns[n as usize].matched(text, look)? {
                 return Ok(Some(found));
@@ -961,5 +964,21 @@ mod tests {
         let text = "Mozilla/xxbot .bot Android; SM-".repeat(20_000);
         let _ = told(&text);
         assert!(started.elapsed() < std::time::Duration::from_secs(60));
+    }
+
+    /// The end of a long text is not reached without a look at whether anybody waits for it.
+    #[test]
+    fn a_long_text_is_looked_through_in_parts() {
+        let looks = |bytes: usize| {
+            let n = std::cell::Cell::new(0);
+            let look = || {
+                n.set(n.get() + 1);
+                Ok(())
+            };
+            let p = Parser::new("user_agent_parsers:\n  - regex: '(abcdefgh)/1'\n").unwrap();
+            p.agent(&"z".repeat(bytes), &look).unwrap();
+            n.get()
+        };
+        assert!(looks(1 << 20) >= looks(1 << 10) + 15);
     }
 }

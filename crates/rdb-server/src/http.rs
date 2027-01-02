@@ -6,6 +6,7 @@
 use crate::tls::{self, Tls};
 use rdb_common::log::{Level, Module};
 use rdb_common::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -220,10 +221,19 @@ const MAX_HEADER_COUNT: usize = 200;
 /// cannot make the server commit `max_body` of memory by merely announcing a Content-Length.
 const BODY_RESERVE: usize = 16 << 20;
 
-/// Semaphore with a queue: at most `max_inflight` executing requests, at most `max_queue` waiting.
+#[derive(Default)]
+struct Places {
+    running: usize,
+    /// those that wait, the one that came first at the front, and what wakes each
+    waiting: VecDeque<(u64, Arc<Condvar>)>,
+    /// the number of the next that waits
+    next: u64,
+}
+
+/// Semaphore with a queue: at most `max_inflight` executing requests, at most `max_queue` waiting. A place that gets free is
+/// for the one that waits longest.
 pub struct Gate {
-    state: Mutex<(usize, usize)>, // (executing, waiting)
-    cv: Condvar,
+    state: Mutex<Places>,
     limits: Limits,
     /// no request is admitted any more ([`Gate::close`]); changed under the lock of `state`
     closed: AtomicBool,
@@ -284,7 +294,8 @@ impl Drop for Busy<'_> {
 
 pub enum Admit {
     Ok,
-    Rejected,
+    /// why
+    Rejected(String),
     /// the request has an answer already
     Refused,
     /// the server is shutting down
@@ -294,8 +305,7 @@ pub enum Admit {
 impl Gate {
     pub fn new(limits: Limits) -> Arc<Self> {
         Arc::new(Gate {
-            state: Mutex::new((0, 0)),
-            cv: Condvar::new(),
+            state: Mutex::default(),
             limits,
             closed: AtomicBool::new(false),
             busy: AtomicUsize::new(0),
@@ -333,9 +343,9 @@ impl Gate {
     /// Admits no request from here on: those waiting and those to come are answered with 503 and their connections
     /// closed, idle connections are closed within [`TICK`]. Those executing go on (see [`Gate::busy`]).
     pub fn close(&self) {
-        let _s = self.state.lock();
+        let s = self.state.lock();
         self.closed.store(true, Ordering::SeqCst);
-        self.cv.notify_all();
+        s.iter().flat_map(|s| &s.waiting).for_each(|w| w.1.notify_one());
     }
     fn is_closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst)
@@ -365,8 +375,11 @@ impl Gate {
         match path {
             ["_cluster", "health"] => has("wait_for_status"),
             ["_cluster", "health", ..] => true,
+            ["_tasks", "_cancel"] | ["_tasks", _, "_cancel"] => has("wait_for_completion"),
             ["_tasks", _] => req.method == "GET" && has("wait_for_completion"),
-            ["_async_search", _] => req.method == "GET" && has("wait_for_completion_timeout"),
+            ["_async_search", _] | ["_sql", "async", _] | ["_eql", "search", _] => {
+                req.method == "GET" && has("wait_for_completion_timeout")
+            }
             _ => false,
         }
     }
@@ -379,87 +392,89 @@ impl Gate {
         let w = Waiting(&self.waits);
         (self.waits.fetch_add(1, Ordering::SeqCst) < MOST_WAITS).then_some(w)
     }
-    fn enter(&self) -> Admit {
-        let admit = self.let_in();
-        if matches!(admit, Admit::Rejected) {
-            rdb_common::metrics::METRICS.http_rejected_total.inc();
-        }
-        admit
+    /// The refusal of one there is no place for.
+    fn full(&self, s: &Places) -> String {
+        format!(
+            "rejected execution of request: {} requests in flight and {} queued (limits: max_inflight={}, max_queue={})",
+            s.running,
+            s.waiting.len(),
+            self.limits.max_inflight,
+            self.limits.max_queue
+        )
     }
-    fn let_in(&self) -> Admit {
+    fn enter(&self) -> Admit {
         use rdb_common::metrics::METRICS;
-        let Ok(mut s) = self.state.lock() else {
-            return Admit::Rejected;
-        };
+        let lock = || self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut s = lock();
         if self.is_closed() {
             return Admit::Closed;
         }
-        if s.0 < self.limits.max_inflight {
-            s.0 += 1;
-            METRICS.http_running.set(s.0 as i64);
+        let most = self.limits.max_inflight;
+        if s.running < most && s.waiting.is_empty() {
+            s.running += 1;
+            METRICS.http_running.set(s.running as i64);
             return Admit::Ok;
         }
-        if s.1 >= self.limits.max_queue {
-            return Admit::Rejected;
+        if s.waiting.len() >= self.limits.max_queue {
+            return Admit::Rejected(self.full(&s));
         }
-        s.1 += 1;
-        METRICS.http_waiting.set(s.1 as i64);
+        let (turn, wake) = (s.next, Arc::new(Condvar::new()));
+        s.next += 1;
+        s.waiting.push_back((turn, wake.clone()));
+        METRICS.http_waiting.set(s.waiting.len() as i64);
         let deadline = Instant::now() + self.limits.queue_timeout;
         let mut slim = false;
-        while s.0 >= self.limits.max_inflight {
+        let admit = loop {
+            if self.is_closed() {
+                break Admit::Closed;
+            }
+            if s.running < most && s.waiting.front().is_some_and(|w| w.0 == turn) {
+                s.running += 1;
+                break Admit::Ok;
+            }
             let now = Instant::now();
             if now >= deadline {
-                s.1 -= 1;
-                METRICS.http_waiting.set(s.1 as i64);
-                return Admit::Rejected;
+                let waited = self.limits.queue_timeout.as_millis();
+                break Admit::Rejected(format!("{}; its turn did not come within {waited}ms", self.full(&s)));
             }
             // (one that is ended for what it holds does not wait for its turn, nor one whose client is gone)
             if rdb_common::holders::is_over() {
-                s.1 -= 1;
-                METRICS.http_waiting.set(s.1 as i64);
-                return Admit::Rejected;
+                let why = "rejected execution of request: it was ended while it waited for its turn, as the memory it held was needed";
+                break Admit::Rejected(why.into());
             }
-            match self
-                .cv
-                .wait_timeout(s, (deadline - now).min(Duration::from_millis(250)))
-            {
-                Ok((g, _)) => s = g,
-                Err(_) => return Admit::Rejected,
-            }
-            if !slim && s.0 >= self.limits.max_inflight {
+            let woken = wake.wait_timeout(s, (deadline - now).min(Duration::from_millis(250)));
+            s = woken.unwrap_or_else(|p| p.into_inner()).0;
+            if !slim && s.running >= most {
                 slim = true;
                 drop(s);
                 rdb_common::thread::shed_stack(WAITS_WITH);
-                match self.state.lock() {
-                    Ok(g) => s = g,
-                    Err(_) => return Admit::Rejected,
-                }
+                s = lock();
             }
-            if self.is_closed() {
-                s.1 -= 1;
-                METRICS.http_waiting.set(s.1 as i64);
-                return Admit::Closed;
-            }
+        };
+        s.waiting.retain(|w| w.0 != turn);
+        METRICS.http_waiting.set(s.waiting.len() as i64);
+        METRICS.http_running.set(s.running as i64);
+        self.wake(&s);
+        admit
+    }
+    /// Wakes the one whose turn it is, if there is a place for it.
+    fn wake(&self, s: &Places) {
+        if let Some(w) = s.waiting.front().filter(|_| s.running < self.limits.max_inflight) {
+            w.1.notify_one();
         }
-        s.1 -= 1;
-        s.0 += 1;
-        METRICS.http_waiting.set(s.1 as i64);
-        METRICS.http_running.set(s.0 as i64);
-        Admit::Ok
     }
     fn leave(&self) {
-        if let Ok(mut s) = self.state.lock() {
-            s.0 = s.0.saturating_sub(1);
-            rdb_common::metrics::METRICS.http_running.set(s.0 as i64);
-        }
-        self.cv.notify_one();
+        let mut s = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        s.running = s.running.saturating_sub(1);
+        rdb_common::metrics::METRICS.http_running.set(s.running as i64);
+        self.wake(&s);
     }
 }
 
 pub type Handler = Arc<dyn Fn(&Request) -> Response + Send + Sync>;
 
 /// Decodes a request path, leaving an encoded slash and percent sign encoded (see `Request::path`).
-fn decode_path(s: &str) -> String {
+pub(crate) fn decode_path(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -551,6 +566,8 @@ struct Timed<S> {
     told: bool,
     /// It has waited for this request, or for more of it, so long that its buffers are given back.
     slim: bool,
+    /// The request is a HEAD: no answer has a body.
+    head: bool,
 }
 
 /// The stack a connection keeps where it waits, whatever the requests before used of it: nobody counts it, and there may be
@@ -570,6 +587,14 @@ pub trait Slim {
 }
 
 impl<S: Slim> Timed<S> {
+    /// The method an answer is written for, before there is a request.
+    fn asked(&self) -> &'static str {
+        match self.head {
+            true => "HEAD",
+            false => "GET",
+        }
+    }
+
     /// Before it waits for a request or the rest of one: the memory a connection does not need for that is given back, at
     /// once where memory is short, else after the first [`TICK`]. There may be thousands of them, for as long as they like.
     /// (`buf` is to be read into: nothing is in it.)
@@ -763,13 +788,12 @@ fn read_line<S: Read + Slim>(r: &mut Reader<S>, out: &mut Vec<u8>, max: usize, t
 /// A line of the framing without its CRLF. A line that ends with a bare LF is refused: a proxy that takes it for a
 /// part of the line would see other requests than this server.
 fn crlf_line(line: &[u8]) -> Result<&[u8], ReadErr> {
-    line.strip_suffix(b"\r\n")
-        .ok_or_else(|| ReadErr::Bad(400, "a header or chunk line does not end with CRLF".into()))
-}
-
-fn trim_eol(line: &[u8]) -> &[u8] {
-    let line = line.strip_suffix(b"\n").unwrap_or(line);
-    line.strip_suffix(b"\r").unwrap_or(line)
+    line.strip_suffix(b"\r\n").ok_or_else(|| {
+        ReadErr::Bad(
+            400,
+            "a line of the request, of its headers or chunks does not end with CRLF".into(),
+        )
+    })
 }
 
 fn too_large(limits: &Limits) -> ReadErr {
@@ -794,7 +818,6 @@ fn read_body<S: Read + Slim>(r: &mut Reader<S>, body: &mut Vec<u8>, n: usize) ->
 const BODY_PIECE: usize = 64 << 10;
 /// So long, and so many bytes, a client that has been refused is listened to.
 const LINGER: Duration = Duration::from_secs(1);
-const LINGER_BYTES: u64 = 4 << 20;
 
 /// The time a body has: from its first byte, and how long it waited for memory (which is not the client's).
 struct Clock {
@@ -935,6 +958,7 @@ fn read_request<S: Read + Write + Slim>(r: &mut Reader<S>, limits: &Limits) -> R
     }
     let started = Instant::now();
     r.get_mut().deadline = Some(started + limits.header_timeout);
+    r.get_mut().head = false;
 
     let mut line = Vec::with_capacity(256);
     let mut blank = 0;
@@ -942,7 +966,7 @@ fn read_request<S: Read + Write + Slim>(r: &mut Reader<S>, limits: &Limits) -> R
         if !read_line(r, &mut line, MAX_LINE, 414)? {
             return Err(ReadErr::Closed);
         }
-        if !trim_eol(&line).is_empty() {
+        if !crlf_line(&line)?.is_empty() {
             break;
         }
         // RFC 9112 §2.2: a server should ignore at least one empty line before the request line
@@ -952,7 +976,10 @@ fn read_request<S: Read + Write + Slim>(r: &mut Reader<S>, limits: &Limits) -> R
         }
     }
     let bad = |m: &str| ReadErr::Bad(400, m.to_string());
-    let first = std::str::from_utf8(trim_eol(&line)).map_err(|_| bad("request line is not valid UTF-8"))?;
+    let first = std::str::from_utf8(crlf_line(&line)?).map_err(|_| bad("request line is not valid UTF-8"))?;
+    if first.bytes().any(|c| c.is_ascii_control()) {
+        return Err(bad("malformed request line"));
+    }
     let mut parts = first.split(' ').filter(|s| !s.is_empty());
     let (Some(method), Some(target), Some(version), None) = (parts.next(), parts.next(), parts.next(), parts.next())
     else {
@@ -964,6 +991,7 @@ fn read_request<S: Read + Write + Slim>(r: &mut Reader<S>, limits: &Limits) -> R
         _ => return Err(ReadErr::Bad(505, format!("unsupported protocol version [{version}]"))),
     };
     let method = method.to_ascii_uppercase();
+    r.get_mut().head = method == "HEAD";
     let target = target.to_string();
 
     let mut headers: Vec<(String, String)> = Vec::new();
@@ -1034,6 +1062,23 @@ fn read_request<S: Read + Write + Slim>(r: &mut Reader<S>, limits: &Limits) -> R
     if chunked && content_length.is_some() {
         return Err(bad("both Transfer-Encoding and Content-Length are present"));
     }
+    let codings = all("content-encoding")
+        .flat_map(|v| v.split(','))
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| !v.is_empty() && v != "identity")
+        .collect::<Vec<_>>();
+    let gzip = match codings.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        [] => None,
+        ["gzip" | "x-gzip"] => Some(true),
+        ["deflate" | "x-deflate"] => Some(false),
+        _ => {
+            let why = format!(
+                "Content-Encoding [{}] is not supported, only gzip and deflate are",
+                codings.join(", ")
+            );
+            return Err(ReadErr::Bad(415, why));
+        }
+    };
 
     // (who may not ask at all is told so before a long body is read, and unpacked)
     if !node && (chunked || content_length.is_some_and(|n| n > SMALL_BODY) || all("content-encoding").next().is_some())
@@ -1135,7 +1180,10 @@ fn read_request<S: Read + Write + Slim>(r: &mut Reader<S>, limits: &Limits) -> R
         if node && n >= crate::memgov::BODY_COUNTED && !masters {
             // (it does not wait for the room of bodies, only for memory there is none of. A command for the leader is
             // read into one of its own beside the body)
-            let n = if target == "/_internal/raft/propose" { 2 * n } else { n };
+            let n = match target == "/_internal/raft/propose" {
+                true => n.saturating_mul(2),
+                false => n,
+            };
             if let Err(e) = crate::memgov::check_room(n, "<http_request>") {
                 let n = content_length.unwrap_or(0);
                 std::io::copy(&mut r.by_ref().take(n as u64), &mut std::io::sink()).map_err(|_| ReadErr::Closed)?;
@@ -1145,9 +1193,12 @@ fn read_request<S: Read + Write + Slim>(r: &mut Reader<S>, limits: &Limits) -> R
         if node {
             // (what the masters send is limited where it is sent)
             let copies = if target == "/_internal/raft/propose" { 2 } else { 1 };
-            crate::memgov::granted(copies * n);
-            // (at once: it is there several times while it grows. The other node has the secret, and says how long it is)
-            body.reserve_exact(n);
+            crate::memgov::granted(n.saturating_mul(copies));
+            // (at once: it is there several times while it grows. The other node has the secret, and says how long it is:
+            // that may still be more than there is)
+            if body.try_reserve_exact(n).is_err() {
+                return Err(ReadErr::Busy(Box::new(crate::memgov::too_much_held(n))));
+            }
         }
         let held = if node { None } else { Some(&mut room) };
         if let Err(e) = receive(r, &mut body, n, held, &mut clock, limits) {
@@ -1168,9 +1219,15 @@ fn read_request<S: Read + Write + Slim>(r: &mut Reader<S>, limits: &Limits) -> R
             return Err(e);
         }
     }
-    let gzip = all("content-encoding").any(|v| v.eq_ignore_ascii_case("gzip"));
-    if gzip && !body.is_empty() {
-        let mut d = flate2::read::GzDecoder::new(&body[..]);
+    if let Some(gzip) = gzip.filter(|_| !body.is_empty()) {
+        // (`deflate` is a zlib stream, and many send a bare one: the first two bytes tell)
+        let zlib = body.len() > 1 && body[0] & 15 == 8 && (body[0] as u16 * 256 + body[1] as u16).is_multiple_of(31);
+        let mut d: Box<dyn Read + '_> = match (gzip, zlib) {
+            // (it may come in several parts, one after the other)
+            (true, _) => Box::new(flate2::read::MultiGzDecoder::new(&body[..])),
+            (false, true) => Box::new(flate2::read::ZlibDecoder::new(&body[..])),
+            (false, false) => Box::new(flate2::read::DeflateDecoder::new(&body[..])),
+        };
         let mut out = Vec::new();
         // (room for what it unpacks to, as it comes: some hundred times the bytes sent)
         // (with the packed bytes: both are here until the end)
@@ -1178,7 +1235,7 @@ fn read_request<S: Read + Write + Slim>(r: &mut Reader<S>, limits: &Limits) -> R
             let n = (&mut d)
                 .take(128 << 10)
                 .read_to_end(&mut out)
-                .map_err(|_| ReadErr::Bad(400, "invalid gzip request body".into()))?;
+                .map_err(|_| ReadErr::Bad(400, "invalid compressed request body".into()))?;
             if n == 0 {
                 break;
             }
@@ -1193,6 +1250,7 @@ fn read_request<S: Read + Write + Slim>(r: &mut Reader<S>, limits: &Limits) -> R
                 return Err(ReadErr::Busy(Box::new(crate::memgov::too_much_held(out.len()))));
             }
         }
+        drop(d);
         body = out;
     }
     // (from here on it waits for its turn, or for the cluster, with all of this. What it is taken apart into may be many
@@ -1524,7 +1582,7 @@ const WRITE_WHOLE: usize = 64 << 10;
 /// What a client has to read of a large answer in a second, after the first minute: the answer is in memory until then.
 const MIN_READ_RATE: usize = 16 << 10;
 
-/// Writes the body of a large answer to a client that keeps reading; a piece is freed once it is written.
+/// Writes an answer to a client that keeps reading; a piece is freed once it is written.
 fn write_paced(w: &mut impl Write, body: Vec<Vec<u8>>) -> std::io::Result<()> {
     let start = Instant::now();
     let mut before = 0;
@@ -1632,7 +1690,7 @@ fn write_framed(
         g.gzip = gz;
         g.bytes = out.len() + body.iter().map(Vec::len).sum::<usize>();
     }
-    w.write_all(&out)?;
+    body.insert(0, out);
     write_paced(w, body)?;
     w.flush()?;
     if let Some(g) = &mut sent {
@@ -1670,10 +1728,14 @@ pub fn panicked(p: Box<dyn std::any::Any + Send>) -> Response {
     )
 }
 
-/// `Connection` is a comma-separated list of options (RFC 9110 §7.6.1).
+/// The members of a header that is a comma-separated list, which may go on in another line of its name (RFC 9110 §5.3).
+fn listed<'a>(req: &'a Request, name: &'a str) -> impl Iterator<Item = &'a str> {
+    let lines = req.headers.iter().filter(move |(k, _)| k.eq_ignore_ascii_case(name));
+    lines.flat_map(|(_, v)| v.split(',')).map(str::trim)
+}
+
 fn connection_has(req: &Request, option: &str) -> bool {
-    req.header("connection")
-        .is_some_and(|c| c.split(',').any(|o| o.trim().eq_ignore_ascii_case(option)))
+    listed(req, "connection").any(|o| o.eq_ignore_ascii_case(option))
 }
 
 /// How long a connection sleeps in a read at most before it looks at the clock and at [`Gate::close`].
@@ -1704,12 +1766,24 @@ fn handle_conn(stream: Sock, tls: Option<&Tls>, handler: Handler, gate: Arc<Gate
 
 /// After an answer that ends the connection: closed while the client is still sending, it would be reset, and the answer
 /// lost.
-fn linger<S: Read + Slim>(r: &mut Reader<S>) {
+/// (A client that goes on sending a body is read as long as it would be if the body were taken.)
+fn linger<S: Read + Slim>(r: &mut Reader<S>, limits: &Limits) {
     let t = r.get_mut();
-    t.deadline = Some(Instant::now() + LINGER);
     t.taken = None;
     t.s.last(LINGER);
-    let _ = std::io::copy(&mut r.by_ref().take(LINGER_BYTES), &mut std::io::sink());
+    let (start, mut got) = (Instant::now(), 0);
+    while got <= limits.max_body {
+        let rate = Duration::from_secs((got / limits.min_body_rate.max(1)) as u64);
+        r.get_mut().deadline = Some((start + LINGER + rate).min(Instant::now() + LINGER));
+        match r.fill_buf() {
+            Ok(b) if !b.is_empty() => {
+                let n = b.len();
+                r.consume(n);
+                got += n;
+            }
+            _ => return,
+        }
+    }
 }
 
 /// Serves the requests of a connection until it ends.
@@ -1728,6 +1802,7 @@ fn talk<S: Read + Write + Slim>(stream: S, handler: Handler, gate: Arc<Gate>, li
             refused: false,
             told: false,
             slim: false,
+            head: false,
         },
     );
     loop {
@@ -1745,8 +1820,9 @@ fn talk<S: Read + Write + Slim>(stream: S, handler: Handler, gate: Arc<Gate>, li
                     ReadErr::Busy(e) => Response::json(e.status, serde_json::to_vec(&e.to_json()).unwrap_or_default()),
                     _ => return,
                 };
-                let _ = write_response(&mut r.get_mut().s, "GET", false, None, answer, false);
-                linger(&mut r);
+                let asked = r.get_ref().asked();
+                let _ = write_response(&mut r.get_mut().s, asked, false, None, answer, false);
+                linger(&mut r, &limits);
                 return;
             }
             Err(e) => {
@@ -1760,15 +1836,16 @@ fn talk<S: Read + Write + Slim>(stream: S, handler: Handler, gate: Arc<Gate>, li
                     ReadErr::Bad(code, msg) => (code, "illegal_argument_exception", msg),
                     ReadErr::Closed | ReadErr::Busy(_) | ReadErr::Refused(_) => return,
                 };
+                let asked = r.get_ref().asked();
                 let _ = write_response(
                     &mut r.get_mut().s,
-                    "GET",
+                    asked,
                     false,
                     None,
                     Response::json(code, error_body(code, typ, &msg)),
                     false,
                 );
-                linger(&mut r);
+                linger(&mut r, &limits);
                 return;
             }
         };
@@ -1782,15 +1859,20 @@ fn talk<S: Read + Write + Slim>(stream: S, handler: Handler, gate: Arc<Gate>, li
         };
         // (`gzip;q=0` refuses it)
         let takes = |e: &str| e.contains("gzip") && !e.split_once("q=").is_some_and(|q| q.1.trim().parse() == Ok(0f32));
-        let accept_gzip = req
-            .header("accept-encoding")
-            .is_some_and(|v| v.to_ascii_lowercase().split(',').any(takes));
+        let accept_gzip = listed(&req, "accept-encoding").any(|e| takes(&e.to_ascii_lowercase()));
         // (the content type of a JSON answer; read before the handler, which takes the request)
         let compat = json_type(&req);
         let counted = Gate::counts(&req);
         if spare && !Gate::vital(&req) {
-            let _ = write_response(&mut r.get_mut().s, "GET", false, None, too_many_connections(), false);
-            linger(&mut r);
+            let _ = write_response(
+                &mut r.get_mut().s,
+                &req.method,
+                false,
+                None,
+                too_many_connections(),
+                false,
+            );
+            linger(&mut r, &limits);
             return;
         }
         // (one probe is all it is for: a client that sends them for ever would keep it from the nodes)
@@ -1805,16 +1887,15 @@ fn talk<S: Read + Write + Slim>(stream: S, handler: Handler, gate: Arc<Gate>, li
             _ if refused.is_some() => Admit::Refused,
             true => gate.enter(),
             false if gate.is_closed() => Admit::Closed,
-            false if matches!(place, Some(None)) => Admit::Rejected,
+            false if matches!(place, Some(None)) => Admit::Rejected(format!(
+                "rejected execution of request: {MOST_WAITS} requests wait for the health of the cluster or for a task already"
+            )),
             false => Admit::Ok,
         };
         let mut resp = match admit {
             Admit::Refused => refused.unwrap_or_else(too_many_connections),
-            Admit::Rejected => {
-                let reason = format!(
-                    "rejected execution of request: {} requests in flight and {} queued (limits: max_inflight={}, max_queue={})",
-                    limits.max_inflight, limits.max_queue, limits.max_inflight, limits.max_queue
-                );
+            Admit::Rejected(reason) => {
+                rdb_common::metrics::METRICS.http_rejected_total.inc();
                 Response::json(429, error_body(429, "es_rejected_execution_exception", &reason))
             }
             Admit::Closed => {
@@ -1854,9 +1935,13 @@ fn talk<S: Read + Write + Slim>(stream: S, handler: Handler, gate: Arc<Gate>, li
 }
 
 fn too_many_connections() -> Response {
+    rdb_common::metrics::METRICS.http_rejected_total.inc();
     let why = "too many open connections";
     Response::json(429, error_body(429, "es_rejected_execution_exception", why))
 }
+
+/// The connections that are open, and those that were since the start, for the statistics of the node.
+pub(crate) static CONNECTIONS: (AtomicUsize, AtomicUsize) = (AtomicUsize::new(0), AtomicUsize::new(0));
 
 /// One of `max_connections` slots, held for the lifetime of a connection thread.
 struct ConnSlot(Arc<Gate>);
@@ -1864,6 +1949,8 @@ struct ConnSlot(Arc<Gate>);
 impl ConnSlot {
     fn take(gate: &Arc<Gate>) -> Self {
         gate.conns.fetch_add(1, Ordering::Relaxed);
+        CONNECTIONS.0.fetch_add(1, Ordering::Relaxed);
+        CONNECTIONS.1.fetch_add(1, Ordering::Relaxed);
         ConnSlot(gate.clone())
     }
 }
@@ -1871,6 +1958,49 @@ impl ConnSlot {
 impl Drop for ConnSlot {
     fn drop(&mut self) {
         self.0.conns.fetch_sub(1, Ordering::Relaxed);
+        CONNECTIONS.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Tells a client that there is no room for its connection. For a moment what it is sending is read: closed before that, the
+/// connection would be reset and the answer lost.
+fn turn_away(mut s: Sock) {
+    /// So many at a time; of more the answer may be lost.
+    const MOST: usize = 16;
+    static NOW: AtomicUsize = AtomicUsize::new(0);
+    struct One;
+    impl Drop for One {
+        fn drop(&mut self) {
+            NOW.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    let _ = write_response(&mut s, "GET", false, None, too_many_connections(), false);
+    let many = NOW.fetch_add(1, Ordering::SeqCst) >= MOST;
+    let one = One;
+    if many || crate::memgov::is_short() {
+        return;
+    }
+    let work = move || {
+        let _one = one;
+        s.last(LINGER);
+        let (end, mut b) = (Instant::now() + LINGER, [0u8; 4096]);
+        while Instant::now() < end && matches!(s.read(&mut b), Ok(n) if n > 0) {}
+    };
+    // (without a thread it is closed at once)
+    let _ = rdb_common::thread::Builder::new()
+        .name("http-away".into())
+        .stack_size(128 << 10)
+        .spawn(work);
+}
+
+/// Counts a connection that could not be served, and says so in the log, every few seconds at most.
+fn unserved(what: &str, e: &std::io::Error) {
+    static SAID: Mutex<Option<Instant>> = Mutex::new(None);
+    crate::obs::count("http_unserved_connections_total", &[], 1);
+    let mut said = SAID.lock().unwrap_or_else(|p| p.into_inner());
+    if said.is_none_or(|t| t.elapsed() > Duration::from_secs(5)) {
+        *said = Some(Instant::now());
+        rdb_common::log!(Module::Core, Level::Error, what; error = e.to_string().as_str());
     }
 }
 
@@ -1899,8 +2029,7 @@ pub fn serve(listener: TcpListener, tls: Option<Arc<Tls>>, handler: Handler, gat
                         // (an answer would need a handshake, which is what there is no room for)
                         continue;
                     }
-                    let mut s = stream;
-                    let _ = write_response(&mut s, "GET", false, None, too_many_connections(), false);
+                    turn_away(stream);
                     continue;
                 }
                 // the slot is released when the guard drops: on normal exit, on a panic in the connection thread,
@@ -1912,7 +2041,7 @@ pub fn serve(listener: TcpListener, tls: Option<Arc<Tls>>, handler: Handler, gat
                     l.header_timeout = l.header_timeout.min(SPARE_WAIT);
                     l.max_body = l.max_body.min(SMALL_BODY);
                 }
-                let _ = rdb_common::thread::Builder::new()
+                let served = rdb_common::thread::Builder::new()
                     .name("http-conn".into())
                     .stack_size(8 << 20)
                     .spawn(move || {
@@ -1920,9 +2049,15 @@ pub fn serve(listener: TcpListener, tls: Option<Arc<Tls>>, handler: Handler, gat
                         let _holds = holder.serve();
                         handle_conn(stream, t.as_deref(), h, g, l, spare);
                     });
+                if let Err(e) = served {
+                    unserved("no thread for a connection, it is closed", &e);
+                }
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => rdb_common::thread::wait_to_accept(&listener, 100),
-            Err(_) => std::thread::sleep(Duration::from_millis(10)),
+            Err(e) => {
+                unserved("a connection could not be accepted", &e);
+                std::thread::sleep(Duration::from_millis(10))
+            }
         }
     }
 }
@@ -2132,6 +2267,94 @@ mod tests {
         go.send(()).unwrap();
         assert_eq!(status(&wrong.join().unwrap()), "401");
         stop.store(true, Ordering::Relaxed);
+    }
+
+    /// A place goes to the one that has waited longest, and not to one that has just come.
+    #[test]
+    fn places_go_round_in_the_order_of_coming() {
+        let gate = Gate::new(Limits {
+            max_inflight: 1,
+            max_queue: 4,
+            ..Limits::default()
+        });
+        assert!(matches!(gate.enter(), Admit::Ok));
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let mut all = Vec::new();
+        for i in 0..4 {
+            let (g, o) = (gate.clone(), order.clone());
+            all.push(rdb_common::thread::spawn(move || {
+                assert!(matches!(g.enter(), Admit::Ok));
+                o.lock().unwrap().push(i);
+                g.leave();
+            }));
+            while gate.state.lock().unwrap().waiting.len() != i + 1 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        let Admit::Rejected(why) = gate.enter() else { panic!() };
+        assert!(why.contains("1 requests in flight and 4 queued"), "{why}");
+        gate.leave();
+        all.into_iter().for_each(|t| t.join().unwrap());
+        assert_eq!(*order.lock().unwrap(), [0, 1, 2, 3]);
+        assert_eq!(gate.state.lock().unwrap().running, 0);
+    }
+
+    #[test]
+    fn bodies_come_packed_in_several_ways() {
+        use flate2::{write, Compression};
+        let pack = |kind: &str, text: &[u8]| {
+            let level = Compression::fast();
+            let mut out = Vec::new();
+            match kind {
+                "gzip" => write::GzEncoder::new(&mut out, level).write_all(text).unwrap(),
+                "zlib" => write::ZlibEncoder::new(&mut out, level).write_all(text).unwrap(),
+                _ => write::DeflateEncoder::new(&mut out, level).write_all(text).unwrap(),
+            }
+            out
+        };
+        let send = |coding: &str, body: &[u8]| {
+            let mut c = connect(Limits::default());
+            let n = body.len();
+            let head = format!(
+                "PUT /a HTTP/1.1\r\nConnection: close\r\nContent-Encoding: {coding}\r\nContent-Length: {n}\r\n\r\n"
+            );
+            c.write_all(&[head.as_bytes(), body].concat()).unwrap();
+            let mut out = String::new();
+            let _ = c.read_to_string(&mut out);
+            out
+        };
+        let two = [pack("gzip", b"abc"), pack("gzip", b"de")].concat();
+        for (coding, body) in [
+            ("gzip", two.clone()),
+            ("X-GZIP", two),
+            ("deflate", pack("zlib", b"abcde")),
+            ("deflate", pack("raw", b"abcde")),
+            ("identity", b"abcde".to_vec()),
+        ] {
+            let r = send(coding, &body);
+            assert!(r.ends_with("PUT /a 5"), "{coding}: {r}");
+        }
+        for coding in ["br", "gzip, gzip"] {
+            let r = send(coding, b"abcde");
+            assert!(status(&r) == "415" && r.contains(coding), "{r}");
+        }
+        assert_eq!(status(&send("gzip", b"abcde")), "400");
+    }
+
+    #[test]
+    fn lists_of_headers_go_on_in_other_lines() {
+        let two = "GET /a HTTP/1.1\r\nConnection: x\r\nConnection: close\r\n\r\n";
+        assert_eq!(status(&exchange(Limits::default(), two.as_bytes())), "200");
+        for bad in [
+            "GET /a HTTP/1.1\n\r\n",
+            "\nGET /a HTTP/1.1\r\n\r\n",
+            "GET /a\u{1}b HTTP/1.1\r\n\r\n",
+        ] {
+            assert_eq!(status(&exchange(fast(), bad.as_bytes())), "400", "{bad:?}");
+        }
+        // (an early refusal of a HEAD has no body either)
+        let r = exchange(fast(), b"HEAD /a HTTP/1.1\r\nbad header\r\n\r\n");
+        assert!(status(&r) == "400" && r.ends_with("\r\n\r\n"), "{r}");
     }
 
     #[test]
@@ -2587,6 +2810,10 @@ const REFUSED_MEDIA: &str = "application/json; refused media";
 /// it cannot parse, compatible versions it does not serve or that do not agree (400, `RestRequest` and
 /// `RestCompatibleVersionHelper`), or a body of a type it cannot read (406, `RestController`).
 pub fn media_error(req: &Request) -> Option<Response> {
+    // (the nodes send each other more than texts)
+    if req.path.starts_with("/_internal/") {
+        return None;
+    }
     let header_error = |names: &str, cause: serde_json::Value| {
         let reason = format!("Invalid media-type value on headers [{names}]");
         let typ = "media_type_header_exception";
@@ -2878,6 +3105,14 @@ mod media_tests {
             )
         );
         assert_eq!(ask(&[("Content-Type", "text/plain")], "{}").unwrap().0, 406);
+        let of_a_node = Request {
+            method: "POST".into(),
+            path: "/_internal/shard/replicate".into(),
+            query: vec![],
+            headers: vec![("Content-Type".into(), "application/octet-stream".into())],
+            body: vec![0],
+        };
+        assert!(media_error(&of_a_node).is_none());
         // a list in Accept is not read
         assert_eq!(ask(&[("Accept", "text/plain, application/json"), json], "{}"), None);
     }

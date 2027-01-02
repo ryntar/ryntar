@@ -199,6 +199,11 @@ pub fn command(kv: &crate::Kv, a: &[Vec<u8>]) -> Reply {
                 return no_master();
             }
             let n = v.sentinels.len();
+            if !kv.majority.load(Ordering::Relaxed) {
+                return Reply::Err(format!(
+                    "NOQUORUM {n} usable Sentinels. Not enough available Sentinels to reach the majority and authorize a failover"
+                ));
+            }
             Reply::Simple(format!(
                 "OK {n} usable Sentinels. Quorum and failover authorization can be reached"
             ))
@@ -206,7 +211,7 @@ pub fn command(kv: &crate::Kv, a: &[Vec<u8>]) -> Reply {
         "get-primary-addr-by-name" if a.len() == 3 => {
             command(kv, &[a[0].clone(), b"get-master-addr-by-name".to_vec(), a[2].clone()])
         }
-        "primaries" | "primary" => {
+        "primaries" | "primary" if a.len() == if sub == "primary" { 3 } else { 2 } => {
             let mut a2 = a.to_vec();
             a2[1] = if sub == "primaries" {
                 b"masters".to_vec()
@@ -216,6 +221,31 @@ pub fn command(kv: &crate::Kv, a: &[Vec<u8>]) -> Reply {
             command(kv, &a2)
         }
         "" => crate::cmd::wrong_args("sentinel"),
+        "help" => crate::help(&[
+            "SENTINEL <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
+            "CKQUORUM <master-name>",
+            "GET-MASTER-ADDR-BY-NAME <master-name>",
+            "GET-PRIMARY-ADDR-BY-NAME <primary-name>",
+            "MASTER <master-name>",
+            "MASTERS",
+            "MYID",
+            "PRIMARIES",
+            "PRIMARY <primary-name>",
+            "REPLICAS <master-name>",
+            "SENTINELS <master-name>",
+            "HELP",
+        ]),
+        "get-master-addr-by-name"
+        | "get-primary-addr-by-name"
+        | "master"
+        | "masters"
+        | "primary"
+        | "primaries"
+        | "replicas"
+        | "slaves"
+        | "sentinels"
+        | "myid"
+        | "ckquorum" => crate::cmd::wrong_args(&format!("sentinel|{sub}")),
         _ => Reply::err(format!(
             "ERR unknown subcommand '{}'. Try SENTINEL HELP.",
             String::from_utf8_lossy(&a[1])

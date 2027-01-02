@@ -217,6 +217,21 @@ fn key(k: &SK, s: &SortSpec, form: KeyForm) -> EsResult<SK> {
 #[cold]
 #[inline(never)]
 pub(crate) fn after(specs: &[SortSpec], after: &[SK], mapping: &Mapping) -> EsResult<Option<Vec<SK>>> {
+    // (a text that is a date is one for a date only)
+    for (k, s) in after.iter().zip(specs) {
+        let (SK::S(Some(t)), SortField::Field(name)) = (k, &s.field) else {
+            continue;
+        };
+        let whole = |f: &FieldDef| {
+            let whole = matches!(f.ty, FType::Integer | FType::Long | FType::Short | FType::Byte);
+            whole && s.format.is_none() && matches!(s.numeric, None | Some(NumericType::Long))
+        };
+        if mapping.get(name).is_some_and(whole) && t.trim().parse::<f64>().is_err() {
+            return Err(EsError::illegal(format!(
+                "Failed to parse search_after value for field [{name}]."
+            )));
+        }
+    }
     let forms = forms(specs, mapping);
     if forms.is_empty() {
         return Ok(None);

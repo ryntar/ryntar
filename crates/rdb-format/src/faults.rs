@@ -3,6 +3,7 @@
 //! A bad sector, an I/O error of a network volume or a file cut short from outside raises SIGBUS at the instruction
 //! that touches the page, which by default ends the process. Here such a page is replaced by zeros and its mapping is
 //! marked: whoever used it asks [`count`] afterwards and throws its result away, and [`files`] names what is damaged.
+//! A file that is not what was written, and is found so as it is opened, is [`note`]d: who opens it has an error.
 //! Any other SIGBUS goes to the handler that was there before (that of the standard library reports a stack overflow).
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
@@ -29,12 +30,39 @@ pub fn count() -> u64 {
     COUNT.load(Ordering::Acquire)
 }
 
-/// The mapped files with such pages.
+/// The damaged files: the mapped ones with such pages, and those that were [`note`]d.
 pub fn files() -> Vec<PathBuf> {
     let failed = slots().filter(|s| s.start.load(Ordering::Acquire) != 0 && s.failed.load(Ordering::Acquire));
-    failed
+    let mut all: Vec<PathBuf> = failed
         .map(|s| s.path.lock().unwrap_or_else(|p| p.into_inner()).clone())
-        .collect()
+        .collect();
+    all.extend(NOTED.lock().unwrap_or_else(|p| p.into_inner()).iter().cloned());
+    all
+}
+
+/// Files that were damaged when somebody opened them. (Few: what they belong to is closed then.)
+static NOTED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+static NOTES: AtomicU64 = AtomicU64::new(0);
+
+/// A file is damaged, and who wants to open it gets an error.
+pub fn note(path: &Path) {
+    let mut noted = NOTED.lock().unwrap_or_else(|p| p.into_inner());
+    if !noted.iter().any(|p| p == path) {
+        noted.push(path.to_path_buf());
+    }
+    NOTES.fetch_add(1, Ordering::AcqRel);
+}
+
+/// How many times that happened since the start.
+pub fn notes() -> u64 {
+    NOTES.load(Ordering::Acquire)
+}
+
+/// The file is written anew, or gone.
+pub(crate) fn forget(path: &Path) {
+    if NOTES.load(Ordering::Acquire) > 0 {
+        NOTED.lock().unwrap_or_else(|p| p.into_inner()).retain(|p| p != path);
+    }
 }
 
 fn slots() -> impl Iterator<Item = &'static Slot> {

@@ -29,9 +29,9 @@
 //!
 //! Borrowed strings: use `Cow<'a, str>` with `#[serde(borrow)]`. It borrows when the JSON string has no escape
 //! sequences and copies only when it has. A plain `&'a str` fails on a string with an escape (`\"`, `\n`,
-//! `é`).
+//! `\u00e9`).
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use serde::{Deserialize, Serialize};
 use std::any::Any;
 use std::borrow::Cow;
@@ -43,6 +43,7 @@ pub use reqwest;
 pub use serde_json::value::RawValue;
 
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Error {
     /// The request did not complete: connection, timeout, a malformed address.
     Http(reqwest::Error),
@@ -56,6 +57,8 @@ pub enum Error {
     Usage(&'static str),
     /// A [`Client::before`] or [`Client::after`] function refused the request (the message says why).
     Rejected(String),
+    /// The body of the response is larger than this many bytes ([`Client::max_response`]).
+    TooLarge(usize),
 }
 
 impl fmt::Display for Error {
@@ -68,6 +71,7 @@ impl fmt::Display for Error {
             Error::Parse(e) => write!(f, "unexpected response: {e}"),
             Error::Usage(m) => f.write_str(m),
             Error::Rejected(m) => write!(f, "rejected: {m}"),
+            Error::TooLarge(n) => write!(f, "the response is larger than {n} bytes"),
         }
     }
 }
@@ -96,7 +100,7 @@ impl From<serde_json::Error> for Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// What a [`Client::before`] or [`Client::after`] function is told about the search it runs on.
+/// What a [`Client::before`], [`Client::after`] or [`Client::on_error`] function is told about the search it runs on.
 pub struct Call<'a> {
     /// The index expression of the search.
     pub index: &'a str,
@@ -112,39 +116,68 @@ impl Call<'_> {
 
 type Before = Arc<dyn Fn(&Call<'_>, &mut serde_json::Value) -> Result<()> + Send + Sync>;
 type After = Arc<dyn Fn(&Call<'_>, &Response) -> Result<()> + Send + Sync>;
+type OnError = Arc<dyn Fn(&Call<'_>, &Error) + Send + Sync>;
 
 #[derive(Clone, Default)]
 struct Hooks {
     before: Vec<Before>,
     after: Vec<After>,
+    on_error: Vec<OnError>,
 }
+
+/// Who the client is.
+enum Auth {
+    Basic(String, String),
+    ApiKey(String),
+}
+
+/// What a response may hold when nothing else is said.
+const MAX_RESPONSE: usize = 512 << 20;
+/// What is read of a response that is an error.
+const MAX_ERROR: usize = 1 << 20;
 
 /// A connection pool to one server address. Cheap to clone; make one and share it.
 #[derive(Clone)]
 pub struct Client {
     http: reqwest::Client,
     base: Arc<str>,
-    auth: Option<Arc<(String, String)>>,
+    auth: Option<Arc<Auth>>,
+    max_response: usize,
     hooks: Arc<Hooks>,
     context: Option<Arc<dyn Any + Send + Sync>>,
 }
 
-/// The path of a search in `index`.
-fn search_path(index: &str) -> Result<String> {
-    // (the index is one part of the path: what would end that part, or mean something in it, is escaped)
-    if index.is_empty() || matches!(index, "." | "..") {
-        return Err(Error::Usage("an index name is not empty, `.` or `..`"));
+/// `part` with all of it escaped that would end a part of a path or mean something in it, but for what is in `kept`.
+fn escaped(part: &str, kept: &[u8]) -> Result<String> {
+    if part.is_empty() || matches!(part, "." | "..") {
+        return Err(Error::Usage("a part of a path is not empty, `.` or `..`"));
     }
-    let mut path = String::from("/");
-    for c in index.bytes() {
-        if c.is_ascii_alphanumeric() || b"-_.~,*+:<>{}".contains(&c) {
-            path.push(c as char);
+    let mut out = String::with_capacity(part.len());
+    for c in part.bytes() {
+        if c.is_ascii_alphanumeric() || b"-_.~".contains(&c) || kept.contains(&c) {
+            out.push(c as char);
         } else {
-            path.push_str(&format!("%{c:02X}"));
+            out.push_str(&format!("%{c:02X}"));
         }
     }
-    path.push_str("/_search");
-    Ok(path)
+    Ok(out)
+}
+
+/// One part of a path for [`Client::send`]: the id of a document, the name of an index. Without it an id from a browser
+/// such as `../../other/_doc/1` names another document.
+///
+/// ```
+/// # fn demo(id: &str) -> Result<(), rdb_client::Error> {
+/// let path = format!("/orders/_doc/{}", rdb_client::path_part(id)?);
+/// # Ok(()) }
+/// ```
+pub fn path_part(part: &str) -> Result<String> {
+    escaped(part, b"")
+}
+
+/// The path of a search in `index`.
+fn search_path(index: &str) -> Result<String> {
+    Ok(format!("/{}/_search", escaped(index, b",*+:<>{}")?))
 }
 
 impl Client {
@@ -171,6 +204,7 @@ impl Client {
             http,
             base: base_url.trim_end_matches('/').into(),
             auth: None,
+            max_response: MAX_RESPONSE,
             hooks: Arc::default(),
             context: None,
         })
@@ -179,7 +213,21 @@ impl Client {
     /// Sends `Authorization: Basic` with every request (a line `name:role:secret` of the server's credentials
     /// file).
     pub fn basic_auth(mut self, name: &str, secret: &str) -> Client {
-        self.auth = Some(Arc::new((name.to_string(), secret.to_string())));
+        self.auth = Some(Arc::new(Auth::Basic(name.to_string(), secret.to_string())));
+        self
+    }
+
+    /// Sends `Authorization: ApiKey` with every request, in place of a name and a secret. `encoded` is the field of this
+    /// name in the answer that made the key (`POST /_security/api_key`).
+    pub fn api_key(mut self, encoded: &str) -> Client {
+        self.auth = Some(Arc::new(Auth::ApiKey(encoded.to_string())));
+        self
+    }
+
+    /// The largest response in bytes: one that is longer is the error [`Error::TooLarge`], and no more than this of it is
+    /// held in memory. 512 MiB unless it is set.
+    pub fn max_response(mut self, bytes: usize) -> Client {
+        self.max_response = bytes;
         self
     }
 
@@ -199,10 +247,26 @@ impl Client {
     /// Registers a function that runs on every search response before the caller sees it. It reads the
     /// response as received, without copying it (for a log, a counter, an audit record), and may refuse it
     /// with [`Error::Rejected`]. It does not change the response: rows are changed where they are read into
-    /// structs, by ordinary functions over [`Page`].
+    /// structs, by ordinary functions over [`Page`]. A search that fails has no response: see [`Client::on_error`].
     pub fn after(mut self, f: impl Fn(&Call<'_>, &Response) -> Result<()> + Send + Sync + 'static) -> Client {
         Arc::make_mut(&mut self.hooks).after.push(Arc::new(f));
         self
+    }
+
+    /// Registers a function that is told of every search that fails: refused by a function, not answered, answered with an
+    /// error, or a page of a scan that is not whole. With [`Client::after`] a log has every search.
+    pub fn on_error(mut self, f: impl Fn(&Call<'_>, &Error) + Send + Sync + 'static) -> Client {
+        Arc::make_mut(&mut self.hooks).on_error.push(Arc::new(f));
+        self
+    }
+
+    /// Tells the functions of an error of a search.
+    fn told<T>(&self, index: &str, r: Result<T>) -> Result<T> {
+        if let Err(e) = &r {
+            let call = self.call(index);
+            self.hooks.on_error.iter().for_each(|f| f(&call, e));
+        }
+        r
     }
 
     /// A client for one request of the site: the same connections and functions, plus `context` — usually
@@ -238,11 +302,10 @@ impl Client {
         self.hooks.before.iter().try_for_each(|f| f(&call, body))
     }
 
-    /// Sends a body the `before` functions have already seen, and runs the `after` functions.
-    async fn search_prepared(&self, index: &str, body: Vec<u8>) -> Result<Response> {
-        let path = search_path(index)?;
+    /// Sends a body the `before` functions have already seen to `path`, and runs the `after` functions.
+    async fn search_prepared(&self, index: &str, path: &str, body: Vec<u8>) -> Result<Response> {
         let bytes = self
-            .send(reqwest::Method::POST, &path, Some(body), "application/json")
+            .send(reqwest::Method::POST, path, Some(body), "application/json")
             .await?;
         let resp = Response { body: bytes };
         let call = self.call(index);
@@ -252,11 +315,15 @@ impl Client {
 
     /// `POST /{index}/_search` with `body` as the request.
     pub async fn search(&self, index: &str, body: &impl Serialize) -> Result<Response> {
-        let body = self.prepare(index, body)?;
-        self.search_prepared(index, body).await
+        let found = async {
+            let body = self.prepare(index, body)?;
+            self.search_prepared(index, &search_path(index)?, body).await
+        };
+        let found = found.await;
+        self.told(index, found)
     }
 
-    /// Any other request: the path starts with `/`; the body, when given, is sent with `content_type`. Returns
+    /// Any other request: the path starts with `/`, and what comes from outside goes into it through [`path_part`]; the body, when given, is sent with `content_type`. Returns
     /// the response body of a successful status.
     pub async fn send(
         &self,
@@ -271,19 +338,22 @@ impl Client {
         }
         let mut req = self.http.request(method, format!("{}{}", self.base, path));
         if let Some(auth) = &self.auth {
-            req = req.basic_auth(&auth.0, Some(&auth.1));
+            req = match &**auth {
+                Auth::Basic(name, secret) => req.basic_auth(name, Some(secret)),
+                Auth::ApiKey(key) => req.header("authorization", format!("ApiKey {key}")),
+            };
         }
         if let Some(body) = body {
             req = req.header("content-type", content_type).body(body);
         }
         let resp = req.send().await?;
         let status = resp.status();
-        let bytes = resp.bytes().await?;
         if status.is_success() {
-            Ok(bytes)
-        } else {
-            Err(server_error(status.as_u16(), &bytes))
+            let (bytes, whole) = body_of(resp, self.max_response).await?;
+            return whole.then_some(bytes).ok_or(Error::TooLarge(self.max_response));
         }
+        let (bytes, _) = body_of(resp, MAX_ERROR.min(self.max_response)).await?;
+        Err(server_error(status.as_u16(), &bytes))
     }
 
     /// Reads all matches page by page with `search_after`, so memory is bounded by one page.
@@ -291,8 +361,39 @@ impl Client {
     /// `body` must have a `sort` whose values identify a document uniquely (end it with a unique field), or
     /// pages may skip or repeat documents. `size` in `body` is replaced by `page_size`, which a `before` function may
     /// lower. The `before` functions run once, here; the `after` functions run on every page.
-    pub fn scan(&self, index: &str, mut body: serde_json::Value, page_size: usize) -> Result<Scan<'_>> {
-        const NO_SIZE: Error = Error::Usage("scan: the page size must be at least 1");
+    ///
+    /// Every page sees the index as it is then: a document whose sort values change meanwhile may be missed or come
+    /// twice. Where that matters, [`Client::scan_frozen`].
+    pub fn scan(&self, index: &str, body: serde_json::Value, page_size: usize) -> Result<Scan<'_>> {
+        let scan = self.pages(index, body, page_size);
+        self.told(index, scan)
+    }
+
+    /// [`Client::scan`] of the index as it is now, whatever is written meanwhile: all pages are read at one point in time.
+    /// The server keeps it for `keep_alive` (`"1m"`) after each page, which has to be enough for the work between two of
+    /// them, and lets it go after the last one; [`Scan::close`] where the rest is not read.
+    pub async fn scan_frozen(
+        &self,
+        index: &str,
+        body: serde_json::Value,
+        page_size: usize,
+        keep_alive: &str,
+    ) -> Result<Scan<'_>> {
+        let opened = async {
+            let mut scan = self.pages(index, body, page_size)?;
+            let index = escaped(index, b",*+:<>{}")?;
+            let path = format!("/{index}/_pit?keep_alive={}", path_part(keep_alive)?);
+            let pit = self.send(reqwest::Method::POST, &path, None, "").await?;
+            let pit: WirePit = serde_json::from_slice(&pit)?;
+            scan.body["pit"] = serde_json::json!({"id": pit.id, "keep_alive": keep_alive});
+            scan.path = "/_search".into();
+            Ok(scan)
+        };
+        let opened = opened.await;
+        self.told(index, opened)
+    }
+
+    fn pages(&self, index: &str, mut body: serde_json::Value, page_size: usize) -> Result<Scan<'_>> {
         const NOT_AN_OBJECT: Error = Error::Usage("scan: the request body must be an object");
         body.as_object_mut()
             .ok_or(NOT_AN_OBJECT)?
@@ -305,6 +406,9 @@ impl Client {
         if obj.get("from").is_some_and(|f| !f.is_null() && f.as_u64() != Some(0)) {
             return Err(Error::Usage("scan: [from] would leave documents out of every page"));
         }
+        if obj.contains_key("pit") {
+            return Err(Error::Usage("scan: [pit] is made by `scan_frozen`"));
+        }
         if !obj.contains_key("sort") {
             return Err(Error::Usage(
                 "scan: the request body needs a [sort] with a unique last field",
@@ -316,16 +420,39 @@ impl Client {
             .and_then(|s| usize::try_from(s).ok())
             .ok_or(Error::Usage("scan: a [before] function made [size] no number"))?;
         if page_size == 0 {
-            return Err(NO_SIZE);
+            return Err(Error::Usage("scan: the page size must be at least 1"));
         }
         Ok(Scan {
             client: self,
             index: index.to_string(),
+            path: search_path(index)?,
             body,
             page_size,
             done: false,
         })
     }
+}
+
+/// The body of a response as far as `most` bytes, and whether that is all of it.
+async fn body_of(mut resp: reqwest::Response, most: usize) -> Result<(Bytes, bool)> {
+    let Some(first) = resp.chunk().await? else {
+        return Ok((Bytes::new(), true));
+    };
+    let long = |n: usize| n > most;
+    let mut next = resp.chunk().await?;
+    if next.is_none() && !long(first.len()) {
+        return Ok((first, true));
+    }
+    let said = resp.content_length().and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
+    let mut all = BytesMut::with_capacity(said.min(most));
+    all.extend_from_slice(&first[..first.len().min(most)]);
+    let mut whole = !long(first.len());
+    while let Some(chunk) = next.filter(|_| whole) {
+        whole = !long(all.len() + chunk.len());
+        all.extend_from_slice(&chunk[..chunk.len().min(most - all.len())]);
+        next = resp.chunk().await?;
+    }
+    Ok((all.freeze(), whole))
 }
 
 fn server_error(status: u16, body: &[u8]) -> Error {
@@ -532,6 +659,9 @@ pub struct Metric {
 /// What [`Scan::next`] reads of a page.
 #[derive(Deserialize)]
 struct WirePage<'a> {
+    /// The point in time has this name from now on.
+    #[serde(borrow, default)]
+    pit_id: Option<Cow<'a, str>>,
     #[serde(default)]
     timed_out: bool,
     #[serde(rename = "_shards", default)]
@@ -552,10 +682,17 @@ struct WireSort<'a> {
     sort: Option<&'a RawValue>,
 }
 
+/// The answer that opens a point in time.
+#[derive(Deserialize)]
+struct WirePit {
+    id: String,
+}
+
 /// Pages of a [`Client::scan`].
 pub struct Scan<'c> {
     client: &'c Client,
     index: String,
+    path: String,
     body: serde_json::Value,
     page_size: usize,
     done: bool,
@@ -567,13 +704,42 @@ impl Scan<'_> {
         if self.done {
             return Ok(None);
         }
+        let page = self.page().await;
+        let page = self.client.told(&self.index, page);
+        if self.done {
+            // (what the server keeps would go by itself: no error of a scan that has everything)
+            let _ = self.close().await;
+        }
+        page
+    }
+
+    /// Ends the scan. Only one of [`Client::scan_frozen`] that is not read to its end needs it: the server keeps what it
+    /// reads until then, or as long as was said there.
+    pub async fn close(&mut self) -> Result<()> {
+        self.done = true;
+        let pit = self.body.as_object_mut().and_then(|b| b.remove("pit"));
+        if let Some(pit) = pit {
+            let body = serde_json::to_vec(&serde_json::json!({"id": pit["id"]}))?;
+            let sent = self
+                .client
+                .send(reqwest::Method::DELETE, "/_pit", Some(body), "application/json");
+            sent.await?;
+        }
+        Ok(())
+    }
+
+    async fn page(&mut self) -> Result<Option<Response>> {
         let body = serde_json::to_vec(&self.body)?;
-        let resp = self.client.search_prepared(&self.index, body).await?;
+        let sent = self.client.search_prepared(&self.index, &self.path, body);
+        let resp = sent.await?;
         let after = {
             // (only the sort values are read: the request may leave out `_source`)
             let page: WirePage = serde_json::from_slice(&resp.body)?;
             // (documents would be left out without a word)
             whole("scan: a page is incomplete", page.timed_out, page.shards.failed)?;
+            if let Some(id) = page.pit_id {
+                self.body["pit"]["id"] = id.into();
+            }
             if page.hits.hits.len() < self.page_size {
                 self.done = true;
             }
@@ -816,6 +982,14 @@ mod tests {
         assert_eq!(search_path("<logs-{now/d}>").unwrap(), "/<logs-{now%2Fd}>/_search");
         assert_eq!(search_path("a/_doc/1?x#%").unwrap(), "/a%2F_doc%2F1%3Fx%23%25/_search");
         assert!(["", ".", ".."].iter().all(|i| search_path(i).is_err()));
+    }
+
+    #[test]
+    fn a_part_of_a_path_stays_one() {
+        assert_eq!(path_part("../../x").unwrap(), "..%2F..%2Fx");
+        assert_eq!(path_part("a b,ä?#%*").unwrap(), "a%20b%2C%C3%A4%3F%23%25%2A");
+        assert_eq!(path_part("A-z_0.9~").unwrap(), "A-z_0.9~");
+        assert!(["", ".", ".."].iter().all(|i| path_part(i).is_err()));
     }
 
     #[test]

@@ -409,3 +409,26 @@ fn only_hosts_the_operator_names_are_called() {
         .unwrap()
         .is_some_and(|r| r.shown() == "host=es-1.example.org port=9200"));
 }
+
+/// A host that could never be called, as it is written, is refused when the server starts.
+#[test]
+fn a_list_of_hosts_is_read_strictly() {
+    let of = |h: &str| crate::remote::hosts_of("x", &[h.to_string()]);
+    for good in ["es:9200", "[::1]:9200", "es-*.example.org:92*", "10.0.0.1:1"] {
+        assert_eq!(of(good).unwrap(), [good]);
+    }
+    for bad in [
+        "es",
+        "es:",
+        "[::1]",
+        "::1:9200",
+        "es:0",
+        "es:99999",
+        "es:http",
+        ":9200",
+        "http://es:9200",
+        "*:*",
+    ] {
+        assert!(of(bad).is_err(), "{bad}");
+    }
+}

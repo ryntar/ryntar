@@ -69,7 +69,7 @@ pub fn check(within: &str, k: &str, v: &J) -> EsResult<()> {
     }
     let first = k.split('.').next().unwrap_or(k);
     if within.is_empty() && is_own(first) {
-        let whole = below(k, first.len(), v);
+        let whole = below(k, first.len(), v.clone());
         let why = format!(
             "[{}] Field [{first}] is a metadata field and cannot be added inside a document. Use the index API request parameters.",
             crate::error::DOC_POS
@@ -125,8 +125,8 @@ pub fn check_mapped(name: &str, within: &str, all: &Map<String, J>) -> EsResult<
 
 /// The object that the key `k` with the value `v` stands for, below the dot at `dot`: of `a.b.c`, below `a`,
 /// `{"b": {"c": v}}`.
-pub fn below(k: &str, dot: usize, v: &J) -> J {
-    let mut out = v.clone();
+pub fn below(k: &str, dot: usize, v: J) -> J {
+    let mut out = v;
     // (each name of it is a level: more than a mapping may have are left in one)
     let names = k.get(dot + 1..).into_iter();
     for name in names.flat_map(|rest| {
@@ -167,7 +167,7 @@ pub fn spelled_out(m: &Mapping, root: &Map<String, J>) -> EsResult<Option<Map<St
     let most = Longest::new();
     let mut path = String::new();
     match has_any(m, &most, &mut path, root) {
-        true => spell(m, longest(m, &most), "", root).map(Some),
+        true => spell(m, longest(m, &most), "", root.clone()).map(Some),
         false => Ok(None),
     }
 }
@@ -221,16 +221,18 @@ fn has_any(m: &Mapping, most: &Longest, path: &mut String, o: &Map<String, J>) -
     false
 }
 
-fn spell(m: &Mapping, most: usize, within: &str, o: &Map<String, J>) -> EsResult<Map<String, J>> {
+/// (It takes the object: a copy at each level would be as many as there are levels.)
+fn spell(m: &Mapping, most: usize, within: &str, o: Map<String, J>) -> EsResult<Map<String, J>> {
     if within.len() >= most {
-        return Ok(o.clone());
+        return Ok(o);
     }
     let mut out = Map::new();
-    for (k, v) in o {
+    for (k, mut v) in o {
+        let k = k.as_str();
         let dot = special_above(m, within, k);
         let name = match dot {
             Some(i) => {
-                check(within, k, v)?;
+                check(within, k, &v)?;
                 &k[..i]
             }
             None => k,
@@ -239,16 +241,15 @@ fn spell(m: &Mapping, most: usize, within: &str, o: &Map<String, J>) -> EsResult
             "" => name.to_string(),
             w => format!("{w}.{name}"),
         };
-        let mut v = match dot {
-            Some(i) => below(k, i, v),
-            None => v.clone(),
-        };
+        if let Some(i) = dot {
+            v = below(k, i, v);
+        }
         if !m.disabled.contains(&path) && !m.flattened.contains(&path) {
             match &mut v {
-                J::Object(o) => *o = spell(m, most, &path, o)?,
+                J::Object(o) => *o = spell(m, most, &path, std::mem::take(o))?,
                 J::Array(a) => {
                     for o in a.iter_mut().filter_map(J::as_object_mut) {
-                        *o = spell(m, most, &path, o)?;
+                        *o = spell(m, most, &path, std::mem::take(o))?;
                     }
                 }
                 _ => {}

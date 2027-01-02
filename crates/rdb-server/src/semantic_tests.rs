@@ -5,11 +5,11 @@ use serde_json::{json, Value as J};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 
-type Asked = Arc<Mutex<Vec<String>>>;
+pub(crate) type Asked = Arc<Mutex<Vec<String>>>;
 
 /// A service on a port of its own: the texts it was asked for are written down; it refuses those with "bad" in them, and
-/// takes 0.3 s for each with "slow".
-fn service() -> (String, Asked) {
+/// takes 0.3 s for each with "slow". Asked as Hugging Face is, it ranks `texts` and gives the words of `inputs`.
+pub(crate) fn service() -> (String, Asked) {
     crate::inference::configure(&["127.0.0.1:*".to_string()], 100).unwrap();
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/v1/embeddings", l.local_addr().unwrap());
@@ -43,12 +43,26 @@ fn serve(mut to: TcpStream, log: &Asked) -> Option<()> {
         let mut body = vec![0; len];
         from.read_exact(&mut body).ok()?;
         let body: J = crate::jsonin::from_slice(&body).ok()?;
-        let texts: Vec<String> = match &body["input"] {
+        let hugging = ["texts", "inputs"].into_iter().find(|k| body[*k].is_array());
+        let texts: Vec<String> = match &body[hugging.unwrap_or("input")] {
             J::Array(a) => a.iter().filter_map(|t| t.as_str().map(String::from)).collect(),
             t => vec![t.as_str()?.to_string()],
         };
+        const WORDS: [&str; 4] = ["cat", "dog", "sun", "sea"];
+        let count = |t: &str| WORDS.map(|w| t.split_whitespace().filter(|x| *x == w).count() as f64);
+        let asked = count(body["query"].as_str().unwrap_or(""));
+        let rank = |(i, t): (usize, &String)| {
+            let fits: f64 = count(t).iter().zip(&asked).map(|(a, b)| a * b).sum();
+            json!({"index": i, "score": fits / (1 + t.split_whitespace().count()) as f64})
+        };
+        let words = |t: &String| match WORDS.iter().zip(count(t)).filter(|(_, n)| *n > 0.0) {
+            mut some if some.clone().next().is_some() => {
+                some.by_ref().map(|(w, n)| (w.to_string(), json!(n))).collect()
+            }
+            _ => json!({"none": 0.5}),
+        };
         let vector = |t: &String| {
-            let has = ["cat", "dog", "sun", "sea"].map(|w| t.split_whitespace().filter(|x| *x == w).count() as f64);
+            let has = count(t);
             match has.iter().map(|x| x * x).sum::<f64>().sqrt() {
                 0.0 => vec![0.5; 4],
                 n => has.iter().map(|x| x / n).collect(),
@@ -58,6 +72,12 @@ fn serve(mut to: TcpStream, log: &Asked) -> Option<()> {
         std::thread::sleep(std::time::Duration::from_millis(300) * slow as u32);
         let (status, answer) = match texts.iter().any(|t| t.contains("bad")) {
             true => (400, json!({"error": {"message": "a bad text"}})),
+            false if hugging == Some("texts") => (200, texts.iter().enumerate().map(rank).collect()),
+            // (as Text Embeddings Inference names words: by number)
+            false if texts.iter().any(|t| t.contains("numbered")) => {
+                (200, texts.iter().map(|_| json!([{"index": 7, "value": 1.5}])).collect())
+            }
+            false if hugging == Some("inputs") => (200, texts.iter().map(words).collect()),
             false => {
                 let data: Vec<J> = (texts.iter().enumerate())
                     .map(|(i, t)| json!({"object": "embedding", "index": i, "embedding": vector(t)}))
@@ -79,7 +99,7 @@ fn serve(mut to: TcpStream, log: &Asked) -> Option<()> {
     }
 }
 
-fn call(s: &Server, what: &str, body: J) -> J {
+pub(crate) fn call(s: &Server, what: &str, body: J) -> J {
     let body = match &body {
         J::Null => String::new(),
         J::String(t) => t.clone(),
@@ -344,4 +364,74 @@ fn a_slow_service_gets_fewer_texts_at_a_time() {
     assert_eq!(r["errors"], false, "{r}");
     let found = call(&s, "POST /docs/_count", json!({"query": {"exists": {"field": "s"}}}));
     assert_eq!(found["count"], 16, "{found}");
+}
+
+#[test]
+fn a_text_without_words_finds_nothing() {
+    let (s, asked) = ready();
+    call(&s, "PUT /docs/_doc/1?refresh=true", json!({"s": "cat"}));
+    asked.lock().unwrap().clear();
+    for q in [
+        json!({"semantic": {"field": "s", "query": " "}}),
+        json!({"match": {"s": ""}}),
+    ] {
+        assert_eq!(found(&s, "docs", q), of(&[]));
+    }
+    assert!(asked.lock().unwrap().is_empty());
+}
+
+/// The text that the service refuses fails its own document, and not those it was asked for with.
+#[test]
+fn a_refused_text_fails_only_its_document() {
+    let (s, _) = ready();
+    let lines: String = ["cat", "bad", "dog"]
+        .iter()
+        .enumerate()
+        .map(|(i, t)| format!("{{\"index\":{{\"_id\":\"{i}\"}}}}\n{{\"s\":\"{t}\"}}\n"))
+        .collect();
+    let r = call(&s, "POST /docs/_bulk?refresh=true", J::from(lines));
+    let status: Vec<_> = r["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["index"]["status"].clone())
+        .collect();
+    assert_eq!(status, [201, 400, 201], "{r}");
+    assert_eq!(
+        found(&s, "docs", json!({"semantic": {"field": "s", "query": "dog"}}))[0].0,
+        "2"
+    );
+}
+
+/// The limit of nested objects is for the pieces too, and it is looked at before the service is asked.
+#[test]
+fn a_document_of_too_many_pieces_is_refused_before_it_is_asked_for() {
+    let (s, asked) = ready();
+    call(
+        &s,
+        "PUT /docs/_settings",
+        json!({"index.mapping.nested_objects.limit": 2}),
+    );
+    let (status, why) = refused(&s, "PUT /docs/_doc/1", json!({"s": ["cat", "dog", "sun"]}));
+    assert!(
+        status == 400 && why.contains("exceeded the allowed limit of [2]"),
+        "{why}"
+    );
+    assert!(asked.lock().unwrap().is_empty());
+    call(&s, "PUT /docs/_doc/1", json!({"s": ["cat", "dog"]}));
+}
+
+/// The graphs of a field that has vectors stay as they were made.
+#[test]
+fn the_index_options_of_a_semantic_field_with_vectors_stay() {
+    let (s, _) = ready();
+    call(&s, "PUT /docs/_doc/1?refresh=true", json!({"s": "cat"}));
+    let with = |o: J| json!({"properties": {"s": {"type": "semantic_text", "inference_id": "e", "index_options": o}}});
+    let other = with(json!({"dense_vector": {"type": "hnsw", "m": 32}}));
+    let (status, why) = refused(&s, "PUT /docs/_mapping", other);
+    assert!(status == 400 && why.contains("index_options"), "{why}");
+    assert_eq!(
+        found(&s, "docs", json!({"semantic": {"field": "s", "query": "cat"}})).len(),
+        1
+    );
 }

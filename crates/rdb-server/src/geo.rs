@@ -2,7 +2,7 @@
 //! so that rectangle boundaries match Elasticsearch.
 use std::collections::HashMap;
 
-type Rings = Vec<Vec<(f64, f64)>>;
+pub(crate) type Rings = Vec<Vec<(f64, f64)>>;
 
 const LAT_DECODE: f64 = 180.0 / 4294967296.0;
 const LON_DECODE: f64 = 360.0 / 4294967296.0;
@@ -75,6 +75,53 @@ pub fn point_in_box(lat: f64, lon: f64, top: f64, left: f64, bottom: f64, right:
         lo >= enc_lon(left) && lo <= enc_lon(right)
     } else {
         lo >= enc_lon(left) || lo <= enc_lon(right)
+    }
+}
+
+/// The west and the east of points of which those with a longitude from 0 on are within `pos` and the others within
+/// `neg` (infinite: there are none). `wrap`: over the date line, if they are closer together there.
+pub fn narrowest(pos: (f64, f64), neg: (f64, f64), wrap: bool) -> (f64, f64) {
+    if pos.0.is_infinite() {
+        neg
+    } else if neg.0.is_infinite() {
+        pos
+    } else if wrap && (pos.1 - neg.0) > (180.0 - pos.0) + (neg.1 + 180.0) {
+        (pos.0, neg.1)
+    } else {
+        (neg.0, pos.1)
+    }
+}
+
+/// The narrowest box around points.
+#[derive(Clone, Copy, Debug)]
+pub struct Extent {
+    lat: (f64, f64),
+    pos: (f64, f64),
+    neg: (f64, f64),
+}
+
+impl Default for Extent {
+    fn default() -> Extent {
+        const NONE: (f64, f64) = (f64::INFINITY, f64::NEG_INFINITY);
+        Extent {
+            lat: NONE,
+            pos: NONE,
+            neg: NONE,
+        }
+    }
+}
+
+impl Extent {
+    pub fn add(&mut self, lat: f64, lon: f64) {
+        let wider = |of: &mut (f64, f64), x: f64| *of = (of.0.min(x), of.1.max(x));
+        wider(&mut self.lat, lat);
+        wider(if lon >= 0.0 { &mut self.pos } else { &mut self.neg }, lon);
+    }
+
+    /// South, north, west and east; `None`: it is around nothing.
+    pub fn sides(&self) -> Option<(f64, f64, f64, f64)> {
+        let (west, east) = narrowest(self.pos, self.neg, true);
+        (self.lat.0 <= self.lat.1).then_some((self.lat.0, self.lat.1, west, east))
     }
 }
 
@@ -238,7 +285,7 @@ fn around(p: Rings, west: f64, east: f64) -> Vec<Rings> {
 }
 
 /// The parts of a polygon on one side of the meridian `x` (`east` of it, or not).
-fn beside(p: &Rings, x: f64, east: bool) -> Vec<Rings> {
+pub(crate) fn beside(p: &Rings, x: f64, east: bool) -> Vec<Rings> {
     let here = |c: &(f64, f64)| (c.0 > x) == east;
     // the pieces of the rings on this side, which begin and end on the meridian, and the rings that lie on it whole
     let mut pieces: Vec<Vec<(f64, f64)>> = Vec::new();
@@ -1113,29 +1160,6 @@ pub fn haversine_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     2.0 * EARTH_MEAN_RADIUS_M * a.sqrt().min(1.0).asin()
 }
 
-/// [`haversine_m`] from one point: what depends on it alone computed once (the same operations, the same bits).
-#[derive(Clone, Copy)]
-pub struct HaversineFrom {
-    lat: f64,
-    lon: f64,
-    cos: f64,
-}
-
-impl HaversineFrom {
-    pub fn new(lat: f64, lon: f64) -> HaversineFrom {
-        let cos = lat.to_radians().cos();
-        HaversineFrom { lat, lon, cos }
-    }
-
-    #[inline]
-    pub fn m(&self, lat: f64, lon: f64) -> f64 {
-        let dp = (lat - self.lat).to_radians();
-        let dl = (lon - self.lon).to_radians();
-        let a = (dp / 2.0).sin().powi(2) + self.cos * lat.to_radians().cos() * (dl / 2.0).sin().powi(2);
-        2.0 * EARTH_MEAN_RADIUS_M * a.sqrt().min(1.0).asin()
-    }
-}
-
 /// Lucene's `SloppyMath.haversinMeters`: the `arc` distance Elasticsearch sorts, scores and aggregates by. Its
 /// cosine and arcsine come from tables (built with fdlibm, as Java's `StrictMath`), so the results match to the bit.
 pub fn sloppy_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
@@ -1147,6 +1171,19 @@ pub fn sloppy_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     let h = h1 + t.cos(x1) * t.cos(x2) * h2;
     let key = f64::from_bits(h.to_bits() & 0xFFFF_FFFF_FFFF_FFF8);
     1.27420175428E7 * t.asin((key * 0.5).sqrt().min(1.0))
+}
+
+/// Whether a point is at most `meters` from a center, as Elasticsearch decides it: by the point its doc values hold
+/// ([`quantize`]) and [`sloppy_m`].
+pub fn in_circle(lat: f64, lon: f64, meters: f64, y: f64, x: f64) -> bool {
+    let (y, x) = quantize(y, x);
+    sloppy_m(lat, lon, y, x) <= meters
+}
+
+/// How far in latitude (degrees) a point of a circle may be from its center at most, with a margin for what
+/// [`in_circle`] rounds.
+pub fn circle_band(meters: f64) -> f64 {
+    meters / 111_194.9 + 1e-5
 }
 
 /// [`sloppy_m`] from one point: what depends on it alone computed once (the same operations, the same bits).
@@ -1388,6 +1425,66 @@ pub fn normalize_point(mut lat: f64, mut lon: f64, turn: bool) -> (f64, f64) {
     (lat, if turn { centered(lon, 360.0) } else { lon })
 }
 
+/// [`parse_point`] for what comes with a request now: what Elasticsearch does not take is refused, with its words.
+pub fn read_point(v: &serde_json::Value) -> Result<(f64, f64), String> {
+    use serde_json::Value as J;
+    let more = "field type does not accept > 3 dimensions";
+    match v {
+        J::Object(o) => {
+            const KEYS: [&str; 5] = ["lon", "lat", "z", "type", "coordinates"];
+            if let Some(k) = o.keys().find(|k| !KEYS.contains(&k.as_str())) {
+                let known = KEYS.join(", ");
+                return Err(format!("field [{k}] not supported - must be one of: {known}"));
+            }
+            let of_geojson = o.contains_key("type") || o.contains_key("coordinates");
+            let needed = if of_geojson {
+                ["type", "coordinates"]
+            } else {
+                ["lat", "lon"]
+            };
+            if let Some(k) = needed.iter().find(|k| !o.contains_key(**k)) {
+                return Err(format!("Required [{k}]"));
+            }
+            if of_geojson && !o["type"].as_str().is_some_and(|t| t.eq_ignore_ascii_case("point")) {
+                return Err("[type] for geo_point can only be 'Point'".into());
+            }
+            if o.get("coordinates").and_then(J::as_array).is_some_and(|c| c.len() > 3) {
+                return Err(format!("[geo_point] {more}"));
+            }
+        }
+        J::Array(a) if a.get(2).is_some_and(|z| !z.is_number()) => return Err(more.into()),
+        J::Array(a) if a.len() > 3 => return Err("geo_point expected".into()),
+        J::String(s) => {
+            let t = s.trim();
+            let coordinates = t.split(',').count();
+            if coordinates > 3 {
+                return Err(format!(
+                    "failed to parse [{coordinates}], expected 2 or 3 coordinates but found: [{{}}]"
+                ));
+            }
+            let point = t.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("point"));
+            if point && coordinates == 1 {
+                let inner = t[5..].trim().trim_start_matches('(').trim_end_matches(')');
+                let mut further = inner.split_whitespace().skip(2);
+                if let Some(z) = further
+                    .next()
+                    .filter(|z| crate::util_fmt::parse_java_double(z).is_none())
+                {
+                    return Err(format!("invalid number found: {z}"));
+                }
+                if let Some(x) = further.next() {
+                    return Err(format!("expected ) but found: {x}"));
+                }
+            } else if coordinates == 1 {
+                // (a geohash has no spaces around it)
+                geohash_parse(s)?;
+            }
+        }
+        _ => {}
+    }
+    parse_point(v).ok_or_else(|| "latitude must be a number".to_string())
+}
+
 /// A point in any of the forms Elasticsearch accepts: `{lat, lon}`, `[lon, lat]`, `"lat,lon"`, a geohash,
 /// WKT `POINT (lon lat)` or GeoJSON → (lat, lon).
 pub fn parse_point(v: &serde_json::Value) -> Option<(f64, f64)> {
@@ -1447,6 +1544,49 @@ pub fn parse_corner(v: &serde_json::Value, top: bool, right: bool) -> Option<(f6
     ))
 }
 
+/// The edges of a box (top, left, bottom, right), given by two opposite corners, by the edges or as a `BBOX`.
+pub fn parse_box(p: &serde_json::Value) -> Result<[f64; 4], String> {
+    use serde_json::Value as J;
+    let corner = |names: [&str; 2]| {
+        let (top, right) = (names[0].starts_with("top"), names[0].ends_with("right"));
+        names
+            .into_iter()
+            .find_map(|k| Some((k, p.get(k)?)))
+            .map(|(k, x)| parse_corner(x, top, right).ok_or_else(|| format!("could not parse [{k}]")))
+    };
+    let edge = |k: &str| {
+        let of = |x: &J| x.as_f64().or_else(|| crate::util_fmt::parse_java_double(x.as_str()?));
+        p.get(k).map(|x| of(x).ok_or_else(|| format!("[{k}] must be a number")))
+    };
+    if let (Some(tl), Some(br)) = (corner(["top_left", "topLeft"]), corner(["bottom_right", "bottomRight"])) {
+        let ((top, left), (bottom, right)) = (tl?, br?);
+        return Ok([top, left, bottom, right]);
+    }
+    if let (Some(tr), Some(bl)) = (corner(["top_right", "topRight"]), corner(["bottom_left", "bottomLeft"])) {
+        let ((top, right), (bottom, left)) = (tr?, bl?);
+        return Ok([top, left, bottom, right]);
+    }
+    if let (Some(t), Some(l), Some(b), Some(r)) = (edge("top"), edge("left"), edge("bottom"), edge("right")) {
+        return Ok([t?, l?, b?, r?]);
+    }
+    let Some(text) = p.get("wkt").and_then(J::as_str) else {
+        return Err("bounding box corners are missing".into());
+    };
+    // BBOX (left, right, top, bottom)
+    let inner = text.trim().strip_prefix("BBOX").map(str::trim);
+    let inner = inner.and_then(|x| x.strip_prefix('(')?.strip_suffix(')'));
+    let of = |x: &str| {
+        x.split(',')
+            .map(|x| x.trim().parse().ok())
+            .collect::<Option<Vec<f64>>>()
+    };
+    match inner.and_then(of).as_deref() {
+        Some([_, _, top, bottom]) if top < bottom => Err("max y cannot be less than min y".into()),
+        Some([left, right, top, bottom]) => Ok([*top, *left, *bottom, *right]),
+        _ => Err("could not parse [wkt]".into()),
+    }
+}
+
 /// The first third coordinate of a point or shape, in any of the forms they are written.
 pub fn altitude(v: &serde_json::Value) -> Option<f64> {
     use serde_json::Value as J;
@@ -1472,12 +1612,13 @@ const GEOHASH_ALPHABET: &[u8] = b"0123456789bcdefghjkmnpqrstuvwxyz";
 
 /// Bounds of a geohash cell: (min_lat, max_lat, min_lon, max_lon).
 pub fn geohash_bounds(hash: &str) -> Option<(f64, f64, f64, f64)> {
-    if hash.is_empty() || hash.len() > 12 {
+    if hash.is_empty() {
         return None;
     }
     let (mut lat, mut lon) = ((-90.0f64, 90.0f64), (-180.0f64, 180.0f64));
     let mut even = true;
-    for c in hash.bytes() {
+    // (what follows the twelfth letter is not read, as in `geohash_parse`)
+    for c in hash.bytes().take(12) {
         let idx = GEOHASH_ALPHABET.iter().position(|a| *a == c.to_ascii_lowercase())?;
         for bit in (0..5).rev() {
             let r = if even { &mut lon } else { &mut lat };
@@ -1839,6 +1980,13 @@ pub fn geohash_parse(hash: &str) -> Result<(u64, u32), String> {
     Ok((cell, len))
 }
 
+/// What is wrong with a point written as a geohash; `None`: it is not written as one.
+pub fn bad_hash(v: &serde_json::Value) -> Option<String> {
+    let s = v.as_str()?.trim();
+    let other = s.contains(',') || s.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("point"));
+    geohash_parse(s).err().filter(|_| !other)
+}
+
 /// The rectangle of a geohash cell as Elasticsearch's `Geohash.toBoundingBox` computes it:
 /// (min_lat, max_lat, min_lon, max_lon).
 pub fn geohash_rect(cell: u64, len: u32) -> (f64, f64, f64, f64) {
@@ -1871,7 +2019,7 @@ pub fn geohash_rect(cell: u64, len: u32) -> (f64, f64, f64, f64) {
 /// The highest zoom of a map tile.
 pub const MAX_ZOOM: u32 = 29;
 /// The latitude the map tiles end at.
-const TILE_MAX_LAT: f64 = 85.0511287798066;
+pub(crate) const TILE_MAX_LAT: f64 = 85.0511287798066;
 
 /// The column of the map tile a longitude lies in, of `tiles` columns.
 pub fn tile_x(lon: f64, tiles: u32) -> u32 {
@@ -1935,6 +2083,15 @@ impl TileRows {
         }
         y
     }
+}
+
+/// The diagonal of a rectangle on a map (Mercator), whose width of the earth is 1.
+pub fn map_size(south: f64, north: f64, west: f64, east: f64) -> f64 {
+    let y = |lat: f64| {
+        let lat = lat.clamp(-TILE_MAX_LAT, TILE_MAX_LAT).to_radians();
+        (std::f64::consts::FRAC_PI_4 + lat / 2.0).tan().ln() / (2.0 * std::f64::consts::PI)
+    };
+    ((east - west) / 360.0).hypot(y(north) - y(south))
 }
 
 /// The rectangle of a map tile: (north, west, south, east).

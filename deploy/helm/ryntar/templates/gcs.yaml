@@ -16,6 +16,10 @@ spec:
   template:
     metadata: {labels: {app: ryntar-gcs}}
     spec:
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets: {{ toYaml . | nindent 8 }}
+      {{- end }}
       # (the user stays that of the image, root: the files of volumes made before belong to it)
       securityContext: {seccompProfile: {type: RuntimeDefault}}
       containers:
@@ -30,5 +34,6 @@ spec:
           securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
   volumeClaimTemplates:
     - metadata: {name: storage}
-      spec: {accessModes: [ReadWriteOnce], resources: {requests: {storage: {{ .Values.gcsEmulator.persistence.size }}}}}
+      spec:
+{{ include "ryntar.claim" .Values.gcsEmulator.persistence | indent 8 }}
 {{- end }}

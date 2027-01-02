@@ -69,6 +69,23 @@ pub fn parse_f64(b: &[u8]) -> Option<f64> {
     Some(v)
 }
 
+/// The end of a range of scores: as `strtod` reads it, which Redis asks for nothing but that all of it is read. So spaces
+/// before the number are passed, what is too large is infinite, what is too small is 0, and no text at all is 0, too.
+pub fn parse_bound(b: &[u8]) -> Option<f64> {
+    if b.is_empty() {
+        return Some(0.0);
+    }
+    let t = after_spaces(b);
+    let plain = || std::str::from_utf8(t).ok()?.parse::<f64>().ok();
+    parse_f64(t).or_else(plain).filter(|v| !v.is_nan())
+}
+
+/// `b` from the first byte on that `isspace` of C says no to.
+pub fn after_spaces(b: &[u8]) -> &[u8] {
+    let n = b.iter().take_while(|c| matches!(c, b' ' | 9..=13)).count();
+    &b[n..]
+}
+
 /// The shortest digits of `x` (> 0, finite) and the power of ten of the last one: `x = digits * 10^k`.
 fn shortest(x: f64) -> (Vec<u8>, i32) {
     let e = format!("{x:e}");
@@ -87,7 +104,10 @@ pub fn fmt_f64(x: f64) -> String {
     if x.is_infinite() {
         return if x > 0.0 { "inf".into() } else { "-inf".into() };
     }
-    // (integers print as integers, as d2string does through double2ll: -0 is 0)
+    if x == 0.0 {
+        return if x.is_sign_negative() { "-0".into() } else { "0".into() };
+    }
+    // (integers print as integers, as d2string does through double2ll)
     if x.fract() == 0.0 && x.abs() <= (i64::MAX / 2) as f64 {
         return (x as i64).to_string();
     }
@@ -221,6 +241,24 @@ mod tests {
     }
 
     #[test]
+    fn ends_of_ranges_are_read_as_strtod_reads_them() {
+        for (x, want) in [
+            ("1.5", 1.5),
+            (" \t5", 5.0),
+            ("", 0.0),
+            ("1e400", f64::INFINITY),
+            ("-1e400", f64::NEG_INFINITY),
+            ("1e-400", 0.0),
+            ("-inf", f64::NEG_INFINITY),
+        ] {
+            assert_eq!(parse_bound(x.as_bytes()), Some(want), "{x:?}");
+        }
+        for x in ["5 ", " ", "nan", "1x", "--1"] {
+            assert_eq!(parse_bound(x.as_bytes()), None, "{x:?}");
+        }
+    }
+
+    #[test]
     fn integers_are_read_strictly() {
         assert_eq!(parse_i64(b"0"), Some(0));
         assert_eq!(parse_i64(b"-12"), Some(-12));
@@ -248,6 +286,8 @@ mod tests {
         assert_eq!(fmt_f64(-2.25), "-2.25");
         assert_eq!(fmt_f64(0.1), "0.1");
         assert_eq!(fmt_f64(100.0), "100");
+        assert_eq!(fmt_f64(0.0), "0");
+        assert_eq!(fmt_f64(-0.0), "-0");
         assert_eq!(fmt_f64(f64::INFINITY), "inf");
         assert_eq!(fmt_human(10.5 + 0.1), "10.6");
         assert_eq!(fmt_human(5000.0), "5000");

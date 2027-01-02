@@ -38,13 +38,13 @@ pub enum Fun {
     /// the keys (`true`) or values of entries
     Entry(bool, Option<V>),
     /// `g(f(x))`
-    Chain(V, V),
-    /// one after the other, of the same
-    /// (what the first is: it may be one of these itself, and so on)
+    Chain(V, V, Face),
+    /// one after the other, of the same. (These keep what they are told to be: what they are made of may be made of
+    /// others itself, and so on.)
     Both(V, V, Face),
-    And(V, V),
-    Or(V, V),
-    Not(V),
+    And(V, V, Face),
+    Or(V, V, Face),
+    Not(V, Face),
     Equal(V),
     Identity,
     /// `BinaryOperator.minBy`, and `true`: `maxBy`
@@ -63,8 +63,8 @@ impl Fun {
     pub fn inner(&self, f: &mut dyn FnMut(&V)) {
         match self {
             Fun::Closure { taken, .. } => taken.iter().for_each(|t| f(&t.1)),
-            Fun::Bound(a, ..) | Fun::Reversed(a) | Fun::Not(a) | Fun::Equal(a) | Fun::Best(_, a) => f(a),
-            Fun::Then(a, b) | Fun::Chain(a, b) | Fun::Both(a, b, _) | Fun::And(a, b) | Fun::Or(a, b) => {
+            Fun::Bound(a, ..) | Fun::Reversed(a) | Fun::Not(a, _) | Fun::Equal(a) | Fun::Best(_, a) => f(a),
+            Fun::Then(a, b) | Fun::Chain(a, b, _) | Fun::Both(a, b, _) | Fun::And(a, b, _) | Fun::Or(a, b, _) => {
                 f(a);
                 f(b);
             }
@@ -84,11 +84,12 @@ impl Fun {
             Fun::Natural(_) | Fun::Reversed(_) | Fun::Keyed(..) | Fun::Then(..) | Fun::Nulls(..) | Fun::Entry(..) => {
                 table().full("java.util.Comparator").class()
             }
-            Fun::And(..) | Fun::Or(..) | Fun::Not(_) | Fun::Equal(_) | Fun::Matches(_) => {
-                table().full("java.util.function.Predicate").class()
+            Fun::Equal(_) | Fun::Matches(_) => table().full("java.util.function.Predicate").class(),
+            Fun::And(.., face) | Fun::Or(.., face) | Fun::Not(_, face) | Fun::Chain(.., face) | Fun::Both(.., face) => {
+                *face
             }
-            Fun::Both(.., face) => *face,
-            _ => None,
+            Fun::Identity => table().full("java.util.function.UnaryOperator").class(),
+            Fun::Best(..) => table().full("java.util.function.BinaryOperator").class(),
         }
     }
 
@@ -124,10 +125,12 @@ struct Usual {
     linked_map: Ty,
     tree_map: Ty,
     map: Ty,
+    ordered_map: Ty,
     hash_set: Ty,
     linked_set: Ty,
     tree_set: Ty,
     set: Ty,
+    ordered_set: Ty,
     collection: Ty,
     entry: Ty,
     zoned: Ty,
@@ -148,10 +151,12 @@ fn usual() -> &'static Usual {
             linked_map: t("java.util.LinkedHashMap"),
             tree_map: t("java.util.TreeMap"),
             map: t("java.util.Map"),
+            ordered_map: t("java.util.NavigableMap"),
             hash_set: t("java.util.HashSet"),
             linked_set: t("java.util.LinkedHashSet"),
             tree_set: t("java.util.TreeSet"),
             set: t("java.util.Set"),
+            ordered_set: t("java.util.NavigableSet"),
             collection: t("java.util.Collection"),
             entry: t("java.util.Map.Entry"),
             zoned: t("java.time.ZonedDateTime"),
@@ -182,20 +187,23 @@ pub fn class(v: &V) -> Ty {
             _ => table().full(v.class_name()),
         },
         V::Map(m) => match (m.kind(), m.borrow().order()) {
+            (Kind::Fixed, o) if o.is_sorted() => u.ordered_map,
             (Kind::Fixed, _) => u.map,
             (Kind::Usual, Order::Hash(_)) => u.hash_map,
             (Kind::Usual, Order::Put) => u.linked_map,
-            (Kind::Usual, Order::Sorted) => u.tree_map,
+            (Kind::Usual, Order::Sorted | Order::Reversed) => u.tree_map,
             (Kind::Point, _) => table().full(POINT),
             _ => table().full(v.class_name()),
         },
         V::Set(s) => match (s.kind(), s.borrow().order()) {
+            (Kind::Fixed, o) if o.is_sorted() => u.ordered_set,
             (Kind::Fixed, _) => u.set,
             (_, Order::Hash(_)) => u.hash_set,
             (_, Order::Put) => u.linked_set,
-            (_, Order::Sorted) => u.tree_set,
+            (_, Order::Sorted | Order::Reversed) => u.tree_set,
         },
         V::View(_, Part::Values) => u.collection,
+        V::View(m, Part::Keys) if m.borrow().order().is_sorted() => u.ordered_set,
         V::View(..) => u.set,
         V::Entry(_) => u.entry,
         V::Time(t) if matches!(**t, Time::Zoned(..)) => u.zoned,
@@ -219,7 +227,16 @@ pub fn is(v: &V, ty: Ty) -> bool {
         return true;
     }
     if let V::Arr(_, t) = v {
-        return *t == ty || ty.1 == 1 && ty.0 == usual().object.0 && types::Ty(t.0, t.1 - 1).prim().is_none();
+        // (an array of objects is one of whatever these are)
+        let (of, to) = (Ty(t.0, 0), Ty(ty.0, 0));
+        let any = to.is_def() || to == usual().object;
+        return *t == ty
+            || match ty.1 {
+                0 => false,
+                n if n < t.1 => any,
+                n if n > t.1 || of.prim().is_some() || to.prim().is_some() => false,
+                _ => any || table().extends(of, to),
+            };
     }
     if let (V::Fn(f), Some(c)) = (v, ty.class()) {
         let fits = |x: &'static Class| std::ptr::eq(x, c) || table().extends(table().full(x.name), ty);
@@ -356,12 +373,10 @@ pub fn identical(a: &V, b: &V) -> EsResult<bool> {
         (V::I16(x), V::I16(y)) => x == y && small(*x as i64),
         (V::I8(x), V::I8(y)) => x == y,
         (V::Char(x), V::Char(y)) => x == y && *x < 128,
-        (V::Str(x), V::Str(y)) if Rc::ptr_eq(x, y) => true,
-        (V::Str(x), V::Str(y)) if x.len() == y.len() => {
-            work_checked(1 + x.len() / PIECE)?;
-            x == y
-        }
-        (V::Str(_), V::Str(_)) => false,
+        // (what a script has written is one text wherever it stands: see [`check`])
+        (V::Str(x), V::Str(y)) => Rc::ptr_eq(x, y),
+        (V::Doc(x), V::Doc(y)) => Rc::ptr_eq(x, y),
+        (V::Vals(x), V::Vals(y)) => Rc::ptr_eq(&x.0, &y.0) && (x.1, x.2) == (y.1, y.2),
         (V::Time(x), V::Time(y)) => Rc::ptr_eq(x, y),
         (V::Fn(x), V::Fn(y)) => x.same(y),
         (V::View(..), _) | (_, V::View(..)) => false,
@@ -599,7 +614,7 @@ pub fn by_name(run: &mut Run, v: &V, name: &Rc<str>, a: &[V], types: &[Ty], site
         _ => {
             let m = match ty.1 {
                 0 => table().method(ty, name, a.len(), run.mask),
-                _ => None,
+                _ => table().method(usual().object, name, a.len(), run.mask),
             };
             site.0.set(Some((ty, m)));
             m
@@ -668,6 +683,7 @@ fn refers(f: &Fun, to: Ty, mask: u64) -> EsResult<()> {
         Fun::Closure { code, class: None, .. } => (format!("this::lambda$synthetic${}", code.n), code.params.len()),
         Fun::Own(funcs, i, name, None) => (format!("this::{name}"), funcs[*i as usize].params.len()),
         Fun::Method(t, name, None) => (format!("{}::{name}", short(*t)), usize::MAX),
+        Fun::Bound(v, name, None) => (format!("{}::{name}", short(class(v))), usize::MAX),
         _ => return Ok(()),
     };
     let Some(m) = table().function(to).filter(|_| !to.is_def()) else {
@@ -684,10 +700,11 @@ fn refers(f: &Fun, to: Ty, mask: u64) -> EsResult<()> {
     let n = m.params.len();
     let found = match f {
         Fun::Method(t, name, _) => super::run::refers(*t, name, n, mask),
+        Fun::Bound(v, name, _) => table().method(class(v), name, n, mask).is_some(),
         _ => given == n,
     };
     let why = match f {
-        Fun::Method(..) => "",
+        Fun::Method(..) | Fun::Bound(..) => "",
         _ => " due to an incorrect number of arguments",
     };
     match found {
@@ -932,8 +949,8 @@ pub fn put(run: &mut Run, v: &V, key: &V, x: V, named: bool, var: bool) -> EsRes
     match v {
         V::Map(m) => {
             m.open()?;
-            grown(m.borrow().len(), "map")?;
             let key = key.key()?;
+            grown_unless(m.borrow().len(), "map", || m.borrow().at(&key).is_some())?;
             m.borrow().takes(&key, true)?;
             host::ctx_put(run, m, &key, &x)?;
             let mut m = m.putting(v.alone(var), [&x])?;
@@ -1033,8 +1050,37 @@ pub fn array(ty: Ty, sizes: &[V]) -> EsResult<V> {
 pub fn compared(run: &mut Run, by: Option<&V>, a: &V, b: &V) -> EsResult<std::cmp::Ordering> {
     match by {
         None | Some(V::Null) => natural_or_kept(run, a, b),
+        // (only the order is asked for)
+        Some(V::Fn(f)) if matches!(&*f.borrow(), Fun::Natural(_)) => match &*f.borrow() {
+            Fun::Natural(true) => natural_or_kept(run, b, a),
+            _ => natural_or_kept(run, a, b),
+        },
         Some(f) => Ok(run.int_of(f, &[a.clone(), b.clone()])?.cmp(&0)),
     }
+}
+
+/// What a comparator says of the two: its own number, which is more than which of them comes first.
+fn told(run: &mut Run, by: Option<&V>, a: &V, b: &V) -> EsResult<i32> {
+    if let Some(f) = by.filter(|f| !matches!(f, V::Null)) {
+        return run.int_of(f, &[a.clone(), b.clone()]);
+    }
+    let order = natural_or_kept(run, a, b)?;
+    let (x, y) = match (a, b) {
+        _ if order.is_eq() || run.kept => return Ok(order as i32),
+        (V::Char(x), V::Char(y)) => (*x as i32, *y as i32),
+        (V::I16(x), V::I16(y)) => (*x as i32, *y as i32),
+        (V::I8(x), V::I8(y)) => (*x as i32, *y as i32),
+        (V::Str(x), _) => {
+            let n = text::call(run, x, "compareTo", std::slice::from_ref(b))?;
+            return Ok(n.as_ref().and_then(num::int).unwrap_or(0) as i32);
+        }
+        (V::Time(t), _) => {
+            let n = t.call("compareTo", std::slice::from_ref(b))?;
+            return Ok(n.as_ref().and_then(num::int).unwrap_or(order as i64) as i32);
+        }
+        _ => return Ok(order as i32),
+    };
+    Ok(x - y)
 }
 
 fn natural_or_kept(run: &Run, a: &V, b: &V) -> EsResult<std::cmp::Ordering> {
@@ -1046,7 +1092,6 @@ fn natural_or_kept(run: &Run, a: &V, b: &V) -> EsResult<std::cmp::Ordering> {
 
 /// Calls what is neither a lambda nor a function of the script.
 pub fn java(run: &mut Run, f: &Fun, a: &[V]) -> EsResult<V> {
-    let sign = |o: std::cmp::Ordering| V::I32(o as i32);
     let pair = || match a {
         [x, y] => Ok((x, y)),
         _ => Err(no_method(&V::Null, "compare", a.len())),
@@ -1056,9 +1101,9 @@ pub fn java(run: &mut Run, f: &Fun, a: &[V]) -> EsResult<V> {
         Fun::Bound(v, name, _) => return by_name(run, v, name, a, &vec![Ty::DEF; a.len()], &Site::default(), false),
         Fun::Natural(back) => {
             let (x, y) = pair()?;
-            sign(match back {
-                true => natural_or_kept(run, y, x)?,
-                false => natural_or_kept(run, x, y)?,
+            V::I32(match back {
+                true => told(run, None, y, x)?,
+                false => told(run, None, x, y)?,
             })
         }
         Fun::Reversed(f) => {
@@ -1071,7 +1116,7 @@ pub fn java(run: &mut Run, f: &Fun, a: &[V]) -> EsResult<V> {
                 run.call(key, std::slice::from_ref(x))?,
                 run.call(key, std::slice::from_ref(y))?,
             );
-            sign(compared(run, by.as_ref(), &x, &y)?)
+            V::I32(told(run, by.as_ref(), &x, &y)?)
         }
         Fun::Then(f, g) => match run.int_of(f, a)? {
             0 => run.call(g, a)?,
@@ -1094,12 +1139,12 @@ pub fn java(run: &mut Run, f: &Fun, a: &[V]) -> EsResult<V> {
             let (x, y) = pair()?;
             let part = |v: &V| match v {
                 V::Entry(e) if *keys => Ok(e.borrow().key.clone()),
-                V::Entry(e) => Ok(e.borrow().value.clone()),
+                V::Entry(e) => Ok(e.borrow().now()),
                 v => Err(class_cast(v, "java.util.Map$Entry")),
             };
-            sign(compared(run, by.as_ref(), &part(x)?, &part(y)?)?)
+            V::I32(told(run, by.as_ref(), &part(x)?, &part(y)?)?)
         }
-        Fun::Chain(f, g) => {
+        Fun::Chain(f, g, _) => {
             let v = run.call(f, a)?;
             run.call(g, &[v])?
         }
@@ -1107,9 +1152,9 @@ pub fn java(run: &mut Run, f: &Fun, a: &[V]) -> EsResult<V> {
             run.call(f, a)?;
             run.call(g, a)?
         }
-        Fun::And(f, g) => V::Bool(run.test(f, a)? && run.test(g, a)?),
-        Fun::Or(f, g) => V::Bool(run.test(f, a)? || run.test(g, a)?),
-        Fun::Not(f) => V::Bool(!run.test(f, a)?),
+        Fun::And(f, g, _) => V::Bool(run.test(f, a)? && run.test(g, a)?),
+        Fun::Or(f, g, _) => V::Bool(run.test(f, a)? || run.test(g, a)?),
+        Fun::Not(f, _) => V::Bool(!run.test(f, a)?),
         Fun::Equal(v) => V::Bool(same(v, a.first().unwrap_or(&V::Null))?),
         Fun::Identity => a.first().cloned().unwrap_or(V::Null),
         Fun::Best(most, by) => {

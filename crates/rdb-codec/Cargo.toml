@@ -3,6 +3,7 @@ license.workspace = true
 name = "rdb-codec"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 rdb-common.workspace = true

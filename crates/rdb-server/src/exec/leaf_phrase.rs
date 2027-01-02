@@ -106,6 +106,9 @@ pub(crate) struct PhraseScorer<'a> {
     repeats: Repeats,
     sim: &'a Bm25,
     norms: &'a [u8],
+    tf: &'a crate::text::TextField,
+    /// a match was scored, by the length of its field
+    scored: bool,
     /// document frequency of the rarest word
     cost: u64,
     doc: u32,
@@ -174,6 +177,9 @@ impl<'a> PhraseScorer<'a> {
             }
             word.push(at);
         }
+        if let Some(t) = terms.first() {
+            t.tf.reads(crate::usage::POSITIONS | crate::usage::PROXIMITY);
+        }
         let n = cs.len() + any.is_some() as usize;
         if any.is_some() {
             word.push(cs.len());
@@ -206,6 +212,8 @@ impl<'a> PhraseScorer<'a> {
             repeats,
             sim,
             norms: &terms[0].tf.norms,
+            tf: &terms[0].tf,
+            scored: false,
             doc: 0,
             freq: 0.0,
             err: None,
@@ -451,6 +459,10 @@ impl DocScorer for PhraseScorer<'_> {
 
     #[inline]
     fn score(&mut self) -> f32 {
+        if !self.scored {
+            self.scored = true;
+            self.tf.reads(crate::usage::NORMS);
+        }
         self.sim.score(self.freq, self.norms[self.doc as usize])
     }
 

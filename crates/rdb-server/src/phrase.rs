@@ -11,8 +11,9 @@ use crate::analysis::{Analyzer, Filter};
 use crate::error::{EsError, EsResult};
 use crate::search::Target;
 
-/// Most correction paths one phrase suggestion explores.
-const MAX_PATHS: usize = 1_000_000;
+/// Most correction paths one phrase suggestion explores: what ten words (the default of `token_limit`) with five
+/// candidates each give when half of them may be changed (that of `max_errors`), and as many steps again.
+const MAX_PATHS: usize = 2_000_000;
 /// The most words of a text that is corrected, whatever the `token_limit`: the search takes a level of the stack for each.
 const MAX_TOKENS: usize = 1_000;
 
@@ -172,6 +173,23 @@ struct Generator {
     min_df: f64,
 }
 
+/// A number of a request: one, or a text that is one.
+fn number(x: &J) -> EsResult<f64> {
+    match x {
+        J::Number(n) => Ok(n.as_f64().unwrap_or(0.0)),
+        J::String(s) => s
+            .trim()
+            .parse()
+            .ok()
+            .filter(|n: &f64| n.is_finite())
+            .ok_or_else(|| EsError::new(400, "number_format_exception", format!("For input string: \"{s}\""))),
+        x => Err(EsError::x_content(format!(
+            "[{{pos}}] Current token ({}) not numeric, can not use numeric value accessors",
+            crate::query::lexed(x)
+        ))),
+    }
+}
+
 fn generator(o: &Map<String, J>) -> EsResult<Generator> {
     const KNOWN: &[&str] = &[
         "field",
@@ -192,7 +210,7 @@ fn generator(o: &Map<String, J>) -> EsResult<Generator> {
             return Err(EsError::unsupported(format!("[{k}] of a direct generator")));
         }
         if !KNOWN.contains(&k.as_str()) {
-            return Err(EsError::parsing(format!("[direct_generator] unknown field [{k}]")));
+            return Err(EsError::x_content(format!("[{{pos}}] [direct_generator] unknown field [{k}]")).at_value(k));
         }
     }
     if o.get("string_distance")
@@ -201,16 +219,41 @@ fn generator(o: &Map<String, J>) -> EsResult<Generator> {
     {
         return Err(EsError::unsupported("[string_distance] other than [internal]"));
     }
-    let num = |k: &str, d: f64| o.get(k).and_then(|x| x.as_f64()).unwrap_or(d);
-    let max_edits = num("max_edits", 2.0) as usize;
+    let failed =
+        |k: &str| EsError::x_content(format!("[{{pos}}] [direct_generator] failed to parse field [{k}]")).at_value(k);
+    let num = |k: &str, d: f64| match o.get(k) {
+        Some(x) => number(x).map_err(|_| failed(k)),
+        None => Ok(d),
+    };
+    let word = |k: &str, d: &str| match o.get(k) {
+        Some(J::String(s)) => Ok(s.to_lowercase()),
+        None => Ok(d.to_string()),
+        Some(x) => Err(EsError::x_content(format!(
+            "[{{pos}}] [direct_generator] {k} doesn't support values of type: {}",
+            crate::query::token_name(x)
+        ))
+        .at_value(k)),
+    };
+    let max_edits = num("max_edits", 2.0)? as i64;
     if !(1..=2).contains(&max_edits) {
-        return Err(EsError::illegal("Illegal max_edits value: must be 1 or 2"));
+        return Err(failed("max_edits"));
     }
-    let mode = o
-        .get("suggest_mode")
-        .and_then(|x| x.as_str())
-        .unwrap_or("missing")
-        .to_string();
+    let size = num("size", 5.0)? as i64;
+    if size <= 0 {
+        return Err(failed("size"));
+    }
+    // (every term is looked at, whatever this says)
+    if num("max_inspections", 5.0)? < 0.0 {
+        return Err(failed("max_inspections"));
+    }
+    let sort = word("sort", "score")?;
+    if !matches!(sort.as_str(), "score" | "frequency") {
+        return Err(EsError::illegal(format!(
+            "No enum constant org.elasticsearch.search.suggest.SortBy.{}",
+            sort.to_uppercase()
+        )));
+    }
+    let mode = word("suggest_mode", "missing")?;
     if !matches!(mode.as_str(), "missing" | "popular" | "always") {
         return Err(EsError::illegal(format!("Illegal suggest mode {mode}")));
     }
@@ -220,14 +263,14 @@ fn generator(o: &Map<String, J>) -> EsResult<Generator> {
             .and_then(|x| x.as_str())
             .ok_or_else(|| EsError::illegal("[direct_generator] requires [field]"))?
             .to_string(),
-        size: num("size", 5.0) as usize,
+        size: size as usize,
         mode,
-        max_edits,
-        prefix_len: num("prefix_length", 1.0) as usize,
-        min_word: num("min_word_length", 4.0) as usize,
-        accuracy: num("accuracy", 0.5),
-        max_tf: num("max_term_freq", 0.01),
-        min_df: num("min_doc_freq", 0.0),
+        max_edits: max_edits as usize,
+        prefix_len: num("prefix_length", 1.0)? as usize,
+        min_word: num("min_word_length", 4.0)? as usize,
+        accuracy: num("accuracy", 0.5)?,
+        max_tf: num("max_term_freq", 0.01)?,
+        min_df: num("min_doc_freq", 0.0)?,
     })
 }
 
@@ -351,21 +394,25 @@ impl Model<'_> {
         }
     }
 
+    /// What the last word of a path adds to the sum of its logarithms.
+    fn step(&self, path: &[&Candidate]) -> f64 {
+        let Some(at) = path.len().checked_sub(1) else {
+            return 0.0;
+        };
+        let w = path[at];
+        let p = if at == 0 || self.gram == 1 {
+            self.unigram(w)
+        } else if at == 1 || self.gram == 2 {
+            self.bigram(w, path[at - 1])
+        } else {
+            self.trigram(w, path[at - 1], path[at - 2])
+        };
+        (self.channel(w) * p).log10()
+    }
+
     /// `exp(Σ log10(channel · P))` of a whole path.
     fn score(&self, path: &[&Candidate]) -> f64 {
-        let mut sum = 0.0;
-        for at in 0..path.len() {
-            let w = path[at];
-            let p = if at == 0 || self.gram == 1 {
-                self.unigram(w)
-            } else if at == 1 || self.gram == 2 {
-                self.bigram(w, path[at - 1])
-            } else {
-                self.trigram(w, path[at - 1], path[at - 2])
-            };
-            sum += (self.channel(w) * p).log10();
-        }
-        sum.exp()
+        (1..=path.len()).fold(0.0, |sum, n| sum + self.step(&path[..n])).exp()
     }
 }
 
@@ -412,7 +459,39 @@ pub fn phrase(text: &str, p: &J, targets: &[Target]) -> EsResult<Vec<J>> {
         .get("field")
         .and_then(|x| x.as_str())
         .ok_or_else(|| EsError::illegal("the required field option [field] is missing"))?;
-    let num = |k: &str, d: f64| o.get(k).and_then(|x| x.as_f64()).unwrap_or(d);
+    let unfit = |k: &str| match o.get(k) {
+        Some(J::Object(_) | J::Array(_)) => {
+            EsError::parsing(format!("suggester[phrase]  doesn't support array field [{k}]")).at_value(k)
+        }
+        _ => EsError::parsing(format!("suggester[phrase] doesn't support field [{k}]")).at_value(k),
+    };
+    let num = |k: &str, d: f64| match o.get(k) {
+        None => Ok(d),
+        Some(J::Null | J::Object(_) | J::Array(_)) => Err(unfit(k)),
+        Some(x) => number(x).map_err(|e| e.at_value(k)),
+    };
+    // (an int of Java: what is behind the point falls away)
+    let least = |k: &str, d: f64, least: f64, why: &str| match num(k, d)? {
+        n if n.trunc() < least => Err(EsError::illegal(why.to_string())),
+        n => Ok(n as usize),
+    };
+    match o.get("force_unigrams") {
+        None | Some(J::Bool(_)) => {}
+        Some(J::String(s)) if s == "true" || s == "false" => {}
+        Some(J::String(s)) => {
+            return Err(EsError::illegal(format!(
+                "Failed to parse value [{s}] as only [true] or [false] are allowed."
+            )))
+        }
+        Some(x @ J::Number(_)) => {
+            return Err(EsError::x_content(format!(
+                "[{{pos}}] Current token ({}) not of boolean type",
+                crate::query::lexed(x)
+            ))
+            .at_value("force_unigrams"))
+        }
+        Some(_) => return Err(unfit("force_unigrams")),
+    }
     let Some((dict, analyzer)) = Dict::load(field, targets)? else {
         // (found on the shards in Elasticsearch: a shard failure)
         let e = EsError::illegal(format!("no mapping found for field [{field}]"));
@@ -429,29 +508,28 @@ pub fn phrase(text: &str, p: &J, targets: &[Target]) -> EsResult<Vec<J>> {
         None => analyzer,
     };
     let (words, shingle) = unigram_analyzer(&analyzer);
-    let gram = match o.get("gram_size") {
-        Some(g) => g.as_u64().unwrap_or(1).max(1) as usize,
-        // (Elasticsearch 9 does not take it from the field's shingle filter: one unless given)
-        None => 1,
-    };
+    // (Elasticsearch 9 does not take it from the field's shingle filter: one unless given)
+    let gram = least("gram_size", 1.0, 1.0, "gramSize must be >= 1")?;
     if gram > 3 {
         return Err(EsError::unsupported("[gram_size] above 3"));
     }
-    let sep = o
-        .get("separator")
-        .and_then(|x| x.as_str())
-        .map(String::from)
-        .or(shingle)
-        .unwrap_or_else(|| " ".into());
+    let sep = match o.get("separator") {
+        None => shingle.unwrap_or_else(|| " ".into()),
+        Some(J::String(s)) => s.clone(),
+        Some(x @ (J::Number(_) | J::Bool(_))) => x.to_string(),
+        Some(_) => return Err(unfit("separator")),
+    };
     let smoothing = match o.get("smoothing") {
         None => Smoothing::StupidBackoff(0.4),
         Some(J::Object(m)) => match m.iter().next() {
-            Some((k, v)) if k == "stupid_backoff" => {
-                Smoothing::StupidBackoff(v.get("discount").and_then(|x| x.as_f64()).unwrap_or(0.4))
-            }
-            Some((k, v)) if k == "laplace" => {
-                Smoothing::Laplace(v.get("alpha").and_then(|x| x.as_f64()).unwrap_or(0.5))
-            }
+            Some((k, v)) if k == "stupid_backoff" => Smoothing::StupidBackoff(
+                v.get("discount")
+                    .map_or(Ok(0.4), |x| number(x).map_err(|e| e.at_value("discount")))?,
+            ),
+            Some((k, v)) if k == "laplace" => Smoothing::Laplace(
+                v.get("alpha")
+                    .map_or(Ok(0.5), |x| number(x).map_err(|e| e.at_value("alpha")))?,
+            ),
             Some((k, _)) if k == "linear_interpolation" => {
                 return Err(EsError::unsupported("[linear_interpolation] smoothing"))
             }
@@ -462,23 +540,50 @@ pub fn phrase(text: &str, p: &J, targets: &[Target]) -> EsResult<Vec<J>> {
             }
             None => Smoothing::StupidBackoff(0.4),
         },
-        Some(_) => return Err(EsError::parsing("[smoothing] must be an object")),
+        Some(_) => return Err(unfit("smoothing")),
     };
     // (floats in Elasticsearch)
-    let real_word = num("real_word_error_likelihood", 0.95) as f32 as f64;
-    let confidence = num("confidence", 1.0) as f32 as f64;
-    let max_errors = num("max_errors", 1.0) as f32 as f64;
-    let size = num("size", 5.0) as usize;
-    let shard_size = o
-        .get("shard_size")
-        .and_then(|x| x.as_f64())
-        .map_or(size.max(5), |x| x as usize);
-    let token_limit = num("token_limit", 10.0) as usize;
+    let real_word = num("real_word_error_likelihood", 0.95)? as f32 as f64;
+    if real_word <= 0.0 {
+        return Err(EsError::illegal("real_word_error_likelihood must be > 0.0"));
+    }
+    let confidence = num("confidence", 1.0)? as f32 as f64;
+    if confidence < 0.0 {
+        return Err(EsError::illegal("confidence must be >= 0.0"));
+    }
+    let max_errors = num("max_errors", 0.5)? as f32 as f64;
+    if max_errors <= 0.0 {
+        return Err(EsError::illegal("max_error must be > 0.0"));
+    }
+    let size = least("size", 5.0, 1.0, "size must be positive")?;
+    let shard_size = match num("shard_size", size.max(5) as f64)?.trunc() {
+        n if n <= 0.0 => return Err(EsError::illegal(format!("ShardSize must be positive but was: {n}"))),
+        n => n as usize,
+    };
+    let token_limit = least("token_limit", 10.0, 1.0, "token_limit must be >= 1")?;
     let (pre, post) = match o.get("highlight") {
-        Some(h) => (
-            h.get("pre_tag").and_then(|x| x.as_str()).map(String::from),
-            h.get("post_tag").and_then(|x| x.as_str()).map(String::from),
-        ),
+        Some(J::Object(h)) => {
+            if let Some(k) = h.keys().find(|k| !matches!(k.as_str(), "pre_tag" | "post_tag")) {
+                return Err(
+                    EsError::parsing(format!("suggester[phrase][highlight] doesn't support field [{k}]")).at_value(k),
+                );
+            }
+            let tag = |k: &str| match h.get(k) {
+                None | Some(J::Null) => None,
+                Some(J::String(s)) => Some(s.clone()),
+                Some(x) => Some(x.to_string()),
+            };
+            match (tag("pre_tag"), tag("post_tag")) {
+                (None, None) => (None, None),
+                (Some(a), Some(b)) => (Some(a), Some(b)),
+                _ => {
+                    return Err(EsError::illegal(
+                        "Pre and post tag must both be null or both not be null.",
+                    ))
+                }
+            }
+        }
+        Some(_) => return Err(unfit("highlight")),
         None => (None, None),
     };
     // generators: the given ones, or one over the field itself
@@ -515,7 +620,7 @@ pub fn phrase(text: &str, p: &J, targets: &[Target]) -> EsResult<Vec<J>> {
     let utf16_len = text.encode_utf16().count();
     let entry = |options: Vec<J>| json!({"text": text, "offset": 0, "length": utf16_len, "options": options});
     let tokens = words.analyze(text);
-    if tokens.is_empty() || tokens.len() > token_limit {
+    if tokens.is_empty() || tokens.len() >= token_limit {
         return Ok(vec![entry(vec![])]);
     }
     if tokens.len() > MAX_TOKENS {
@@ -576,86 +681,94 @@ pub fn phrase(text: &str, p: &J, targets: &[Target]) -> EsResult<Vec<J>> {
     } else {
         (max_errors * sets.len() as f64 + 0.5).floor() as usize
     };
-    // every path with at most `errors` changed tokens
-    let mut found: Vec<(f64, Vec<&Candidate>)> = Vec::new();
-    fn walk<'a>(
+    /// The paths with at most `errors` changed words, the best of them kept.
+    struct Walk<'a> {
         sets: &'a [(Candidate, Vec<Candidate>)],
-        path: &mut Vec<&'a Candidate>,
-        left: usize,
-        model: &Model,
+        model: &'a Model<'a>,
         cutoff: f64,
-        found: &mut Vec<(f64, Vec<&'a Candidate>)>,
-        budget: &mut usize,
-    ) -> bool {
-        if *budget == 0 {
-            return false;
-        }
-        *budget -= 1;
-        let pos = path.len();
-        // (the score looks up each word of a path)
-        crate::util::paced(if pos == sets.len() { 1 + 4 * pos } else { 1 });
-        if pos == sets.len() {
-            let s = model.score(path);
-            if s > cutoff {
-                found.push((s, path.clone()));
+        size: usize,
+        found: Vec<(f64, Vec<&'a Candidate>)>,
+        budget: usize,
+    }
+    impl<'a> Walk<'a> {
+        /// `left`: the words that may still be changed; `sum`: of the words of the path.
+        fn from(&mut self, path: &mut Vec<&'a Candidate>, left: usize, sum: f64) -> bool {
+            if self.budget == 0 {
+                return false;
             }
-            return true;
-        }
-        path.push(&sets[pos].0);
-        let ok = walk(sets, path, left, model, cutoff, found, budget);
-        path.pop();
-        if !ok {
-            return false;
-        }
-        if left > 0 {
-            for c in &sets[pos].1 {
+            self.budget -= 1;
+            // (the score looks up each word)
+            crate::util::paced(2);
+            let sets = self.sets;
+            let Some((own, others)) = sets.get(path.len()) else {
+                let s = sum.exp();
+                if s > self.cutoff {
+                    self.found.push((s, path.clone()));
+                    if self.found.len() >= self.size.saturating_mul(2).max(1_000) {
+                        self.best();
+                    }
+                }
+                return true;
+            };
+            let others = others.iter().take(if left > 0 { usize::MAX } else { 0 });
+            for (c, left) in std::iter::once((own, left)).chain(others.map(|c| (c, left.saturating_sub(1)))) {
                 path.push(c);
-                let ok = walk(sets, path, left - 1, model, cutoff, found, budget);
+                let sum = sum + self.model.step(path);
+                let ok = self.from(path, left, sum);
                 path.pop();
                 if !ok {
                     return false;
                 }
             }
+            true
         }
-        true
+
+        fn best(&mut self) {
+            self.found.sort_by(|a, b| {
+                let words = |p: &(f64, Vec<&'a Candidate>)| p.1.iter().map(|c| &*c.term).collect::<Vec<&str>>();
+                b.0.total_cmp(&a.0).then_with(|| words(a).cmp(&words(b)))
+            });
+            self.found.truncate(self.size);
+        }
     }
+    let mut walk = Walk {
+        sets: &sets,
+        model: &model,
+        cutoff,
+        size,
+        found: Vec::new(),
+        budget: MAX_PATHS,
+    };
     // every correction is enumerated: the work grows as (candidates + 1)^errors, so it is bounded and a request
     // over the bound fails rather than pinning a search thread
-    let mut budget = MAX_PATHS;
-    if !walk(&sets, &mut Vec::new(), errors, &model, cutoff, &mut found, &mut budget) {
+    if !walk.from(&mut Vec::new(), errors, 0.0) {
         return Err(EsError::illegal(format!(
             "[phrase] suggestion would explore more than [{MAX_PATHS}] corrections; lower [max_errors], [shard_size] or [token_limit]"
         )));
     }
-    found.sort_by(|a, b| {
-        b.0.total_cmp(&a.0).then_with(|| {
-            for (x, y) in a.1.iter().zip(&b.1) {
-                let c = x.term.cmp(&y.term);
-                if c != std::cmp::Ordering::Equal {
-                    return c;
-                }
-            }
-            std::cmp::Ordering::Equal
-        })
-    });
-    found.truncate(size);
-    let options = found
+    walk.best();
+    let options = walk
+        .found
         .into_iter()
         .map(|(s, path)| {
             let text = path.iter().map(|c| c.term.as_str()).collect::<Vec<_>>().join(" ");
             let mut opt = json!({"text": text, "score": crate::search::score_json(s as f32)});
             if let (Some(pre), Some(post)) = (&pre, &post) {
-                let h = path
-                    .iter()
-                    .map(|c| {
-                        if c.user {
-                            c.term.clone()
-                        } else {
-                            format!("{pre}{}{post}", c.term)
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" ");
+                // (words changed next to each other are marked as one)
+                let changed = |i: usize| path.get(i).is_some_and(|c| !c.user);
+                let mut h = String::new();
+                for (i, c) in path.iter().enumerate() {
+                    if i > 0 {
+                        h.push(' ');
+                    }
+                    if changed(i) && !(i > 0 && changed(i - 1)) {
+                        h.push_str(pre);
+                    }
+                    h.push_str(&c.term);
+                    if changed(i) && !changed(i + 1) {
+                        h.push_str(post);
+                    }
+                }
                 opt["highlighted"] = json!(h);
             }
             opt

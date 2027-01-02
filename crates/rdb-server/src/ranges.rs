@@ -604,6 +604,9 @@ fn query_integer(v: &J, min: i64, max: i64, type_name: &str) -> Result<i64, Stri
         }
     }
     let t = text.trim();
+    if t.is_empty() {
+        return Err("empty String".into());
+    }
     if let Ok(x) = t.parse::<i64>() {
         return if x >= min && x <= max {
             Ok(x)
@@ -637,7 +640,7 @@ fn query_point(kind: &RangeKind, v: &J, round_up: bool, date: &DateOpts) -> EsRe
                 texts: true,
                 ..date.clone()
             };
-            Pt::N(crate::datemath::resolve(v, round_up, &opts).map_err(|e| EsError::new(400, "parse_exception", e))?)
+            Pt::N(crate::datemath::resolve(v, round_up, &opts).map_err(crate::datemath::no_date)?)
         }
         RangeKind::Ip => Pt::A(u128::from_be_bytes(crate::ip::value_addr(v).map_err(query_error)?)),
     })
@@ -802,6 +805,7 @@ fn matching(st: &SegState, f: &FieldDef, rel: Relation, query: (Pt, Pt)) -> EsRe
         Relation::Within => vec![at_least(lower, from), at_most(upper, to)],
         Relation::Contains => vec![at_most(lower, from), at_least(upper, to)],
     });
+    st.seg.reads(lower, crate::usage::DOC_VALUES);
     let mut docs = st.view().filter(&pred).map_err(EsError::from)?;
     // the columns hold the first range of every row; the further ones are compared pair by pair
     if st.seg.multi.contains_key(&lower) {
@@ -829,6 +833,7 @@ pub fn range_docs(
     let query = query_range(f, kind, lo, hi, date)?;
     if lo.is_none() && hi.is_none() {
         // without bounds the query asks for the documents that have a value, whatever the relation
+        st.seg.reads(f.col, crate::usage::DOC_VALUES);
         return st.view().filter(&Pred::Exists(f.col)).map_err(EsError::from);
     }
     match query {

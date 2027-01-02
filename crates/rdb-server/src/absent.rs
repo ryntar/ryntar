@@ -61,11 +61,13 @@ pub fn features() -> J {
     };
     add(
         &[
+            "aggregate_metric",
             "data_streams",
             "enrich",
             "eql",
             "esql",
             "ilm",
+            "slm",
             "spatial",
             "sql",
             "transform",
@@ -74,7 +76,6 @@ pub fn features() -> J {
         true,
     );
     let without = [
-        "aggregate_metric",
         "analytics",
         "archive",
         "ccr",
@@ -88,7 +89,6 @@ pub fn features() -> J {
         "monitoring",
         "rollup",
         "searchable_snapshots",
-        "slm",
         "universal_profiling",
         "voting_only",
         "watcher",

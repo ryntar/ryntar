@@ -1,4 +1,4 @@
-//! Raft for cluster metadata (ADR-0023): leader election, log replication, state snapshot.
+//! Raft for cluster metadata: leader election, log replication, state snapshot.
 //! Only master nodes vote (a static membership from settings). Transport — JSON over the internal HTTP API.
 //! Persistent state (term, vote, snapshot, log tail) is written durably (temp file + fsync + atomic rename +
 //! directory fsync) before any RPC reply that depends on it and before the leader counts its own log entry.
@@ -19,15 +19,48 @@ pub trait StateMachine: Send + Sync {
     fn admit(&self, _cmd: &RawValue) -> EsResult<()> {
         Ok(())
     }
-    /// (a JSON text)
-    fn snapshot(&self) -> Box<RawValue>;
-    /// [`StateMachine::snapshot`] into a file, without the text in memory.
-    fn write_snapshot(&self, w: &mut dyn std::io::Write) -> serde_json::Result<()> {
-        serde_json::to_writer(w, &self.snapshot())
+    /// The masters that do not vote, as the last [`Config`] that was applied says.
+    fn without(&self) -> Vec<String> {
+        Vec::new()
     }
+    /// The state as it is now.
+    fn snapshot(&self) -> Arc<dyn Frozen>;
     /// Reads a state. What is given back puts it in the place of the one there is: one that cannot be read changes
     /// nothing.
     fn restore(&self, snap: &str) -> EsResult<Box<dyn FnOnce() + '_>>;
+}
+
+/// A state that does not change any more, whatever is applied meanwhile. It is JSON.
+pub trait Frozen: Send + Sync {
+    fn text(&self) -> Box<RawValue>;
+    /// Into a file, without the text in memory.
+    fn write(&self, w: &mut dyn std::io::Write) -> serde_json::Result<()>;
+}
+
+impl<T: Serialize + Send + Sync> Frozen for T {
+    fn text(&self) -> Box<RawValue> {
+        text_of(self)
+    }
+    fn write(&self, w: &mut dyn std::io::Write) -> serde_json::Result<()> {
+        serde_json::to_writer(w, self)
+    }
+}
+
+/// The state at the beginning of the log.
+#[derive(Clone)]
+enum Snap {
+    Text(Arc<RawValue>),
+    /// its text is being made
+    State(Arc<dyn Frozen>),
+}
+
+impl Snap {
+    fn write(&self, w: &mut dyn std::io::Write) -> serde_json::Result<()> {
+        match self {
+            Snap::Text(t) => serde_json::to_writer(w, &**t),
+            Snap::State(s) => s.write(w),
+        }
+    }
 }
 
 /// A command in the log. It is a text there, shared by all who send, write or apply it: as a tree it takes many times
@@ -47,6 +80,45 @@ impl Entry {
 
     fn is_noop(&self) -> bool {
         self.cmd.get().len() < 32 && self.cmd.get().contains("\"noop\"")
+    }
+}
+
+/// The command that says which of the masters do not vote (`POST /_cluster/voting_config_exclusions`), all of them each
+/// time. It counts as soon as it is in the log, decided or not (Raft §6), so it is known by how its text begins. Each one
+/// has one voter more or less than the one before: any two majorities of the two have a master in common.
+#[derive(Serialize)]
+pub struct Config<'a> {
+    section: &'static str,
+    name: &'static str,
+    op: &'static str,
+    body: &'a [String],
+}
+
+impl Config<'_> {
+    pub const SECTION: &'static str = "voting_config";
+    pub const NAME: &'static str = "without";
+    const BEGINS: &'static str = r#"{"section":"voting_config","name":"without","#;
+
+    pub fn new(without: &[String]) -> Config<'_> {
+        Config {
+            section: Self::SECTION,
+            name: Self::NAME,
+            op: "meta_put",
+            body: without,
+        }
+    }
+
+    /// Those that do not vote, if the command is one of these.
+    fn read(cmd: &RawValue) -> Option<Vec<String>> {
+        #[derive(Deserialize)]
+        struct Body {
+            body: Vec<String>,
+        }
+        let text = cmd.get();
+        text.starts_with(Self::BEGINS)
+            .then(|| crate::jsonin::from_str::<Body>(text).ok())
+            .flatten()
+            .map(|b| b.body)
     }
 }
 
@@ -109,7 +181,7 @@ struct Persist {
     voted_for: Option<String>,
     snap_index: u64,
     snap_term: u64,
-    snap: Arc<RawValue>,
+    snap: Snap,
     log: Vec<Entry>,
 }
 
@@ -241,7 +313,7 @@ impl Default for Persist {
             voted_for: None,
             snap_index: 0,
             snap_term: 0,
-            snap: text_of(&J::Null).into(),
+            snap: Snap::Text(text_of(&J::Null).into()),
             log: Vec::new(),
         }
     }
@@ -261,6 +333,8 @@ struct Inner {
     compact_after: Option<std::time::Instant>,
     role: Role,
     leader: Option<String>,
+    /// the leaders this node has known, one after the other, and when each began
+    leaders: std::collections::VecDeque<(Instant, String)>,
     /// a follower: it has all that its leader said was decided, in the last message of the leader
     has_all: bool,
     /// when a leader was last heard
@@ -275,9 +349,28 @@ struct Inner {
     /// the entries (index, term) whose apply result a local `propose` call is waiting for
     waiting: HashMap<u64, u64>,
     results: HashMap<u64, J>,
+    /// the masters that do not vote, by the last [`Config`] in the log, decided or not; without one by the state
+    without: Vec<String>,
+    /// where that one is in the log
+    config_at: u64,
+    /// the last entries that the snapshot has: their indices end with its own
+    kept: std::collections::VecDeque<Entry>,
 }
 
 impl Inner {
+    /// Keeps in mind who leads by now.
+    fn note_leader(&mut self) {
+        const MOST: usize = 64;
+        let Some(l) = &self.leader else { return };
+        if self.leaders.back().is_some_and(|b| b.1 == *l) {
+            return;
+        }
+        if self.leaders.len() == MOST {
+            self.leaders.pop_front();
+        }
+        self.leaders.push_back((Instant::now(), l.clone()));
+    }
+
     fn last_index(&self) -> u64 {
         self.p.snap_index + self.p.log.len() as u64
     }
@@ -297,6 +390,55 @@ impl Inner {
         self.dirty = false;
         self.journal = journal;
     }
+    /// For a follower that lacks the entries from `next` on, which are in the snapshot already: the term of the one before
+    /// them, and the next of them.
+    fn kept_from(&self, next: u64) -> Option<(u64, Vec<Entry>)> {
+        let first = self.p.snap_index + 1 - self.kept.len() as u64;
+        // (the one before has to be there, too)
+        let at = (next <= self.p.snap_index).then(|| next.checked_sub(first + 1))??;
+        let prev = self.kept.get(at as usize)?.term;
+        let mut bytes = 0;
+        let few = |e: &&Entry| {
+            let first = bytes == 0;
+            bytes += e.cmd.get().len();
+            first || bytes <= BATCH_BYTES
+        };
+        let from = self.kept.iter().skip(at as usize + 1).take(BATCH);
+        Some((prev, from.take_while(few).cloned().collect()))
+    }
+    /// The last entries of the log that go into the snapshot up to `index` stay in the memory: a follower that is behind by
+    /// a few is not sent the whole state.
+    fn keep(&mut self, index: u64) {
+        const MOST: usize = 256;
+        const MOST_BYTES: usize = 4 << 20;
+        let n = (index.saturating_sub(self.p.snap_index) as usize).min(self.p.log.len());
+        self.kept.extend(self.p.log[..n].iter().cloned());
+        let mut bytes: usize = self.kept.iter().map(|e| e.cmd.get().len()).sum();
+        while self.kept.len() > MOST || bytes > MOST_BYTES {
+            let Some(e) = self.kept.pop_front() else { break };
+            bytes -= e.cmd.get().len();
+        }
+    }
+    fn votes(&self, id: &str) -> bool {
+        !self.without.iter().any(|x| x == id)
+    }
+    /// The entries of the log from `from` on are new.
+    fn note_configs(&mut self, from: u64) {
+        let skip = from.saturating_sub(self.p.snap_index + 1) as usize;
+        let first = self.p.snap_index + 1 + skip as u64;
+        let new = self.p.log.iter().skip(skip).enumerate();
+        let last = new
+            .rev()
+            .find_map(|(k, e)| Some((first + k as u64, Config::read(&e.cmd)?)));
+        if let Some((at, without)) = last {
+            (self.config_at, self.without) = (at, without);
+        }
+    }
+    /// Entries of the log are gone, or others have come into their place.
+    fn read_configs(&mut self, sm: &dyn StateMachine) {
+        (self.config_at, self.without) = (0, sm.without());
+        self.note_configs(0);
+    }
     /// Position of log index `i` (> snap_index) in `p.log`.
     fn pos(&self, i: u64) -> usize {
         (i - self.p.snap_index - 1) as usize
@@ -313,6 +455,21 @@ impl Inner {
     }
 }
 
+/// A file that nothing names yet goes again if what it is for fails: on a full disk one would be left by each try.
+struct Unnamed(Option<PathBuf>);
+
+impl Drop for Unnamed {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+fn sync_dir(dir: &std::path::Path) -> Result<(), String> {
+    rdb_common::dirs::sync(dir).map_err(|e| e.to_string())
+}
+
 pub struct Raft {
     pub id: String,
     /// voting nodes: id → address
@@ -323,6 +480,8 @@ pub struct Raft {
     path: PathBuf,
     agent: ureq::Agent,
     stop: Arc<AtomicBool>,
+    /// the log is being compacted, on a thread of its own
+    compacting: AtomicBool,
     /// peers with an append on its way: the next goes when it is answered or given up
     sending: Mutex<HashSet<String>>,
     /// whether there is something to send, or to apply, before the next heartbeat
@@ -481,7 +640,7 @@ impl Raft {
         stop: Arc<AtomicBool>,
     ) -> EsResult<Raft> {
         let fail = |e: String| EsError::new(500, "exception", format!("raft state: {e}"));
-        std::fs::create_dir_all(&dir).map_err(|e| fail(e.to_string()))?;
+        rdb_common::dirs::make(&dir, true, Some(0o700)).map_err(|e| fail(e.to_string()))?;
         let path = dir.join("raft.json");
         // Only "no file yet" means a fresh node. Any other read error must stop the node: starting from an
         // empty state would forget the vote and the log, which breaks Raft safety.
@@ -490,19 +649,22 @@ impl Raft {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Persist::default(), 0),
             Err(e) => return Err(fail(e.to_string())),
         };
-        if p.snap_index > 0 {
-            sm.restore(p.snap.get())
+        if let (true, Snap::Text(snap)) = (p.snap_index > 0, &p.snap) {
+            sm.restore(snap.get())
                 .map_err(|e| fail(format!("its snapshot cannot be read: {}", e.reason)))?();
         }
         let applied = p.snap_index;
+        let without = sm.without();
         let agent = crate::tls::peer_agent(ureq::AgentBuilder::new())
             .timeout_connect(Duration::from_millis(500))
             .timeout(Duration::from_secs(3))
             .build();
-        Ok(Raft {
+        let r = Raft {
             id,
             peers,
             inner: Mutex::new(Inner {
+                without,
+                config_at: 0,
                 saved: p.log.len(),
                 p,
                 dirty: false,
@@ -511,6 +673,7 @@ impl Raft {
                 compact_after: None,
                 role: Role::Follower,
                 leader: None,
+                leaders: Default::default(),
                 has_all: false,
                 led: None,
                 commit: applied,
@@ -521,18 +684,22 @@ impl Raft {
                 heard: HashMap::new(),
                 waiting: HashMap::new(),
                 results: HashMap::new(),
+                kept: Default::default(),
             }),
             cv: Condvar::new(),
             sm,
             path,
             agent,
             stop,
+            compacting: AtomicBool::new(false),
             sending: Mutex::default(),
             more: Default::default(),
             journals: std::sync::atomic::AtomicU64::new(number),
             #[cfg(test)]
             fail_persist: AtomicBool::new(false),
-        })
+        };
+        r.lock().note_configs(0);
+        Ok(r)
     }
 
     fn lock(&self) -> rdb_common::sync::MutexGuard<'_, Inner> {
@@ -556,7 +723,7 @@ impl Raft {
             voted_for: f.voted_for,
             snap_index: f.snap_index,
             snap_term: f.snap_term,
-            snap: f.snap,
+            snap: Snap::Text(f.snap),
             log,
         };
         if let Some(n) = number {
@@ -573,39 +740,15 @@ impl Raft {
     }
 
     /// Durably replace the state file: temp file + fsync, atomic rename, fsync of the directory.
+    /// `closed`: without a journal for what comes after.
     fn write(&self, p: &Persist, closed: bool) -> Result<Option<Journal>, String> {
-        self.write_with(p, closed, &|w| serde_json::to_writer(w, &*p.snap))
-    }
-
-    /// [`Raft::write`] with the snapshot that `snap` writes in the place of the one in `p`; `closed`: without a journal for
-    /// what comes after.
-    fn write_with(
-        &self,
-        p: &Persist,
-        closed: bool,
-        snap: &dyn Fn(&mut dyn std::io::Write) -> serde_json::Result<()>,
-    ) -> Result<Option<Journal>, String> {
         #[cfg(test)]
         if self.fail_persist.load(Ordering::Relaxed) {
             return Err("injected persistence failure".into());
         }
-        use std::io::Write;
         let io = |e: std::io::Error| e.to_string();
         let dir = self.path.parent().ok_or("no directory")?;
-        let sync_dir = || -> Result<(), String> {
-            #[cfg(unix)]
-            std::fs::File::open(dir).and_then(|d| d.sync_all()).map_err(io)?;
-            Ok(())
-        };
-        // (a file that nothing names yet goes again if this fails: on a full disk one would be left by each try)
-        struct Unnamed(Option<PathBuf>);
-        impl Drop for Unnamed {
-            fn drop(&mut self) {
-                if let Some(p) = self.0.take() {
-                    let _ = std::fs::remove_file(p);
-                }
-            }
-        }
+        let sync_dir = || sync_dir(dir);
         let mut unnamed = [Unnamed(None), Unnamed(Some(self.path.with_extension("tmp")))];
         let journal = if closed {
             None
@@ -624,7 +767,19 @@ impl Raft {
             })
         };
         let tmp = self.path.with_extension("tmp");
-        let mut f = std::io::BufWriter::with_capacity(64 << 10, std::fs::File::create(&tmp).map_err(io)?);
+        Self::write_state(&tmp, p, journal.as_ref().map(|j| j.number))?;
+        std::fs::rename(&tmp, &self.path).map_err(io)?;
+        unnamed.iter_mut().for_each(|u| u.0 = None);
+        sync_dir()?;
+        self.end_journals(journal.as_ref());
+        Ok(journal)
+    }
+
+    /// Writes a state file at `to`, which names this journal.
+    fn write_state(to: &std::path::Path, p: &Persist, journal: Option<u64>) -> Result<(), String> {
+        use std::io::Write;
+        let io = |e: std::io::Error| e.to_string();
+        let mut f = std::io::BufWriter::with_capacity(64 << 10, std::fs::File::create(to).map_err(io)?);
         let json = |e: serde_json::Error| e.to_string();
         let vote = serde_json::to_string(&p.voted_for).map_err(json)?;
         write!(
@@ -633,22 +788,22 @@ impl Raft {
             p.term, p.snap_index, p.snap_term
         )
         .map_err(io)?;
-        snap(&mut f).map_err(json)?;
+        p.snap.write(&mut f).map_err(json)?;
         f.write_all(b",\"log\":").map_err(io)?;
-        if let Some(j) = &journal {
-            write!(f, "{{\"journal\":{},\"entries\":", j.number).map_err(io)?;
+        if let Some(number) = journal {
+            write!(f, "{{\"journal\":{number},\"entries\":").map_err(io)?;
         }
         serde_json::to_writer(&mut f, &p.log).map_err(json)?;
         f.write_all(if journal.is_some() { b"}}" } else { b"}" }).map_err(io)?;
         f.flush().map_err(io)?;
         let f = f.into_inner().map_err(|e| e.to_string())?;
-        f.sync_all().map_err(io)?;
-        drop(f);
-        std::fs::rename(&tmp, &self.path).map_err(io)?;
-        unnamed.iter_mut().for_each(|u| u.0 = None);
-        sync_dir()?;
-        // (those of the files before; one that stays is deleted the next time)
-        let own = journal.as_ref().map(|j| Self::journal_path(dir, j.number));
+        f.sync_all().map_err(io)
+    }
+
+    /// Deletes the journals of the state files before the one with this journal; one that stays is deleted the next time.
+    fn end_journals(&self, own: Option<&Journal>) {
+        let Some(dir) = self.path.parent() else { return };
+        let own = own.map(|j| Self::journal_path(dir, j.number));
         for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
             let name = e.file_name();
             let name = name.to_string_lossy();
@@ -656,7 +811,6 @@ impl Raft {
                 let _ = std::fs::remove_file(e.path());
             }
         }
-        Ok(journal)
     }
 
     /// Make the in-memory persistent state durable. No-op (no fsync) when nothing changed, so heartbeats
@@ -721,20 +875,71 @@ impl Raft {
         let _ = self.persist(i);
     }
 
-    fn quorum(&self) -> usize {
-        self.peers.len() / 2 + 1
+    /// The masters that vote, this one among them or not.
+    fn voters<'a>(&'a self, i: &'a Inner) -> impl Iterator<Item = &'a str> {
+        self.peers.iter().map(|p| p.0.as_str()).filter(|id| i.votes(id))
+    }
+
+    fn quorum(&self, i: &Inner) -> usize {
+        self.voters(i).count() / 2 + 1
+    }
+
+    /// The masters that do not vote, if that is decided.
+    pub fn without(&self) -> Option<Vec<String>> {
+        let i = self.lock();
+        (i.config_at <= i.commit).then(|| i.without.clone())
+    }
+
+    /// What to change next so that the masters `excluded` do not vote and all others do: the whole of a [`Config`], with one
+    /// voter more or less than there is. `None`: nothing, or nothing that can be done now. A voter goes only when most of
+    /// those that stay answer, and one comes only when it answers and has the log: the cluster goes on without a break.
+    pub fn next_config(&self, excluded: &HashSet<&str>) -> Option<Vec<String>> {
+        let i = self.lock();
+        if !self.decides(&i) || i.config_at > i.commit {
+            return None;
+        }
+        let answers = |id: &str| id == self.id || i.heard.get(id).is_some_and(|t| t.elapsed() < LEADERLESS);
+        let most = |ids: &[&str]| ids.iter().filter(|id| answers(id)).count() > ids.len() / 2;
+        let changed = |without: Vec<&str>| Some(without.into_iter().map(String::from).collect());
+        let now: Vec<&str> = i.without.iter().map(String::as_str).collect();
+        // (one that is back first: with it there are more that can go)
+        let has_log = |id: &str| i.matched.get(id).is_some_and(|m| *m >= i.commit);
+        let back = now
+            .iter()
+            .find(|id| !excluded.contains(*id) && answers(id) && has_log(id));
+        if let Some(back) = back {
+            return changed(now.iter().filter(|id| *id != back).copied().collect());
+        }
+        let all: Vec<&str> = self.voters(&i).collect();
+        let (mut go, stay): (Vec<&str>, Vec<&str>) = all.iter().copied().partition(|id| excluded.contains(id));
+        if go.is_empty() || !most(&stay) {
+            return None;
+        }
+        // (those that are away first, this one last: it leads until then)
+        go.sort_by_key(|id| (*id == self.id, answers(id)));
+        let rest: Vec<&str> = all.iter().filter(|id| **id != go[0]).copied().collect();
+        most(&rest).then(|| changed([&now[..], &go[..1]].concat()))?
     }
 
     pub fn status(&self) -> J {
         let i = self.lock();
         json!({"id": self.id, "role": i.role, "term": i.p.term, "leader": i.leader, "commit": i.commit, "applied": i.applied,
-               "last_index": i.last_index(), "voters": self.peers.iter().map(|p| p.0.clone()).collect::<Vec<_>>()})
+               "last_index": i.last_index(), "voters": self.voters(&i).collect::<Vec<_>>()})
     }
 
     pub fn leader(&self) -> Option<(String, String)> {
         let i = self.lock();
         let l = i.leader.clone()?;
         self.peers.iter().find(|p| p.0 == l).cloned()
+    }
+
+    /// The leaders of the last `window`, the one at its beginning with them.
+    pub(crate) fn recent_leaders(&self, window: Duration) -> Vec<String> {
+        let i = self.lock();
+        // (each was the leader until the next one began)
+        let past = |k: usize| i.leaders.get(k + 1).is_some_and(|next| next.0.elapsed() > window);
+        let all = i.leaders.iter().enumerate();
+        all.filter(|(k, _)| !past(*k)).map(|(_, l)| l.1.clone()).collect()
     }
 
     pub fn is_leader(&self) -> bool {
@@ -744,7 +949,7 @@ impl Raft {
     /// Whether this node leads `i` for sure, and knows all that was decided before: with the first entry of its own term it
     /// has applied what the leaders before it committed. Until then the state is an older one.
     fn decides(&self, i: &Inner) -> bool {
-        i.role == Role::Leader && self.answered(i) >= self.quorum() && i.term_at(i.applied) == Some(i.p.term)
+        i.role == Role::Leader && self.answered(i) >= self.quorum(i) && i.term_at(i.applied) == Some(i.p.term)
     }
 
     /// Whether it is the leader for sure: a majority answered what it asked within the last [`LEADERLESS`]. One whose
@@ -777,8 +982,10 @@ impl Raft {
         term.map(Led::of)
     }
 
+    /// How many of the voters have answered lately, this node with them.
     fn answered(&self, i: &Inner) -> usize {
-        1 + i.heard.values().filter(|t| t.elapsed() < LEADERLESS).count()
+        let lately = |id: &str| id == self.id || i.heard.get(id).is_some_and(|t| t.elapsed() < LEADERLESS);
+        self.voters(i).filter(|id| lately(id)).count()
     }
 
     // ------------------------------------------------------------ main loop
@@ -797,6 +1004,7 @@ impl Raft {
                 _ => {}
             }
             self.apply_committed();
+            self.compact_beside();
         }
     }
 
@@ -811,7 +1019,12 @@ impl Raft {
         waits: impl Fn(&Inner) -> bool,
     ) -> bool {
         let (tx, votes) = rdb_common::sync::mpsc::channel();
-        for (_, addr) in self.peers.iter().filter(|p| p.0 != self.id) {
+        let (asked, own) = {
+            let i = self.lock();
+            let asked = self.peers.iter().filter(|p| p.0 != self.id && i.votes(&p.0));
+            (asked.collect::<Vec<_>>(), i.votes(&self.id))
+        };
+        for (_, addr) in asked {
             let (me, addr, req, tx) = (self.clone(), addr.clone(), req.clone(), tx.clone());
             let ask = move || {
                 let answer = match me.rpc_or_status(&addr, what, &req) {
@@ -837,7 +1050,7 @@ impl Raft {
         drop(tx);
         // (a majority decides: a voter that hangs is not waited for)
         let end = self.lock().deadline;
-        let mut n = 1;
+        let mut n = usize::from(own);
         while n < need && Instant::now() < end {
             match votes.recv_timeout(Duration::from_millis(50)) {
                 Ok(granted) => n += usize::from(granted),
@@ -856,17 +1069,27 @@ impl Raft {
     /// A node without any state begins a cluster only when all voters say that there is none yet: masters that were added
     /// to one, or lost their disks, could be a majority by themselves and begin a second one beside the first.
     fn stand(self: &Arc<Self>) {
-        let (term, req, need) = {
+        let (term, req, need, li) = {
             let mut i = self.lock();
             if i.role == Role::Leader || Instant::now() <= i.deadline {
                 return;
             }
             i.leader = None;
             i.deadline = Instant::now() + election_timeout();
+            // (one that is known not to vote leaves it to the others. Until that is decided, it may be the only one that
+            // has the log: then the others need it)
+            if !i.votes(&self.id) && i.config_at <= i.commit {
+                return;
+            }
             let li = i.last_index();
             let lt = i.term_at(li).unwrap_or(0);
             let req = json!({"term": i.p.term + 1, "candidate": self.id, "last_index": li, "last_term": lt});
-            (i.p.term, req, if li == 0 { self.peers.len() } else { self.quorum() })
+            (
+                i.p.term,
+                req,
+                if li == 0 { self.peers.len() } else { self.quorum(&i) },
+                li,
+            )
         };
         let waits = move |i: &Inner| i.leader.is_none() && i.p.term == term;
         // (a master of version 1.3.2 or older knows only the vote itself: it is asked for that, as before)
@@ -876,7 +1099,8 @@ impl Raft {
         }
         // (now and then: it is asked every second or two)
         static VAIN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        if need > self.quorum()
+        if need == self.peers.len()
+            && li == 0
             && waits(&self.lock())
             && VAIN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 30 == 10
         {
@@ -885,7 +1109,7 @@ impl Raft {
     }
 
     fn campaign(self: &Arc<Self>) {
-        let (term, li, lt) = {
+        let (term, li, lt, need) = {
             let mut i = self.lock();
             let t = i.p.term + 1;
             i.enter_term(t);
@@ -897,13 +1121,13 @@ impl Raft {
             }
             i.role = Role::Candidate;
             let li = i.last_index();
-            (i.p.term, li, i.term_at(li).unwrap_or(0))
+            (i.p.term, li, i.term_at(li).unwrap_or(0), self.quorum(&i))
         };
         let req = json!({"term": term, "candidate": self.id, "last_index": li, "last_term": lt});
         let grants = move |i: &mut Inner, r: Option<&J>| {
             r.is_some_and(|r| r["granted"] == true) && i.role == Role::Candidate && i.p.term == term
         };
-        let won = self.ask("vote", req, self.quorum(), grants, |i| i.role == Role::Candidate);
+        let won = self.ask("vote", req, need, grants, |i| i.role == Role::Candidate);
         let mut i = self.lock();
         if won && i.role == Role::Candidate && i.p.term == term {
             // an empty entry of the current term: commits entries of previous terms (Raft §5.4.2)
@@ -917,6 +1141,7 @@ impl Raft {
             }
             i.role = Role::Leader;
             i.leader = Some(self.id.clone());
+            i.note_leader();
             let li = i.last_index();
             i.next.clear();
             i.matched.clear();
@@ -993,7 +1218,7 @@ impl Raft {
         if i.role != Role::Leader {
             return;
         }
-        if self.answered(&i) < self.quorum() {
+        if self.answered(&i) < self.quorum(&i) {
             rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Warn, "raft: the majority does not answer, no longer the leader"; term = i.p.term);
             i.role = Role::Follower;
             i.leader = None;
@@ -1007,6 +1232,7 @@ impl Raft {
             if i.role != Role::Leader {
                 return;
             }
+            let term = i.p.term;
             let next = (*i.next.get(pid).unwrap_or(&(i.last_index() + 1))).min(i.last_index() + 1);
             let mut req = Append {
                 term: i.p.term,
@@ -1017,11 +1243,18 @@ impl Raft {
                 entries: Vec::new(),
                 snapshot: None,
             };
-            if next <= i.p.snap_index {
+            if let Some((prev_term, entries)) = i.kept_from(next) {
+                (req.prev_index, req.prev_term, req.entries) = (next - 1, prev_term, entries);
+            } else if next <= i.p.snap_index {
+                let Snap::Text(state) = &i.p.snap else {
+                    // (it gets the state as soon as there is a text of it)
+                    drop(i);
+                    return self.beat(pid, addr, term);
+                };
                 req.snapshot = Some(Snapshot {
                     index: i.p.snap_index,
                     term: i.p.snap_term,
-                    state: i.p.snap.clone(),
+                    state: state.clone(),
                 });
             } else {
                 req.prev_index = next - 1;
@@ -1035,7 +1268,7 @@ impl Raft {
                 let from = i.p.log.iter().skip(i.pos(next)).take(BATCH);
                 req.entries = from.take_while(few).cloned().collect();
             }
-            (i.p.term, req)
+            (term, req)
         };
         // (the answer tells how it was when this was asked: it may be read long after)
         let asked = Instant::now();
@@ -1118,9 +1351,9 @@ impl Raft {
         if i.role != Role::Leader {
             return;
         }
-        let mut ms: Vec<u64> = self.peers.iter().map(|p| *i.matched.get(&p.0).unwrap_or(&0)).collect();
+        let mut ms: Vec<u64> = self.voters(&i).map(|id| *i.matched.get(id).unwrap_or(&0)).collect();
         ms.sort_unstable_by(|a, b| b.cmp(a));
-        let Some(&n) = ms.get(self.quorum() - 1) else { return };
+        let Some(&n) = ms.get(self.quorum(&i) - 1) else { return };
         // only entries of the current term are committed by counting replicas (Raft §5.4.2)
         if n > i.commit && i.term_at(n) == Some(i.p.term) {
             i.commit = n;
@@ -1151,39 +1384,146 @@ impl Raft {
                 i.results.insert(idx, res);
             }
         }
-        // log compaction by snapshot
-        let bytes = || i.p.log.iter().map(|e| e.cmd.get().len()).sum::<usize>();
-        // (one that failed is not tried again at once: each try writes the whole state, and the disk may be full)
-        let now = std::time::Instant::now();
-        if i.applied > i.p.snap_index
-            && i.compact_after.is_none_or(|t| now >= t)
-            && (i.p.log.len() > COMPACT_EVERY || bytes() > COMPACT_BYTES)
-        {
-            let upto = i.applied;
-            let np = Persist {
-                term: i.p.term,
-                voted_for: i.p.voted_for.clone(),
-                snap_index: upto,
-                snap_term: i.term_at(upto).unwrap_or(0),
-                snap: text_of(&J::Null).into(),
-                log: i.p.log[i.pos(upto) + 1..].to_vec(),
-            };
-            // swap only after the compacted state is durable; on error keep the longer log and retry later
-            // (the state goes into the file as it is, and its text is made when the one before is gone: this thread cannot
-            // be refused, and has the tree and one text at the most. The lock is held, nothing changes it meanwhile)
-            match self.write_with(&np, i.closed, &|w| self.sm.write_snapshot(w)) {
-                Ok(journal) => {
-                    i.replace(np, journal);
-                    i.p.snap = self.sm.snapshot().into();
-                    i.compact_after = None;
-                }
-                Err(e) => {
-                    rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Warn, "raft: the log was not compacted"; err = e.as_str());
-                    i.compact_after = Some(std::time::Instant::now() + Duration::from_secs(10));
-                }
-            }
+        // (it led until it was decided that it does not vote any more: one of the others leads from here on)
+        if i.role == Role::Leader && !i.votes(&self.id) && i.config_at <= i.applied && self.decides(&i) {
+            rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Info, "raft: this node does not vote any more, another one will lead"; term = i.p.term);
+            i.role = Role::Follower;
+            i.leader = None;
+            i.deadline = Instant::now() + 2 * election_timeout();
         }
         self.cv.notify_all();
+    }
+
+    /// Whether the log is long enough to be compacted, or the text of the state is still to be made.
+    fn is_to_compact(&self, i: &Inner) -> bool {
+        if i.closed {
+            return false;
+        }
+        let bytes = || i.p.log.iter().map(|e| e.cmd.get().len()).sum::<usize>();
+        // (one that failed is not tried again at once: each try writes the whole state, and the disk may be full)
+        let long = i.applied > i.p.snap_index
+            && i.compact_after.is_none_or(|t| Instant::now() >= t)
+            && (i.p.log.len() > COMPACT_EVERY || bytes() > COMPACT_BYTES);
+        long || matches!(i.p.snap, Snap::State(_))
+    }
+
+    /// [`Raft::compact`] on a thread of its own, if it is time for it: writing a large state may take longer than a leader
+    /// may be silent, and a follower may hear nothing.
+    fn compact_beside(self: &Arc<Self>) {
+        if self.compacting.load(Ordering::Acquire) || !self.is_to_compact(&self.lock()) {
+            return;
+        }
+        struct Done(Arc<Raft>);
+        impl Drop for Done {
+            fn drop(&mut self) {
+                self.0.compacting.store(false, Ordering::Release);
+            }
+        }
+        self.compacting.store(true, Ordering::Release);
+        let done = Done(self.clone());
+        // (without a thread it is tried again in a moment)
+        let _ = rdb_common::thread::Builder::new()
+            .name("raft-compact".into())
+            .spawn(move || done.0.compact());
+    }
+
+    /// Puts the state in the place of the applied entries of the log. The state is written without the lock: changes
+    /// go on to the journal there is, and those that the new file does not have go into its own journal before the file
+    /// takes the place of the old one. Until then the old file and its journal are whole.
+    fn compact(&self) {
+        let p = {
+            let i = self.lock();
+            if !self.is_to_compact(&i) {
+                return;
+            }
+            match &i.p.snap {
+                Snap::State(s) => Err((i.p.snap_index, s.clone())),
+                _ => Ok(Persist {
+                    term: i.p.term,
+                    voted_for: i.p.voted_for.clone(),
+                    snap_index: i.applied,
+                    snap_term: i.term_at(i.applied).unwrap_or(0),
+                    snap: Snap::State(self.sm.snapshot()),
+                    log: Vec::new(),
+                }),
+            }
+        };
+        let (index, state) = match p {
+            Err(left) => left,
+            Ok(p) => {
+                let (index, snap) = (p.snap_index, p.snap.clone());
+                if let Err(e) = self.write_compacted(p) {
+                    rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Warn, "raft: the log was not compacted"; err = e.as_str());
+                    self.lock().compact_after = Some(Instant::now() + Duration::from_secs(10));
+                    return;
+                }
+                let Snap::State(state) = snap else { return };
+                (index, state)
+            }
+        };
+        // (the text before is gone: there is one at a time)
+        if self.lock().p.snap_index != index {
+            return;
+        }
+        let text = state.text().into();
+        let mut i = self.lock();
+        if i.p.snap_index == index {
+            i.p.snap = Snap::Text(text);
+        }
+    }
+
+    /// Makes `p`, a state without what follows it in the log, the beginning of the log, on disk and here.
+    fn write_compacted(&self, mut p: Persist) -> Result<(), String> {
+        #[cfg(test)]
+        if self.fail_persist.load(Ordering::Relaxed) {
+            return Err("injected persistence failure".into());
+        }
+        let io = |e: std::io::Error| e.to_string();
+        let dir = self.path.parent().ok_or("no directory")?;
+        let number = self.journals.fetch_add(1, Ordering::Relaxed) + 1;
+        // (the lock may be held for a file of its own meanwhile, see `persist`)
+        let tmp = self.path.with_extension("next");
+        let mut unnamed = [
+            Unnamed(Some(tmp.clone())),
+            Unnamed(Some(Self::journal_path(dir, number))),
+        ];
+        Self::write_state(&tmp, &p, Some(number))?;
+        let mut i = self.lock();
+        // (the node stops, or the leader has sent a later state)
+        if i.closed || i.p.snap_index >= p.snap_index {
+            return Ok(());
+        }
+        p.term = i.p.term;
+        p.voted_for = i.p.voted_for.clone();
+        p.log = i.p.log[i.pos(p.snap_index) + 1..].to_vec();
+        let mut journal = Journal {
+            file: std::fs::File::create(Self::journal_path(dir, number)).map_err(io)?,
+            number,
+            bytes: 0,
+            records: 0,
+        };
+        let change = Change {
+            term: p.term,
+            voted_for: &p.voted_for,
+            keep: 0,
+            log: &p.log,
+        };
+        journal.append(&change).map_err(io)?;
+        journal.file.sync_all().map_err(io)?;
+        sync_dir(dir)?;
+        std::fs::rename(&tmp, &self.path).map_err(io)?;
+        unnamed.iter_mut().for_each(|u| u.0 = None);
+        if let Err(e) = sync_dir(dir) {
+            // (which of the two files is there after a crash is not known, and each has all there is until now: what comes
+            // next goes into a new one)
+            i.journal = None;
+            return Err(e);
+        }
+        self.end_journals(Some(&journal));
+        i.keep(p.snap_index);
+        i.replace(p, Some(journal));
+        i.compact_after = None;
+        Ok(())
     }
 
     /// The single place where outgoing internal requests are built (authentication headers go here).
@@ -1250,7 +1590,7 @@ impl Raft {
         let term = req["term"].as_u64().unwrap_or(0);
         let i = self.lock();
         let led = match i.role {
-            Role::Leader => self.answered(&i) >= self.quorum(),
+            Role::Leader => self.answered(&i) >= self.quorum(&i),
             _ => i.led.is_some_and(|t| t.elapsed() < LED_NOW),
         };
         let granted = !led && self.may_lead(&i, req) && term > i.p.term;
@@ -1319,6 +1659,7 @@ impl Raft {
         // same term: a candidate (or a deposed leader) recognises the leader; its vote of this term stays
         i.role = Role::Follower;
         i.leader = Some(req.leader);
+        i.note_leader();
         i.led = Some(Instant::now());
         i.deadline = Instant::now() + election_timeout();
         // "could not persist": nothing is acknowledged and the leader keeps its position for this node
@@ -1335,7 +1676,7 @@ impl Raft {
                     voted_for: i.p.voted_for.clone(),
                     snap_index: si,
                     snap_term: st,
-                    snap: s.state,
+                    snap: Snap::Text(s.state.clone()),
                     log: if keep {
                         i.p.log[i.pos(si) + 1..].to_vec()
                     } else {
@@ -1343,7 +1684,7 @@ impl Raft {
                     },
                 };
                 let restored = match !keep || i.applied < si {
-                    true => match self.sm.restore(np.snap.get()) {
+                    true => match self.sm.restore(s.state.get()) {
                         Ok(f) => Some(f),
                         Err(e) => {
                             rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Error, "raft: the state of the master cannot be read"; error = e.reason.as_str());
@@ -1353,13 +1694,23 @@ impl Raft {
                     false => None,
                 };
                 match self.write(&np, i.closed) {
-                    Ok(journal) => i.replace(np, journal),
-                    Err(_) => return retry(&i),
+                    Ok(journal) => {
+                        // (they are not those before this snapshot)
+                        i.kept.clear();
+                        i.replace(np, journal)
+                    }
+                    Err(_) => {
+                        // (the state file may name another journal already: what comes next goes into a new one)
+                        i.journal = None;
+                        i.dirty = true;
+                        return retry(&i);
+                    }
                 }
                 if let Some(f) = restored {
                     f();
                     i.applied = si;
                 }
+                i.read_configs(&*self.sm);
                 // (that may have taken longer than the leader has to be heard: nobody could tell of it meanwhile)
                 i.led = Some(Instant::now());
                 i.deadline = Instant::now() + election_timeout();
@@ -1388,6 +1739,7 @@ impl Raft {
         if prev > 0 || !entries.is_empty() {
             i.has_all = req.commit <= last_new;
         }
+        let (mut first_new, mut replaced) = (None, false);
         for (k, e) in entries.into_iter().enumerate() {
             let idx = prev + 1 + k as u64;
             if idx <= i.p.snap_index {
@@ -1406,12 +1758,19 @@ impl Raft {
                     i.saved = i.saved.min(keep);
                     i.p.log.push(e);
                     i.dirty = true;
+                    replaced = true;
                 }
                 None => {
                     i.p.log.push(e);
                     i.dirty = true;
+                    first_new = first_new.or(Some(idx));
                 }
             }
+        }
+        match (replaced, first_new) {
+            (true, _) => i.read_configs(&*self.sm),
+            (_, Some(first)) => i.note_configs(first),
+            _ => {}
         }
         // new entries must be durable before they are acknowledged (one fsync per RPC, none for a heartbeat)
         let durable = self.persist(&mut i);
@@ -1461,6 +1820,11 @@ impl Raft {
                     }
                 }
                 let t = i.p.term;
+                let config = Config::read(&cmd);
+                // (the one before is decided first)
+                if config.is_some() && i.config_at > i.commit {
+                    return Err(unavailable("the voters are being changed"));
+                }
                 i.p.log.push(Entry { term: t, cmd });
                 i.dirty = true;
                 if self.persist(&mut i).is_err() {
@@ -1472,6 +1836,9 @@ impl Raft {
                     return Err(unavailable("failed to persist cluster state update"));
                 }
                 let idx = i.last_index();
+                if let Some(without) = config {
+                    (i.config_at, i.without) = (idx, without);
+                }
                 // the leader counts itself only now that the entry is on its disk
                 i.matched.insert(self.id.clone(), idx);
                 i.waiting.insert(idx, t);
@@ -1503,9 +1870,12 @@ impl Raft {
             let leader = i.leader.clone();
             drop(i);
             if let Some(addr) = leader.and_then(|l| self.peers.iter().find(|p| p.0 == l).map(|p| p.1.clone())) {
+                // (the leader waits as long as this request would, and then for the others to have the command)
+                let left = found_by.saturating_duration_since(Instant::now());
                 match self
                     .request(&addr, "propose")
-                    .timeout(Duration::from_secs(20))
+                    .set(crate::cluster::MASTER_WAIT, &left.as_millis().to_string())
+                    .timeout(left.min(AT_MOST) + AT_MOST + time_for(cmd.get().len()))
                     .send_string(cmd.get())
                 {
                     Ok(r) => {
@@ -1561,8 +1931,13 @@ mod tests {
             self.0.lock().unwrap().push(cmd);
             J::Null
         }
-        fn snapshot(&self) -> Box<RawValue> {
-            text_of(&*self.0.lock().unwrap())
+        fn without(&self) -> Vec<String> {
+            let all = self.0.lock().unwrap();
+            let last = all.iter().rev().find(|c| c["name"] == Config::NAME);
+            last.map_or(vec![], |c| serde_json::from_value(c["body"].clone()).unwrap())
+        }
+        fn snapshot(&self) -> Arc<dyn Frozen> {
+            Arc::new(self.0.lock().unwrap().clone())
         }
         fn restore(&self, snap: &str) -> EsResult<Box<dyn FnOnce() + '_>> {
             let of = crate::jsonin::from_str(snap).map_err(|e| EsError::illegal(e.to_string()))?;
@@ -1571,10 +1946,12 @@ mod tests {
     }
 
     fn node(name: &str) -> (Raft, Arc<Sm>, PathBuf) {
+        // (tests that run at the same time may use the same name)
+        static NODES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
             "rdb-raft-{name}-{}-{}",
             std::process::id(),
-            crate::util::now_ms()
+            NODES.fetch_add(1, Ordering::Relaxed)
         ));
         let _ = std::fs::remove_dir_all(&dir);
         let sm = Arc::new(Sm::default());
@@ -1591,6 +1968,71 @@ mod tests {
         )
         .unwrap();
         (r, sm, dir)
+    }
+
+    /// A follower that lacks entries which the leader has compacted away gets them, and not the whole state.
+    #[test]
+    fn a_follower_a_little_behind_gets_entries_and_no_state() {
+        let (r, _, dir) = node("kept");
+        let mut i = r.lock();
+        let log = |v: std::ops::Range<u64>| {
+            v.map(|v| Entry {
+                term: v,
+                cmd: serde_json::value::to_raw_value(&v).unwrap().into(),
+            })
+        };
+        i.p.log = log(1..11).collect();
+        i.keep(6);
+        i.p.log.drain(..6);
+        i.p.snap_index = 6;
+        let terms = |next: u64| {
+            let (prev, l) = i.kept_from(next)?;
+            Some((prev, l.iter().map(|e| e.term).collect::<Vec<_>>()))
+        };
+        assert_eq!(terms(3), Some((2, vec![3, 4, 5, 6])));
+        assert_eq!(terms(6), Some((5, vec![6])));
+        // (nobody knows the term of the entry before the first, and what is in the log is sent from there)
+        assert_eq!((terms(1), terms(7)), (None, None));
+        let mut i = i;
+        // (a few hundred of them)
+        i.p.log = log(7..1007).collect();
+        i.keep(1006);
+        assert_eq!((i.kept.len(), i.kept.back().unwrap().term), (256, 1006));
+        drop(i);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A master that hands a command on says how long its client waits.
+    #[test]
+    fn the_leader_is_told_how_long_the_client_waits() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (mut r, _, dir) = node("wait");
+        r.peers[1].1 = l.local_addr().unwrap().to_string();
+        r.lock().leader = Some("b".into());
+        let asked = rdb_common::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            let (mut got, mut b) = (String::new(), [0u8; 4096]);
+            while !got.ends_with("{\"op\":1}") {
+                let n = c.read(&mut b).unwrap();
+                assert!(n > 0, "{got}");
+                got.push_str(std::str::from_utf8(&b[..n]).unwrap());
+            }
+            c.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 12\r\nconnection: close\r\n\r\n{\"result\":7}")
+                .unwrap();
+            got.to_ascii_lowercase()
+        });
+        let cmd: Arc<RawValue> = RawValue::from_string("{\"op\":1}".into()).unwrap().into();
+        let done = patient(Some(Duration::from_secs(4)), || r.propose(cmd)).unwrap();
+        assert_eq!(done, 7);
+        let asked = asked.join().unwrap();
+        let wait = asked
+            .lines()
+            .find_map(|l| l.strip_prefix(crate::cluster::MASTER_WAIT))
+            .expect("told");
+        let ms: u64 = wait.trim_start_matches(':').trim().parse().unwrap();
+        assert!((1..=4000).contains(&ms), "{ms}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn reopen(dir: &std::path::Path) -> Raft {
@@ -1631,6 +2073,98 @@ mod tests {
         assert!(r.in_step());
         r.on_vote(&json!({"term": 2, "candidate": "c", "last_index": 9, "last_term": 2}));
         assert!(!r.in_step(), "a new term without a leader");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn config(term: u64, without: &[&str]) -> J {
+        let without: Vec<String> = without.iter().map(|x| x.to_string()).collect();
+        // (as the text is in the log: the order of its keys counts)
+        let text = text_of(&Config::new(&without));
+        json!({"term": term, "cmd": crate::jsonin::from_str::<J>(text.get()).unwrap()})
+    }
+
+    /// Who votes is what the last such entry of the log says, decided or not, and the state where the log has none.
+    #[test]
+    fn the_voters_follow_the_log() {
+        let (r, sm, dir) = node("config");
+        let without = |r: &Raft| r.lock().without.join(",");
+        let quorum = |r: &Raft| r.quorum(&r.lock());
+        assert_eq!((without(&r), quorum(&r)), (String::new(), 2));
+        append(&r, 1, 0, 0, vec![ent(1, 1), config(1, &["c"])], 1);
+        assert_eq!((without(&r), quorum(&r)), ("c".into(), 2));
+        assert_eq!(r.without(), None, "it is not decided");
+        append(&r, 1, 2, 1, vec![config(1, &["c", "b"]), ent(1, 2)], 2);
+        assert_eq!((without(&r), quorum(&r)), ("c,b".into(), 1));
+        // (another leader has other entries in their place)
+        append(&r, 2, 2, 1, vec![ent(2, 3)], 3);
+        assert_eq!((without(&r), quorum(&r)), ("c".into(), 2));
+        assert_eq!(r.without(), Some(vec!["c".to_string()]));
+        assert_eq!(r.status()["voters"], json!(["a", "b"]));
+        r.apply_committed();
+        append(&r, 2, 3, 2, vec![config(2, &[])], 3);
+        append(&r, 3, 3, 2, vec![ent(3, 4)], 3);
+        assert_eq!((sm.without(), without(&r)), (vec!["c".to_string()], "c".into()));
+        // after a start, and when the log begins with a state that has it
+        drop(r);
+        assert_eq!(without(&reopen(&dir)), "c");
+        let r = reopen(&dir);
+        append(&r, 3, 4, 3, vec![], 4);
+        r.apply_committed();
+        {
+            let mut i = r.lock();
+            i.p.snap = Snap::Text(text_of(&*sm.0.lock().unwrap()).into());
+            (i.p.snap_index, i.p.snap_term) = (4, 3);
+            i.p.log.clear();
+            i.dirty = true;
+            i.journal = None;
+            r.persist(&mut i).unwrap();
+        }
+        drop(r);
+        assert_eq!(without(&reopen(&dir)), "c");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A voter goes only when most of the others answer, one at a time, and comes back only with the log.
+    #[test]
+    fn voters_go_and_come_one_at_a_time() {
+        let (r, _, dir) = node("voters");
+        append(&r, 1, 0, 0, vec![ent(1, 1)], 1);
+        r.apply_committed();
+        let now = Instant::now;
+        let set = |without: &[&str], heard: &[&str], matched: &[(&str, u64)]| {
+            let mut i = r.lock();
+            i.role = Role::Leader;
+            i.without = without.iter().map(|x| x.to_string()).collect();
+            i.heard = heard.iter().map(|x| (x.to_string(), now())).collect();
+            i.matched = matched.iter().map(|(x, m)| (x.to_string(), *m)).collect();
+        };
+        let next = |excluded: &[&str]| r.next_config(&excluded.iter().copied().collect()).map(|l| l.join(","));
+        let all = [("b", 1), ("c", 1)];
+        set(&[], &["b", "c"], &all);
+        assert_eq!(next(&[]), None);
+        assert_eq!(next(&["b"]).as_deref(), Some("b"));
+        assert_eq!(next(&["a", "b"]).as_deref(), Some("b"), "the leader goes last");
+        assert_eq!(next(&["a", "b", "c"]), None, "somebody has to vote");
+        // the one that is away goes first; where it is to stay, the others must be most without it
+        set(&[], &["b"], &all);
+        assert_eq!(next(&["b", "c"]).as_deref(), Some("c"));
+        assert_eq!(next(&["a", "b"]), None, "the last voter does not answer");
+        assert_eq!(next(&["b"]), None, "one of two is no majority");
+        set(&["c"], &["b"], &all);
+        assert_eq!(next(&["a", "c"]).as_deref(), Some("c,a"));
+        // back again: only with the log
+        assert_eq!(next(&[]), None, "it does not answer");
+        set(&["c"], &["b", "c"], &[("b", 1), ("c", 0)]);
+        assert_eq!(next(&[]), None, "it lacks an entry");
+        set(&["c"], &["b", "c"], &all);
+        assert_eq!(next(&[]).as_deref(), Some(""));
+        r.lock().config_at = 2;
+        assert_eq!(next(&[]), None, "the one before is not decided");
+        // (who does not vote any more leads no longer)
+        r.lock().config_at = 1;
+        set(&["a", "c"], &["b"], &all);
+        r.apply_committed();
+        assert!(!r.is_leader());
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1953,7 +2487,7 @@ mod tests {
         assert_eq!(log_vals(&r).len(), 3);
         r.apply_committed();
         assert_eq!(
-            sm.snapshot().get(),
+            sm.snapshot().text().get(),
             json!([{"v": 1}, {"v": 6}, {"v": 7}, {"v": 8}]).to_string()
         );
     }
@@ -2074,7 +2608,103 @@ mod tests {
             (i.applied, i.commit)
         };
         assert_eq!((log_vals(&r), applied, commit), (vec![], 9, 9));
-        assert_eq!(sm.snapshot().get(), json!([{"v": 90}]).to_string());
+        assert_eq!(sm.snapshot().text().get(), json!([{"v": 90}]).to_string());
+    }
+
+    /// A state that takes long to write: until the test lets it go on.
+    struct Slow(Vec<J>, Arc<(Mutex<Going>, Condvar)>);
+
+    #[derive(Default)]
+    struct Going {
+        begun: bool,
+        on: bool,
+    }
+
+    impl Serialize for Slow {
+        fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            let mut g = self.1 .0.lock().unwrap();
+            g.begun = true;
+            self.1 .1.notify_all();
+            drop(self.1 .1.wait_while(g, |g| !g.on).unwrap());
+            self.0.serialize(s)
+        }
+    }
+
+    struct SlowSm(Sm, Arc<(Mutex<Going>, Condvar)>);
+    impl StateMachine for SlowSm {
+        fn apply(&self, cmd: J) -> J {
+            self.0.apply(cmd)
+        }
+        fn snapshot(&self) -> Arc<dyn Frozen> {
+            Arc::new(Slow(self.0 .0.lock().unwrap().clone(), self.1.clone()))
+        }
+        fn restore(&self, snap: &str) -> EsResult<Box<dyn FnOnce() + '_>> {
+            self.0.restore(snap)
+        }
+    }
+
+    /// While the state is written the node hears its leader, votes and takes entries; all of it is there after a restart,
+    /// and so is what was decided before.
+    #[test]
+    fn a_log_is_compacted_beside_the_work_of_the_node() {
+        for installs in [false, true] {
+            let (mut r, _, dir) = node(&format!("beside{installs}"));
+            let go = Arc::new((Mutex::new(Going::default()), Condvar::new()));
+            let sm = Arc::new(SlowSm(Sm::default(), go.clone()));
+            r.sm = sm.clone();
+            let r = Arc::new(r);
+            let n = COMPACT_EVERY as u64 + 1;
+            append(&r, 1, 0, 0, (1..=n).map(|v| ent(1, v)).collect(), n);
+            r.apply_committed();
+            r.compact_beside();
+            assert!(r.compacting.load(Ordering::Acquire));
+            // (the state is that of the moment the thread began)
+            drop(go.1.wait_while(go.0.lock().unwrap(), |g| !g.begun).unwrap());
+            let t = Instant::now();
+            assert_eq!(append(&r, 1, n, 1, vec![ent(1, n + 1)], n + 1)["match"], n + 1);
+            r.apply_committed();
+            let vote = json!({"term": 4, "candidate": "b", "last_index": 999, "last_term": 3});
+            assert_eq!(r.on_vote(&vote)["granted"], true);
+            assert_eq!(append(&r, 4, n + 1, 1, vec![ent(4, n + 2)], n + 1)["ok"], true);
+            assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+            // (nothing of it depends on the file that is being written)
+            let had = |r: &Raft| {
+                let i = r.lock();
+                (i.p.term, i.p.voted_for.clone(), i.last_index())
+            };
+            assert_eq!(had(&reopen(&dir)), (4, Some("b".into()), n + 2));
+            if installs {
+                let state: Vec<J> = (1..=n + 5).map(|v| json!({ "v": v })).collect();
+                let s = json!({"index": n + 5, "term": 4, "state": state});
+                let s = r.on_append(&json!({"term": 4, "leader": "b", "snapshot": s, "commit": n + 5}));
+                assert_eq!(s["match"], n + 5);
+            }
+            go.0.lock().unwrap().on = true;
+            go.1.notify_all();
+            while r.compacting.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let (index, last) = match installs {
+                true => (n + 5, n + 5),
+                false => (n, n + 2),
+            };
+            let now = |r: &Raft| {
+                let i = r.lock();
+                let Snap::Text(t) = &i.p.snap else {
+                    panic!("no text of the state")
+                };
+                let state: Vec<J> = crate::jsonin::from_str(t.get()).unwrap();
+                assert_eq!(state.len() as u64, index);
+                (i.p.snap_index, i.p.term, i.p.voted_for.clone(), i.last_index())
+            };
+            let want = (index, 4, Some("b".to_string()), last);
+            assert_eq!((now(&r), now(&reopen(&dir))), (want.clone(), want));
+            // what comes next goes to the journal of the new file
+            append(&r, 4, last, 4, vec![ent(4, 99)], 0);
+            assert_eq!(had(&reopen(&dir)).2, last + 1);
+            let files = std::fs::read_dir(&dir).unwrap().count();
+            assert_eq!(files, 2, "the state and its journal");
+        }
     }
 
     /// A peer whose connections are taken and never answered, as those of a frozen process.

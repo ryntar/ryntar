@@ -15,8 +15,15 @@ pub fn date_string(ms: i64) -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + i64::from(m <= 2);
+    // (Java: a year of more than four digits and one before the year 0 have their sign before all of the digits)
+    let sign = match y {
+        ..0 => "-",
+        0..10_000 => "",
+        _ => "+",
+    };
+    let y = y.unsigned_abs();
     format!(
-        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{milli:03}Z",
+        "{sign}{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{milli:03}Z",
         rem / 3600,
         rem % 3600 / 60,
         rem % 60
@@ -138,12 +145,75 @@ pub fn parse_java_double(s: &str) -> Option<f64> {
     }
 }
 
+/// A double as a response has it: what is no number by its name.
+pub fn double_json(x: f64) -> serde_json::Value {
+    match x.is_finite() {
+        true => x.into(),
+        false => java_double_string(x).into(),
+    }
+}
+
+/// The double that [`double_json`] wrote, or any other number of a request or a response.
+pub fn json_double(v: &serde_json::Value) -> Option<f64> {
+    match v.as_str() {
+        None => v.as_f64(),
+        Some("NaN") => Some(f64::NAN),
+        Some("Infinity") => Some(f64::INFINITY),
+        Some("-Infinity") => Some(f64::NEG_INFINITY),
+        Some(_) => None,
+    }
+}
+
 /// [`java_double`] as a new string: a double turned into text by Elasticsearch (`String.valueOf(double)`), as in
 /// the keys of range buckets, of keyed histograms and of keyed percentiles.
 pub fn java_double_string(d: f64) -> String {
     let mut s = String::with_capacity(24);
     java_double(d, &mut s);
     s
+}
+
+/// A float as Java turns it into text (`String.valueOf(float)`).
+pub fn java_float_string(x: f32) -> String {
+    java_double_string(if x.is_finite() { float_digits(x) } else { x.into() })
+}
+
+/// The whole part of a decimal number in a text (`-12.5e3`), exactly: a double has 53 bits. `None`: no such text, or
+/// more than any integer type holds.
+pub fn whole_part(s: &str) -> Option<i128> {
+    let (number, exp) = match s.split_once(['e', 'E']) {
+        Some((n, e)) => (n, e.parse::<i64>().ok()?),
+        None => (s, 0),
+    };
+    let below = number.starts_with('-');
+    let (whole, part) = {
+        let n = number.strip_prefix(['-', '+']).unwrap_or(number);
+        n.split_once('.').unwrap_or((n, ""))
+    };
+    let digits = || whole.bytes().chain(part.bytes());
+    if digits().next().is_none() || !digits().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let zeros = digits().take_while(|d| *d == b'0').count();
+    if zeros == whole.len() + part.len() {
+        return Some(0);
+    }
+    // (the digits before the point, which the exponent moves, but the zeros they begin with)
+    let n = (whole.len() as i64).saturating_add(exp).saturating_sub(zeros as i64);
+    // (more than an `i128` has)
+    if n > 39 {
+        return None;
+    }
+    let n = digits()
+        .skip(zeros)
+        .chain(std::iter::repeat(b'0'))
+        .take(n.max(0) as usize)
+        .try_fold(0i128, |n, d| n.checked_mul(10)?.checked_add(i128::from(d - b'0')))?;
+    Some(if below { -n } else { n })
+}
+
+/// The whole part of a number in a text as a long, if it is one.
+pub fn long_part(s: &str) -> Option<i64> {
+    s.parse().ok().or_else(|| i64::try_from(whole_part(s)?).ok())
 }
 
 /// `digits` (no trailing zeros) × 10^(`exp` - digits + 1), laid out as `Double.toString` does for `a`.
@@ -239,6 +309,32 @@ pub fn to_writer<W: std::io::Write, T: serde::Serialize + ?Sized>(w: W, v: &T) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_whole_part_of_a_number_in_a_text() {
+        for (text, is) in [
+            ("0.1e12", Some(100_000_000_000)),
+            ("0.0001e20", Some(10_000_000_000_000_000)),
+            ("-12.5e3", Some(-12_500)),
+            ("12.99", Some(12)),
+            ("0.05e1", Some(0)),
+            ("125e-1", Some(12)),
+            ("007", Some(7)),
+            ("0e999999999999", Some(0)),
+            ("0.000", Some(0)),
+            ("1e-999999999999", Some(0)),
+            ("9007199254740993.0", Some(9_007_199_254_740_993)),
+            ("1e38", Some(10i128.pow(38))),
+            ("1e39", None),
+            ("1e999999999999", None),
+            (".", None),
+            ("1e", None),
+            ("x", None),
+        ] {
+            assert_eq!(whole_part(text), is, "{text}");
+        }
+        assert_eq!(long_part("0.0001e30"), None);
+    }
 
     fn jd(d: f64) -> String {
         let mut s = String::new();

@@ -339,7 +339,12 @@ impl EsError {
         }
         let Some((key, spot)) = self.at.take().map(|b| *b) else {
             if let Some(i) = self.inner.as_mut() {
+                let was = J::Object(i.cause());
                 i.place(body);
+                // (the copy of the cause that is shown has the place too)
+                if let Some(c) = self.extra.iter_mut().find(|(k, v)| k == "caused_by" && *v == was) {
+                    c.1 = J::Object(i.cause());
+                }
                 if self.wrap {
                     let pos = i.pos().unwrap_or_else(|| "1:1".into());
                     self.reason = self.reason.replace("{pos}", &pos);
@@ -360,7 +365,7 @@ impl EsError {
             }
         }
         // (a parser exception carries its place in the message only)
-        if self.typ == "x_content_parse_exception" {
+        if self.typ == "x_content_parse_exception" || self.reason.contains("{pos}") {
             self.reason = self.reason.replace("{pos}", &pos);
             return;
         }
@@ -381,6 +386,12 @@ impl EsError {
     }
     pub fn illegal(reason: impl Into<String>) -> Self {
         Self::new(400, "illegal_argument_exception", reason)
+    }
+    /// An object without a query where `key` is to have one.
+    pub(crate) fn empty_clause(key: &str) -> Self {
+        let mut e = Self::illegal("query malformed, empty clause found at [{pos}]");
+        e.at = Some(Box::new((key.to_string(), Spot::End)));
+        e
     }
     pub fn parsing(reason: impl Into<String>) -> Self {
         Self::new(400, "parsing_exception", reason)
@@ -528,7 +539,16 @@ impl EsError {
         let roots = match groups {
             [] if self.extra.iter().any(no_shard) => Vec::new(),
             [] => vec![J::Object(root)],
-            _ => groups.iter().map(|g| g["reason"].clone()).collect(),
+            _ => {
+                let root = |g: &J| {
+                    let mut r = g["reason"].clone();
+                    if let Some(r) = r.as_object_mut() {
+                        r.remove("caused_by");
+                    }
+                    r
+                };
+                groups.iter().map(root).collect()
+            }
         };
         top.insert("root_cause".into(), J::Array(roots));
         top.extend(cause);
@@ -609,32 +629,36 @@ fn beside(body: &[u8], path: &str, last: &str) -> Option<usize> {
         (found == at).then_some(value)
     };
     let mut from = 0;
-    // the last `first` that was looked at
-    let mut seen = 0;
-    loop {
-        from = key_at(body, from, outer)?.1;
-        if first.is_empty() {
+    if first.is_empty() {
+        loop {
+            from = key_at(body, from, outer)?.1;
             match here(blanks(from + 1)) {
                 Some(value) if body[from] == b'{' => return Some(value),
-                _ => continue,
+                _ => {}
             }
         }
+    }
+    // the values of each `first` behind an `outer`
+    let mut starts = Vec::new();
+    // the last `first` that was looked at
+    let mut seen = 0;
+    while let Some((_, value)) = key_at(body, from, outer) {
+        from = value;
         if from < seen {
             // (the next one is that one again)
             continue;
         }
         // (none from here on: none for a later `outer` either)
-        let (at, start) = key_at(body, from, first)?;
+        let Some((at, start)) = key_at(body, from, first) else {
+            break;
+        };
         seen = at + 1;
-        let mut values = crate::jsonin::reader(&body[start..]).into_iter::<serde::de::IgnoredAny>();
-        values.next()?.ok()?;
-        let next = blanks(start + values.byte_offset());
-        if body.get(next) == Some(&b',') {
-            if let Some(value) = here(blanks(next + 1)) {
-                return Some(value);
-            }
-        }
+        starts.push(start);
     }
+    ends(body, &starts).into_iter().find_map(|end| {
+        let next = blanks(end);
+        (body.get(next) == Some(&b',')).then(|| here(blanks(next + 1)))?
+    })
 }
 
 pub(crate) fn line_col(body: &[u8], target: usize) -> (usize, usize) {
@@ -642,6 +666,51 @@ pub(crate) fn line_col(body: &[u8], target: usize) -> (usize, usize) {
     let line = 1 + before.iter().filter(|b| **b == b'\n').count();
     let col = 1 + target - before.iter().rposition(|b| *b == b'\n').map_or(0, |p| p + 1);
     (line, col)
+}
+
+/// Where the values end that begin at `starts` (ascending), which may lie in one another: one walk over the body.
+fn ends(body: &[u8], starts: &[usize]) -> Vec<usize> {
+    let mut out = vec![body.len(); starts.len()];
+    let mut next = 0;
+    // for each bracket that is open, which value began with it
+    let mut open: Vec<Option<usize>> = Vec::new();
+    let mut i = starts.first().copied().unwrap_or(body.len());
+    while i < body.len() {
+        let mine = (starts.get(next) == Some(&i)).then_some(next);
+        next += usize::from(mine.is_some());
+        let ended = match body[i] {
+            b'{' | b'[' => {
+                open.push(mine);
+                i += 1;
+                continue;
+            }
+            b'}' | b']' => {
+                i += 1;
+                open.pop().flatten()
+            }
+            b'"' => {
+                i += 1;
+                while i < body.len() && body[i] != b'"' {
+                    i += 1 + usize::from(body[i] == b'\\');
+                }
+                i = (i + 1).min(body.len());
+                mine
+            }
+            _ if mine.is_some() => {
+                let rest = body[i..].iter();
+                i += rest.take_while(|b| !b",]} \t\r\n".contains(b)).count();
+                mine
+            }
+            _ => {
+                i += 1;
+                None
+            }
+        };
+        if let Some(v) = ended {
+            out[v] = i;
+        }
+    }
+    out
 }
 
 /// The text of the value of the first `"key":` of a JSON document, as it is written there.
@@ -729,6 +798,14 @@ mod tests {
         let mut e = EsError::parsing("unknown query [x]").at_value("x");
         e.extra
             .push(("caused_by".into(), json!({"reason": "[{pos}] unknown field [x]"})));
+        // (a cause of an error that is no wrapper is shown with its place too)
+        let cause = EsError::x_content("[{pos}] unknown field [x]").at_value("x");
+        let mut outer = EsError::because(400, "validation_exception", "no".into(), cause);
+        outer.place(br#"{"x": 1}"#);
+        assert_eq!(
+            outer.to_json()["error"]["caused_by"]["reason"],
+            "[1:7] unknown field [x]"
+        );
         e.place(b"{}");
         let j = e.to_json();
         assert_eq!(j["error"]["line"], 1);
@@ -751,5 +828,27 @@ fn the_place_beside_a_key_is_found_in_one_pass() {
     );
     let t = std::time::Instant::now();
     assert!(at(&many, "terms\0zz\0yy").is_some());
+    let b = r#"{"terms":{"zz": {"terms":{"zz":"a\"}" ,"n":1}}, "yy" :7}}"#;
+    assert_eq!(at(b, "terms\0zz\0yy"), Some((1, 1 + b.find('7').expect("7"))));
+    assert_eq!(at(r#"{"terms":{"zz":12.5 , "yy":7}}"#, "terms\0zz\0yy"), Some((1, 28)));
+    // (values in one another are not read once for each)
+    let tail = "1,".repeat(2_000_000);
+    let deep = format!(
+        "[{}[{tail}1]{},{}]",
+        r#"{"terms":{"zz":"#.repeat(50),
+        "}}".repeat(50),
+        r#"{"terms":{"zz":[1],"yy":7}}"#
+    );
+    let of = |b: &str| {
+        let t = std::time::Instant::now();
+        assert!(at(b, "terms\0zz\0yy").is_some());
+        t.elapsed()
+    };
+    let flat = format!(r#"[{{"terms":{{"zz":[{tail}1]}}}},{{"terms":{{"zz":[1],"yy":7}}}}]"#);
+    let (one, fifty) = (of(&flat), of(&deep));
+    assert!(
+        fifty < one * 10 + std::time::Duration::from_millis(50),
+        "{one:?} {fifty:?}"
+    );
     assert!(t.elapsed().as_secs() < 20, "{:?}", t.elapsed());
 }

@@ -291,7 +291,7 @@ impl Cond {
             Cond::F(e) => {
                 let mut steps = Vec::new();
                 e.steps(&mut steps);
-                json!({FILTER: {"steps": steps}})
+                json!({FILTER: {"steps": steps, crate::query::OWN: crate::query::own_word()}})
             }
             Cond::Null => json!({"match_none": {}}),
             Cond::And(v) => json!({"bool": {"filter": all(v)}}),
@@ -311,6 +311,18 @@ impl Cond {
 /// The query of a condition of functions, which every shard evaluates over the columns of its documents. It is made
 /// here alone: Elasticsearch puts a script in its place.
 pub const FILTER: &str = "_eql_condition";
+
+thread_local!(static OWN: std::cell::RefCell<bool> = const { std::cell::RefCell::new(false) });
+
+/// Runs `f`, in which [`FILTER`] is a query: a search of this server, not of a client.
+pub(crate) fn own<T>(f: impl FnOnce() -> T) -> T {
+    let _own = crate::util::lend(&OWN, true);
+    f()
+}
+
+pub(crate) fn is_own() -> bool {
+    OWN.with_borrow(|o| *o)
+}
 
 /// See [`FILTER`].
 #[derive(Clone, Debug)]
@@ -437,37 +449,43 @@ impl Filter {
         ctx: &crate::query::ShardCtx<'_>,
         st: &crate::index::SegState,
     ) -> EsResult<roaring::RoaringBitmap> {
-        let mut names = Vec::new();
-        self.0.fields(&mut names);
+        let mut mentions = Vec::new();
+        self.0.fields(&mut mentions);
+        // (a condition may name a field many times: it is read once)
+        let mut names = mentions.clone();
+        names.sort_unstable();
+        names.dedup();
         let cols = names
-            .into_iter()
+            .iter()
             .map(|f| Column::of(ctx, st, f))
             .collect::<EsResult<Vec<_>>>()?;
+        let of: Vec<usize> = mentions.iter().filter_map(|m| names.binary_search(m).ok()).collect();
         let mut docs = roaring::RoaringBitmap::new();
-        let (mut vals, mut further) = (vec![J::Null; cols.len()], vec![0; cols.len()]);
+        let mut vals = Vals {
+            at: vec![0; of.len()],
+            of,
+            lists: vec![Vec::new(); cols.len()],
+        };
         for row in (0..st.seg.rows).filter(|r| st.live(*r)) {
-            crate::util::paced(64);
-            for ((v, n), c) in vals.iter_mut().zip(&mut further).zip(&cols) {
-                *v = c.first(row);
-                *n = c.further(row).len();
+            crate::util::paced(64 + vals.at.len());
+            for (list, c) in vals.lists.iter_mut().zip(&cols) {
+                list.clear();
+                list.push(c.first(row));
+                list.extend((0..c.further(row).len()).map(|i| c.value(row, i)));
             }
-            // (the value of each field, 0: the first)
-            let mut at = vec![0; if further.iter().any(|n| *n > 0) { cols.len() } else { 0 }];
+            vals.at.fill(0);
             loop {
                 if *self.0.eval(&vals) == J::Bool(true) {
                     docs.insert(row);
                     break;
                 }
-                crate::util::paced(64);
-                let Some(i) = (0..at.len()).find(|i| at[*i] < further[*i]) else {
+                crate::util::paced(64 + vals.at.len());
+                let more = |i: &usize| vals.at[*i] + 1 < vals.lists[vals.of[*i]].len();
+                let Some(i) = (0..vals.at.len()).find(more) else {
                     break;
                 };
-                at[i] += 1;
-                vals[i] = cols[i].value(row, at[i] - 1);
-                for i in 0..i {
-                    at[i] = 0;
-                    vals[i] = cols[i].first(row);
-                }
+                vals.at[i] += 1;
+                vals.at[..i].fill(0);
             }
         }
         Ok(docs)
@@ -673,12 +691,28 @@ fn like(text: &str, pattern: &str) -> bool {
     p[j..].iter().all(|c| *c == '*')
 }
 
+/// The values a condition is asked about.
+#[derive(Default)]
+struct Vals {
+    /// for every mention of a field: which field it is, and which of its values counts
+    of: Vec<usize>,
+    at: Vec<usize>,
+    /// the values of every field in the document, at least one (`null`)
+    lists: Vec<Vec<J>>,
+}
+
+impl Vals {
+    fn of(&self, mention: usize) -> Option<&J> {
+        self.lists.get(*self.of.get(mention)?)?.get(*self.at.get(mention)?)
+    }
+}
+
 impl Ex {
     /// The value; `vals`: those of the fields.
-    fn eval<'a>(&'a self, vals: &'a [J]) -> Cow<'a, J> {
+    fn eval<'a>(&'a self, vals: &'a Vals) -> Cow<'a, J> {
         const NULL: Cow<J> = Cow::Owned(J::Null);
         Cow::Owned(match self {
-            Ex::Field(_, i) => return vals.get(*i).map_or(NULL, Cow::Borrowed),
+            Ex::Field(_, i) => return vals.of(*i).map_or(NULL, Cow::Borrowed),
             Ex::Lit(v) => return Cow::Borrowed(v),
             Ex::Cmp(op, a, b) => {
                 use std::cmp::Ordering::*;
@@ -1218,7 +1252,7 @@ impl Parser {
                     true => Ex::IsNull(Box::new(Ex::Lit(l))),
                     false => Ex::Cmp(whole, Box::new(Ex::Lit(l)), Box::new(Ex::Lit(r))),
                 };
-                Cond::Q(all_or_none(*e.eval(&[]) == J::Bool(true)))
+                Cond::Q(all_or_none(*e.eval(&Vals::default()) == J::Bool(true)))
             }
             (Ex::Field(f, _), J::Null) if whole == Op::Eq => Cond::Q(json!({"exists": {"field": f}})).not(),
             (e, J::Null) if whole == Op::Eq => Cond::F(Ex::IsNull(Box::new(e))),
@@ -1435,12 +1469,8 @@ pub fn in_time(srv: &Server, target: &str, body: &J) -> EsResult<J> {
 
 /// The hits of a search.
 fn hits(srv: &Server, target: &str, req: &J) -> EsResult<J> {
-    crate::join::whole(srv.dispatch(
-        "POST",
-        &format!("/{}/_search", crate::util::url_encode(target)),
-        vec![],
-        req,
-    )?)
+    let path = format!("/{}/_search", crate::util::url_encode(target));
+    crate::join::whole(own(|| srv.dispatch("POST", &path, vec![], req))?)
 }
 
 /// A hit as an event is given.
@@ -1456,26 +1486,39 @@ pub fn search(srv: &Server, target: &str, body: &J) -> EsResult<J> {
     for k in obj.keys() {
         match k.as_str() {
             "query" | "size" | "filter" | "timestamp_field" | "event_category_field" | "fetch_size" => {}
-            "wait_for_completion_timeout" | "keep_alive" | "keep_on_completion" => {}
             _ => return Err(EsError::unsupported(format!("_eql/search [{k}]"))),
         }
     }
-    let text = obj.get("query").and_then(|q| q.as_str()).ok_or_else(|| {
-        EsError::new(
-            400,
-            "action_request_validation_exception",
-            "Validation Failed: 1: query is null or empty;",
-        )
-    })?;
-    let size = obj.get("size").and_then(|s| s.as_u64()).unwrap_or(10) as usize;
-    let ts = obj
-        .get("timestamp_field")
-        .and_then(|s| s.as_str())
-        .unwrap_or("@timestamp");
-    let cat_field = obj
-        .get("event_category_field")
-        .and_then(|s| s.as_str())
-        .unwrap_or("event.category");
+    const NAME: &str = "eql/search";
+    let invalid = |why: &str| {
+        let why = format!("Validation Failed: 1: {why};");
+        EsError::new(400, "action_request_validation_exception", why)
+    };
+    let word = |key: &str, or: Option<&'static str>, what: &str| match obj.get(key) {
+        None => or
+            .map(String::from)
+            .ok_or_else(|| invalid(&format!("{what} is null or empty"))),
+        Some(J::String(s)) if s.is_empty() => Err(invalid(&format!("{what} is null or empty"))),
+        Some(J::String(s)) => Ok(s.clone()),
+        Some(v) => Err(crate::query::no_such_kind(NAME, key, v, "a text")),
+    };
+    let number = |key: &str, or: i32| match obj.get(key) {
+        None | Some(J::Number(_) | J::String(_)) => {
+            crate::query::int_option(NAME, body, key, or).map_err(|e| crate::query::bad_option(NAME, key, e))
+        }
+        Some(v) => Err(crate::query::no_such_kind(NAME, key, v, "numeric")),
+    };
+    let text = &word("query", None, "query")?;
+    let ts = &word("timestamp_field", Some("@timestamp"), "@timestamp field")?;
+    let cat_field = &word("event_category_field", Some("event.category"), "event category field")?;
+    let size = number("size", 10)?;
+    let size = usize::try_from(size).map_err(|_| invalid("size must be greater than or equal to 0"))?;
+    if number("fetch_size", 1_000)? <= 1 {
+        return Err(invalid("fetch size must be greater than 1"));
+    }
+    if let Some(f) = obj.get("filter").filter(|f| !f.is_object()) {
+        return Err(crate::query::no_such_kind(NAME, "filter", f, "an object"));
+    }
 
     let fields = fields_of(srv, target)?;
     if text.len() > crate::sql::MAX_QUERY_BYTES {
@@ -1710,8 +1753,10 @@ fn sequence(
     }
     for (q, _) in &all {
         crate::memgov::check_search("<eql>")?;
-        let mut filter = vec![q.clone()];
+        // (an event without a time is before and after none)
+        let mut filter = vec![q.clone(), json!({"exists": {"field": ts}})];
         filter.extend(obj.get("filter").cloned());
+        let _window = crate::join::wide();
         let req = json!({
             "size": MAX_STAGE_EVENTS,
             "query": {"bool": {"filter": filter}},

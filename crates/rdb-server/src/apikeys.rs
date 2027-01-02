@@ -46,7 +46,7 @@ pub(crate) fn is_path(parts: &[&str]) -> bool {
 
 // ---- signing in
 
-fn hash(salt: &str, secret: &[u8]) -> String {
+pub(crate) fn hash(salt: &str, secret: &[u8]) -> String {
     let mut h = Sha256::new();
     h.update(salt.as_bytes());
     h.update(b"\0");
@@ -55,7 +55,7 @@ fn hash(salt: &str, secret: &[u8]) -> String {
 }
 
 /// `n` bytes nobody can guess.
-fn random(n: usize) -> EsResult<Vec<u8>> {
+pub(crate) fn random(n: usize) -> EsResult<Vec<u8>> {
     let mut b = vec![0; n];
     let source = rustls::crypto::ring::default_provider().secure_random;
     let failed = |_| EsError::new(500, "exception", "the system gives no random bytes");
@@ -63,7 +63,7 @@ fn random(n: usize) -> EsResult<Vec<u8>> {
     Ok(b)
 }
 
-fn text(b: &[u8]) -> String {
+pub(crate) fn text(b: &[u8]) -> String {
     use base64::Engine;
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b)
 }
@@ -141,8 +141,13 @@ pub(crate) fn keep_caller(srv: &Server) -> J {
         return json!({"key": k.id, "name": k.name});
     }
     let mut out = json!({});
-    put_owner(srv, &mut out, &c.name);
-    json!({"username": out["username"], "limited_by": out["limited_by"], "file_roles": out["file_roles"]})
+    put_owner(srv, &mut out, &c.name, c.service.is_some());
+    let mut kept =
+        json!({"username": out["username"], "limited_by": out["limited_by"], "file_roles": out["file_roles"]});
+    if c.service.is_some() {
+        kept["service"] = true.into();
+    }
+    kept
 }
 
 /// The caller that was kept; `None`: there was no authentication. A key that is not valid any more is an error.
@@ -162,6 +167,16 @@ pub(crate) fn kept_caller(srv: &Server, kept: &J) -> EsResult<Option<Arc<Caller>
     let Some(name) = kept["username"].as_str() else {
         return Ok(None);
     };
+    if kept["service"] == true {
+        let gone = || {
+            EsError::new(
+                401,
+                "security_exception",
+                format!("service account [{name}] does not exist"),
+            )
+        };
+        return crate::service::account(name).map(Some).ok_or_else(gone);
+    }
     let rights = match kept["file_roles"].as_str() {
         Some(t) => Credential::of_roles(name, t),
         None => rights::rights_of(
@@ -176,6 +191,9 @@ pub(crate) fn kept_caller(srv: &Server, kept: &J) -> EsResult<Option<Arc<Caller>
 pub(crate) fn kept_shown(kept: &J) -> Option<J> {
     if kept["key"].is_string() {
         return Some(json!({"api_key": {"id": kept["key"], "name": kept["name"]}}));
+    }
+    if kept["service"] == true {
+        return Some(json!({"service_account": kept["username"]}));
     }
     let roles = kept["limited_by"].as_object()?;
     Some(json!({"roles": roles.keys().collect::<Vec<_>>()}))
@@ -202,7 +220,9 @@ pub(crate) fn roles(srv: &Server, id: &str) -> Vec<Vec<J>> {
 
 /// The user a key belongs to, as it was when the key was made: `full_name`, `email`, `metadata`.
 pub(crate) fn creator(srv: &Server, id: &str) -> J {
-    srv.meta_doc(SECTION, id).map_or(J::Null, |k| k["creator"].clone())
+    let mut of = srv.meta_doc(SECTION, id).map_or(J::Null, |k| k["creator"].clone());
+    of.as_object_mut().and_then(|o| o.shift_remove("service"));
+    of
 }
 
 // ---- who may do what
@@ -264,6 +284,8 @@ struct Me {
     realm: String,
     /// the key it asks with
     key: Option<String>,
+    /// it is a service account, or a key of one
+    service: bool,
 }
 
 fn me(srv: &Server) -> Me {
@@ -272,13 +294,22 @@ fn me(srv: &Server) -> Me {
             name: "_anonymous".into(),
             realm: rights::realm("_anonymous").into(),
             key: None,
+            service: false,
         };
     };
     let key = c.key.as_ref().map(|k| k.id.clone());
     let of_key = key.as_ref().and_then(|k| srv.meta_doc(SECTION, k));
-    let realm = of_key.and_then(|k| k["realm"].as_str().map(String::from));
+    let realm = of_key.as_ref().and_then(|k| k["realm"].as_str().map(String::from));
+    // (a key of a key has the realm of keys: its own record tells whose it is)
+    let of_service = |k: &Arc<J>| k["realm"] == crate::service::REALM || k["creator"]["service"] == true;
+    let service = c.service.is_some() || of_key.as_ref().is_some_and(of_service);
+    let own = match service {
+        true => crate::service::REALM,
+        false => rights::realm(&c.name),
+    };
     Me {
-        realm: realm.unwrap_or_else(|| rights::realm(&c.name).into()),
+        service,
+        realm: realm.unwrap_or_else(|| own.into()),
         name: c.name.clone(),
         key,
     }
@@ -333,7 +364,7 @@ fn fields(body: &J, what: &str, known: &[(&str, char)]) -> EsResult<()> {
 }
 
 /// `e` as the reason why something larger failed; `root`: it is told as the root of it.
-fn because(status: u16, typ: &'static str, why: String, e: EsError, root: bool) -> EsError {
+pub(crate) fn because(status: u16, typ: &'static str, why: String, e: EsError, root: bool) -> EsError {
     let mut out = EsError::because(status, typ, why, e);
     match root {
         true => out.wrap = true,
@@ -402,11 +433,10 @@ impl Asked {
         if let Some(given) = body.get("role_descriptors").and_then(J::as_object) {
             let mut out = Map::new();
             for (name, role) in given {
-                match descriptor(name, role) {
+                match descriptor(name, role, &mut wrong) {
                     Ok(r) => {
                         out.insert(name.clone(), r);
                     }
-                    Err(e) if e.reason.starts_with("unknown ") => wrong.push(e.reason),
                     Err(e) if e.reason.starts_with("not supported") => return Err(e),
                     Err(e) => {
                         let e = because(
@@ -436,7 +466,7 @@ impl Asked {
 }
 
 /// Several mistakes in one error.
-fn together(wrong: &[String]) -> EsError {
+pub(crate) fn together(wrong: &[String]) -> EsError {
     let list: String = wrong
         .iter()
         .enumerate()
@@ -449,7 +479,7 @@ fn together(wrong: &[String]) -> EsError {
     )
 }
 
-fn descriptor(name: &str, role: &J) -> EsResult<J> {
+fn descriptor(name: &str, role: &J, bad: &mut Vec<String>) -> EsResult<J> {
     let empty = |k: &str| {
         role.get(k)
             .is_none_or(|v| v.is_null() || v.as_array().is_some_and(Vec::is_empty))
@@ -470,7 +500,7 @@ fn descriptor(name: &str, role: &J) -> EsResult<J> {
             )
         });
     }
-    rights::role_of(name, &role)
+    rights::role_read(name, &role, bad)
 }
 
 /// Whether a role gives anything at all.
@@ -482,9 +512,20 @@ fn gives_nothing(role: &J) -> bool {
 
 // ---- making and changing keys
 
-/// Whose a key is, and the rights it can give at most.
-fn put_owner(srv: &Server, key: &mut J, name: &str) {
+/// Whose a key is, and the rights it can give at most. `service`: the service account of that name, no user.
+fn put_owner(srv: &Server, key: &mut J, name: &str, service: bool) {
     key["username"] = name.into();
+    if service {
+        key["realm"] = crate::service::REALM.into();
+        key["realm_type"] = crate::service::REALM.into();
+        let role = crate::service::role(name).map(|r| (name.to_string(), r.clone()));
+        key["limited_by"] = J::Object(role.into_iter().collect());
+        key["file_roles"] = J::Null;
+        let of = crate::service::user(name);
+        key["creator"] =
+            json!({"full_name": of["full_name"], "email": J::Null, "metadata": of["metadata"], "service": true});
+        return;
+    }
     key["realm"] = rights::realm(name).into();
     key["realm_type"] = rights::realm_type(name).into();
     key["limited_by"] = J::Object(rights::named_roles(srv, name));
@@ -629,7 +670,7 @@ fn create(srv: &Server, req: &Request) -> EsResult<J> {
     let me = me(srv);
     let mut owner = json!({});
     if me.key.is_none() {
-        put_owner(srv, &mut owner, &me.name);
+        put_owner(srv, &mut owner, &me.name, me.service);
     } else {
         // (a key made by a key could outlive it: it may do nothing)
         if !asked
@@ -641,7 +682,7 @@ fn create(srv: &Server, req: &Request) -> EsResult<J> {
                 "creating derived api keys requires an explicit role descriptor that is empty (has no privileges)",
             ));
         }
-        put_owner(srv, &mut owner, &me.name);
+        put_owner(srv, &mut owner, &me.name, me.service);
         owner["realm"] = REALM.into();
         owner["realm_type"] = REALM.into();
         owner["limited_by"] = json!({});
@@ -725,7 +766,7 @@ fn grant(srv: &Server, req: &Request) -> EsResult<J> {
         return Err(EsError::unsupported("[run_as] of a grant"));
     }
     let mut owner = json!({});
-    put_owner(srv, &mut owner, name);
+    put_owner(srv, &mut owner, name, false);
     store(srv, asked, owner)
 }
 
@@ -779,7 +820,7 @@ fn clone(srv: &Server, req: &Request) -> EsResult<J> {
 /// Changes a key of the caller. `false`: there is nothing to change.
 fn update(srv: &Server, me: &Me, id: &str, asked: &Asked) -> EsResult<bool> {
     let mut owner = json!({});
-    put_owner(srv, &mut owner, &me.name);
+    put_owner(srv, &mut owner, &me.name, me.service);
     let updated = std::cell::Cell::new(false);
     changed(srv, SECTION, id, |old| {
         let old = old.filter(|k| me.owns(k)).ok_or_else(|| {
@@ -893,12 +934,17 @@ struct Which {
 }
 
 impl Which {
-    /// Whether these are keys of the caller only: for them `manage_own_api_key` is enough. (A key may ask for itself.)
+    /// Whether these are keys of the caller only: for them `manage_own_api_key` is enough.
     fn own(&self, me: &Me) -> bool {
-        match &me.key {
-            Some(k) => self.ids.as_ref().is_some_and(|ids| ids.iter().all(|i| i == k)),
-            None => self.owner || self.username.as_ref() == Some(&me.name) && self.realm.as_ref() == Some(&me.realm),
-        }
+        let by_name = || self.username.as_ref() == Some(&me.name) && self.realm.as_ref() == Some(&me.realm);
+        // (whose keys those of a user are, a key does not say: it asks for those of its `owner`)
+        self.owner || self.itself(me) || me.key.is_none() && by_name()
+    }
+
+    /// Whether a key asks for itself alone.
+    fn itself(&self, me: &Me) -> bool {
+        let ids = self.ids.as_ref().zip(me.key.as_ref());
+        ids.is_some_and(|(ids, k)| ids.iter().all(|i| i == k))
     }
 
     fn keys(&self, srv: &Server, me: &Me) -> Vec<(String, Arc<J>)> {
@@ -970,8 +1016,10 @@ impl Shown {
             out["limited_by"] = json!([key["limited_by"]]);
         }
         if self.profiles {
+            // (a service account has none, whatever users are named)
             let uid = key["username"]
                 .as_str()
+                .filter(|_| key["realm"] != crate::service::REALM)
                 .and_then(|n| crate::profiles::uid_of_user(srv, n));
             if let Some(uid) = uid {
                 out["profile_uid"] = uid.into();
@@ -1009,9 +1057,9 @@ fn get(srv: &Server, req: &Request) -> EsResult<(u16, J)> {
     }
     let me = me(srv);
     // (a key may always ask for itself, but not for the rights of its owner)
-    let own = which.own(&me) && !(me.key.is_some() && req.flag("with_limited_by"));
-    if !own || me.key.is_none() {
-        allowed(srv, "get", own)?;
+    let limits = me.key.is_some() && req.flag("with_limited_by");
+    if limits || !which.itself(&me) {
+        allowed(srv, "get", which.own(&me) && !limits)?;
     }
     let mut keys = which.keys(srv, &me);
     if req.flag("active_only") {
@@ -1026,6 +1074,15 @@ fn get(srv: &Server, req: &Request) -> EsResult<(u16, J)> {
         200
     };
     Ok((status, json!({"api_keys": list})))
+}
+
+/// The record of a live key as it is once it is invalidated.
+fn ended(key: &J) -> J {
+    let mut k = key.clone();
+    k["invalidated"] = true.into();
+    k["invalidation"] = now().into();
+    k["stamp"] = crate::util::uuid().into();
+    k
 }
 
 fn invalidate(srv: &Server, req: &Request) -> EsResult<J> {
@@ -1098,25 +1155,46 @@ fn invalidate(srv: &Server, req: &Request) -> EsResult<J> {
     allowed(srv, "invalidate", which.own(&me))?;
     let mut done = Vec::new();
     let keys = which.keys(srv, &me);
-    for (id, _) in keys.iter().filter(|(_, k)| k["invalidated"] == J::Bool(false)) {
+    let live = keys.iter().filter(|(_, k)| k["invalidated"] == J::Bool(false));
+    let mut live: Vec<&str> = live.map(|(id, _)| id.as_str()).collect();
+    // (many in one step: each step copies the names of all keys there are)
+    const AT_ONCE: usize = 500;
+    while live.len() > 1 {
+        crate::search::check_time("the keys from here on were not invalidated")?;
+        let some = &live[..live.len().min(AT_ONCE)];
+        let mine = std::cell::RefCell::new(vec![false; some.len()]);
+        let all = srv.meta_change_all(SECTION, some, |at, old| {
+            let old = old.ok_or_else(|| EsError::new(404, "resource_not_found_exception", "a key has gone"))?;
+            let live = old["invalidated"] == J::Bool(false);
+            mine.borrow_mut()[at] = live;
+            Ok(if live { ended(old) } else { old.clone() })
+        });
+        match all {
+            Ok(()) => {
+                done.extend(
+                    some.iter()
+                        .zip(mine.take())
+                        .filter(|(_, mine)| *mine)
+                        .map(|(id, _)| *id),
+                );
+                live.drain(..live.len().min(AT_ONCE));
+            }
+            // (one was removed meanwhile: each for itself)
+            Err(e) if e.status == 404 => break,
+            Err(e) => return Err(e),
+        }
+    }
+    for id in live {
+        crate::search::check_time("the keys from here on were not invalidated")?;
         let mine = std::cell::Cell::new(false);
         changed(srv, SECTION, id, |old| {
             // (another request may have been faster)
             let live = old.filter(|k| k["invalidated"] == J::Bool(false));
             mine.set(live.is_some());
-            Ok(match live {
-                None => old.cloned(),
-                Some(k) => {
-                    let mut k = k.clone();
-                    k["invalidated"] = true.into();
-                    k["invalidation"] = now().into();
-                    k["stamp"] = crate::util::uuid().into();
-                    Some(k)
-                }
-            })
+            Ok(live.map(ended).or_else(|| old.cloned()))
         })?;
         if mine.get() {
-            done.push(id.as_str());
+            done.push(id);
         }
     }
     Ok(json!({"invalidated_api_keys": done, "previously_invalidated_api_keys": [], "error_count": 0}))
@@ -1148,8 +1226,14 @@ fn field(f: &str) -> EsResult<()> {
 /// How deep queries and aggregations may stand in one another.
 const DEEP: usize = 30;
 
+pub(crate) type Fields<'a> = (&'a dyn Fn(&str) -> EsResult<()>, &'a [&'a str]);
+
+const KEYS: Fields<'static> = (&field, &FIELDS);
+
 /// Refuses what may not be asked about keys: other fields and other kinds of queries than those of Elasticsearch.
-fn check_query(q: &mut J, deep: usize) -> EsResult<()> {
+/// `allowed`: whether a field may be asked for, and the fields a query that names none looks in.
+pub(crate) fn check_query(q: &mut J, deep: usize, allowed: Fields<'_>) -> EsResult<()> {
+    let field = allowed.0;
     if deep > DEEP {
         return Err(EsError::illegal(format!("a query of more than {DEEP} levels")));
     }
@@ -1166,8 +1250,8 @@ fn check_query(q: &mut J, deep: usize) -> EsResult<()> {
         "bool" => {
             for k in ["must", "filter", "should", "must_not"] {
                 match body.get_mut(k) {
-                    Some(J::Array(a)) => a.iter_mut().try_for_each(|c| check_query(c, deep + 1))?,
-                    Some(c) => check_query(c, deep + 1)?,
+                    Some(J::Array(a)) => a.iter_mut().try_for_each(|c| check_query(c, deep + 1, allowed))?,
+                    Some(c) => check_query(c, deep + 1, allowed)?,
                     None => {}
                 }
             }
@@ -1177,7 +1261,7 @@ fn check_query(q: &mut J, deep: usize) -> EsResult<()> {
                 field(f)?;
             }
         }
-        "term" | "terms" | "match" | "prefix" | "wildcard" | "range" => {
+        "term" | "terms" | "match" | "match_phrase" | "prefix" | "wildcard" | "range" => {
             let names = body.as_object().into_iter().flat_map(|o| o.keys());
             names
                 .filter(|k| !matches!(k.as_str(), "boost" | "_name"))
@@ -1194,7 +1278,7 @@ fn check_query(q: &mut J, deep: usize) -> EsResult<()> {
             }
             None => {
                 if let Some(o) = body.as_object_mut() {
-                    o.insert("fields".into(), json!(FIELDS));
+                    o.insert("fields".into(), json!(allowed.1));
                     o.insert("lenient".into(), true.into());
                 }
             }
@@ -1217,10 +1301,10 @@ fn check_aggs(aggs: &mut J, deep: usize) -> EsResult<()> {
             match kind.as_str() {
                 "meta" => {}
                 "aggs" | "aggregations" => check_aggs(body, deep + 1)?,
-                "filter" => check_query(body, 0)?,
+                "filter" => check_query(body, 0, KEYS)?,
                 "filters" => match body.get_mut("filters") {
-                    Some(J::Array(a)) => a.iter_mut().try_for_each(|q| check_query(q, 0))?,
-                    Some(J::Object(o)) => o.values_mut().try_for_each(|q| check_query(q, 0))?,
+                    Some(J::Array(a)) => a.iter_mut().try_for_each(|q| check_query(q, 0, KEYS))?,
+                    Some(J::Object(o)) => o.values_mut().try_for_each(|q| check_query(q, 0, KEYS))?,
                     _ => {}
                 },
                 "terms" | "range" | "date_range" | "missing" | "cardinality" | "value_count" => {
@@ -1280,29 +1364,47 @@ fn unsearchable(v: &J, depth: usize, path: usize) -> Option<String> {
 
 /// The documents a query for keys looks in: an index of this request alone, in memory, that no other request can name.
 fn searched(srv: &Server, keys: &[(String, Arc<J>)]) -> EsResult<Vec<crate::search::Target>> {
-    use crate::index::{Index, NewDoc};
-    use crate::mapping::Settings;
-    use rdb_format::BlockCache;
     let date = json!({"type": "date", "format": "epoch_millis"});
     let word = json!({"type": "keyword"});
-    let mapping = crate::mapping::Mapping::from_json(&json!({"dynamic": false, "properties": {
+    let mapping = json!({"dynamic": false, "properties": {
         "name": word, "type": word, "username": word, "realm_name": word, "invalidated": {"type": "boolean"},
         "creation": date, "expiration": date, "invalidation": date, "metadata": {"type": "flattened"},
-    }}))?;
-    let settings = json!({"index": {"number_of_shards": 1, "number_of_replicas": 0}});
-    let settings = Settings::parse(&settings, crate::util::uuid(), crate::util::now_ms())?;
-    let storage = Arc::new(rdb_format::storage::MemStorage::new());
-    let cache = BlockCache::new(1 << 20, srv.budget.clone());
-    let index = Index::new("api_keys", settings, mapping, storage, cache)?.into_shared();
-    let mut docs = Vec::with_capacity(keys.len());
-    for (id, k) in keys {
-        crate::memgov::check_search("<security_query>")?;
+    }});
+    let doc = |k: &J| {
         let mut doc = json!({"realm_name": k["realm"]});
         for f in FIELDS.iter().filter(|f| **f != "realm_name" && !k[**f].is_null()) {
             doc[*f] = k[*f].clone();
         }
+        doc
+    };
+    let docs = keys.iter().map(|(id, k)| (id.clone(), doc(k))).collect();
+    in_memory(srv, "api_keys", mapping, docs)
+}
+
+/// An index of one request alone, in memory, that no other request can name.
+pub(crate) fn in_memory(
+    srv: &Server,
+    name: &str,
+    mapping: J,
+    records: Vec<(String, J)>,
+) -> EsResult<Vec<crate::search::Target>> {
+    use crate::index::{Index, NewDoc};
+    use crate::mapping::Settings;
+    use rdb_format::BlockCache;
+    let mapping = crate::mapping::Mapping::from_json(&mapping)?;
+    let settings = json!({"index": {"number_of_shards": 1, "number_of_replicas": 0}});
+    let settings = Settings::parse(&settings, crate::util::uuid(), crate::util::now_ms())?;
+    let storage = Arc::new(rdb_format::storage::MemStorage::new());
+    let cache = BlockCache::new(1 << 20, srv.budget.clone());
+    let index = Index::new(name, settings, mapping, storage, cache)?.into_shared();
+    let mut docs = Vec::with_capacity(records.len());
+    for (id, mut doc) in records {
+        crate::memgov::check_search("<security_query>")?;
+        crate::util::in_time();
+        // (the words of texts are read from it)
+        let source = Arc::from(doc.to_string().into_bytes());
         docs.push(NewDoc {
-            id: id.clone(),
+            id,
             doc: match index.parse_doc(&doc) {
                 Ok(d) => d,
                 // (one of before there were limits for it: it is found by all but that)
@@ -1311,14 +1413,15 @@ fn searched(srv: &Server, keys: &[(String, Arc<J>)]) -> EsResult<Vec<crate::sear
                     index.parse_doc(&doc)?
                 }
             },
-            source: Arc::from(&b"{}"[..]),
+            source,
             create: true,
             if_seq: None,
             auto_id: false,
         });
     }
-    index.index_docs(docs).into_iter().collect::<EsResult<Vec<_>>>()?;
-    index.refresh()?;
+    // (nobody else has the index: the request still only reads)
+    crate::memgov::apart(|| index.index_docs(docs).into_iter().collect::<EsResult<Vec<_>>>())?;
+    crate::memgov::apart(|| index.refresh())?;
     let targets = index.shards.iter().map(|s| crate::search::Target {
         index: index.clone(),
         shard: s.id,
@@ -1352,7 +1455,7 @@ fn query(srv: &Server, req: &Request) -> EsResult<J> {
         }
     }
     if let Some(q) = o.get_mut("query") {
-        check_query(q, 0)?;
+        check_query(q, 0, KEYS)?;
     }
     for k in ["aggs", "aggregations"] {
         if let Some(a) = o.get_mut(k) {
@@ -1391,10 +1494,8 @@ fn query(srv: &Server, req: &Request) -> EsResult<J> {
             ..Which::default()
         },
     };
-    let keys = which.keys(srv, &me);
-    let targets = searched(srv, &keys)?;
     let sreq = crate::search::SearchReq::parse(&body, &[])?;
-    if sreq.from + sreq.size > 10_000 {
+    if sreq.from.saturating_add(sreq.size) > 10_000 {
         let e = EsError::illegal(format!(
             "Result window is too large, from + size must be less than or equal to: [10000] but was [{}]. See the scroll api for a more efficient way to request large data sets. This limit can be set by changing the [index.max_result_window] index level setting.",
             sreq.from + sreq.size
@@ -1402,6 +1503,9 @@ fn query(srv: &Server, req: &Request) -> EsResult<J> {
         let why = "all shards failed".to_string();
         return Err(because(400, "search_phase_execution_exception", why, e, false));
     }
+    // (all keys are indexed for it: only for a request that can be answered)
+    let keys = which.keys(srv, &me);
+    let targets = searched(srv, &keys)?;
     let (mut found, _) = crate::search::search_cached(&targets, &sreq, &srv.pool, None, false)?;
     let by_id: HashMap<&str, &Arc<J>> = keys.iter().map(|(i, k)| (i.as_str(), k)).collect();
     let shown = Shown::of(req);
@@ -1431,13 +1535,8 @@ fn query(srv: &Server, req: &Request) -> EsResult<J> {
     Ok(out)
 }
 
-/// `_clear_cache`: nothing is kept that a changed key does not take away. The answer names the nodes.
-fn clear_cache(srv: &Server) -> EsResult<J> {
-    let sides = rights::sides_of_caller(srv);
-    const ACTION: &str = "cluster:admin/xpack/security/cache/clear";
-    if !sides.iter().all(|r| rights::cluster_gives(r, ACTION)) {
-        return Err(refused(ACTION, "manage_security,all"));
-    }
+/// The nodes of the cluster by their ids, and how many were asked, as the answers of `_clear_cache` begin.
+pub(crate) fn nodes(srv: &Server) -> J {
     let of = {
         // (the names of the nodes need another right)
         let _own = crate::scope::enter(None);
@@ -1445,7 +1544,17 @@ fn clear_cache(srv: &Server) -> EsResult<J> {
     };
     let nodes = of["nodes"].as_object().into_iter().flatten();
     let nodes: Map<String, J> = nodes.map(|(id, n)| (id.clone(), json!({"name": n["name"]}))).collect();
-    Ok(json!({"_nodes": of["_nodes"], "cluster_name": of["cluster_name"], "nodes": nodes}))
+    json!({"_nodes": of["_nodes"], "cluster_name": of["cluster_name"], "nodes": nodes})
+}
+
+/// `_clear_cache`: nothing is kept that a changed key does not take away. The answer names the nodes.
+fn clear_cache(srv: &Server) -> EsResult<J> {
+    let sides = rights::sides_of_caller(srv);
+    const ACTION: &str = "cluster:admin/xpack/security/cache/clear";
+    if !sides.iter().all(|r| rights::cluster_gives(r, ACTION)) {
+        return Err(refused(ACTION, "manage_security,all"));
+    }
+    Ok(nodes(srv))
 }
 
 /// The endpoints of [`is_path`]. `None`: not one of them.
@@ -1483,7 +1592,9 @@ pub(crate) fn route(srv: &Server, req: &Request, rest: &[&str]) -> Option<EsResu
                 req.path
             );
             let body = json!({"error": why, "status": 405});
-            Ok(Response::json(405, crate::util_fmt::to_vec(&body)))
+            let mut r = Response::json(405, crate::util_fmt::to_vec(&body));
+            r.headers.push(("Allow".into(), allowed.replace(", ", ",")));
+            Ok(r)
         }
         _ => return None,
     })
@@ -1527,6 +1638,22 @@ mod tests {
         r
     }
 
+    /// The answer grew with names times privileges, for every signed-in caller.
+    #[test]
+    fn privileges_to_check_are_counted() {
+        let s = crate::oracle::server();
+        let who = user(&s, "asks", &["monitor"]);
+        let list = |n: usize| (0..n).map(|i| format!("a{i}")).collect::<Vec<_>>();
+        let ask = |n: usize| {
+            let body = json!({"application": [{"application": "app", "privileges": list(n), "resources": list(n)}]});
+            call(&s, &who, "POST /_security/user/_has_privileges", body)
+        };
+        let (status, r) = ask(400);
+        assert_eq!(status, 400, "{r}");
+        assert!(r.to_string().contains("too many privileges to check: [160000]"), "{r}");
+        assert_eq!(ask(4).0, 200);
+    }
+
     /// Makes a user with these cluster privileges, who may read and write `mine-*`.
     fn user(s: &Server, name: &str, cluster: &[&str]) -> Who {
         let role = json!({"cluster": cluster, "indices": [{"names": ["mine-*"], "privileges": ["read", "write"]}]});
@@ -1552,6 +1679,44 @@ mod tests {
 
     fn why_not(s: &Server, k: &(String, String)) -> String {
         s.key(&k.0, k.1.as_bytes()).err().unwrap()
+    }
+
+    /// Whose keys those of a user are a key does not say: it asks for those of its `owner`, or for itself.
+    #[test]
+    fn a_key_asks_for_its_own() {
+        let s = crate::oracle::server();
+        let ann = user(&s, "ann", &["manage_own_api_key"]);
+        let k = key(&s, &ann, json!({"name": "k"}));
+        let who = signed(&s, &k);
+        for (q, status) in [
+            (format!("id={}", k.0), 200),
+            ("owner=true".into(), 200),
+            (format!("id={}&with_limited_by=true", k.0), 403),
+            ("username=ann&realm_name=native".into(), 403),
+            (String::new(), 403),
+        ] {
+            let (st, r) = call(&s, &who, &format!("GET /_security/api_key?{q}"), J::Null);
+            assert_eq!(st, status, "{q}: {r}");
+        }
+        // (the numbers are judged before the keys are indexed)
+        let much = json!({"from": u64::MAX, "size": 1});
+        assert_eq!(call(&s, &None, "POST /_security/_query/api_key", much).0, 400);
+    }
+
+    /// Many keys go in few steps, and each is told of once.
+    #[test]
+    fn many_keys_are_invalidated_together() {
+        let s = crate::oracle::server();
+        let ids: Vec<J> = (0..5).map(|_| key(&s, &None, json!({"name": "k"})).0.into()).collect();
+        good(&s, &None, "DELETE /_security/api_key", json!({"ids": [ids[0]]}));
+        let r = good(&s, &None, "DELETE /_security/api_key", json!({"name": "k"}));
+        let sorted = |v: &[J]| {
+            let mut v: Vec<String> = v.iter().map(J::to_string).collect();
+            v.sort();
+            v
+        };
+        let of = |k: &str| sorted(r[k].as_array().unwrap());
+        assert_eq!(of("invalidated_api_keys"), sorted(&ids[1..]), "{r}");
     }
 
     /// A key gives what both it and its owner have, as the owner was when it was made.

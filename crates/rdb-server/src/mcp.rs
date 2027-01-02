@@ -5,7 +5,7 @@
 //!
 //! Off by default (`--mcp`). At most four programs run at once. Each call has a wall-time limit (an interrupt handler of the interpreter, and a
 //! check before each operation), a memory limit of the interpreter and a limit of operations. The program has no
-//! file, network or clock access of its own: only the functions below, and they run with the caller's
+//! file, network or process access of its own: only the functions below, and they run with the caller's
 //! permissions (`routes::Database`; Redis commands with the caller's role, as `/_kv/_command`). Requests that do
 //! not go to `/_mcp` only pay a comparison of their path.
 //!
@@ -119,6 +119,7 @@ pub fn http(core: &Arc<Core>, req: &Request, caller: Option<Arc<Caller>>) -> Res
             400,
             &rpc_error(&J::Null, -32600, format!("more than {MAX_BATCH} messages in a batch")),
         ),
+        J::Array(batch) if batch.is_empty() => out(200, &rpc_error(&J::Null, -32600, "an empty batch")),
         J::Array(batch) => {
             // (and one result: the answers are together in memory until the last is there)
             let mut left = MAX_RESULT;
@@ -164,6 +165,19 @@ fn valid_id(id: &J) -> Option<&J> {
 
 /// The answer to one message; None for a notification or a response.
 fn message(core: &Arc<Core>, cfg: &McpConfig, db: &Database, role: Role, limits: &Arc<Limits>, m: &J) -> Option<J> {
+    let has = |k: &str| m.get(k).is_some();
+    if !m["method"].is_string() {
+        // (a response of the client: nothing to answer)
+        if !has("method") && (has("result") || has("error")) {
+            return None;
+        }
+        let id = m.get("id").and_then(valid_id).unwrap_or(&J::Null);
+        return Some(rpc_error(
+            id,
+            -32600,
+            "a message is an object whose [method] is a string",
+        ));
+    }
     let id = match valid_id(m.get("id")?) {
         Some(id) => id.clone(),
         None => {
@@ -171,10 +185,7 @@ fn message(core: &Arc<Core>, cfg: &McpConfig, db: &Database, role: Role, limits:
             return Some(rpc_error(&J::Null, -32600, why));
         }
     };
-    let Some(method) = m["method"].as_str() else {
-        // (a response of the client: nothing to answer)
-        return None;
-    };
+    let method = m["method"].as_str()?;
     let p = &m["params"];
     let result = match method {
         "initialize" => {
@@ -230,7 +241,7 @@ fn tools(cfg: &McpConfig) -> J {
         "name": "run",
         "description": format!(
     "Runs a JavaScript program (the body of a function: `return` gives the result, a JSON value) inside the \
-    database, in a sandbox with no file, network or clock access. Functions:\n\
+    database, in a sandbox with no file, network or process access (`Date` tells the time). Functions:\n\
     - es(method, path, body?) -> parsed response of the Elasticsearch API (throws on status >= 400; the error has \
     status and body)\n\
     - search(index, body) -> es('POST', '/' + index + '/_search', body)\n\
@@ -381,7 +392,9 @@ fn es_op(db: &Database, call: &Call, method: &str, path: &str, body: String, max
     }
     // (the text goes on as it is: as a tree it would take many times the memory)
     if status < 400 {
-        return told_raw(|| match as_raw::<&RawValue>(r.body()) {
+        // (a text may look like a number: an index named 1e5 in an answer of `_cat`)
+        let json = r.content_type().contains("json");
+        return told_raw(|| match as_raw::<&RawValue>(r.body()).filter(|_| json) {
             Some(v) => v.get().to_string(),
             None => J::String(String::from_utf8_lossy(r.body()).into_owned()).to_string(),
         });
@@ -438,6 +451,27 @@ fn redis_op(core: &Arc<Core>, role: Role, call: &Call, args: String, max: usize)
             ("body", v),
         ])
     })
+}
+
+/// Runs what the program left for later (what stands behind an `await`), and gives what a promise it returned came to.
+fn settled<'js>(
+    ctx: &rquickjs::Ctx<'js>,
+    v: rquickjs::Value<'js>,
+    deadline: Instant,
+) -> rquickjs::Result<rquickjs::Value<'js>> {
+    // (each of them may leave another)
+    loop {
+        if Instant::now() >= deadline {
+            return Err(rquickjs::Error::WouldBlock);
+        }
+        if !crate::jsheap::next_job(ctx)? {
+            break;
+        }
+    }
+    match v.as_promise() {
+        Some(p) => p.result().unwrap_or(Err(rquickjs::Error::WouldBlock)),
+        None => Ok(v),
+    }
 }
 
 /// Runs one program: the text of its result (JSON, with the log lines when there are any), or of its error.
@@ -538,6 +572,7 @@ fn run(
         limit.run(memory);
         let done = program
             .and_then(|p| p.run())
+            .and_then(|v| settled(&ctx, v, deadline))
             .and_then(|v| result.call::<_, String>((v,)));
         match done {
             Ok(text) => Ok(text),
@@ -551,6 +586,12 @@ fn run(
                 } else {
                     Err(msg)
                 }
+            }
+            Err(rquickjs::Error::WouldBlock) if Instant::now() < deadline => {
+                Err("the program waits for a promise that nothing settles".into())
+            }
+            Err(rquickjs::Error::WouldBlock) => {
+                Err(format!("the call ran out of time ({} ms)", cfg.timeout.as_millis()))
             }
             Err(e) => Err(e.to_string()),
         }

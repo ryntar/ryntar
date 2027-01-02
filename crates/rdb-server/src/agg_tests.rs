@@ -554,9 +554,9 @@ fn adding_to_a_state_is_planned() {
                 format!("state['x'].add({value})"),
                 format!("state.y.add({value})"),
             ] {
-                let before = crate::scriptdoc::PLANNED.load(std::sync::atomic::Ordering::Relaxed);
+                let _ = crate::scriptdoc::was_planned(&map);
                 let is = ask(state, &map);
-                let planned = crate::scriptdoc::PLANNED.load(std::sync::atomic::Ordering::Relaxed) > before;
+                let planned = crate::scriptdoc::was_planned(&map);
                 // (the same with a statement no plan has)
                 let want = ask(state, &format!("for (int i = 0; i < 1; i++) {{ {map} }}"));
                 if is["error"].is_null() && want["error"].is_null() {
@@ -640,9 +640,9 @@ fn grouping_in_a_state_is_planned() {
                 let value = ["doc['l'].value", "doc['k'].value", "doc['l'].size()"][(i + j) % 3];
                 let one = format!("{key} {}", way.replace('V', value));
                 for all in [false, true] {
-                    let before = crate::scriptdoc::PLANNED.load(Relaxed);
+                    let _ = crate::scriptdoc::was_planned(&one);
                     let is = ask(state, &one, all);
-                    let planned = crate::scriptdoc::PLANNED.load(Relaxed) > before;
+                    let planned = crate::scriptdoc::was_planned(&one);
                     crate::scriptdoc::NO_PLANS.store(true, Relaxed);
                     let want = ask(state, &one, all);
                     crate::scriptdoc::NO_PLANS.store(false, Relaxed);
@@ -847,9 +847,9 @@ fn plans_give_what_the_interpreter_gives() {
     };
     let (mut planned, mut wrong) = (0, Vec::new());
     for one in &scripts {
-        let before = crate::scriptdoc::PLANNED.load(Relaxed);
+        let _ = crate::scriptdoc::was_planned(one);
         let is = ask(one);
-        planned += (crate::scriptdoc::PLANNED.load(Relaxed) > before) as usize;
+        planned += crate::scriptdoc::was_planned(one) as usize;
         crate::scriptdoc::NO_PLANS.store(true, Relaxed);
         let want = ask(one);
         crate::scriptdoc::NO_PLANS.store(false, Relaxed);
@@ -890,7 +890,13 @@ fn scripts_answer_as_elasticsearch_did() {
             200 => r["aggregations"].clone(),
             _ => said(&r["error"]),
         };
-        if json!(status) != case[1] || r != case[2] {
+        // (the chance of a `t_test` comes out of two series, and its last digit out of the order of their steps)
+        let p = |r: &J| r.pointer("/r/value").and_then(|v| v.as_f64());
+        let near = match (p(&r), p(&case[2])) {
+            (Some(a), Some(b)) if case[0].as_str().unwrap().contains("t_test") => (a - b).abs() <= b.abs() * 1e-14,
+            _ => r == case[2],
+        };
+        if json!(status) != case[1] || !near {
             wrong.push(format!("{}\n  ES {} {}\n  is {status} {r}", case[0], case[1], case[2]));
         }
     }
@@ -942,11 +948,125 @@ fn painless_answers_as_elasticsearch_did() {
             },
             _ => json!({"status": status, "R": answered(&r)}),
         };
-        if !case[2].is_null() && !alike(&r, &case[2]) {
+        // (what only prepares has to be done, and what is known to differ is no failure of the server)
+        let prepares = !case[0].as_str().unwrap().contains("/_") && !case[0].as_str().unwrap().starts_with("DELETE");
+        let fails = case[2].is_null() && (status >= 500 || prepares && status >= 300);
+        if fails || !case[2].is_null() && !alike(&r, &case[2]) {
             wrong.push(format!("{} {}\n  ES {}\n  is {r}", case[0], case[1], case[2]));
         }
     }
     assert!(wrong.is_empty(), "{} differ:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// What of the allowed methods is not there ends with an error that names it, and docs/compatibility.md names it too.
+#[test]
+fn methods_that_are_not_there_are_named() {
+    let s = crate::oracle::server();
+    let docs = include_str!("../../../docs/compatibility.md");
+    let begin = docs.find("## Painless").unwrap();
+    let docs = &docs[begin..begin + docs[begin + 5..].find("\n## ").unwrap()];
+    let m = "Matcher m = /a/.matcher('a');";
+    let f = "DecimalFormat f = new DecimalFormat('0.0');";
+    let d = "SimpleDateFormat f = new SimpleDateFormat('yyyy');";
+    for (script, class, method) in [
+        (format!("{m} return m.hitEnd()"), "Matcher", "hitEnd"),
+        (format!("{m} return m.requireEnd()"), "Matcher", "requireEnd"),
+        (format!("{m} return m.usePattern(/b/)"), "Matcher", "usePattern"),
+        (
+            format!("{m} return m.useAnchoringBounds(true)"),
+            "Matcher",
+            "useAnchoringBounds",
+        ),
+        (
+            format!("{m} return m.useTransparentBounds(true)"),
+            "Matcher",
+            "useTransparentBounds",
+        ),
+        (
+            format!("{f} f.applyPattern('0'); return 1"),
+            "DecimalFormat",
+            "applyPattern",
+        ),
+        (
+            format!("{f} return f.getMultiplier()"),
+            "DecimalFormat",
+            "getMultiplier",
+        ),
+        (
+            format!("{f} f.setMaximumFractionDigits(1); return 1"),
+            "NumberFormat",
+            "setMaximumFractionDigits",
+        ),
+        (
+            "return NumberFormat.getCurrencyInstance().format(1)".into(),
+            "NumberFormat",
+            "getCurrencyInstance",
+        ),
+        (
+            format!("{d} f.applyPattern('MM'); return 1"),
+            "SimpleDateFormat",
+            "applyPattern",
+        ),
+        (format!("{d} f.setLenient(false); return 1"), "DateFormat", "setLenient"),
+        (
+            format!("{d} f.setTimeZone(null); return 1"),
+            "DateFormat",
+            "setTimeZone",
+        ),
+        ("return TimeZone.getTimeZone('UTC')".into(), "TimeZone", "getTimeZone"),
+        (
+            "return Base64.getMimeEncoder(4, new byte[1])".into(),
+            "Base64",
+            "getMimeEncoder",
+        ),
+        ("return Calendar.getInstance()".into(), "Calendar", "getInstance"),
+        ("return Collator.getInstance()".into(), "Collator", "getInstance"),
+        (
+            "return Normalizer.normalize('a', Normalizer.Form.NFC)".into(),
+            "Normalizer",
+            "normalize",
+        ),
+        (
+            "return BreakIterator.getWordInstance()".into(),
+            "BreakIterator",
+            "getWordInstance",
+        ),
+        ("return Currency.getInstance('EUR')".into(), "Currency", "getInstance"),
+    ] {
+        let body = json!({"script": {"source": script}});
+        let (status, r) = call(&s, "POST /_scripts/painless/_execute", &body.to_string());
+        let said = r.to_string();
+        assert!(
+            status == 400 && said.contains("not supported by this server"),
+            "{script}: {status} {said}"
+        );
+        assert!(said.contains(&format!("{method}] in a script")), "{script}: {said}");
+        assert!(docs.contains(class), "docs/compatibility.md: {class}");
+    }
+}
+
+/// A `missing` that is no address is refused, whether a document asks for it or not.
+#[test]
+fn a_missing_address_is_looked_at_before_the_documents() {
+    let s = crate::oracle::server();
+    let m = r#"{"mappings":{"properties":{"a":{"type":"ip"},"k":{"type":"keyword"}}}}"#;
+    good(&s, "PUT /mi", m);
+    good(&s, "PUT /mi/_doc/1?refresh=true", r#"{"k":"x"}"#);
+    for kind in ["value_count", "cardinality"] {
+        for id in ["1", "none"] {
+            let of = |m: J| {
+                let a = json!({kind: {"field": "a", "missing": m}});
+                let all = json!({"k": {"terms": {"field": "k"}, "aggs": {"a": a}}});
+                json!({"size": 0, "query": {"ids": {"values": [id]}}, "aggs": all}).to_string()
+            };
+            let (status, r) = call(&s, "POST /mi/_search", &of(json!(0.0)));
+            assert!(
+                status == 400 && r.to_string().contains("'0.0' is not an IP string literal."),
+                "{kind} {id}: {status} {r}"
+            );
+            good(&s, "POST /mi/_search", &of(json!("::1")));
+        }
+    }
 }
 
 /// What would go on for ever, or take all memory or stack, ends with an error soon, and the server goes on.
@@ -1017,10 +1137,10 @@ fn scripts_without_an_end_are_ended() {
     );
 }
 
-/// The same answer, where `1` and `1.0` are the same number.
+/// The same answer, where `1` and `1.0` are the same number; two whole numbers are the same to the last digit.
 fn alike(a: &J, b: &J) -> bool {
     match (a, b) {
-        (J::Number(x), J::Number(y)) => x == y || x.as_f64() == y.as_f64(),
+        (J::Number(x), J::Number(y)) => x == y || (x.is_f64() || y.is_f64()) && x.as_f64() == y.as_f64(),
         (J::Array(x), J::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(a, b)| alike(a, b)),
         (J::Object(x), J::Object(y)) => {
             x.len() == y.len() && x.iter().all(|(k, a)| y.get(k).is_some_and(|b| alike(a, b)))
@@ -1482,7 +1602,10 @@ fn scripts_at_the_edges_answer_as_elasticsearch_did() {
         let case: J = crate::jsonin::from_str(line).unwrap();
         let (request, body) = (case[0].as_str().unwrap(), case[1].as_str().unwrap());
         let (status, r) = call(&s, request, body);
-        let Some(want) = case[2].as_str() else { continue };
+        let Some(want) = case[2].as_str() else {
+            assert!(status < 500, "{request} {body}: {status} {r}");
+            continue;
+        };
         let is = if status >= 400 && r["error"].is_object() {
             let shard = r.pointer("/error/failed_shards/0/reason");
             format!("{status} {}", causes(shard.unwrap_or(&r["error"])))
@@ -1716,6 +1839,27 @@ fn a_client_says_nothing_of_a_script_but_what_there_is_to_say() {
     assert!(open.is_empty(), "{} are taken:\n{}", open.len(), open.join("\n"));
     let (status, r) = call(&s, "GET /m/_doc/1", "");
     assert_eq!((status, &r["_source"]), (200, &json!({"n": 1})));
+    // (of a field that has the name of the parameters of a script)
+    good(
+        &s,
+        "PUT /_scripts/one",
+        r#"{"script":{"lang":"painless","source":"1"}}"#,
+    );
+    let named = |script: J| json!({"script_fields": {"params": {"script": script}}}).to_string();
+    let r = good(&s, "POST /m/_search", &named(json!({"id": "one"})));
+    assert_eq!(r["hits"]["hits"][0]["fields"]["params"], json!([1]), "{r}");
+    for key in ["__stored", "__own"] {
+        let mut of = json!({"source": "1"});
+        of[key] = json!(true);
+        let (status, r) = call(&s, "POST /m/_search", &named(of.clone()));
+        assert_eq!(status, 400, "{r}");
+        assert!(r.to_string().contains(&format!("unknown field [{key}]")), "{r}");
+        of["source"] = json!("emit(1)");
+        let field = json!({"mappings": {"properties": {"a": {"type": "long", "script": of}}}});
+        let (status, r) = call(&s, "PUT /mm", &field.to_string());
+        assert_eq!(status, 400, "{r}");
+        assert!(r.to_string().contains(&format!("Unsupported field [{key}]")), "{r}");
+    }
     // (of a stored one ES passes over what it does not know: nothing of it is kept)
     for key in ["__stored", "foo"] {
         let mut of = json!({"lang": "painless", "source": "1"});
@@ -1723,6 +1867,67 @@ fn a_client_says_nothing_of_a_script_but_what_there_is_to_say() {
         good(&s, "PUT /_scripts/s", &json!({ "script": of }).to_string());
         let kept = good(&s, "GET /_scripts/s", "");
         assert_eq!(kept["script"], json!({"lang": "painless", "source": "1"}));
+    }
+}
+
+/// A script measures small distances as `function_score` does, and as Elasticsearch: these are its scores.
+#[test]
+fn a_script_measures_as_the_functions_do() {
+    let s = crate::oracle::server();
+    good(
+        &s,
+        "PUT /near",
+        r#"{"mappings":{"properties":{"g":{"type":"geo_point"}}}}"#,
+    );
+    good(&s, "PUT /near/_doc/0?refresh=true", r#"{"g":{"lat":0,"lon":0}}"#);
+    let script = |src: &str| json!({"script_score": {"query": {"match_all": {}}, "script": {"source": src}}});
+    let decay = "decayGeoLinear('0,0.000117', '20m', '0m', 0.5, doc['g'].value)";
+    for query in [
+        script(decay),
+        // (not the short way of a single expression)
+        script(&format!("def d = {decay}; return d")),
+        json!({"function_score": {"linear": {"g": {"origin": "0,0.000117", "scale": "20m", "offset": "0m", "decay": 0.5}}}}),
+    ] {
+        let r = good(&s, "POST /near/_search", &json!({ "query": query }).to_string());
+        assert_eq!(r["hits"]["hits"][0]["_score"], json!(0.67475086), "{query}");
+    }
+}
+
+/// Whichever way a script goes to the values of a range field, it is told that they cannot be given.
+#[test]
+fn the_values_of_a_range_field_are_refused_everywhere() {
+    let s = crate::oracle::server();
+    good(
+        &s,
+        "PUT /rg",
+        r#"{"mappings":{"properties":{"r":{"type":"integer_range"}}}}"#,
+    );
+    good(&s, "PUT /rg/_doc/1?refresh=true", r#"{"r":{"gte":1,"lte":5}}"#);
+    let ask = |src: &str| {
+        let body = json!({"script_fields": {"x": {"script": src}}});
+        call(&s, "POST /rg/_search", &body.to_string())
+    };
+    for src in [
+        "doc['r'].value",
+        "doc['r'].get(0)",
+        "doc['r'][0]",
+        "doc['r']",
+        "doc['r'].toString()",
+        "def l = []; for (x in doc['r']) { l.add(x) } return l",
+        "doc['r'].contains(1)",
+        "doc['r'].stream().count()",
+        "new ArrayList(doc['r'])",
+        "doc['r'] == [1]",
+        "doc['r'].hashCode()",
+        "field('r').get(null)",
+        "$('r', null)",
+    ] {
+        let (status, r) = ask(src);
+        let said = r.to_string().contains("the values of the range field [r] in a script");
+        assert!(status == 400 && said, "{src}: {status} {r}");
+    }
+    for (src, want) in [("doc['r'].size()", json!([1])), ("doc['r'].isEmpty()", json!([false]))] {
+        assert_eq!(ask(src).1["hits"]["hits"][0]["fields"]["x"], want, "{src}");
     }
 }
 

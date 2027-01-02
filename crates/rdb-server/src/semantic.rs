@@ -1,16 +1,17 @@
 //! `semantic_text`: a text that is found by its meaning. It is cut into pieces ([`crate::chunking`]), the inference
 //! endpoint of the field makes a vector of each ([`crate::inference`]), and a search looks for the pieces near the
-//! vector of its words.
+//! vector of its words. A vector is a row of numbers, or words with weights (`sparse_embedding`).
 //!
 //! The vectors are made once, by the node that gets the document, before it is written, and are kept in its `_source`
 //! under [`KEY`], as Elasticsearch does: the replicas, the journal and a merge of segments need no service. A client
-//! does not see them unless it asks. In the index every piece is a hidden nested object with a hidden `dense_vector`
-//! (`FIELD.inference.chunks.embeddings`), so a `semantic` query is a `nested` query with a `knn` query in it.
+//! does not see them unless it asks. In the index every piece is a hidden nested object with a hidden `dense_vector` or
+//! `sparse_vector` (`FIELD.inference.chunks.embeddings`), so a `semantic` query is a `nested` query with a `knn` or a
+//! `sparse_vector` query in it.
 use crate::api::{guarded_reading, Server};
 use crate::chunking::{Chunking, Utf16};
 use crate::error::{EsError, EsResult};
 use crate::index::{Index, NestedDoc, ParsedDoc, PendingDoc, Val};
-use crate::inference::{self, Endpoint};
+use crate::inference::{self, Endpoint, Meaning};
 use crate::mapping::{FType, FieldDef, Mapping};
 use crate::query::{value_text, ShardCtx, Q};
 use base64::Engine;
@@ -134,9 +135,11 @@ pub(crate) fn mapping_options(
                 extra.insert("index_options".into(), json!({ "dense_vector": options }));
             }
             ["sparse_vector"] => {
-                return Err(EsError::unsupported(format!(
-                    "[index_options.sparse_vector] of the {TYPE} field [{path}]"
-                )))
+                let mut kept = crate::btree::BTreeMap::new();
+                let options = Map::from_iter([("index_options".to_string(), all["sparse_vector"].clone())]);
+                crate::sparse::mapping_options(path, &options, &mut kept)?;
+                let options = kept.remove("index_options").unwrap_or_else(|| json!({}));
+                extra.insert("index_options".into(), json!({ "sparse_vector": options }));
             }
             _ => {
                 let kinds = kinds.join(", ");
@@ -147,23 +150,90 @@ pub(crate) fn mapping_options(
     Ok(())
 }
 
-/// What the model of a field makes (`model_settings`), checked.
-fn model(v: &J) -> Option<(u32, &str)> {
+/// What the model of a field makes (`model_settings`).
+#[derive(Clone, Copy, PartialEq)]
+enum Model<'s> {
+    /// vectors of this size, which are near each other by this measure
+    Dense(u32, &'s str),
+    /// words with weights
+    Sparse,
+}
+
+impl Model<'_> {
+    fn task(&self) -> &'static str {
+        match self {
+            Model::Dense(..) => inference::DENSE,
+            Model::Sparse => inference::SPARSE,
+        }
+    }
+}
+
+fn model(v: &J) -> Option<Model<'_>> {
+    let absent = |k: &str| v.get(k).is_none_or(J::is_null);
+    if v["task_type"] == inference::SPARSE {
+        let bare = absent("dimensions") && absent("similarity") && absent("element_type");
+        return bare.then_some(Model::Sparse);
+    }
     let dims = v["dimensions"].as_u64().filter(|d| (1..=4096).contains(d))? as u32;
     let similarity = v["similarity"].as_str()?;
     let known = ["cosine", "dot_product", "l2_norm"].contains(&similarity);
     let float = matches!(v.get("element_type").and_then(J::as_str), None | Some("float"));
-    (v["task_type"] == inference::DENSE && known && float).then_some((dims, similarity))
+    (v["task_type"] == inference::DENSE && known && float).then_some(Model::Dense(dims, similarity))
 }
 
-/// The definition of the field of the vectors; without a model its size is not known yet.
+/// Why no model can be as these settings say.
+fn no_model(v: &J) -> EsError {
+    let task = v["task_type"].as_str().unwrap_or("");
+    if inference::is_task(task) && ![inference::DENSE, inference::SPARSE].contains(&task) {
+        return wrong_task(task);
+    }
+    let cause = ["dimensions", "similarity", "element_type"]
+        .into_iter()
+        .find(|k| task == inference::SPARSE && v.get(k).is_some_and(|v| !v.is_null()))
+        .map(|k| EsError::illegal(format!("[{k}] is not allowed for task_type [SPARSE_EMBEDDING]")));
+    let why = "org.elasticsearch.xcontent.XContentParseException: Failed to build [model_settings] after last required field arrived";
+    crate::mapcheck::failed(match cause {
+        Some(c) => EsError::because(400, "exception", why.into(), c),
+        None => EsError::new(400, "exception", why),
+    })
+}
+
+fn wrong_task(task: &str) -> EsError {
+    failed(format!(
+        "Wrong [task_type], expected text_embedding, embedding, or sparse_embedding, got {}",
+        task.to_ascii_uppercase()
+    ))
+}
+
+/// Refuses options of an index that vectors of the model do not have.
+fn check_options(options: Option<&J>, model: Model) -> EsResult<()> {
+    let wrong = |need: &str| {
+        Err(failed(format!(
+            "Invalid task type for index options, required {need} but was [{}]",
+            model.task()
+        )))
+    };
+    match (options, model) {
+        (Some(o), Model::Sparse) if o.get("dense_vector").is_some() => wrong("[text_embedding] or [embedding]"),
+        (Some(o), Model::Dense(..)) if o.get("sparse_vector").is_some() => wrong("[sparse_embedding]"),
+        _ => Ok(()),
+    }
+}
+
+/// The definition of the field of the vectors; without a model it is not known yet of what kind and size they are.
 fn vector_def(options: Option<&J>, model_settings: Option<&J>) -> Option<J> {
-    let mut def = json!({"type": "dense_vector"});
-    if let Some(o) = options.and_then(|o| o.get("dense_vector")) {
+    let model = match model_settings {
+        Some(m) => Some(model(m)?),
+        None => None,
+    };
+    let (mut def, kind) = match model {
+        Some(Model::Sparse) => (json!({"type": crate::sparse::TYPE}), "sparse_vector"),
+        _ => (json!({"type": "dense_vector"}), "dense_vector"),
+    };
+    if let Some(o) = options.and_then(|o| o.get(kind)) {
         def["index_options"] = o.clone();
     }
-    if let Some(m) = model_settings {
-        let (dims, similarity) = model(m)?;
+    if let Some(Model::Dense(dims, similarity)) = model {
         def["dims"] = json!(dims);
         def["similarity"] = json!(similarity);
     }
@@ -176,16 +246,8 @@ pub(crate) fn hidden_parts(m: &mut Mapping, path: &str, o: &Map<String, J>) -> E
         return Err(failed(format!("{TYPE} field [{path}] cannot be nested")));
     }
     let given = o.get(MODEL).filter(|v| !v.is_null());
-    if let Some(v) = given {
-        if v["task_type"] == "sparse_embedding" {
-            return Err(EsError::unsupported(format!(
-                "[{MODEL}] of a model for [sparse_embedding] on the {TYPE} field [{path}]"
-            )));
-        }
-        if model(v).is_none() {
-            let why = "org.elasticsearch.xcontent.XContentParseException: Failed to build [model_settings] after last required field arrived";
-            return Err(crate::mapcheck::failed(EsError::new(400, "exception", why)));
-        }
+    if let Some(v) = given.filter(|v| model(v).is_none()) {
+        return Err(no_model(v));
     }
     let (chunks, vectors) = (chunks_of(path), vectors_of(path));
     let known = m.fields.get(&vectors).and_then(|f| f.extra.get(MODEL)).cloned();
@@ -200,6 +262,9 @@ pub(crate) fn hidden_parts(m: &mut Mapping, path: &str, o: &Map<String, J>) -> E
     }
     let settings = known.as_ref().or(given);
     let options = m.fields.get(path).and_then(|f| f.extra.get("index_options")).cloned();
+    if let Some(model) = settings.and_then(model) {
+        check_options(options.as_ref(), model)?;
+    }
     let def = vector_def(options.as_ref(), settings).unwrap_or_default();
     let ty = Mapping::parse_type(&vectors, &def)?;
     m.nested.entry(chunks).or_default();
@@ -209,6 +274,28 @@ pub(crate) fn hidden_parts(m: &mut Mapping, path: &str, o: &Map<String, J>) -> E
     if let Some(f) = m.fields.get_mut(&vectors) {
         if known.is_none() {
             set_model(f, &def, settings)?;
+        } else if !crate::sparse::is_sparse(f) {
+            // (the graphs of the vectors there are were made by them)
+            let given = options.as_ref().and_then(|o| o.get("dense_vector"));
+            if given.is_some() && !crate::memgov::is_acknowledged() {
+                let none = FType::Keyword { ignore_above: None };
+                let mut want = FieldDef::computed(vectors.clone(), none, 0);
+                crate::vectors::mapping_options(&vectors, def.as_object().unwrap_or(&Map::new()), &mut want)?;
+                let of = |f: &FieldDef| f.extra.get("index_options").cloned().unwrap_or(J::Null);
+                if of(&want) != of(f) {
+                    return Err(EsError::illegal(format!(
+                        "Mapper for [{path}] conflicts with existing mapper:\n\tCannot update parameter [index_options] from [{}] to [{}]",
+                        of(f),
+                        of(&want)
+                    )));
+                }
+            }
+        } else {
+            // (what is left out of a query may change; how dense vectors are kept may not)
+            match def.get("index_options") {
+                Some(o) => drop(f.extra.insert("index_options".into(), o.clone())),
+                None => drop(f.extra.remove("index_options")),
+            }
         }
     }
     if let Some(f) = m.fields.get_mut(path) {
@@ -237,7 +324,14 @@ fn known_of(settings: &J) -> J {
 fn set_model(f: &mut FieldDef, def: &J, settings: Option<&J>) -> EsResult<()> {
     let (path, o) = (f.path.clone(), def.as_object().cloned().unwrap_or_default());
     f.extra.clear();
-    crate::vectors::mapping_options(&path, &o, f)?;
+    if o.get("type").is_some_and(|t| t == crate::sparse::TYPE) {
+        // (until now it was a dense vector of no known size; both have one column)
+        f.ty = FType::Keyword { ignore_above: None };
+        f.declared = Some(crate::sparse::TYPE.into());
+        crate::sparse::mapping_options(&path, &o, &mut f.extra)?;
+    } else {
+        crate::vectors::mapping_options(&path, &o, f)?;
+    }
     f.extra.extend(settings.map(|s| (MODEL.to_string(), known_of(s))));
     Ok(())
 }
@@ -258,9 +352,55 @@ fn printed(settings: &J) -> String {
         let v = settings.get(k).filter(|v| !v.is_null());
         format!("{k}={}", v.map_or("null".into(), value_text))
     };
-    ["service", "task_type", "dimensions", "similarity", "element_type"]
-        .map(one)
-        .join(", ")
+    let all = ["service", "task_type", "dimensions", "similarity", "element_type"];
+    let of = match model(settings) {
+        Some(Model::Sparse) => &all[..2],
+        _ => &all[..],
+    };
+    of.iter().map(|k| one(k)).collect::<Vec<_>>().join(", ")
+}
+
+/// The indices whose fields have another model than that of an endpoint which is to have the name they have.
+pub(crate) fn with_others(srv: &Server, e: &Endpoint) -> Vec<String> {
+    let made = e.model_settings();
+    let other = |m: &Mapping| {
+        fields_of(m).filter(|f| endpoint_of(f) == e.id).any(|f| {
+            let has = m.fields.get(&vectors_of(&f.path)).and_then(|v| v.extra.get(MODEL));
+            model(&made).is_none() || has.is_some_and(|h| model(h) != model(&made))
+        })
+    };
+    let cat = srv.cat().clone();
+    let named = |i: &&Arc<Index>| other(&i.mapping());
+    cat.indices.values().filter(named).map(|i| i.name.clone()).collect()
+}
+
+/// Refuses a mapping whose semantic fields name endpoints that make no vectors, or others than they are to have.
+pub(crate) fn check_endpoints(srv: &Server, props: &J) -> EsResult<()> {
+    for v in props.as_object().into_iter().flatten().map(|(_, v)| v) {
+        for below in ["properties", "fields"] {
+            check_endpoints(srv, &v[below])?;
+        }
+        if v["type"] != TYPE {
+            continue;
+        }
+        let given = v.get(MODEL).filter(|v| !v.is_null());
+        if given.is_some_and(|g| g["task_type"] == inference::SPARSE) {
+            srv.masters_know(
+                inference::SERVICES,
+                "a semantic field with a model for [sparse_embedding]",
+            )?;
+        }
+        let id = v.get("inference_id").filter(|v| !v.is_null()).map(value_text);
+        let Some(e) = Endpoint::find(srv, id.as_deref().unwrap_or(DEFAULT_ENDPOINT)) else {
+            continue;
+        };
+        let made = e.model_settings();
+        let model = model(&made).ok_or_else(|| wrong_task(e.task()))?;
+        if given.is_none() {
+            check_options(v.get("index_options").filter(|v| !v.is_null()), model)?;
+        }
+    }
+    Ok(())
 }
 
 /// Refuses a mapping that gives a field with vectors an endpoint whose vectors are others.
@@ -294,6 +434,7 @@ pub(crate) fn check_change(srv: &Server, index: &Index, body: &J) -> EsResult<()
         }
         Ok(())
     }
+    check_endpoints(srv, &body["properties"])?;
     let m = index.mapping();
     match m.semantic.is_empty() {
         true => Ok(()),
@@ -385,6 +526,8 @@ pub(crate) struct Text<'a> {
     pub old: Option<&'a J>,
     /// it is what an update puts over a document: only what it names is made
     pub part: bool,
+    /// the pieces the index takes of a document
+    pub most: u64,
     pub failed: Option<EsError>,
 }
 
@@ -518,17 +661,20 @@ fn wants(srv: &Server, i: usize, d: &mut Text) -> EsResult<Vec<(String, Piece)>>
             all.insert(f.path.clone(), json!({ "inference": e }));
         }
     }
-    let limit = 100_000;
-    if out.len() > limit {
-        return Err(EsError::illegal(format!(
-            "The texts of the document make [{}] pieces, more than [{limit}]",
-            out.len()
-        )));
+    // (the index would refuse the document when all its vectors are made)
+    if out.len() as u64 > d.most {
+        return Err(too_many(d.most));
     }
     if let Some(o) = d.source.as_object_mut().filter(|_| !all.is_empty()) {
         o.insert(KEY.into(), J::Object(all));
     }
     Ok(out)
+}
+
+fn too_many(limit: u64) -> EsError {
+    EsError::document_parsing(format!(
+        "[1:1] The number of nested documents has exceeded the allowed limit of [{limit}]. This limit can be set by changing the [index.mapping.nested_objects.limit] index level setting."
+    ))
 }
 
 fn malformed(why: &str) -> EsError {
@@ -543,8 +689,16 @@ fn missing(id: &str, field: &str) -> EsError {
     )
 }
 
+fn bad_kind(task: &str) -> EsError {
+    let why = format!("Invalid task type received when determining input type: [{task}]");
+    EsError::new(400, "status_exception", why)
+}
+
 /// The endpoint may have been made anew, with another model.
 fn check_model(m: &Mapping, f: &FieldDef, e: &Endpoint) -> EsResult<()> {
+    if model(&e.model_settings()).is_none() {
+        return Err(bad_kind(e.task()));
+    }
     let Some(has) = m.fields.get(&vectors_of(&f.path)).and_then(|v| v.extra.get(MODEL)) else {
         return Ok(());
     };
@@ -567,22 +721,52 @@ fn check_model(m: &Mapping, f: &FieldDef, e: &Endpoint) -> EsResult<()> {
 
 /// Has the service make the vectors, and puts them into the documents.
 fn make(srv: &Server, endpoint: &str, pieces: Vec<Piece>, docs: &mut [Text]) {
-    let texts: Vec<&str> = pieces.iter().map(|p| p.text.as_str()).collect();
-    let made = Endpoint::get(srv, endpoint).and_then(|e| inference::embed(&e, &texts, None, None));
-    let made = match made {
-        Ok(m) => m,
-        Err(e) => {
-            for p in pieces {
-                let why = format!("Exception when running inference id [{endpoint}] on field [{}]", p.of.1);
-                let failed = || match crate::api::short_of_memory(&e) {
-                    true => e.clone(),
-                    false => EsError::because(e.status, "inference_exception", why, e.clone()),
-                };
-                docs[p.of.0].failed.get_or_insert_with(failed);
-            }
-            return;
-        }
+    let e = match Endpoint::get(srv, endpoint) {
+        Ok(e) => e,
+        Err(e) => return not_made(endpoint, &e, &pieces, docs),
     };
+    let of = |pieces: &[Piece]| {
+        let texts: Vec<&str> = pieces.iter().map(|p| p.text.as_str()).collect();
+        inference::embed(&e, &texts, None, None)
+    };
+    match of(&pieces) {
+        Ok(made) => put(pieces, made, docs),
+        // (what the service says of a text is for its document: the others are asked for without it)
+        Err(why) if why.status == 400 && pieces.iter().any(|p| p.of.0 != pieces[0].of.0) => {
+            let mut rest = pieces;
+            while let Some(doc) = rest.first().map(|p| p.of.0) {
+                crate::util::in_time();
+                let n = rest.iter().take_while(|p| p.of.0 == doc).count();
+                let after = rest.split_off(n);
+                match of(&rest) {
+                    Ok(made) => put(rest, made, docs),
+                    Err(why) if why.status == 400 => not_made(endpoint, &why, &rest, docs),
+                    Err(why) => {
+                        not_made(endpoint, &why, &rest, docs);
+                        return not_made(endpoint, &why, &after, docs);
+                    }
+                }
+                rest = after;
+            }
+        }
+        Err(why) => not_made(endpoint, &why, &pieces, docs),
+    }
+}
+
+/// Tells the documents of the pieces why they have no vectors.
+fn not_made(endpoint: &str, e: &EsError, pieces: &[Piece], docs: &mut [Text]) {
+    for p in pieces {
+        let why = format!("Exception when running inference id [{endpoint}] on field [{}]", p.of.1);
+        let failed = || match crate::api::short_of_memory(e) {
+            true => e.clone(),
+            false => EsError::because(e.status, "inference_exception", why, e.clone()),
+        };
+        docs[p.of.0].failed.get_or_insert_with(failed);
+    }
+}
+
+/// Puts the vectors of the pieces into their documents.
+fn put(pieces: Vec<Piece>, made: Vec<Meaning>, docs: &mut [Text]) {
     for (p, v) in pieces.into_iter().zip(made) {
         let (i, field, source) = p.of;
         let list = docs[i]
@@ -597,15 +781,20 @@ fn make(srv: &Server, endpoint: &str, pieces: Vec<Piece>, docs: &mut [Text]) {
             })
             .and_then(J::as_array_mut);
         if let Some(l) = list {
-            l.push(json!({"start_offset": p.start, "end_offset": p.end, "embeddings": packed(&v)}));
+            l.push(json!({"start_offset": p.start, "end_offset": p.end, "embeddings": packed(v)}));
         }
     }
 }
 
-/// A vector as `_source` keeps it, and as a `dense_vector` reads it.
-fn packed(v: &[f32]) -> String {
-    let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_be_bytes()).collect();
-    base64::engine::general_purpose::STANDARD.encode(bytes)
+/// A vector as `_source` keeps it, and as the field of the vectors reads it.
+fn packed(v: Meaning) -> J {
+    match v {
+        Meaning::Dense(v) => {
+            let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_be_bytes()).collect();
+            J::String(base64::engine::general_purpose::STANDARD.encode(bytes))
+        }
+        Meaning::Sparse(words) => J::Object(words),
+    }
 }
 
 /// Leaves out what says nothing in a whole document.
@@ -644,6 +833,7 @@ pub(crate) fn update(srv: &Server, index: &Index, new: &mut J, old: Option<&J>, 
         source: new,
         old,
         part: false,
+        most: crate::nested::objects_limit(&index.settings),
         failed: None,
     }];
     fill(srv, &mut d);
@@ -701,6 +891,7 @@ pub(crate) fn prepare(
         for (i, body) in bodies.iter_mut().enumerate() {
             let Some(body) = body else { continue };
             let mapping = part[i].index.mapping();
+            let most = crate::nested::objects_limit(&part[i].index.settings);
             let mut add = |source, part| {
                 of.push(i);
                 docs.push(Text {
@@ -708,6 +899,7 @@ pub(crate) fn prepare(
                     source,
                     old: None,
                     part,
+                    most,
                     failed: None,
                 });
             };
@@ -794,14 +986,15 @@ pub(crate) fn check_value(path: &str, v: &J) -> EsResult<()> {
 }
 
 /// Indexes the pieces of a document.
-pub(crate) fn index(ix: &Index, root: &Map<String, J>, out: &mut ParsedDoc) -> EsResult<()> {
+///
+/// `count`: the nested objects the document has already, with which the pieces share a limit.
+pub(crate) fn index(ix: &Index, root: &Map<String, J>, out: &mut ParsedDoc, mut count: u64) -> EsResult<()> {
     let mapping = ix.mapping();
     let all = root.get(KEY);
     if let Some(v) = all.filter(|v| !v.is_object()) {
         return Err(malformed(&format!("found [{}]", crate::vectors::token_name(v))));
     }
     let limit = crate::nested::objects_limit(&ix.settings);
-    let mut count = 0;
     // (one copy for all fields, and only if one needs it)
     let doc = std::cell::LazyCell::new(|| J::Object(root.clone()));
     for f in fields_of(&mapping) {
@@ -830,7 +1023,23 @@ pub(crate) fn index(ix: &Index, root: &Map<String, J>, out: &mut ParsedDoc) -> E
         let Some(v) = ix.mapping().fields.get(&path).cloned() else {
             continue;
         };
-        let FType::DenseVector(spec) = &v.ty else { continue };
+        // (`None`: words with weights, which are read from the source of the piece)
+        let spec = match &v.ty {
+            FType::DenseVector(spec) => Some(spec),
+            _ => None,
+        };
+        if spec.is_none() != (model(settings) == Some(Model::Sparse)) {
+            return Err(malformed("[model_settings] of another kind than the field has"));
+        }
+        // (vectors of another model are near to nothing here; a copy has those of another endpoint with the same model)
+        let has = v.extra.get(MODEL).filter(|_| !crate::memgov::is_acknowledged());
+        if let Some(has) = has.filter(|h| model(h) != model(settings)) {
+            return Err(malformed(&format!(
+                "[model_settings] are [{}], and those of the field [{}]",
+                printed(settings),
+                printed(has)
+            )));
+        }
         let name: Arc<str> = chunks_of(&f.path).into();
         for (source, list) in chunks {
             for c in list
@@ -839,18 +1048,26 @@ pub(crate) fn index(ix: &Index, root: &Map<String, J>, out: &mut ParsedDoc) -> E
             {
                 count += 1;
                 if count > limit && !crate::memgov::is_acknowledged() {
-                    return Err(EsError::document_parsing(format!(
-                        "[1:1] The number of nested documents has exceeded the allowed limit of [{limit}]. This limit can be set by changing the [index.mapping.nested_objects.limit] index level setting."
-                    )));
+                    return Err(too_many(limit));
                 }
                 let (Some(a), Some(b)) = (c["start_offset"].as_u64(), c["end_offset"].as_u64()) else {
                     return Err(malformed("a chunk without its offsets"));
                 };
                 let mut child = ParsedDoc::default();
-                crate::vectors::index_value(ix, &v, spec, &c["embeddings"], &mut child)?;
+                let mut piece = json!({"field": source, "start_offset": a, "end_offset": b});
+                match spec {
+                    Some(spec) => crate::vectors::index_value(ix, &v, spec, &c["embeddings"], &mut child)?,
+                    None => {
+                        let words = c.get("embeddings").filter(|w| w.is_object());
+                        let words = words.ok_or_else(|| malformed("[embeddings] must be words with weights"))?;
+                        crate::sparse::check_value(&path, words)?;
+                        piece["embeddings"] = words.clone();
+                    }
+                }
                 ix.finish_doc(&mut child, Some(&name))?;
-                let source = crate::util_fmt::to_vec(&json!({"field": source, "start_offset": a, "end_offset": b}));
-                out.hold(source.len() + 4 * spec.dims as usize + std::mem::size_of::<NestedDoc>())?;
+                let source = crate::util_fmt::to_vec(&piece);
+                let dims = spec.map_or(0, |s| s.dims as usize);
+                out.hold(source.len() + 4 * dims + std::mem::size_of::<NestedDoc>())?;
                 out.nested.push(NestedDoc {
                     path: name.clone(),
                     row: PendingDoc {
@@ -913,6 +1130,8 @@ const OTHERWISE: &str = "__otherwise";
 pub(crate) struct SemanticQ {
     field: String,
     vectors: Map<String, J>,
+    /// there is no text to search for
+    blank: bool,
     /// a `match` query, as it is where the field is no semantic one
     otherwise: Option<Q>,
     boost: f32,
@@ -939,9 +1158,10 @@ pub(crate) fn parse(body: &J) -> EsResult<Q> {
         }
     };
     let field = text("field")?;
-    text("query")?;
+    let blank = text("query")?.trim().is_empty();
     Ok(Q::Semantic(Arc::new(SemanticQ {
         field,
+        blank,
         vectors: o.get(VECTORS).and_then(J::as_object).cloned().unwrap_or_default(),
         otherwise: o.get(OTHERWISE).map(crate::query::parse_inner).transpose()?,
         boost: crate::query::boost_of("semantic", body)?,
@@ -956,14 +1176,35 @@ fn nearest(field: &str, knn: crate::vectors::KnnQ) -> Q {
         boost: 1.0,
         ..knn
     };
+    best_piece(field, Q::Knn(Arc::new(knn)), boost)
+}
+
+/// The pieces of the field with words of a query.
+fn with_words(field: &str, words: crate::sparse::SparseQ) -> Q {
+    let boost = words.boost;
+    let words = crate::sparse::SparseQ {
+        field: vectors_of(field),
+        boost: 1.0,
+        ..words
+    };
+    best_piece(field, Q::Sparse(Arc::new(words)), boost)
+}
+
+/// The documents whose pieces a query finds, each with the score of its best one.
+fn best_piece(field: &str, query: Q, boost: f32) -> Q {
     Q::Nested(Arc::new(crate::nested::NestedQ {
         path: chunks_of(field),
-        query: Q::Knn(Arc::new(knn)),
+        query,
         mode: crate::nested::ScoreMode::Max,
         ignore_unmapped: true,
         boost,
         inner_hits: None,
     }))
+}
+
+/// Of what kind the vectors of a semantic field are in an index; `None`: no document has any yet.
+fn model_of<'m>(m: &'m Mapping, f: &FieldDef) -> Option<Model<'m>> {
+    model(m.fields.get(&vectors_of(own(f)))?.extra.get(MODEL)?)
 }
 
 /// What a query on a semantic field stands for in an index; `None`: it is no such query.
@@ -975,13 +1216,11 @@ pub(crate) fn form(ctx: &ShardCtx<'_>, q: &Q) -> EsResult<Option<Q>> {
             let key = Arc::as_ptr(s) as *const () as usize;
             let made = ctx.expand_once(key, || match (field(&s.field), &s.otherwise) {
                 (Some(f), _) if is_semantic(f) => {
-                    if !ctx
-                        .mapping
-                        .fields
-                        .get(&vectors_of(own(f)))
-                        .is_some_and(|v| v.extra.contains_key(MODEL))
-                    {
-                        // (no document has a vector)
+                    let Some(model) = model_of(ctx.mapping, f) else {
+                        return Ok(Q::MatchNone);
+                    };
+                    // (as the blank texts of documents, which have no vectors)
+                    if s.blank {
                         return Ok(Q::MatchNone);
                     }
                     let id = search_endpoint_of(f);
@@ -991,7 +1230,26 @@ pub(crate) fn form(ctx: &ShardCtx<'_>, q: &Q) -> EsResult<Option<Q>> {
                             s.field
                         ))
                     })?;
-                    Ok(nearest(own(f), crate::vectors::KnnQ::of(vector, s.boost)))
+                    match (model, &vector) {
+                        (Model::Sparse, J::Object(_)) => {
+                            let words = crate::sparse::SparseQ::of(&vector, s.boost)
+                                .ok_or_else(|| EsError::illegal("the weight of a word must be a number"))?;
+                            Ok(with_words(own(f), words))
+                        }
+                        (Model::Dense(..), J::Array(_)) => {
+                            Ok(nearest(own(f), crate::vectors::KnnQ::of(vector, s.boost)))
+                        }
+                        (model, _) => {
+                            let (want, got) = match model {
+                                Model::Sparse => ("text_expansion_result", "text_embedding_result"),
+                                Model::Dense(..) => ("text_embedding_result", "text_expansion_result"),
+                            };
+                            Err(EsError::illegal(format!(
+                                "Field [{}] expected query inference results to be of type [{want}], got [{got}]. Has the inference endpoint [{id}] configuration changed?",
+                                s.field
+                            )))
+                        }
+                    }
                 }
                 (_, Some(q)) => Ok(q.clone()),
                 (None, None) => Ok(Q::MatchNone),
@@ -1011,9 +1269,31 @@ pub(crate) fn form(ctx: &ShardCtx<'_>, q: &Q) -> EsResult<Option<Q>> {
                 let why = "failed to create query: [knn] queries are only supported on [dense_vector] fields";
                 return Err(EsError::new(400, "query_shard_exception", why));
             }
+            if model_of(ctx.mapping, f) == Some(Model::Sparse) {
+                let why = format!(
+                    "Field [{}] requires an embedding or text embedding model, but the configured model type is [sparse_embedding] which is not compatible with knn queries",
+                    k.field
+                );
+                let cause = EsError::illegal(why.clone());
+                let why = format!("failed to create query: {why}");
+                return Err(EsError::because(400, "query_shard_exception", why, cause));
+            }
             let key = Arc::as_ptr(k) as *const () as usize;
             let made = ctx.expand_once(key, || Ok(nearest(own(f), (**k).clone())))?;
             Ok(Some((*made).clone()))
+        }
+        Q::Sparse(s) if ctx.scope.is_none() => {
+            let Some(f) = field(&s.field).filter(|f| is_semantic(f)) else {
+                return Ok(None);
+            };
+            match model_of(ctx.mapping, f) {
+                None => Ok(Some(Q::MatchNone)),
+                Some(Model::Sparse) => Ok(Some(with_words(own(f), (**s).clone()))),
+                Some(_) => Err(EsError::illegal(format!(
+                    "Field [{}] does not use a [sparse_embedding] model",
+                    s.field
+                ))),
+            }
         }
         _ => Ok(None),
     }
@@ -1059,12 +1339,42 @@ pub(crate) fn refused(f: &FieldDef, q: &Q) -> Option<EsError> {
     }
 }
 
+/// A vector a query searches for.
+enum Asked {
+    Dense(Vec<f32>),
+    Sparse(HashMap<String, f32>),
+}
+
+impl Asked {
+    fn of(v: &J) -> Option<Asked> {
+        match v {
+            J::Object(o) => {
+                let one = |(k, w): (&String, &J)| Some((k.clone(), w.as_f64()? as f32));
+                Some(Asked::Sparse(o.iter().filter_map(one).collect()))
+            }
+            v => floats(v).map(Asked::Dense),
+        }
+    }
+
+    /// How near the vector of a piece is, for an order only.
+    fn near(&self, similarity: &str, piece: &J) -> f32 {
+        match self {
+            Asked::Dense(a) => near(similarity, a, &floats(piece).unwrap_or_default()),
+            Asked::Sparse(words) => {
+                let of = piece.as_object().into_iter().flatten();
+                of.filter_map(|(k, w)| Some(words.get(k)? * w.as_f64()? as f32)).sum()
+            }
+        }
+    }
+}
+
 /// The vectors a query searches the field `f` for.
-fn asked_for(ctx: &ShardCtx<'_>, q: &Q, f: &FieldDef, out: &mut Vec<Vec<f32>>) {
+fn asked_for(ctx: &ShardCtx<'_>, q: &Q, f: &FieldDef, out: &mut Vec<Asked>) {
     let is_f = |name: &str| ctx.mapping.get(name).is_some_and(|x| own(x) == own(f));
     match q {
-        Q::Semantic(s) if is_f(&s.field) => out.extend(s.vectors.get(search_endpoint_of(f)).and_then(floats)),
-        Q::Knn(k) if is_f(&k.field) => out.extend(floats(&k.vector)),
+        Q::Semantic(s) if is_f(&s.field) => out.extend(s.vectors.get(search_endpoint_of(f)).and_then(Asked::of)),
+        Q::Knn(k) if is_f(&k.field) => out.extend(Asked::of(&k.vector)),
+        Q::Sparse(s) if is_f(&s.field) => out.push(Asked::Sparse(s.tokens.iter().cloned().collect())),
         q => q.children().into_iter().for_each(|c| asked_for(ctx, c, f, out)),
     }
 }
@@ -1126,10 +1436,9 @@ pub(crate) fn best_pieces(
         };
         for c in list {
             crate::util::in_time();
-            let v = floats(&c["embeddings"]).unwrap_or_default();
             let score = asked
                 .iter()
-                .map(|a| near(similarity, a, &v))
+                .map(|a| a.near(similarity, &c["embeddings"]))
                 .fold(f32::NEG_INFINITY, f32::max);
             found.push((score, found.len(), p, c));
         }
@@ -1154,15 +1463,22 @@ pub(crate) fn best_pieces(
 
 // ------------------------------------------------------------------ the queries of a request
 
-/// The semantic fields of the indices of a search, each with the endpoints its queries need.
-struct Fields(HashMap<String, Vec<String>>);
+/// The semantic fields of the indices of a search, each with the endpoints its queries need, and the number of indices
+/// in which it is none.
+#[derive(Default)]
+struct Fields(HashMap<String, Vec<String>>, HashMap<String, usize>);
 
 /// Whether a part of a request may have a query of these. `any`: there are endpoints, without which a `match` query is
 /// one of a text.
 fn mentions(v: &J, any: bool) -> bool {
     match v {
         J::Object(o) => o.iter().any(|(k, x)| {
-            matches!(k.as_str(), "semantic" | "query_vector_builder") || any && k == "match" || mentions(x, any)
+            matches!(
+                k.as_str(),
+                "semantic" | "query_vector_builder" | crate::vectors::SECTION
+            ) || any && k == "match"
+                || k == crate::sparse::TYPE && x.get("field").is_some()
+                || mentions(x, any)
         }),
         J::Array(a) => a.iter().any(|x| mentions(x, any)),
         _ => false,
@@ -1179,12 +1495,13 @@ pub(crate) fn rewrite(srv: &Server, body: &mut J, expr: Option<&str>) -> EsResul
     if !mentions(body, inference::any(srv)) {
         return Ok(());
     }
-    let mut fields = Fields(HashMap::new());
+    let mut fields = Fields::default();
     let indices = match crate::join::indices_of(srv, expr.unwrap_or("_all")) {
         Ok(l) => l,
         // (that is told where it is searched)
         Err(_) => return Ok(()),
     };
+    let all = indices.len();
     for i in indices {
         let m = i.mapping();
         if m.semantic.is_empty() {
@@ -1197,8 +1514,10 @@ pub(crate) fn rewrite(srv: &Server, body: &mut J, expr: Option<&str>) -> EsResul
             if !all.iter().any(|x| x == id) {
                 all.push(id.to_string());
             }
+            *fields.1.entry(f.path.clone()).or_default() += 1;
         }
     }
+    fields.1.values_mut().for_each(|n| *n = all.saturating_sub(*n));
     let mut made = HashMap::new();
     walk(srv, body, &fields, &mut made, 0)
 }
@@ -1217,8 +1536,11 @@ fn vector(srv: &Server, id: &str, text: &str, made: &mut Known) -> EsResult<J> {
     // (each may take the service half a minute: the client may have gone, or the time of the search be over)
     crate::util::in_time();
     let e = Endpoint::get(srv, id)?;
-    let v = inference::embed(&e, &[text], None, None)?;
-    let v: J = v.into_iter().flatten().map(crate::vectors::f32_json).collect();
+    if model(&e.model_settings()).is_none() {
+        return Err(bad_kind(e.task()));
+    }
+    let v = inference::embed(&e, &[text], None, None)?.pop();
+    let v = v.map_or(J::Null, Meaning::json);
     made.insert(key, v.clone());
     Ok(v)
 }
@@ -1257,14 +1579,22 @@ fn walk(srv: &Server, v: &mut J, fields: &Fields, made: &mut Known, depth: usize
                 x[VECTORS] = all;
             }
             "knn" => {
-                let of = if depth == 0 { &Fields(HashMap::new()) } else { fields };
-                let one = |x: &mut J, made: &mut Known| built(srv, x, of, made);
+                let of = if depth == 0 { &Fields::default() } else { fields };
+                let one = |x: &mut J, made: &mut Known| {
+                    // (what nodes say to one another is no word of a request)
+                    let own = crate::vectors::SECTION;
+                    if x.get(own).is_some() {
+                        return Err(EsError::x_content(format!("[{{pos}}] [knn] unknown field [{own}]")).at_key(own));
+                    }
+                    built(srv, x, of, made)
+                };
                 match x.as_array_mut() {
                     Some(a) => a.iter_mut().try_for_each(|x| one(x, made))?,
                     None => one(x, made)?,
                 }
                 walk(srv, x, fields, made, depth + 1)?;
             }
+            crate::sparse::TYPE if x.get("field").is_some() => words(srv, x, fields, made)?,
             // (documents, not queries; an aggregation of such a name has other keys)
             "percolate" if x.get("field").is_some() => {}
             "more_like_this" if x.get("like").is_some() => {}
@@ -1277,10 +1607,60 @@ fn walk(srv: &Server, v: &mut J, fields: &Fields, made: &mut Known, depth: usize
 
 fn vectors(srv: &Server, field: &str, text: &str, fields: &Fields, made: &mut Known) -> EsResult<J> {
     let mut all = Map::new();
-    for id in fields.0.get(field).into_iter().flatten() {
+    let of = fields.0.get(field).filter(|_| !text.trim().is_empty());
+    for id in of.into_iter().flatten() {
         all.insert(id.clone(), vector(srv, id, text, made)?);
     }
     Ok(J::Object(all))
+}
+
+/// The words with weights of the text of a `sparse_vector` query, in its place.
+fn words(srv: &Server, q: &mut J, fields: &Fields, made: &mut Known) -> EsResult<()> {
+    if q.get("query_vector").is_some() {
+        return Ok(());
+    }
+    let Some(text) = q.get("query").and_then(J::as_str).map(String::from) else {
+        return Ok(());
+    };
+    let field = q["field"].as_str().unwrap_or_default();
+    // (that of the field, if it is one in all indices)
+    let own = fields.0.get(field).filter(|_| fields.1.get(field) == Some(&0));
+    let id = match (q.get("inference_id").and_then(J::as_str), own.map(Vec::as_slice)) {
+        (Some(id), _) => id.to_string(),
+        (None, Some([id])) => id.clone(),
+        _ => {
+            return Err(EsError::illegal(
+                "inference_id required to perform vector search on query string",
+            ))
+        }
+    };
+    if Endpoint::find(srv, &id).is_none() {
+        let why = format!("[{id}] is not an inference service model or a deployed ml model");
+        return Err(EsError::new(404, "status_exception", why));
+    }
+    let v = vector(srv, &id, &text, made)?;
+    if !v.is_object() {
+        // (on a field with such vectors the field says so)
+        if q.get("inference_id").is_none() {
+            return Err(EsError::shard_failure(
+                EsError::illegal(format!("Field [{field}] does not use a [sparse_embedding] model")),
+                "",
+            ));
+        }
+        return Err(no_result("text_expansion_result", "text_embedding_result", &id));
+    }
+    if let Some(o) = q.as_object_mut() {
+        o.shift_remove("inference_id");
+        o.shift_remove("query");
+        o.insert("query_vector".into(), v);
+    }
+    Ok(())
+}
+
+fn no_result(want: &str, got: &str, id: &str) -> EsError {
+    EsError::illegal(format!(
+        "expected a result of type [{want}] received [{got}]. Is [{id}] a compatible model?"
+    ))
 }
 
 /// A `match` query on a field that is semantic in some of the indices.
@@ -1339,6 +1719,9 @@ fn built(srv: &Server, knn: &mut J, fields: &Fields, made: &mut Known) -> EsResu
         (None, None) => return Err(EsError::illegal("[model_id] must be specified")),
     };
     let v = vector(srv, &id, &text, made)?;
+    if !v.is_array() {
+        return Err(no_result("text_embedding_result", "text_expansion_result", &id));
+    }
     if let Some(o) = knn.as_object_mut() {
         o.shift_remove("query_vector_builder");
         o.insert("query_vector".into(), v);
