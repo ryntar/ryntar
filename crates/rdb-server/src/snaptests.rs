@@ -2356,10 +2356,27 @@ fn sets_of_synonyms_are_in_the_global_state() {
     );
     good(&s, "PUT", "/w/_doc/1?refresh=true", json!({"t": "hi"}));
     good(&s, "PUT", "/_snapshot/r/one?wait_for_completion=true", J::Null);
+    let restore = "/_snapshot/r/one/_restore?wait_for_completion=true";
+    // the rules are those of the set there is, not of the one there was
+    good(&s, "PUT", "/_synonyms/a/1", json!({"synonyms": "moin, hi"}));
+    good(
+        &s,
+        "POST",
+        restore,
+        json!({"rename_pattern": "w", "rename_replacement": "w2"}),
+    );
+    good(&s, "PUT", "/w/_settings", json!({"index.blocks.write": true}));
+    good(&s, "PUT", "/w/_clone/w3", json!({}));
+    for index in ["w", "w2", "w3"] {
+        let found = |word: &str| {
+            let body = json!({"query": {"match": {"t": word}}});
+            good(&s, "POST", &format!("/{index}/_count"), body)["count"].clone()
+        };
+        assert_eq!((found("hello"), found("moin")), (json!(0), json!(1)), "{index}");
+    }
 
     let t = server(&d2.0);
     good(&t, "PUT", "/_snapshot/r", reg.def());
-    let restore = "/_snapshot/r/one/_restore?wait_for_completion=true";
     good(&t, "POST", restore, json!({"include_global_state": true}));
     assert_eq!(
         good(&t, "GET", "/_synonyms/a", J::Null)["synonyms_set"],

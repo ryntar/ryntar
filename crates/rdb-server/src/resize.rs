@@ -340,7 +340,11 @@ pub(crate) fn define(
     };
     let parsed = Settings::parse(&meta.body["settings"], meta.uuid.clone(), meta.created as u128)?;
     if asked.settings.contains_key("index.analysis") {
-        meta.analysis_files = crate::analysis_files::collect(&parsed.analysis)?;
+        if !crate::analysis_files::sets_of(&parsed.analysis).is_empty() {
+            srv.masters_know(6, "[synonyms_set] of a synonym filter")?;
+        }
+        let sets = |name: &str| crate::synsets::text(srv, name);
+        meta.analysis_files = crate::analysis_files::collect(&parsed.analysis, &sets)?;
     }
     meta.replicas = crate::expandrep::wanted(&parsed, srv.data_nodes().max(1)).unwrap_or(parsed.replicas);
     meta.body["settings"][REPLICAS] = meta.replicas.into();
@@ -768,9 +772,11 @@ fn make(
         None => Box::new(|path| open_local(&local, path)),
     };
     match (srv.node.get(), claim) {
-        (Some(n), Some(claim)) => restore::run_cluster(srv, n, &*from, &J::Null, &plan, &jobs, claim).map(drop),
-        _ => restore::run_local(srv, &*from, &J::Null, &mut plan, &jobs, None),
+        (Some(n), Some(claim)) => restore::run_cluster(srv, n, &*from, &J::Null, &plan, &jobs, claim).map(drop)?,
+        _ => restore::run_local(srv, &*from, &J::Null, &mut plan, &jobs, None)?,
     }
+    restore::settle(srv, &plan);
+    Ok(())
 }
 
 /// Runs [`make`], and tells what came of it in the words of a request that makes an index.
@@ -993,9 +999,11 @@ pub(crate) fn put_in_place(
     plan.last = Some(Box::new(last));
     let from: Box<Origin> = Box::new(|path| open_local(made, path));
     match (srv.node.get(), claim) {
-        (Some(n), Some(claim)) => restore::run_cluster(srv, n, &*from, &J::Null, &plan, &jobs, claim).map(drop),
-        _ => restore::run_local(srv, &*from, &J::Null, &mut plan, &jobs, None),
+        (Some(n), Some(claim)) => restore::run_cluster(srv, n, &*from, &J::Null, &plan, &jobs, claim).map(drop)?,
+        _ => restore::run_local(srv, &*from, &J::Null, &mut plan, &jobs, None)?,
     }
+    restore::settle(srv, &plan);
+    Ok(())
 }
 
 /// Removes what an earlier run of this node had written there.

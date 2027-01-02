@@ -2232,11 +2232,22 @@ fn run(srv: &Server, st: &Store, def: &J, plan: &mut Plan, jobs: &[Job], note: O
             None
         }
     };
+    settle(srv, plan);
     if let Some(g) = &global {
         restore_kv(srv, st, g, &keys).map_err(half)?;
     }
     rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Info, "snapshot restored"; snapshot = plan.at.as_str(), indices = plan.indices.len() as u64);
     Ok(())
+}
+
+/// The analyzers of the indices that came get the rules that the sets of synonyms have here and now.
+pub(crate) fn settle(srv: &Server, plan: &Plan) {
+    for p in &plan.indices {
+        let made = srv.cat().indices.get(&p.target).cloned();
+        if let Some(i) = made.filter(|i| i.uuid == p.meta.uuid) {
+            crate::synsets::settle(srv, &i);
+        }
+    }
 }
 
 /// In a cluster: until the primary copies have started (bounded). The number of those that did not.

@@ -578,9 +578,7 @@ fn body_of(srv: &Server, body: &J, id: Option<&str>) -> EsResult<J> {
         }
     }
     match (id.or_else(|| o.get("id").and_then(|i| i.as_str())), o.get("source")) {
-        (Some(id), _) => {
-            render_body(&stored(srv, id)?, params)
-        }
+        (Some(id), _) => render_body(&stored(srv, id)?, params),
         (None, Some(source)) => render_body(source, params),
         (None, None) => Err(EsError::new(
             400,
