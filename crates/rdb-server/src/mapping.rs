@@ -3117,7 +3117,11 @@ fn within_multifield(path: &str, name: &str, v: &J) -> EsResult<()> {
             | "tdigest"
             | "aggregate_metric_double"),
         ) => format!("Field [{name}] of type [{t}] can't be used in multifields"),
-        Some("join") => format!("join field [{path}] cannot be added inside an object or in a multi-field"),
+        // (an exception of Java: the root of the answer is the one around it)
+        Some("join") => {
+            let why = format!("join field [{path}] cannot be added inside an object or in a multi-field");
+            return Err(crate::mapcheck::failed(EsError::illegal(why)));
+        }
         Some(_) => return Ok(()),
     };
     Err(crate::mapcheck::failed(EsError::mapper_parsing(why)))
