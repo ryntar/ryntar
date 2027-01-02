@@ -2305,6 +2305,24 @@ fn write_graphs(storage: &dyn Storage, path: &str, graphs: &[(u32, &[u8])]) -> E
     Ok(())
 }
 
+/// The bytes of each graph in `{base}.vgr`, by column.
+pub(crate) fn graph_sizes(storage: &dyn Storage, base: &str) -> EsResult<Vec<(u32, u64)>> {
+    let file = storage.map(&format!("{base}vgr"))?;
+    let all = file.bytes();
+    let count = all
+        .get(4..8)
+        .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])) as usize;
+    let dir = count
+        .checked_mul(20)
+        .and_then(|n| all.get(8..n.checked_add(8)?))
+        .unwrap_or(&[]);
+    let of = |e: &[u8]| {
+        let len = u64::from_le_bytes(e[12..20].try_into().unwrap_or_default());
+        (u32::from_le_bytes([e[0], e[1], e[2], e[3]]), len.min(all.len() as u64))
+    };
+    Ok(dir.chunks_exact(20).map(of).collect())
+}
+
 /// The graph of a field read from `{base}.vgr` (`graph` `None` — the segment has none for it), with the int8
 /// form of float vectors the graph is searched on.
 pub struct VecGraph {

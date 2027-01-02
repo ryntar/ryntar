@@ -242,7 +242,7 @@ pub(crate) fn place(method: &str, parts: &[&str]) -> Option<Place> {
         }
         // (they take no request without names)
         ["_close" | "_open"] => cluster,
-        ["_stats" | "_segments" | "_recovery" | "_mapping" | "_settings"] => Insert(0, Any),
+        ["_stats" | "_segments" | "_recovery" | "_mapping" | "_settings" | "_shard_stores"] => Insert(0, Any),
         ["_stats" | "_settings", _] | ["_cache", "clear"] => Insert(0, Any),
         ["_validate", "query"] | ["_mapping", "field", _] => Insert(0, Any),
         // ---- one expression in front (a name does not start with `_`)
@@ -260,7 +260,7 @@ pub(crate) fn place(method: &str, parts: &[&str]) -> Option<Place> {
         [_, "_stats" | "_segments" | "_recovery" | "_mapping" | "_settings" | "_pit" | "_analyze"] => FIRST,
         [_, "_stats" | "_settings", _] | [_, "_cache", "clear"] => FIRST,
         [_, "_validate", "query"] | [_, "_mapping", "field", _] => FIRST,
-        [_, "_reload_search_analyzers"] => FIRST,
+        [_, "_reload_search_analyzers" | "_disk_usage" | "_field_usage_stats" | "_shard_stores"] => FIRST,
         [_, "_search", "template"] => FIRST,
         [_, "_terms_enum"] | [_, "_eql", "search"] | [_, "_ilm", "explain" | "retry" | "remove"] => FIRST,
         [_, "_delete_by_query" | "_update_by_query"] | [_, "_block", _] | [_, "_close" | "_open"] => FIRST,
@@ -424,6 +424,9 @@ fn action(method: &str, parts: &[&str]) -> (&'static str, &'static str) {
             "_data_stream" => ("indices:admin/data_stream/create", "create_index,manage,all"),
             "_segments" => ("indices:monitor/segments", MONITOR),
             "_recovery" => ("indices:monitor/recovery", MONITOR),
+            "_field_usage_stats" => ("indices:monitor/field_usage_stats", MONITOR),
+            "_shard_stores" => ("indices:monitor/shard_stores", MONITOR),
+            "_disk_usage" => ("indices:admin/analyze_disk_usage", MANAGE),
             "_stats" => ("indices:monitor/stats", STATS),
             "_ilm" if get => ("indices:admin/ilm/explain", "manage_ilm,view_index_metadata,manage,all"),
             "_ilm" => ("indices:admin/ilm/manage", MANAGE),
@@ -1683,6 +1686,9 @@ mod tests {
             ("GET /_stats", ""),
             ("GET /_segments", ""),
             ("GET /_recovery", ""),
+            ("GET /_shard_stores?status=all", ""),
+            ("POST /secret/_disk_usage?run_expensive_tasks=true", ""),
+            ("GET /secret/_field_usage_stats", ""),
             ("GET /_search_shards", ""),
             ("GET /secret/_settings", ""),
             ("GET /_data_stream", ""),

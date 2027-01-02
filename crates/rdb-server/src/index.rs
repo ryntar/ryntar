@@ -1727,6 +1727,8 @@ pub struct Seg {
     storage: Arc<dyn Storage>,
     cache: Arc<BlockCache>,
     mapping: SharedMapping,
+    /// counts what searches read of it
+    pub(crate) usage: Arc<crate::usage::Tracker>,
 }
 
 /// What the long values of a column take: the widest chunk of its dictionary as it is read, and all of them as stored.
@@ -1758,6 +1760,11 @@ pub struct NestedDir {
 }
 
 impl NestedDir {
+    /// What it takes in the meta file.
+    pub(crate) fn bytes(&self) -> u64 {
+        bincode::serialized_size(self).unwrap_or(0)
+    }
+
     /// Whether its `n` objects are in the `docs` documents of the segment and in the objects of the tables `before` it, in
     /// order: what reads them relies on it.
     fn belongs(&self, n: u32, docs: u32, before: &[NestedTable]) -> bool {
@@ -2025,9 +2032,18 @@ impl Seg {
         }
     }
 
+    /// Notes that a search reads `kinds` of a column, if the segment has it ([`crate::usage`]).
+    #[inline]
+    pub(crate) fn reads(&self, col: u32, kinds: crate::usage::Kinds) {
+        if crate::usage::current().is_some() && self.reader.column_type(col).is_some() {
+            self.usage.read(col, kinds);
+        }
+    }
+
     /// Doc values column (cached in the segment).
     /// Decoded column: structure cache (own memory quota, LRU, one build per key; ADR-0030).
     pub fn dv(&self, col: u32) -> EsResult<Arc<Dv>> {
+        self.reads(col, crate::usage::DOC_VALUES);
         STRUCTS.get_or_build((self.reader.file_id(), 10, col), || {
             if let Some(meta) = self.reader.column(col)? {
                 // (codes and, per value of the dictionary, a string of its own)
@@ -2217,7 +2233,7 @@ impl Seg {
     }
 
     /// The core files and the part files of this segment or table, without its tables.
-    fn own_suffixes(&self) -> EsResult<Vec<String>> {
+    pub(crate) fn own_suffixes(&self) -> EsResult<Vec<String>> {
         let mut out: Vec<String> = ["seg", "src", "meta"].iter().map(|s| self.suffix(s)).collect();
         for s in crate::segparts::suffixes(self)? {
             if !out.contains(&s) {
@@ -2250,7 +2266,26 @@ impl Seg {
     /// value in it, or the segment was written before value indexes (it gets them when merged); readers fall
     /// back to the column then.
     pub fn vix(&self, col: u32) -> EsResult<Option<Arc<crate::vix::ValueIndex>>> {
-        crate::vixpart::open_vix(self, col)
+        let v = crate::vixpart::open_vix(self, col)?;
+        if v.is_some() {
+            // (of strings it is what an inverted index is)
+            let strings = self.reader.column_type(col) == Some(ColType::Keyword);
+            self.reads(
+                col,
+                if strings {
+                    crate::usage::TERMS | crate::usage::POSTINGS
+                } else {
+                    crate::usage::POINTS
+                },
+            );
+        }
+        Ok(v)
+    }
+
+    /// What the rings of each `geo_shape` field take in the meta file.
+    pub(crate) fn shapes_bytes(&self) -> Vec<(String, u64)> {
+        let size = |rows: &Vec<Option<Arc<Vec<Rings>>>>| bincode::serialized_size(rows).unwrap_or(0);
+        self.shapes.iter().map(|(f, rows)| (f.clone(), size(rows))).collect()
     }
 
     /// Suffixes of the `.mv` files of the segment (with the tag of a table of nested objects), by column.
@@ -2272,6 +2307,7 @@ impl Seg {
         let Some(dir) = self.vectors.iter().find(|d| d.col == col) else {
             return Ok(None);
         };
+        self.usage.read(col, crate::usage::VECTORS);
         STRUCTS
             .get_or_build((self.reader.file_id(), 12, col), || {
                 if dir.len > 1 << 20 {
@@ -2287,7 +2323,10 @@ impl Seg {
     /// The vector of one row, alone in a column, straight from the file.
     pub fn vector_of(&self, col: u32, row: u32) -> EsResult<Option<VecCol>> {
         match self.vectors.iter().find(|d| d.col == col) {
-            Some(dir) => crate::vectors::read_one(&*self.storage, &self.vec_base(), dir, row),
+            Some(dir) => {
+                self.usage.read(col, crate::usage::VECTORS);
+                crate::vectors::read_one(&*self.storage, &self.vec_base(), dir, row)
+            }
             None => Ok(None),
         }
     }
@@ -2303,6 +2342,7 @@ impl Seg {
         let Some(dir) = self.vectors.iter().find(|d| d.col == col) else {
             return Ok(None);
         };
+        self.usage.read(col, crate::usage::VECTORS);
         let key = (self.reader.file_id(), 14, col);
         if let Some(g) = STRUCTS.get::<crate::vectors::VecGraph>(key) {
             return Ok(Some(g));
@@ -2455,6 +2495,7 @@ impl Seg {
 
     /// A decoded `_source` block (from the cache, or decoded into it).
     fn src_block(&self, bi: usize) -> EsResult<Arc<SrcBlock>> {
+        self.usage.read(crate::usage::SOURCE, crate::usage::STORED);
         let key = self.src_key(bi);
         let blk = match self.cache.get_as::<SrcBlock>(&key) {
             Some(b) => b,
@@ -2549,6 +2590,7 @@ impl Seg {
                 Some(t) => t,
                 None => {
                     // (the lock of the entry is held here)
+                    let _apart = crate::usage::apart();
                     off_pool(|| self.build_text(f, reg))?;
                     self.load_text(f.col)?.ok_or_else(|| {
                         EsError::new(500, "exception", format!("text index of [{}] was not written", f.path))
@@ -2557,14 +2599,18 @@ impl Seg {
             };
             let w = t.bytes();
             let _ = t.cache_key.set(key);
+            let _ = t.usage.set((self.usage.clone(), f.col));
             Ok((t, w))
         })
     }
 
     /// The postings of a `sparse_vector` field.
     pub fn sparse_col(&self, f: &FieldDef) -> EsResult<Arc<crate::sparse::SparseCol>> {
+        use crate::usage::{FREQS, POSTINGS, TERMS};
+        self.usage.read(f.col, TERMS | POSTINGS | FREQS);
         STRUCTS.get_or_build((self.reader.file_id(), 19, f.col), || {
             // (the source of a nested object is the object; the lock of the entry is held here)
+            let _apart = crate::usage::apart();
             let path = match &self.child {
                 None => Some(f.source_path.as_str()),
                 Some(c) => f
@@ -3260,6 +3306,8 @@ pub struct Shard {
     /// stored manifest has; `u64::MAX` where there are no copies.
     stored: AtomicU64,
     snap: RwLock<Arc<ShardSnapshot>>,
+    /// what searches read of its fields
+    pub(crate) usage: Arc<crate::usage::Tracker>,
 }
 
 /// The size of the journal from which unpublished segments get into the manifest ([`Index::keep_flushed`]).
@@ -4433,6 +4481,7 @@ impl Index {
                 operations: AtomicU64::new(0),
                 stored: AtomicU64::new(u64::MAX),
                 snap: RwLock::new(Arc::new(ShardSnapshot::default())),
+                usage: Arc::new(crate::usage::Tracker::new()),
             })
             .collect();
         Ok(Index {
@@ -7129,6 +7178,9 @@ impl Index {
                         return Ok(Some((seg.source(r)?, seq_no, version)));
                     }
                     if let Some(st) = snap.segs.iter().find(|x| x.seg.id == s) {
+                        st.seg
+                            .usage
+                            .read(crate::usage::ID, crate::usage::TERMS | crate::usage::POSTINGS);
                         return Ok(Some((st.seg.source(r)?, seq_no, version)));
                     }
                     return Ok(None);
@@ -7139,6 +7191,9 @@ impl Index {
         for st in &snap.segs {
             if let Some(r) = st.seg.idt.row_of(id) {
                 if st.live(r) {
+                    st.seg
+                        .usage
+                        .read(crate::usage::ID, crate::usage::TERMS | crate::usage::POSTINGS);
                     let (version, seq_no) = st.seg.idt.ver(r);
                     return Ok(Some((st.seg.source(r)?, seq_no, version)));
                 }
@@ -8335,6 +8390,7 @@ impl Index {
             storage: self.storage.clone(),
             cache: self.cache.clone(),
             mapping: self.mapping.shared(),
+            usage: self.tracker(base),
         })
     }
 
@@ -8644,6 +8700,7 @@ impl Index {
             storage: self.storage.clone(),
             cache: self.cache.clone(),
             mapping: self.mapping.shared(),
+            usage: self.tracker(base),
         };
         Ok(seg)
     }
@@ -11700,6 +11757,13 @@ impl Index {
         self.open_rows(f.id, &f.base, None, sums)
     }
 
+    /// What counts the reads of the shard the segment `{uuid}/{shard}/seg-…` is in.
+    fn tracker(&self, base: &str) -> Arc<crate::usage::Tracker> {
+        let shard = base.rsplit('/').nth(1).and_then(|s| s.parse::<usize>().ok());
+        let of = shard.and_then(|s| self.shards.get(s));
+        of.map(|s| s.usage.clone()).unwrap_or_default()
+    }
+
     /// Opens a segment, or (`child`) a table of nested objects of one, with the tables of its own.
     fn open_rows(&self, id: u64, base: &str, child: Option<ChildOf>, sums: Sums) -> EsResult<Seg> {
         let _held = child.is_none().then(|| hold_files(base));
@@ -11776,6 +11840,7 @@ impl Index {
             storage: self.storage.clone(),
             cache: self.cache.clone(),
             mapping: self.mapping.shared(),
+            usage: self.tracker(base),
         };
         drop(firm);
         crate::vectors::queue_missing(&seg, &self.mapping());
@@ -11815,6 +11880,7 @@ impl Index {
         let mut w = sh.lock_settled()?;
         // (first the manifest: if it cannot be written, the shard stays as it is)
         self.write_local_manifest(shard, &[], 0, 0)?;
+        sh.usage.reset();
         w.pending = Vec::new();
         w.base = 0;
         w.pending_bytes = 0;

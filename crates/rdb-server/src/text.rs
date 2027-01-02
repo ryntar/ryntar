@@ -4,6 +4,7 @@ use crate::analysis::Registry;
 use crate::error::{EsError, EsResult};
 use crate::mapping::{FType, FieldDef};
 use crate::textfmt::{encode_positions, PostingsCursor, TermInfo, TextFile, TextWriter};
+use crate::usage::{FREQS, POSTINGS, TERMS};
 use rdb_common::sync::Arc;
 use std::collections::HashMap;
 
@@ -62,6 +63,8 @@ pub struct TextField {
     postings: rdb_common::sync::Mutex<HashMap<u32, Box<Postings>>>,
     /// the key of the index in [`crate::index::STRUCTS`], which is told of the postings decoded later
     pub cache_key: rdb_common::sync::OnceLock<(u64, u8, u32)>,
+    /// what counts its reads, and its column (none while it is merged)
+    pub usage: rdb_common::sync::OnceLock<(rdb_common::sync::Arc<crate::usage::Tracker>, u32)>,
     /// encoded length norm per row (0 — no field)
     pub norms: Norms,
     pub doc_count: u64,
@@ -1572,11 +1575,21 @@ impl TextField {
             file,
             postings: rdb_common::sync::Mutex::new(HashMap::new()),
             cache_key: rdb_common::sync::OnceLock::new(),
+            usage: Default::default(),
         })
+    }
+
+    /// Notes that a search reads `kinds` of the field ([`crate::usage`]).
+    #[inline]
+    pub(crate) fn reads(&self, kinds: crate::usage::Kinds) {
+        if let Some((u, col)) = self.usage.get() {
+            u.read(*col, kinds);
+        }
     }
 
     /// The dictionary entry of a term.
     pub fn term_info(&self, t: &str) -> EsResult<Option<TermInfo>> {
+        self.reads(TERMS);
         self.file.find(t.as_bytes())
     }
 
@@ -1587,6 +1600,7 @@ impl TextField {
 
     /// A cursor over the postings of a term.
     pub fn postings(&self, ti: &TermInfo) -> EsResult<PostingsCursor<'_>> {
+        self.reads(TERMS | POSTINGS | FREQS);
         self.file.postings(ti)
     }
 
@@ -1613,6 +1627,7 @@ impl TextField {
     /// statistics). Read on first use and kept in the cache next to the index, under its own key, so the
     /// cache can drop it alone.
     pub fn terms(&self) -> EsResult<rdb_common::sync::Arc<PackedTerms>> {
+        self.reads(TERMS);
         let read = || -> EsResult<(PackedTerms, usize)> {
             let mut out = PackedTerms::default();
             let mut it = self.file.all_terms();
@@ -1702,6 +1717,7 @@ impl TextField {
     /// not cached: a later call reads again.
     /// The documents with any of these terms, of `rows` in the segment. (Nothing is kept: a pattern may find all terms.)
     pub fn docs_of(&self, terms: impl Iterator<Item = usize>, rows: u32) -> EsResult<roaring::RoaringBitmap> {
+        self.reads(TERMS | POSTINGS);
         let mut few: Vec<u32> = Vec::new();
         let mut words: Vec<u64> = Vec::new();
         for i in terms {
@@ -1732,6 +1748,7 @@ impl TextField {
     }
 
     pub fn try_posting(&self, i: usize) -> EsResult<&Postings> {
+        self.reads(TERMS | POSTINGS | FREQS);
         let stable = |p: &Postings| -> &Postings {
             // SAFETY: the box is never replaced nor removed while `self` lives (see `postings`), so its heap
             // address — not moved by the map growing — outlives the lock guard
@@ -1775,6 +1792,7 @@ impl TextField {
     /// Gives `f` the terms with a prefix (in dictionary order) with their numbers, none of them copied: for a search of
     /// the whole dictionary.
     pub fn each_prefixed(&self, p: &str, mut f: impl FnMut(usize, &str) -> EsResult<()>) -> EsResult<()> {
+        self.reads(TERMS);
         let mut it = self.file.terms_from(p.as_bytes())?;
         while it.next()? && it.term().starts_with(p.as_bytes()) {
             crate::util::paced(1);
@@ -1785,6 +1803,7 @@ impl TextField {
 
     /// Terms with a prefix (in dictionary order), with their numbers.
     pub fn prefix<'a>(&'a self, p: &'a str) -> Box<dyn Iterator<Item = (usize, String)> + 'a> {
+        self.reads(TERMS);
         let mut it = match self.file.terms_from(p.as_bytes()) {
             Ok(it) => it,
             Err(e) => panic!("text index cannot be read: {}", e.reason),

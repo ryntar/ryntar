@@ -118,6 +118,9 @@ impl IdsLeaf {
                 rows.insert(r);
             }
         }
+        st.seg
+            .usage
+            .read(crate::usage::ID, crate::usage::TERMS | crate::usage::POSTINGS);
         IdsLeaf { rows, score }
     }
 }

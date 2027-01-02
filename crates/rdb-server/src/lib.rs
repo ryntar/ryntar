@@ -110,6 +110,7 @@ mod datefmt;
 mod datemath;
 mod decfmt;
 mod dictseg;
+mod diskuse;
 mod dissect;
 mod dmname;
 mod docapi;
@@ -232,6 +233,8 @@ mod openclose;
 #[cfg(test)]
 mod openclose_tests;
 #[cfg(test)]
+mod operate_tests;
+#[cfg(test)]
 mod oracle;
 mod painless;
 mod params;
@@ -327,6 +330,7 @@ mod uagent;
 mod uax29;
 mod uax29_tables;
 mod updates;
+mod usage;
 mod util;
 mod util_fmt;
 mod vectors;

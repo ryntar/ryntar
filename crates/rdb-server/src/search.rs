@@ -4999,6 +4999,7 @@ pub fn search_with(
     allow_partial: bool,
 ) -> EsResult<(J, Vec<Cand>)> {
     let serialized = take_serialized_hits();
+    let _usage = crate::usage::search();
     if let Some(knn) = &req.knn {
         return crate::vectors::search(exec, req, knn, pool, allow_partial);
     }
@@ -5738,8 +5739,10 @@ fn id_reads(
             rows.push(page[order[b]].row);
             b += 1;
         }
-        let idt = &targets[sh].snap.segs[seg].seg.idt;
+        let of = &targets[sh].snap.segs[seg].seg;
+        let idt = &of.idt;
         if ids {
+            of.usage.read(crate::usage::ID, crate::usage::STORED);
             for (k, id) in idt.ids(&rows).into_iter().enumerate() {
                 out_ids[order[a + k]] = Some(id);
             }

@@ -29,6 +29,7 @@ fn err(msg: String) -> EsError {
 impl Col {
     /// The column `col` of the segment; `None` — the segment has no such column (every row is null).
     pub fn open(seg: &Seg, col: u32) -> EsResult<Option<Col>> {
+        seg.reads(col, crate::usage::DOC_VALUES);
         Self::from_reader(&seg.reader, col, seg.rows)
     }
 

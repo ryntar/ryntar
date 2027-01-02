@@ -1080,6 +1080,7 @@ pub fn eval(ctx: &ShardCtx<'_>, q: &Positional, boost: f32, st: &SegState, need:
             // every occurrence weighs 1 / (1 + width)
             let add = |f: f32, x: &Span| (f as f64 + 1.0 / (1.0 + x.width as f64)) as f32;
             let freq = spans.iter().fold(0.0, add);
+            tf.reads(crate::usage::NORMS);
             s[doc as usize] = sim.score(freq, tf.norms[doc as usize]);
         }
     }

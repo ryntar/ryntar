@@ -844,7 +844,7 @@ pub(crate) fn may_end(req: &Request) -> bool {
     match parts.as_slice() {
         ["_internal", "shard", what] => matches!(
             *what,
-            "query" | "dfs" | "fetch" | "rows" | "suggest" | "numbers" | "segments" | "textstats" | "get"
+            "query" | "dfs" | "fetch" | "rows" | "suggest" | "numbers" | "segments" | "textstats" | "get" | "about"
         ),
         ["_internal", ..] => false,
         _ => true,
@@ -903,6 +903,17 @@ fn ends_with_its_client(req: &Request) -> bool {
         // (a part of a search of another node)
         ["_internal", "shard", "query" | "fetch" | "rows" | "dfs" | "suggest"] => true,
         _ => false,
+    }
+}
+
+/// Whether what a request reads counts for the fields of the indices ([`crate::usage`]).
+fn reads_documents(req: &Request) -> bool {
+    let segments = req.segments();
+    let parts: Vec<&str> = segments.iter().map(String::as_str).collect();
+    match &parts[..] {
+        ["_internal", "shard", "get" | "mget"] => true,
+        [_, "_doc" | "_source", _] => matches!(req.method.as_str(), "GET" | "HEAD"),
+        _ => ends_with_its_client(req),
     }
 }
 
@@ -2074,6 +2085,7 @@ impl Server {
     fn route_permitted(&self, req: &Request) -> EsResult<Response> {
         let limit = req.param("master_timeout").and_then(util::parse_duration);
         let routed = || self.route_of_client(req);
+        let _usage = reads_documents(req).then(crate::usage::request);
         util::for_client(ends_with_its_client(req), || crate::raft::patient(limit, routed))
     }
 
@@ -2409,6 +2421,10 @@ impl Server {
             ("GET", [idx, "_stats", metric]) => crate::admin::stats(self, req, Some(idx), Some(metric)),
             ("GET", ["_segments"]) => crate::admin::segments(self, None),
             ("GET", [idx, "_segments"]) => crate::admin::segments(self, Some(idx)),
+            ("POST", [idx, "_disk_usage"]) => crate::diskuse::disk_usage(self, req, idx),
+            ("GET", [idx, "_field_usage_stats"]) => crate::diskuse::field_usage(self, req, idx),
+            ("GET", ["_shard_stores"]) => crate::diskuse::shard_stores(self, req, None),
+            ("GET", [idx, "_shard_stores"]) => crate::diskuse::shard_stores(self, req, Some(idx)),
             ("GET", ["_recovery"]) => crate::layout::recovery(self, req, None),
             ("GET", [idx, "_recovery"]) => crate::layout::recovery(self, req, Some(idx)),
             ("GET" | "POST", ["_search_shards"]) => crate::layout::search_shards(self, req, None),
@@ -4156,7 +4172,7 @@ impl Server {
         Ok(answer)
     }
 
-    fn refresh(&self, expr: Option<&&str>) -> EsResult<Response> {
+    pub(crate) fn refresh(&self, expr: Option<&&str>) -> EsResult<Response> {
         let list = self.cat().resolve(expr.copied().unwrap_or("_all"), true)?;
         // (in threads of their own, not in the search pool: refreshes there, with bulks beside them, could take
         // up every thread of the pool and wait for good; tests/embedded.rs `bulks_and_refreshes_side_by_side`)

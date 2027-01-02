@@ -502,6 +502,7 @@ fn keyword_multi_term(ctx: &ShardCtx, q: &Q, st: &SegState, need: bool) -> EsRes
             if meta.ty != rdb_format::ColType::Keyword {
                 return Ok(None);
             }
+            st.seg.reads(f.col, crate::usage::TERMS);
             let n = meta.kw.as_ref().map_or(0, |k| k.dict_count);
             // the values that start with the literal start of the pattern
             let p = matcher.literal_prefix().as_bytes();

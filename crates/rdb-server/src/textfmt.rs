@@ -814,6 +814,12 @@ impl TextFile {
         (self.map.clone(), self.norms_off, self.rows as usize)
     }
 
+    /// The bytes of the terms with their postings and positions, and those of the norms with the rows that have the field.
+    pub fn sizes(&self) -> (u64, u64) {
+        let all = self.bytes().len() as u64;
+        (all - self.post_off, self.post_off)
+    }
+
     pub fn path(&self) -> &str {
         &self.path
     }

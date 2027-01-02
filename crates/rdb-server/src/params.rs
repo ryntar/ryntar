@@ -92,6 +92,26 @@ pub(crate) fn check(req: &Request, parts: &[&str]) -> EsResult<()> {
     Ok(())
 }
 
+/// The parameters that every API has: they are about the form of its answer.
+pub(crate) const COMMON: [&str; 5] = ["pretty", "human", "error_trace", "filter_path", "format"];
+
+/// Refuses a request with a parameter that is not one of its API.
+pub(crate) fn only(req: &Request, known: impl Fn(&str) -> bool) -> EsResult<()> {
+    let mut bad: Vec<&str> = req.query.iter().map(|q| q.0.as_str()).filter(|k| !known(k)).collect();
+    bad.sort_unstable();
+    bad.dedup();
+    if bad.is_empty() {
+        return Ok(());
+    }
+    let s = if bad.len() > 1 { "s" } else { "" };
+    let named: Vec<String> = bad.iter().map(|b| format!("[{b}]")).collect();
+    Err(EsError::illegal(format!(
+        "request [{}] contains unrecognized parameter{s}: {}",
+        req.path,
+        named.join(", ")
+    )))
+}
+
 /// Whether a write with this `refresh` is found by the next search.
 pub(crate) fn refresh(given: Option<&str>) -> EsResult<bool> {
     match given {

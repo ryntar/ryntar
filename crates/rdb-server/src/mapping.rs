@@ -1159,7 +1159,8 @@ impl Mapping {
         }))
     }
 
-    fn cols_for(ty: &FType) -> u32 {
+    /// How many columns a field of the type has, one after another.
+    pub(crate) fn cols_for(ty: &FType) -> u32 {
         match ty {
             FType::GeoPoint | FType::Range(_) => 2,
             FType::GeoShape => 4,

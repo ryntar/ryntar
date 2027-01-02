@@ -754,6 +754,7 @@ pub fn path_of(seg: &Seg, col: u32) -> String {
 /// The geo index of the `geo_point` field whose latitude column is `col` (opened once, then cached in the
 /// segment). `None`: no row of the segment has a point, or the segment was written before geo indexes.
 pub fn open(seg: &Seg, col: u32) -> EsResult<Option<Arc<ValueIndex>>> {
+    seg.reads(col, crate::usage::POINTS);
     let ck = col | CACHE_FLAG;
     if let Some(v) = seg.vix_cache.lock().unwrap_or_else(|e| e.into_inner()).get(&ck) {
         return Ok(v.clone());

@@ -71,6 +71,7 @@ const API_ROOTS: &[&str] = &[
     "_security",
     "_segments",
     "_settings",
+    "_shard_stores",
     "_slm",
     "_snapshot",
     "_sql",

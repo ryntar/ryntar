@@ -896,6 +896,7 @@ impl<'c, 'a> Explainer<'c, 'a> {
         let (dc, ttf) = self.ctx.field_stats(f)?;
         let df = self.ctx.doc_freq(f, term)?;
         let idf = crate::text::idf(df, dc);
+        tf.reads(crate::usage::NORMS);
         let dl = match rule.norms {
             true => crate::text::byte4_to_int(tf.norms[row as usize]) as f32,
             false => 1.0,

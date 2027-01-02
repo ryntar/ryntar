@@ -950,6 +950,15 @@ impl KwMeta {
     }
 }
 
+/// The bytes of a column in the file of its segment.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct ColumnSizes {
+    /// its blocks, its dictionary and where these are
+    pub values: u64,
+    pub inverted: u64,
+    pub bloom: u64,
+}
+
 #[derive(Debug)]
 pub struct ColumnMeta {
     pub id: u32,
@@ -1336,6 +1345,23 @@ impl SegmentReader {
             self.pin(96 + nblocks * std::mem::size_of::<BlockMeta>());
         }
         Ok(self.metas[di].get().cloned())
+    }
+
+    /// Where the bytes of a column are; `None`: the segment has no such column.
+    pub fn column_sizes(&self, id: u32) -> Result<Option<ColumnSizes>> {
+        let (Some(meta), Some(ent)) = (self.column(id)?, self.dir_entry(id)) else {
+            return Ok(None);
+        };
+        let mut out = ColumnSizes {
+            values: meta.blocks.iter().map(|b| b.len as u64).sum::<u64>() + ent.meta_len as u64 + DIR_ENTRY as u64,
+            ..ColumnSizes::default()
+        };
+        if let Some(kw) = &meta.kw {
+            let chunks: u64 = self.dict_index(&meta)?.chunks.iter().map(|c| c.1 as u64).sum();
+            out.values += chunks + kw.idx.1 as u64;
+            (out.inverted, out.bloom) = (kw.inv.1, kw.bloom.1 as u64);
+        }
+        Ok(Some(out))
     }
 
     /// Whether `-0.0` of the column is read as `0.0` (see [`Self::open_one_zero`]).

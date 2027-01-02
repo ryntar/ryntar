@@ -805,6 +805,7 @@ fn matching(st: &SegState, f: &FieldDef, rel: Relation, query: (Pt, Pt)) -> EsRe
         Relation::Within => vec![at_least(lower, from), at_most(upper, to)],
         Relation::Contains => vec![at_most(lower, from), at_least(upper, to)],
     });
+    st.seg.reads(lower, crate::usage::DOC_VALUES);
     let mut docs = st.view().filter(&pred).map_err(EsError::from)?;
     // the columns hold the first range of every row; the further ones are compared pair by pair
     if st.seg.multi.contains_key(&lower) {
@@ -832,6 +833,7 @@ pub fn range_docs(
     let query = query_range(f, kind, lo, hi, date)?;
     if lo.is_none() && hi.is_none() {
         // without bounds the query asks for the documents that have a value, whatever the relation
+        st.seg.reads(f.col, crate::usage::DOC_VALUES);
         return st.view().filter(&Pred::Exists(f.col)).map_err(EsError::from);
     }
     match query {

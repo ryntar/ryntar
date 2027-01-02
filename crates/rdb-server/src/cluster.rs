@@ -5079,6 +5079,22 @@ impl Node {
         Ok(J::Array(crate::admin::segment_rows(s)))
     }
 
+    /// What this node tells of copies it has ([`about_copies`]), each its own or an error.
+    fn shards_about(&self, b: &J) -> EsResult<J> {
+        let what = crate::diskuse::About::named(b["what"].as_str().unwrap_or(""))?;
+        let of = |x: &J| -> EsResult<J> {
+            let i = self.index_by_uuid(x[0].as_str().unwrap_or(""))?;
+            let sh = x[1].as_u64().unwrap_or(0) as u32;
+            self.check_started(&i, sh)?;
+            what.here(&i, sh)
+        };
+        let one = |x: &J| match of(x) {
+            Ok(told) => json!({ "told": told }),
+            Err(e) => json!({"cause": e.cause()}),
+        };
+        Ok(b["all"].as_array().into_iter().flatten().map(one).collect())
+    }
+
     /// Whether this node has a copy of the shard that has all its documents.
     fn has_started(&self, uuid: &str, shard: u32) -> bool {
         let copies = self.copies.lock().unwrap_or_else(|p| p.into_inner());
@@ -5506,6 +5522,7 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
         ("GET", ["_internal", "node", "stats"]) => ok(crate::layout::tell(&n.server, crate::layout::Ask::Stats)),
         ("POST", ["_internal", "shard", "numbers"]) => n.shard_numbers(&body(req)).and_then(ok),
         ("POST", ["_internal", "shard", "segments"]) => n.shard_segments(&body(req)).and_then(ok),
+        ("POST", ["_internal", "shard", "about"]) => n.shards_about(&body(req)).and_then(ok),
         ("POST", ["_internal", "shard", "textstats"]) => {
             crate::pools::reading(|| n.shard_text_stats(&body(req))).and_then(ok)
         }
@@ -8915,7 +8932,7 @@ fn each_primary(n: &Node, expr: &str, path: &str, extra: J) -> EsResult<(usize, 
     Ok((there, copies))
 }
 
-fn refresh(n: &Node, expr: &str) -> EsResult<Response> {
+pub(crate) fn refresh(n: &Node, expr: &str) -> EsResult<Response> {
     let (k, all) = each_primary(n, expr, "/_internal/shard/publish", json!({}))?;
     ok(json!({"_shards": {"total": all, "successful": k, "failed": 0}}))
 }
@@ -9327,6 +9344,48 @@ fn cluster_segments(
         }
     }
     Ok((list, out, failed))
+}
+
+/// What the nodes tell of copies of theirs, given as (node, uuid, shard): all nodes at once, and each asked once. An error
+/// is the cause of a failed shard.
+pub(crate) fn about_copies(
+    n: &Node,
+    what: crate::diskuse::About,
+    copies: &[(String, String, u32)],
+) -> Vec<Result<J, J>> {
+    let mut asked: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (at, c) in copies.iter().enumerate() {
+        asked.entry(&c.0).or_default().push(at);
+    }
+    let ask = |(node, places): (&str, &Vec<usize>)| -> EsResult<Vec<Result<J, J>>> {
+        let all: Vec<J> = places.iter().map(|x| json!([copies[*x].1, copies[*x].2])).collect();
+        let b = json!({"what": what.name(), "all": all});
+        let got = match node == n.conf.id {
+            true => n.shards_about(&b)?,
+            false => {
+                let left = || EsError::new(503, "node_not_connected_exception", format!("node [{node}] left"));
+                n.post(&n.node_addr(node).ok_or_else(left)?, "/_internal/shard/about", &b)?
+            }
+        };
+        let of = |mut v: J| match v.get_mut("told") {
+            Some(t) => Ok(t.take()),
+            None => Err(v["cause"].take()),
+        };
+        match got {
+            J::Array(l) if l.len() == places.len() => Ok(l.into_iter().map(of).collect()),
+            _ => Err(err500("not an answer for these shards")),
+        }
+    };
+    let jobs = asked.iter().map(|(node, l)| (*node, l)).collect();
+    let got = beside(jobs, "asking about shards panicked", ask);
+    let mut out = vec![Err(J::Null); copies.len()];
+    for (places, got) in asked.values().zip(got) {
+        let got = got.unwrap_or_else(|e| vec![Err(J::Object(e.cause())); places.len()]);
+        for (at, got) in places.iter().zip(got) {
+            out[*at] = got;
+        }
+    }
+    out
 }
 
 fn cat_segments(n: &Node, req: &Request, expr: Option<&&str>) -> EsResult<Response> {

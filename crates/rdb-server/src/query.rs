@@ -4486,6 +4486,7 @@ impl<'a> ShardCtx<'a> {
                     crate::util::in_time();
                     if f.ty.is_text() {
                         let tf = st.seg.text_field(f, &self.index.analyzers)?;
+                        tf.reads(crate::usage::NORMS);
                         for r in tf.present.iter() {
                             crate::util::paced(1);
                             if r < rows && st.live(r) {
@@ -4493,6 +4494,7 @@ impl<'a> ShardCtx<'a> {
                             }
                         }
                     } else {
+                        st.seg.reads(f.col, crate::usage::DOC_VALUES);
                         docs |= st.view().filter(&Pred::Exists(f.col)).map_err(EsError::from)?;
                     }
                 }
@@ -4511,6 +4513,8 @@ impl<'a> ShardCtx<'a> {
                         }
                     }
                 }
+                let usage = &st.seg.usage;
+                usage.read(crate::usage::ID, crate::usage::TERMS | crate::usage::POSTINGS);
                 filt(docs, *boost)
             }
             Q::Prefix { field, value, boost } => {
@@ -5165,6 +5169,7 @@ impl<'a> ShardCtx<'a> {
                         return Ok(docs);
                     }
                 }
+                st.seg.reads(f.col, crate::usage::DOC_VALUES);
                 let mut docs = st.view().filter(&p).map_err(EsError::from)?;
                 // a multi-valued field matches when any of its values does: the column holds one value per
                 // row, the rest are checked here (only for segments that have such rows)
@@ -5885,6 +5890,7 @@ impl<'a> ShardCtx<'a> {
                 docs -= dead;
             }
             if let (Some(s), Some(sim)) = (scores.as_mut(), sim.as_ref()) {
+                tf.reads(crate::usage::NORMS);
                 for (i, &d) in p.docs.iter().enumerate() {
                     s[d as usize] = sim.score(p.freqs[i] as f32, tf.norms[d as usize]);
                 }
@@ -5923,6 +5929,7 @@ impl<'a> ShardCtx<'a> {
         }
         let docs: RoaringBitmap = freq.keys().copied().collect();
         let scores = need.then(|| {
+            tf.reads(crate::usage::NORMS);
             let sim = self.bm25(f, boost, idf(df, dc), dc, ttf);
             let mut s = vec![0f32; rows as usize];
             for (d, fr) in &freq {
@@ -6021,6 +6028,7 @@ impl<'a> ShardCtx<'a> {
         let mut idx = vec![0usize; lists.len()];
         let mut docs = RoaringBitmap::new();
         let mut freqs: Vec<(u32, f32)> = Vec::new();
+        tf.reads(crate::usage::POSITIONS | crate::usage::PROXIMITY);
         'outer: loop {
             pace.step(lists.len());
             let mut target = 0u32;
@@ -6060,6 +6068,7 @@ impl<'a> ShardCtx<'a> {
             }
         }
         let scores = if need {
+            tf.reads(crate::usage::NORMS);
             let sim = self.bm25(f, boost, sum_idf()? as f32, dc, ttf);
             let mut s = vec![0f32; rows as usize];
             for (d, fr) in &freqs {
@@ -7313,6 +7322,9 @@ impl<'a> ShardCtx<'a> {
             if let Some(p) = tf.term(term) {
                 crate::util::paced(p.docs.len() + 1);
                 let sim = self.bm25(f, boost * b, idf(exp.df, dc), dc, ttf);
+                if need {
+                    tf.reads(crate::usage::NORMS);
+                }
                 for (i, &d) in p.docs.iter().enumerate() {
                     if st.live(d) {
                         docs.insert(d);
@@ -7383,6 +7395,7 @@ impl<'a> ShardCtx<'a> {
             if let Some(meta) = st.seg.reader.column(f.col)? {
                 let mut lists = Vec::with_capacity(want.len());
                 for c in &want {
+                    st.seg.reads(f.col, crate::usage::TERMS | crate::usage::POSTINGS);
                     match st.seg.reader.postings(&meta, *c)? {
                         Some(p) => lists.push(p),
                         None => break,
@@ -7802,6 +7815,7 @@ impl<'a> ShardCtx<'a> {
                 crate::util::paced(p.docs.len() + 1);
                 docs |= postings_bitmap(&p.docs, rows);
                 if let Some(s) = sum.as_mut() {
+                    tf.reads(crate::usage::NORMS);
                     let sim = self.bm25(f, boost, idf(self.doc_freq(f, t)?, dc), dc, ttf);
                     for (i, &d) in p.docs.iter().enumerate() {
                         s[d as usize] += sim.score(p.freqs[i] as f32, tf.norms[d as usize]) as f64;

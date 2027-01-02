@@ -426,6 +426,38 @@ impl FileIds {
     }
 }
 
+impl IdTable {
+    /// The bytes of a file: of the ids, of what finds a row by its id, of the versions and of the sequence numbers.
+    /// `None`: there is none.
+    pub fn sizes(&self) -> EsResult<Option<[u64; 4]>> {
+        match self {
+            IdTable::Mem { .. } => Ok(None),
+            IdTable::File(f) => {
+                let (rows, ids) = (f.rows as u64 * 8, f.lookup_at()? - f.offs_at());
+                let all = f.storage.size(&f.path).map_err(io)?;
+                Ok(Some([ids, all.saturating_sub(f.lookup_at()?), rows, rows]))
+            }
+            IdTable::Mapped(m) => Ok(Some(m.sizes())),
+        }
+    }
+}
+
+impl MappedIds {
+    fn sizes(&self) -> [u64; 4] {
+        let b = self.bytes();
+        let packed = |dir: usize| -> u64 {
+            let bits = |k: usize| u64_at(b, dir + k * 24 + 16);
+            let rows = |k: usize| VER_BLOCK.min(self.rows - k * VER_BLOCK) as u64;
+            let blocks = 0..self.rows.div_ceil(VER_BLOCK);
+            blocks.map(|k| 24 + (rows(k) * bits(k)).div_ceil(8)).sum()
+        };
+        let (versions, numbers) = (packed(self.vers_dir), packed(self.seqs_dir));
+        let lookup = self.cap as u64 * 4;
+        let ids = (b.len() as u64).saturating_sub(versions + numbers + lookup);
+        [ids, lookup, versions, numbers]
+    }
+}
+
 /// A version 2 id file, mapped.
 pub struct MappedIds {
     map: Arc<dyn Mapped>,

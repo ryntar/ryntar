@@ -43,6 +43,30 @@ impl Member {
         self.roles().iter().filter_map(|r| r.chars().next()).collect()
     }
 
+    /// As `_search_shards` and `_shard_stores` tell of a node.
+    pub(crate) fn described(&self, srv: &Server) -> J {
+        json!({
+            "name": self.name, "ephemeral_id": self.id, "transport_address": self.addr, "external_id": self.name,
+            "attributes": self.attributes(), "roles": self.roles(), "version": srv.conf.version
+        })
+    }
+
+    /// As the messages of Elasticsearch name a node: name, identifiers, address, roles, version, attributes.
+    pub(crate) fn sentence(&self, version: &str) -> String {
+        let (id, name, host) = (&self.id, &self.name, self.host());
+        let mut roles: Vec<&str> = self.roles().iter().filter_map(|r| r.get(..1)).collect();
+        roles.sort_unstable();
+        let mut out = format!(
+            "{{{name}}}{{{id}}}{{{id}}}{{{name}}}{{{host}}}{{{}}}{{{}}}{{{version}}}",
+            self.addr,
+            roles.concat()
+        );
+        if !self.zone.is_empty() {
+            out.push_str(&format!("{{zone={}}}", self.zone));
+        }
+        out
+    }
+
     fn attributes(&self) -> J {
         match self.zone.is_empty() {
             true => json!({}),
@@ -519,11 +543,7 @@ pub(crate) fn search_shards(srv: &Server, req: &Request, expr: Option<&str>) -> 
         crate::memgov::made((1 + s.copies.len()) << 10, "_search_shards");
         let copies = s.copies.iter().map(|c| {
             if let Some(n) = l.node(&c.node).filter(|_| !nodes.contains_key(&c.node)) {
-                let about = json!({
-                    "name": n.name, "ephemeral_id": n.id, "transport_address": n.addr, "external_id": n.name,
-                    "attributes": n.attributes(), "roles": n.roles(), "version": srv.conf.version
-                });
-                nodes.insert(n.id.clone(), about);
+                nodes.insert(n.id.clone(), n.described(srv));
             }
             json!({
                 "state": if c.started { "STARTED" } else { "INITIALIZING" }, "primary": c.primary, "node": c.node,

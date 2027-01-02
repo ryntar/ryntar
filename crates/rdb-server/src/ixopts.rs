@@ -154,7 +154,7 @@ fn defaults(method: &str, parts: &[&str]) -> Option<IndicesOptions> {
         },
         ("GET" | "HEAD", ["_cat", "aliases" | "shards" | "recovery", ..]) => ALL,
         ("GET" | "HEAD", ["_alias" | "_aliases", ..] | [_, "_alias" | "_aliases", ..]) => ALL,
-        (_, [.., "_recovery"]) => open_closed,
+        (_, [.., "_recovery" | "_shard_stores"]) => open_closed,
         (_, ["_cat", "indices", ..]) => open_closed,
         ("PUT" | "POST", [_, "_mapping" | "_settings"] | ["_settings"]) => some,
         ("GET", [.., "_settings"] | [_, "_settings", _] | ["_settings", _]) => about,

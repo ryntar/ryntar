@@ -93,6 +93,7 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 | `_stats` and `/{index}/_stats[/{metric}]` (`level=cluster\|indices\|shards`; a shard entry has `routing` the statistics and `seq_no`, without `commit`, `retention_leases`, `shard_path`), `_segments`, `_recovery`, `_search_shards`, `_flush`, `_cache/clear`, `_resolve/index` | yes; `docs`, `store` and `segments` are measured, the operation counters this server does not keep are zero; `_flush` and `_cache/clear` are acknowledgements (segments are durable when published) |
 | `_cluster/settings` (persistent / transient, `flat_settings`, `include_defaults`, `null` resets), `_cluster/state[/{metrics}[/{index}]]`, `_cluster/stats`, `_cluster/pending_tasks`, `_cluster/allocation/explain`, `_nodes`, `_nodes/stats`, `_license`, `_xpack` | yes; `search.max_buckets`, `search.default_search_timeout`, `indices.lifecycle.poll_interval` and `xpack.applications.rules.max_rules_per_ruleset` act; those of recovery, `logger.*`, `cluster.info.*` and `xpack.monitoring.collection.*` are stored and change nothing; any other is 400. Those of allocation (`cluster.routing.*`) are stored on a single node, which has nothing to place; in a cluster a value that would hold shards back or move them (`allocation.enable: none`, `allocation.exclude._name`) is refused, since shards are placed by rules of this server: a node that is stopped hands its shards over first |
 | `_cluster/health` (`wait_for_status`, per index) | yes; in cluster mode `_cluster/state` prints the cluster's own routing state. `_cat/*`, `_nodes` (by names, roles, `_local`, `_master`; with the metrics asked for), `_recovery`, `_search_shards` and `_cluster/allocation/explain` describe every node and copy, whichever node is asked |
+| `/{index}/_disk_usage` (`run_expensive_tasks`, `flush`), `/{index}/_field_usage_stats` (`fields`), `_shard_stores` and `/{index}/_shard_stores` (`status`) | yes; see "What shards take, and what is read of them" |
 | snapshots: `_snapshot/{repo}` (`fs` under `path.repo`, `gcs`, `s3`), `_verify`, `_cleanup`, `_analyze`, `_verify_integrity`, create / list / `_status` / delete / `_clone` / `_restore` | yes, on a single node and in cluster mode; see "Snapshots" |
 | `_search` GET/POST, `_count`, `_msearch` | yes |
 | `_rank_eval` (`precision`, `recall`, `mean_reciprocal_rank`, `dcg`, `expected_reciprocal_rank`; `templates`, `metric_details`, `unrated_docs`, `failures`) | yes; a `template_id` that is not among `templates` is an error of the request (Elasticsearch: a null pointer, status 500) |
@@ -1103,11 +1104,36 @@ here. Where matches overlap or touch they become one, with the name of the longe
 Not implemented (a pipeline that uses one is refused): `inference`, `circle`, `geo_grid`, `cef`,
 `set_security_user`. Processors may be nested 100 deep in a pipeline, and pipelines may call each other 10 deep.
 
+## What shards take, and what is read of them
+
+`POST /{index}/_disk_usage?run_expensive_tasks=true` measures the files of one copy of each shard, in Ryntar's own
+format: the parts of a field and the parts of all fields add up to `store_size_in_bytes`, which is what `_stats` has as
+the size of the store. The values of a column and its dictionary are `doc_values`; postings, the terms of a text and the sorted index of
+strings `inverted_index`; the sorted index of numbers and that of geo points `points`. What
+belongs to no field (heads of the files, what fills them up, the list of the segments) is under `_source`, `stored_fields`.
+There is no `_nested_path`, `_primary_term` or `_field_names`, as nothing is kept for them.
+
+`GET /{index}/_field_usage_stats` counts, for each copy of a shard since it was opened, the requests that read a part of a
+field. A search counts a field once in a shard, whether it was read by a query, a sort, an aggregation or for a hit;
+Elasticsearch counts twice where the query and the hits of a search of several shards both read it. What is counted is
+what Ryntar reads, which is not always what Lucene reads. In 62 recorded requests the fields and their `any` were the same
+but for two requests; of the kinds of reads, these differ:
+
+- a query of a `keyword` counts `doc_values` too, as the dictionary of a column is there, and so do ranges of numbers,
+  dates and points; prefixes and lists of terms count no `term_frequencies`, which are read for scores only;
+- a sum, a script or `exists` of a number counts no `points`, and `exists` no `terms`: the column alone is read;
+- `terms` aggregations may count `terms` and `postings`, and `cardinality` does not;
+- a document read by its id counts no `stored_fields` of `_id`; `_explain` counts `_source`; `_termvectors` counts nothing
+  of the field, as its terms come from `_source`.
+
+`GET /_shard_stores` and `/{index}/_shard_stores` list the nodes with a copy; a copy on a node that is away is not
+listed, as in Elasticsearch, and there is no `store_exception`; a node has no `min_index_version` and
+`max_index_version`.
+
 ## Not served
 
 Checked on 2026-12-19 against `develop` (`f467dde`), one request each: these Elasticsearch APIs, all in its free
-Basic licence, have no endpoint here: `_disk_usage` and
-`_field_usage_stats` of an index, `_cluster/reroute`, `_nodes/hot_threads`, `_nodes/usage`,
+Basic licence, have no endpoint here: `_nodes/hot_threads`, `_nodes/usage`,
 the parts of `_security` not
 named in `security.md` (tokens of OAuth2, SAML, OIDC); `_ml/*` (this server runs no models; `_inference` calls services outside); cross-cluster search (`cluster:index` names are read as
 ordinary index names, no remote cluster can be set). Bodies in YAML, CBOR and SMILE are

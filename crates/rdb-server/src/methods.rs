@@ -8,6 +8,7 @@ const METHODS: &[(&str, &[&str])] = &[
     (
         "GET",
         &[
+            "*/_field_usage_stats",
             "*/_ilm/explain",
             "_eql/search/status/*",
             "_query/queries",
@@ -18,6 +19,7 @@ const METHODS: &[(&str, &[&str])] = &[
             "*/_recovery",
             "*/_segments",
             "*/_settings/*",
+            "*/_shard_stores",
             "*/_stats",
             "*/_stats/*",
             "_application/search_application",
@@ -274,6 +276,7 @@ const METHODS: &[(&str, &[&str])] = &[
             "*/_async_search",
             "*/_close",
             "*/_delete_by_query",
+            "*/_disk_usage",
             "*/_doc",
             "*/_downsample/*",
             "*/_forcemerge",

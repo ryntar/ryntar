@@ -686,7 +686,7 @@ const NO_REQUEST: &[(&str, &str)] = &[
     ),
     ("_lifecycle", "it only reads"),
     ("_monitoring", "nothing is done"),
-    ("_disk_usage", "it only reads"),
+    ("_disk_usage _field_usage_stats _shard_stores", "they only read"),
     ("_query", "it only reads, and a view has at most 10,000 characters"),
     ("_create", "as `_doc`"),
     ("_eql", "it only reads; what it keeps is its answer"),
@@ -779,7 +779,7 @@ fn every_kind_of_request_that_writes_is_there() {
 /// answer, gets longer than a path or the list of what there is.
 const NOT_ATTACKED: &str =
     "_cache _close _dashboard _flush _health_report _internal _license _monitoring _nodes _open _prometheus _recovery _remote \
-                            _resolve _ryntar _script_context _script_language _search_shards _segments _ssl _streams _tasks _xpack";
+                            _resolve _ryntar _script_context _script_language _search_shards _segments _shard_stores _ssl _streams _tasks _xpack";
 
 #[test]
 fn every_part_of_the_api_is_attacked() {

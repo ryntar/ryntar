@@ -191,6 +191,8 @@ pub struct Mode {
     #[cfg(test)]
     legacy: Option<bool>,
     clock: crate::util::Clock,
+    /// the search what is read counts for
+    usage: crate::usage::Carried,
 }
 
 impl Mode {
@@ -200,6 +202,7 @@ impl Mode {
             #[cfg(test)]
             legacy: OVERRIDE.with(|o| o.get()),
             clock: crate::util::Clock::current(),
+            usage: crate::usage::current(),
         }
     }
 
@@ -207,6 +210,7 @@ impl Mode {
     pub fn run<R>(self, f: impl FnOnce() -> R) -> R {
         #[cfg(test)]
         let _restore = Restore(OVERRIDE.with(|o| o.replace(self.legacy)));
+        let _usage = crate::usage::carry(self.usage);
         crate::scorefn::apart(|| self.clock.run(f))
     }
 }

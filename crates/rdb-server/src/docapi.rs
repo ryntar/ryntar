@@ -326,6 +326,7 @@ pub fn explain(srv: &Server, req: &Request, index: &str, id: &str) -> EsResult<R
             "Validation Failed: 1: query is missing;",
         )
     })?;
+    let _usage = crate::usage::search();
     let (status, doc) = srv.call(
         "GET",
         &format!(
@@ -333,8 +334,10 @@ pub fn explain(srv: &Server, req: &Request, index: &str, id: &str) -> EsResult<R
             crate::util::url_encode(index),
             crate::util::url_encode(id)
         ),
-        // (a write that no search sees yet is not there for this one)
-        std::iter::once(("realtime".to_string(), "false".to_string()))
+        // (a write that no search sees yet is not there for this one; only its index is asked for)
+        [("realtime", "false"), ("_source", "false")]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
             .chain(place.iter().filter(|(k, _)| k != "realtime").cloned())
             .collect(),
         &J::Null,
@@ -400,6 +403,8 @@ pub fn validate(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<Re
     if !matches!(req.method.as_str(), "GET" | "POST") {
         return Err(bad_method(req));
     }
+    // (nothing is searched)
+    let _usage = crate::usage::apart();
     let explain = req.flag("explain") || req.flag("rewrite");
     let names: Vec<String> = srv
         .cat()

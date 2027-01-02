@@ -1547,6 +1547,9 @@ pub fn eval_listed(ctx: &ShardCtx<'_>, l: &crate::query::Listed, st: &SegState, 
     } else {
         for (id, score) in &l.ids {
             if let Some(row) = st.seg.idt.row_of(id.as_str()).filter(|r| st.live(*r)) {
+                st.seg
+                    .usage
+                    .read(crate::usage::ID, crate::usage::TERMS | crate::usage::POSTINGS);
                 docs.insert(row);
                 if let Some(s) = scores.as_mut() {
                     s[row as usize] = *score;

@@ -1274,6 +1274,7 @@ fn blend(
     st: &SegState,
 ) -> EsResult<(Vec<u32>, Vec<f32>)> {
     let norms: &[u8] = &tf.norms;
+    tf.reads(crate::usage::NORMS);
     let mut hits: Vec<(u32, f32)> = Vec::new();
     let file = st.seg.reader.file_id();
     for (n, ti) in exp.entries.get(&file).into_iter().flatten() {
