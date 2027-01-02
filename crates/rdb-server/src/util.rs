@@ -1358,7 +1358,7 @@ impl Pressure {
         let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
         let place = self.line.place();
         let mut u = self.used.lock().unwrap_or_else(|p| p.into_inner());
-        while *u > 0 && (*u + bytes > limit || !place.may_pass()) {
+        while !place.may_pass() || (*u > 0 && *u + bytes > limit) {
             place.waits();
             let now = std::time::Instant::now();
             if now >= end {

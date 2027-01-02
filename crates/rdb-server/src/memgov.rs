@@ -997,7 +997,8 @@ impl Gov {
         let mut waits = false;
         let place = self.line.place();
         let mut g = self.bodies.lock().unwrap_or_else(|p| p.into_inner());
-        while self.over(WAIT) || (*g > 0 && (g.saturating_add(bytes) > room || !place.may_pass())) {
+        // (whose turn it is counts in an empty room, too: whoever is woken first would have it again and again)
+        while self.over(WAIT) || !place.may_pass() || (*g > 0 && g.saturating_add(bytes) > room) {
             place.waits();
             let now = Instant::now();
             // (one that was ended for the memory it holds gives it back now, and one whose client is gone)
@@ -1724,6 +1725,19 @@ mod tests {
             end.store(true, Ordering::SeqCst);
             assert!(got);
         });
+    }
+
+    /// An empty room is for the one whose turn it is, whoever is woken first.
+    #[test]
+    fn an_empty_room_is_for_the_next() {
+        static ROOM: Gov = Gov::new();
+        let next = ROOM.line.place();
+        let wait = Duration::from_millis(600);
+        std::thread::sleep(wait);
+        next.waits();
+        assert!(ROOM.body(MB, 10 * MB, Duration::from_millis(30)).is_none());
+        drop(next);
+        assert!(ROOM.body(MB, 10 * MB, Duration::from_millis(30)).is_some());
     }
 
     #[test]
