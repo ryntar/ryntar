@@ -44,6 +44,9 @@ pub type Store = Arc<dyn ObjectStore>;
 pub const HEARTBEAT: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 10_000 });
 /// …give up when none succeeded for so long…
 const FENCE: Duration = Duration::from_secs(5 * 60);
+/// So long is waited for a server to abort a snapshot: it looks for the request with each heartbeat. (Not shorter in
+/// tests, as the heartbeat is: a busy machine is no faster there.)
+pub const ABORTED_IN: Duration = Duration::from_secs(60);
 /// …and are taken for dead by others after this.
 pub const STALE_MS: u64 = 15 * 60 * 1000;
 /// The same for the snapshots that version 1.0.0 makes.

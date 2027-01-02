@@ -9110,9 +9110,7 @@ fn search_all(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Response>
         crate::scope::check_suggest(&n.server, &within, sg, hidden)?;
     }
     crate::scope::check_aggs(&n.server, &within, &b, hidden)?;
-    if let Some(f) = seen {
-        crate::index::filter_search(&mut b, &f);
-    }
+    let narrowed = seen.map(|f| crate::index::filter_search(&mut b, &f)).is_some();
     let suggest = b.as_object_mut().and_then(|o| o.remove("suggest"));
     // a request with suggestions and no query finds no hits (Elasticsearch runs only the suggesters)
     if suggest.is_some() && b.get("query").is_none() {
@@ -9154,7 +9152,8 @@ fn search_all(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Response>
         Some("dfs_query_then_fetch") => true,
         Some(other) => return Err(EsError::illegal(format!("No search type for [{other}]"))),
     };
-    let params: Vec<(String, String)> = req.query.iter().filter(|(k, _)| k != "scroll").cloned().collect();
+    let given = req.query.iter().filter(|(k, _)| k != "scroll").cloned();
+    let params: Vec<(String, String)> = given.chain(narrowed.then(search::narrowed)).collect();
     // (a page of a scroll tells how many there are in all)
     let scroll = req.param("scroll").map(util::parse_keep_alive).transpose()?;
     let asked = scroll.map(|_| json!({"track_total_hits": b["track_total_hits"], "search_after": b["search_after"]}));
@@ -10090,8 +10089,11 @@ fn count(n: &Node, req: &Request, idx: &str) -> EsResult<Response> {
     let rewritten = crate::join::with_inner(|| crate::rewrite::rewrite(&n.server, &mut body, Some(idx))).0;
     rewritten.map_err(|e| on_shards(n, idx, e))?;
     let cat = n.server.catalog();
-    cat.apply_alias_filters(idx, &mut body);
-    let sreq = SearchReq::parse(&body, &[]).map_err(|e| on_shards(n, idx, e))?;
+    let params = match cat.apply_alias_filters(idx, &mut body) {
+        true => vec![search::narrowed()],
+        false => vec![],
+    };
+    let sreq = SearchReq::parse(&body, &params).map_err(|e| on_shards(n, idx, e))?;
     let shards = n.rshards(&cat, idx, req)?;
     drop(cat);
     let k = shards.len();
@@ -10099,7 +10101,7 @@ fn count(n: &Node, req: &Request, idx: &str) -> EsResult<Response> {
         node: n,
         shards,
         body,
-        params: vec![],
+        params,
         used: Mutex::new(HashMap::new()),
         dfs: None,
         keep: None,

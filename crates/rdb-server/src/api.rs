@@ -6145,12 +6145,13 @@ impl Server {
             }
         }
         let cat = self.catalog();
+        let mut narrowed = false;
         if let Some(i) = idx {
             if let Some(sg) = &suggest {
                 crate::scope::check_suggest(self, i, sg, false)?;
             }
             crate::scope::check_aggs(self, i, &body, false)?;
-            cat.apply_alias_filters(i, &mut body);
+            narrowed = cat.apply_alias_filters(i, &mut body);
         } else if let Some(pid) = body.get("pit").and_then(|p| p.get("id")).and_then(|x| x.as_str()) {
             let filter = self
                 .pits
@@ -6163,6 +6164,7 @@ impl Server {
             crate::scope::check_aggs(self, crate::join::PIT, &body, filter.is_some())?;
             if let Some(f) = filter {
                 crate::index::filter_search(&mut body, &f);
+                narrowed = true;
             }
         }
         let pit = body.get("pit").cloned();
@@ -6176,6 +6178,7 @@ impl Server {
         let c = crate::obs::clock(&trace);
         let sreq = SearchReq::parse(&body, &req.query).map_err(|e| crate::vectors::request_error(e, idx.copied()));
         let sreq = sreq.and_then(|r| crate::join::check_names(&inner, &r.inner).map(|()| r));
+        let sreq = sreq.map(|r| SearchReq { narrowed, ..r });
         crate::obs::stage(&trace, 0, "parse", c, || json!({"part": "request"}));
         let c = crate::obs::clock(&trace);
         let targets = match &pit {
@@ -6689,10 +6692,8 @@ impl Server {
         }
         crate::runtime::rewrite(&mut count_body)?;
         let cat = self.catalog();
-        if let Some(i) = idx {
-            cat.apply_alias_filters(i, &mut count_body);
-        }
-        let sreq = SearchReq::parse(&count_body, &[]);
+        let narrowed = idx.is_some_and(|i| cat.apply_alias_filters(i, &mut count_body));
+        let sreq = SearchReq::parse(&count_body, &[]).map(|r| SearchReq { narrowed, ..r });
         let targets = self.routed_targets(&cat, idx.copied().unwrap_or("_all"), req)?;
         drop(cat);
         let sreq = sreq.map_err(|e| shard_parse_error(e, &targets))?;

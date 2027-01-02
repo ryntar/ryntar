@@ -9904,11 +9904,13 @@ impl Catalog {
         Some(serde_json::json!({"bool": {"should": per_index}}))
     }
 
-    /// Limits a search body to [`Catalog::alias_filter`] of `expr`, when any applies.
-    pub fn apply_alias_filters(&self, expr: &str, body: &mut J) {
-        if let Some(f) = self.alias_filter(expr) {
-            filter_search(body, &f);
+    /// Limits a search body to [`Catalog::alias_filter`] of `expr`, when any applies, and says whether one did.
+    pub fn apply_alias_filters(&self, expr: &str, body: &mut J) -> bool {
+        let f = self.alias_filter(expr);
+        if let Some(f) = &f {
+            filter_search(body, f);
         }
+        f.is_some()
     }
 
     /// The indices that a pattern finds by their own names.

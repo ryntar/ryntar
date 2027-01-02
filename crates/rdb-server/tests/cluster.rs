@@ -250,7 +250,12 @@ impl Cluster {
             &format!("/{name}/_alias/{alias}"),
             r#"{"filter":{"term":{"k":"x"}}}"#,
         );
-        // (every node must know the alias before it is asked)
+        self.known(&alias);
+        alias
+    }
+
+    /// Waits until every node knows an alias.
+    fn known(&self, alias: &str) {
         let end = Instant::now() + Duration::from_secs(20);
         while !(0..3).all(|n| {
             self.try_call(n, "GET", &format!("/_alias/{alias}"), "")
@@ -259,7 +264,6 @@ impl Cluster {
             assert!(Instant::now() < end, "the alias did not reach every node");
             std::thread::sleep(Duration::from_millis(50));
         }
-        alias
     }
 
     /// `_id` and `n` of every document of an index.
@@ -368,6 +372,25 @@ fn a_filtered_alias_hides_its_documents_on_every_node() {
                 SEEN,
                 "{more}"
             );
+        }
+    }
+    // what is asked is looked at, though the filter finds nothing
+    let none = r#"{"actions":[{"add":{"index":"a","alias":"none","filter":{"term":{"missing":1}}}}]}"#;
+    c.call(0, "POST", "/_aliases", none);
+    c.known("none");
+    for n in 0..3 {
+        let pit = c.call(n, "POST", "/none/_pit?keep_alive=1m", "")["id"].clone();
+        for (from, want) in [(json!("x"), 400), (json!(1), 200)] {
+            let q = json!({"range": {"n": {"gte": from}}});
+            for (path, body) in [
+                ("/none/_search", json!({ "query": q })),
+                ("/none/_search?scroll=1m", json!({ "query": q })),
+                ("/none/_count", json!({ "query": q })),
+                ("/_search", json!({"query": q, "pit": {"id": pit}})),
+            ] {
+                let (st, r) = c.try_call(n, "POST", path, &body.to_string()).unwrap();
+                assert_eq!(st, want, "{path} {body}: {r}");
+            }
         }
     }
 }

@@ -168,6 +168,14 @@ impl Cursor {
     }
 }
 
+/// The parameter that tells the nodes of a cluster of [`SearchReq::narrowed`]. No client can give it: the parameters of a
+/// request are looked at first. (A node that does not know it takes no notice.)
+const NARROWED: &str = "__narrowed";
+
+pub(crate) fn narrowed() -> (String, String) {
+    (NARROWED.into(), String::new())
+}
+
 #[derive(Clone, Debug)]
 pub struct SearchReq {
     pub query: Q,
@@ -179,6 +187,8 @@ pub struct SearchReq {
     pub track_total: Option<u64>, // None — do not count; Some(u64::MAX) — exact
     /// `rest_total_hits_as_int=true`: the total is a plain number
     pub total_as_int: bool,
+    /// The query is that of the request with a filter of the server around it ([`NARROWED`])
+    pub narrowed: bool,
     pub search_after: Option<Vec<J>>,
     pub highlight: Option<Highlight>,
     pub aggs: Option<J>,
@@ -1377,6 +1387,7 @@ impl SearchReq {
             },
             track_total,
             total_as_int,
+            narrowed: param(NARROWED).is_some(),
             search_after: o.get("search_after").and_then(|x| x.as_array()).cloned(),
             highlight,
             aggs,
@@ -2977,6 +2988,16 @@ pub fn run_shard(
     Ok(r)
 }
 
+/// The queries of the request in one that [`crate::index::filter_search`] made of it, and the sections of a `knn` search
+/// beside it.
+fn asked_within(q: &Q) -> Vec<&Q> {
+    match q {
+        Q::Bool { must, .. } if !must.is_empty() => must.iter().collect(),
+        Q::Bool { should, .. } => should.iter().flat_map(asked_within).collect(),
+        _ => vec![],
+    }
+}
+
 fn search_shard(
     t: &Target,
     shard_idx: usize,
@@ -3007,6 +3028,12 @@ fn search_shard(
         ctx.build_check(&req.query)?;
     } else {
         ctx.own_check(&req.query, false)?;
+    }
+    if req.narrowed {
+        // (the filter of an alias may find nothing here: what was asked is looked at all the same)
+        for q in asked_within(&req.query) {
+            ctx.build_check(q)?;
+        }
     }
     for q in req.post_filter.iter().chain(req.rescore.iter().map(|r| &r.query)) {
         ctx.check_sizes(q).map_err(|e| query::unmade(e.reason))?;

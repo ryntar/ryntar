@@ -3614,7 +3614,7 @@ fn abort_and_wait(over: &dyn Fn() -> bool, st: &Store, rname: &str, snap: &str, 
         &key,
         json!({"heartbeat_ms": util::now_ms() as u64}).to_string().as_bytes(),
     )?;
-    let end = Instant::now() + repo::HEARTBEAT * 6;
+    let end = Instant::now() + repo::ABORTED_IN;
     while Instant::now() < end && !over() {
         std::thread::sleep(repo::HEARTBEAT / 10);
         match repo::read_doc(&**st, snap)? {

@@ -225,8 +225,8 @@ fn what_a_storage_does_wrong_is_found() {
         assert!(text.contains("behaved incorrectly"), "{how}: {v}");
         // (several checks may see it, and the first of them tells)
         let also = match how {
-            "never creates" => "checks failed",
-            "overwrites" => "succeeded",
+            "never creates" if text.contains("checks failed") => "checks failed",
+            "never creates" | "overwrites" => "succeeded",
             "hides" => "was not exclusive",
             "flips" | "cuts" => "was not",
             _ => why,

@@ -306,40 +306,34 @@ pub fn now_ms() -> u128 {
         .unwrap_or(0)
 }
 
-/// ES-style identifier (20 base64url characters): five bytes drawn once per process, the time in milliseconds
+/// An identifier of 20 characters, as those of Elasticsearch: a number drawn once per process, the time in milliseconds
 /// and a counter. Identifiers generated one after another differ in their last characters only, so the id file
 /// of a segment (front-coded in row order) stores a few bytes for each; a hash of every identifier in its place
 /// cost five incompressible bytes per document.
 pub fn new_id() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
-    static NODE: rdb_common::sync::OnceLock<[u8; 5]> = rdb_common::sync::OnceLock::new();
-    let node = NODE.get_or_init(|| {
+    static NODE: rdb_common::sync::OnceLock<u128> = rdb_common::sync::OnceLock::new();
+    let node = *NODE.get_or_init(|| {
         let ns = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0);
         let here = &SEQ as *const AtomicU64 as u64;
         let h = rdb_common::hash::hash_u64(ns ^ ((std::process::id() as u64) << 32) ^ here.rotate_left(17));
-        let mut b = [0u8; 5];
-        b.copy_from_slice(&h.to_be_bytes()[..5]);
-        b
+        u128::from(h >> 38)
     });
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let t = now_ms() as u64;
-    let mut bytes = Vec::with_capacity(15);
-    bytes.extend_from_slice(node);
-    bytes.extend_from_slice(&t.to_be_bytes()[2..]);
-    bytes.extend_from_slice(&(seq as u32).to_be_bytes());
-    const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut out = String::with_capacity(20);
-    for c in bytes.chunks(3) {
-        let v = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
-        for k in 0..4 {
-            out.push(A[((v >> (18 - 6 * k)) & 63) as usize] as char);
-        }
-    }
-    out
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed) as u32;
+    let t = now_ms() as u64 & ((1 << 42) - 1);
+    // 26 bits of the process, 42 of the time in milliseconds, 32 of the number; five in a character. Small letters only:
+    // indices, snapshots and temporary files are called so, and two names that differ in the case of a letter are one file
+    // on a disk of macOS or Windows.
+    const A: &[u8; 32] = b"0123456789abcdefghijklmnopqrstuv";
+    let all = node << 74 | u128::from(t) << 32 | u128::from(seq);
+    (0..20)
+        .rev()
+        .map(|k| A[(all >> (5 * k)) as usize & 31] as char)
+        .collect()
 }
 
 pub fn uuid() -> String {
@@ -1686,6 +1680,15 @@ pub(crate) fn java_matches<'s>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Names made of them are of files: they differ on a disk that does not tell small letters from capital ones.
+    #[test]
+    fn ids_differ_whatever_their_case() {
+        let ids: Vec<String> = (0..20_000).map(|_| new_id()).collect();
+        let all: std::collections::HashSet<String> = ids.iter().map(|i| i.to_lowercase()).collect();
+        assert_eq!(all.len(), ids.len());
+        assert!(ids.iter().all(|i| i.len() == 20), "{}", ids[0]);
+    }
 
     #[test]
     fn the_text_of_json_is_measured() {

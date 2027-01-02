@@ -3258,3 +3258,48 @@ fn a_query_that_finds_nothing_has_no_wrong_parts() {
         }
     }
 }
+
+/// The filter of an alias may find nothing in an index: what is asked through it is looked at all the same (the answers of
+/// Elasticsearch 9.5.7).
+#[test]
+fn what_is_asked_through_an_alias_is_looked_at() {
+    let s = server();
+    let m = json!({"settings": {"number_of_shards": 2}, "mappings": {"properties": {"n": {"type": "long"}}}});
+    for i in ["aa1", "aa2"] {
+        good(&s, &format!("PUT /{i}"), m.clone());
+        good(&s, &format!("PUT /{i}/_doc/1?refresh=true"), json!({"n": 1}));
+    }
+    let (bad, fine) = (
+        json!({"range": {"n": {"gte": "x"}}}),
+        json!({"range": {"n": {"gte": 1}}}),
+    );
+    for f in [
+        json!({"term": {"mis": 1}}),
+        json!({"match_none": {}}),
+        json!({"bool": {"filter": [{"exists": {"field": "mis"}}]}}),
+    ] {
+        let add = json!({"actions": [{"add": {"index": "aa*", "alias": "af", "filter": f}}]});
+        good(&s, "POST /_aliases", add);
+        let pit = good(&s, "POST /af/_pit?keep_alive=1m", J::Null)["id"].clone();
+        for (q, want) in [(&bad, 400), (&fine, 200)] {
+            let sized = json!({"query": q, "size": 0, "aggs": {"m": {"max": {"field": "n"}}}});
+            for (path, body) in [
+                ("/af/_search", json!({ "query": q })),
+                ("/af/_search", sized),
+                ("/af/_search?scroll=1m", json!({ "query": q })),
+                ("/af/_count", json!({ "query": q })),
+                ("/af/_delete_by_query", json!({ "query": q })),
+                ("/_search", json!({"query": q, "pit": {"id": pit}})),
+            ] {
+                for legacy in [false, true] {
+                    let ask = || crate::oracle::http(&s, "POST", path, body.to_string().as_bytes());
+                    let (st, r) = crate::exec::with_legacy(legacy, ask);
+                    assert_eq!(st, want, "{f} {path} {body}: {r}");
+                }
+            }
+            let v = good(&s, "POST /af/_validate/query", json!({ "query": q }));
+            assert_eq!(v["valid"], want == 200, "{v}");
+        }
+    }
+    assert_eq!(good(&s, "GET /aa*/_count", J::Null)["count"], 2);
+}
